@@ -12,6 +12,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token, Visibility, parse_macro_input};
 
 mod from_row;
+mod model;
 mod openapi_schema;
 mod views;
 
@@ -776,6 +777,13 @@ pub fn derive_has_openapi_schema(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(FromRow, attributes(from_row))]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
     from_row::expand(input)
+}
+
+/// Derives the typed `Model` surface: table metadata, typed columns, `query`,
+/// `find`, and `FromRow` hydration.
+#[proc_macro_derive(Model, attributes(model, key, column, default))]
+pub fn derive_model(input: TokenStream) -> TokenStream {
+    model::expand(input)
 }
 
 #[cfg(test)]

@@ -1,0 +1,211 @@
+#![cfg(feature = "model")]
+
+use rume_data::model::{Column, DbRow, DbValue, FromRow, Model, PersistenceError, SqlDialect};
+
+#[derive(Debug, PartialEq)]
+struct Post {
+    id: i64,
+    title: String,
+    views: i64,
+    published_at: Option<String>,
+}
+
+impl FromRow for Post {
+    fn from_row(row: &DbRow) -> Result<Self, PersistenceError> {
+        Ok(Self {
+            id: row.get("id")?,
+            title: row.get("title")?,
+            views: row.get("views")?,
+            published_at: row.get("published_at")?,
+        })
+    }
+}
+
+impl Model for Post {
+    const TABLE: &'static str = "posts";
+    const COLUMNS: &'static [&'static str] = &["id", "title", "views", "published_at"];
+    const PRIMARY_KEY: &'static str = "id";
+}
+
+#[allow(non_upper_case_globals)]
+impl Post {
+    const id: Column<i64> = Column::new("posts", "id");
+    const title: Column<String> = Column::new("posts", "title");
+    const views: Column<i64> = Column::new("posts", "views");
+    const published_at: Column<Option<String>> = Column::new("posts", "published_at");
+}
+
+fn sample_query() -> rume_data::model::ModelQuery<Post> {
+    Post::query()
+        .filter(Post::views.gt(100) & Post::published_at.is_not_null())
+        .filter(!Post::title.is_in(["draft".to_string(), "spam".to_string()]))
+        .order_by(Post::published_at.desc())
+        .order_by(Post::id.asc())
+        .limit(10)
+}
+
+#[test]
+fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
+    let query = sample_query();
+
+    let sqlite = query.build(SqlDialect::Sqlite).expect("sqlite SQL");
+    assert_eq!(
+        sqlite.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         WHERE (\"posts\".\"views\" > ? AND \"posts\".\"published_at\" IS NOT NULL) \
+         AND NOT (\"posts\".\"title\" IN (?, ?)) \
+         ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT ?"
+    );
+    assert_eq!(
+        sqlite.params,
+        vec![
+            DbValue::Int(100),
+            DbValue::Text("draft".into()),
+            DbValue::Text("spam".into()),
+            DbValue::Int(10),
+        ]
+    );
+
+    let postgres = query.build(SqlDialect::Postgres).expect("postgres SQL");
+    assert_eq!(
+        postgres.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         WHERE (\"posts\".\"views\" > $1 AND \"posts\".\"published_at\" IS NOT NULL) \
+         AND NOT (\"posts\".\"title\" IN ($2, $3)) \
+         ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT $4"
+    );
+    assert_eq!(postgres.params, sqlite.params);
+
+    let mysql = query.build(SqlDialect::MySql).expect("mysql SQL");
+    assert_eq!(
+        mysql.sql,
+        "SELECT `id`, `title`, `views`, `published_at` FROM `posts` \
+         WHERE (`posts`.`views` > ? AND `posts`.`published_at` IS NOT NULL) \
+         AND NOT (`posts`.`title` IN (?, ?)) \
+         ORDER BY `posts`.`published_at` DESC, `posts`.`id` ASC LIMIT ?"
+    );
+    assert_eq!(mysql.params, sqlite.params);
+}
+
+#[test]
+fn empty_in_lists_render_valid_boolean_predicates() {
+    let none: [i64; 0] = [];
+    let excluded = Post::query()
+        .filter(Post::id.is_in(none))
+        .build(SqlDialect::Sqlite)
+        .expect("empty IN");
+    assert!(excluded.sql.ends_with("WHERE 1 = 0"));
+    assert!(excluded.params.is_empty());
+
+    let none: [i64; 0] = [];
+    let included = Post::query()
+        .filter(Post::id.is_not_in(none))
+        .build(SqlDialect::Sqlite)
+        .expect("empty NOT IN");
+    assert!(included.sql.ends_with("WHERE 1 = 1"));
+    assert!(included.params.is_empty());
+}
+
+#[test]
+fn condition_from_another_table_fails_closed() {
+    let other: Column<i64> = Column::new("comments", "id");
+    let err = Post::query()
+        .filter(other.eq(1))
+        .build(SqlDialect::Sqlite)
+        .expect_err("cross-table condition must be rejected");
+    assert!(matches!(err, PersistenceError::QueryFailed(_)));
+}
+
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use super::*;
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    async fn seeded_backend() -> SqliteBackend {
+        let backend = SqliteBackend::in_memory().await.expect("sqlite in-memory");
+        backend
+            .execute(
+                "CREATE TABLE posts (\
+                    id INTEGER PRIMARY KEY, \
+                    title TEXT NOT NULL, \
+                    views INTEGER NOT NULL, \
+                    published_at TEXT\
+                )",
+            )
+            .await
+            .expect("create posts");
+
+        let rows = [
+            (1_i64, "First", 5_i64, None::<String>),
+            (2, "Second", 20, Some("2024-01-01".to_string())),
+            (3, "Third", 30, Some("2024-02-01".to_string())),
+            (4, "Fourth", 10, Some("2024-03-01".to_string())),
+        ];
+        for (id, title, views, published_at) in rows {
+            backend
+                .execute_params(
+                    "INSERT INTO posts (id, title, views, published_at) VALUES (?, ?, ?, ?)",
+                    &[
+                        DbValue::Int(id),
+                        DbValue::Text(title.to_string()),
+                        DbValue::Int(views),
+                        DbValue::from(published_at),
+                    ],
+                )
+                .await
+                .expect("insert post");
+        }
+        backend
+    }
+
+    #[tokio::test]
+    async fn sqlite_round_trip_filters_orders_limits_finds_and_counts() {
+        let backend = seeded_backend().await;
+
+        let posts = Post::query()
+            .filter(Post::views.gt(10) & Post::published_at.is_not_null())
+            .order_by(Post::views.desc())
+            .limit(2)
+            .get(&backend)
+            .await
+            .expect("filtered posts");
+        assert_eq!(
+            posts.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+
+        let found = Post::query()
+            .filter(Post::id.eq(2))
+            .first(&backend)
+            .await
+            .expect("find post")
+            .expect("post exists");
+        assert_eq!(found.title, "Second");
+        assert_eq!(found.views, 20);
+
+        let missing = Post::query()
+            .filter(Post::id.eq(99))
+            .first(&backend)
+            .await
+            .expect("find missing post");
+        assert!(missing.is_none());
+
+        let count = Post::query()
+            .filter(Post::views.ge(10))
+            .count(&backend)
+            .await
+            .expect("count posts");
+        assert_eq!(count, 3);
+
+        let in_list = Post::query()
+            .filter(Post::id.is_in([1_i64, 4]))
+            .order_by(Post::id.asc())
+            .get(&backend)
+            .await
+            .expect("IN posts");
+        assert_eq!(
+            in_list.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+    }
+}

@@ -40,6 +40,8 @@ tempfile.workspace = true
 
 [features]
 default = []
+# Optional typed model/query layer (derive support lives in `rume-macros`).
+model = []
 sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:sqlparser"]
 postgres = ["dep:sqlx", "sqlx/postgres", "dep:sqlparser"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:sqlparser"]

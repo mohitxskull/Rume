@@ -43,6 +43,7 @@ rume-macros = { path = "../../crates/macro", version = "=0.1.0" }
 
 [features]
 default = ["sqlite"]
+model = ["rume-data/model"]
 otel = ["rume-observability/otel"]
 testing = ["dep:rume-testing", "rume-testing/testing"]
 postgres = [

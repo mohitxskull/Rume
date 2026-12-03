@@ -75,6 +75,13 @@ pub use rume_workflow as workflow;
 
 pub mod prelude;
 
+/// Optional typed model/query layer with the `Model` derive.
+#[cfg(feature = "model")]
+pub mod model {
+    pub use rume_data::model::*;
+    pub use rume_macros::Model;
+}
+
 /// OpenAPI v3.1 specification, docs UI, and `HasOpenApiSchema` derive.
 pub mod openapi {
     pub use rume_http::openapi::*;
@@ -120,4 +127,6 @@ pub use events::{DistributedEventBus, Event, EventBus};
 pub use module::{Module, ModuleContext};
 pub use routing::Router;
 pub use rume_data::{MetricsRegistryPoolExt, params};
+#[cfg(feature = "model")]
+pub use rume_macros::Model;
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};

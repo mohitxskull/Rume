@@ -4,6 +4,8 @@
 
 pub mod cache;
 pub mod coordination;
+#[cfg(feature = "model")]
+pub mod model;
 pub mod persistence;
 pub mod sql;
 pub mod storage;
