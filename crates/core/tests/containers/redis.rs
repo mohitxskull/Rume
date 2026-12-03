@@ -757,7 +757,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         ),
     ] {
         let _: () = redis::cmd("SET")
-            .arg(format!("rume:session:{bad_id}"))
+            .arg(format!("{{rume:session}}:{bad_id}"))
             .arg(bad_payload)
             .arg("EX")
             .arg(60)
