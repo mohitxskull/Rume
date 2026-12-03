@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -246,6 +247,26 @@ pub trait Store: Send + Sync + 'static {
 
     /// Returns sleeping runs whose wake time is at or before `now`, earliest first.
     fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
+
+    /// Claims up to `limit` non-terminal runs whose wake time is due at `now`.
+    ///
+    /// Each claimed run's wake time is atomically pushed forward by `lease`, so
+    /// concurrent recovery workers never claim the same run twice. Runs waiting
+    /// for an external resume (no wake time) are never claimed. Claimed runs are
+    /// returned earliest wake time first.
+    fn claim_due(
+        &self,
+        now: DateTime<Utc>,
+        lease: Duration,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
+}
+
+/// Wake time applied to a claimed run: `now` pushed forward by `lease`.
+pub(crate) fn claim_wake_at(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
+    let millis = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
+    now.checked_add_signed(chrono::Duration::milliseconds(millis))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// In-memory store for tests and local tooling.
@@ -447,6 +468,44 @@ impl Store for InMemoryStore {
                 .collect();
             records.sort_by(|a, b| a.wake_at.cmp(&b.wake_at).then_with(|| a.id.cmp(&b.id)));
             Ok(records)
+        })
+    }
+
+    fn claim_due(
+        &self,
+        now: DateTime<Utc>,
+        lease: Duration,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let claimed_wake = claim_wake_at(now, lease);
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            let mut due: Vec<(DateTime<Utc>, RunId)> = runs
+                .values()
+                .filter(|run| !run.status.is_terminal())
+                .filter_map(|run| {
+                    run.wake_at
+                        .filter(|wake_at| *wake_at <= now)
+                        .map(|wake_at| (wake_at, run.id.clone()))
+                })
+                .collect();
+            due.sort();
+            due.truncate(limit);
+
+            let mut claimed = Vec::with_capacity(due.len());
+            for (_, id) in due {
+                let run = runs.get_mut(&id).expect("claimed run still exists");
+                run.wake_at = Some(claimed_wake);
+                claimed.push(run.clone());
+            }
+            Ok(claimed)
         })
     }
 }
@@ -681,5 +740,92 @@ mod tests {
         assert_eq!(store.prune(at(1_000)).await.expect("prune"), 1);
         assert_eq!(store.len(), 2);
         assert!(store.record(&RunId::from("pending")).is_some());
+    }
+
+    #[tokio::test]
+    async fn claim_due_leases_due_runs_and_ignores_ineligible_ones() {
+        let store = InMemoryStore::new();
+        seed(&store, "sleeping", "wf", 100).await;
+        seed(&store, "pending-wake", "wf", 110).await;
+        seed(&store, "waiting", "wf", 120).await;
+        seed(&store, "completed", "wf", 130).await;
+        seed(&store, "future", "wf", 140).await;
+
+        set_status(
+            &store,
+            "sleeping",
+            RunStatus::Sleeping,
+            Some(200),
+            None,
+            150,
+        )
+        .await;
+        set_status(
+            &store,
+            "pending-wake",
+            RunStatus::Pending,
+            Some(210),
+            None,
+            160,
+        )
+        .await;
+        set_status(&store, "waiting", RunStatus::Waiting, None, None, 170).await;
+        set_status(
+            &store,
+            "completed",
+            RunStatus::Completed,
+            Some(100),
+            None,
+            180,
+        )
+        .await;
+        set_status(&store, "future", RunStatus::Sleeping, Some(500), None, 190).await;
+
+        let lease = Duration::from_secs(60);
+        let claimed = store.claim_due(at(300), lease, 10).await.expect("claim");
+        assert_eq!(
+            claimed
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sleeping", "pending-wake"]
+        );
+        assert!(claimed.iter().all(|run| run.wake_at == Some(at(360))));
+        assert_eq!(
+            store
+                .record(&RunId::from("sleeping"))
+                .expect("record")
+                .wake_at,
+            Some(at(360))
+        );
+
+        assert!(
+            store
+                .claim_due(at(300), lease, 10)
+                .await
+                .expect("claim")
+                .is_empty()
+        );
+
+        let after_lease = store.claim_due(at(360), lease, 10).await.expect("claim");
+        assert_eq!(
+            after_lease
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pending-wake", "sleeping"]
+        );
+
+        let limited = store.claim_due(at(420), lease, 1).await.expect("claim");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id.as_str(), "pending-wake");
+
+        assert!(
+            store
+                .claim_due(at(420), lease, 0)
+                .await
+                .expect("claim")
+                .is_empty()
+        );
     }
 }

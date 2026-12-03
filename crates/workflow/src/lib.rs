@@ -61,6 +61,7 @@
 mod engine;
 mod entry;
 mod error;
+mod recovery;
 mod run;
 mod sql;
 mod store;
@@ -70,6 +71,10 @@ mod workflow;
 pub use engine::{Advance, Engine};
 pub use entry::{Entry, StepStatus};
 pub use error::Error;
+pub use recovery::{
+    DEFAULT_RECOVERY_INTERVAL, DEFAULT_RECOVERY_LEASE, DEFAULT_RECOVERY_LIMIT, RecoveryReport,
+    WorkflowRecovery,
+};
 pub use run::{Run, StepBuilder};
 pub use sql::{SqlWorkflowStore, WORKFLOW_MIGRATION_ID, migrator as workflow_migrator};
 pub use store::{

@@ -5,6 +5,7 @@
 //! row lock (or SQLite's `BEGIN IMMEDIATE`) so two advances cannot lose entries.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rume_data::persistence::{
@@ -14,6 +15,7 @@ use rume_data::persistence::{
 use crate::entry::Entry;
 use crate::store::{
     BoxFuture, Commit, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store, StoreError,
+    claim_wake_at,
 };
 
 /// Migration ID for the workflow journal schema.
@@ -199,6 +201,29 @@ fn overdue_sql(dialect: &str) -> String {
         "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC",
         placeholder(dialect, 1)
     )
+}
+
+fn claim_select_sql(dialect: &str) -> String {
+    let mut sql = format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC LIMIT {}",
+        placeholder(dialect, 1),
+        placeholder(dialect, 2)
+    );
+    if matches!(dialect, "postgres" | "mysql") {
+        sql.push_str(" FOR UPDATE SKIP LOCKED");
+    }
+    sql
+}
+
+fn claim_update_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "UPDATE rume_workflow_runs SET wake_at = $1 WHERE id = $2 AND wake_at IS NOT NULL AND wake_at <= $3"
+        }
+        _ => {
+            "UPDATE rume_workflow_runs SET wake_at = ? WHERE id = ? AND wake_at IS NOT NULL AND wake_at <= ?"
+        }
+    }
 }
 
 fn persistence_error(err: PersistenceError) -> StoreError {
@@ -466,6 +491,72 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             rows.into_iter().map(row_to_record).collect()
         })
     }
+
+    fn claim_due(
+        &self,
+        now: DateTime<Utc>,
+        lease: Duration,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let dialect = self.backend.dialect();
+            let now_ms = now.timestamp_millis();
+            let claimed_wake = claim_wake_at(now, lease);
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+
+            // Why: the select and the wake-time push share one transaction. On
+            // PostgreSQL/MySQL `FOR UPDATE SKIP LOCKED` hands each due row to a
+            // single recovery worker; SQLite's `BEGIN IMMEDIATE` serializes the
+            // writers instead.
+            let tx = self
+                .backend
+                .begin_immediate_transaction()
+                .await
+                .map_err(persistence_error)?;
+
+            let rows = match tx
+                .fetch_all(
+                    &claim_select_sql(dialect),
+                    &[DbValue::Int(now_ms), DbValue::Int(limit)],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+
+            let mut records = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut record = match row_to_record(row) {
+                    Ok(record) => record,
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        return Err(err);
+                    }
+                };
+                let params = [
+                    DbValue::Int(claimed_wake.timestamp_millis()),
+                    DbValue::Text(record.id.as_str().to_string()),
+                    DbValue::Int(now_ms),
+                ];
+                if let Err(err) = tx.execute_params(claim_update_sql(dialect), &params).await {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+                record.wake_at = Some(claimed_wake);
+                records.push(record);
+            }
+
+            tx.commit().await.map_err(persistence_error)?;
+            Ok(records)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -523,6 +614,14 @@ mod tests {
         assert!(prune_sql("mysql").ends_with("updated_at < ?"));
         assert!(overdue_sql("postgres").contains("wake_at <= $1"));
         assert!(overdue_sql("sqlite").contains("wake_at <= ?"));
+
+        assert!(claim_select_sql("postgres").contains("wake_at <= $1"));
+        assert!(claim_select_sql("postgres").ends_with("FOR UPDATE SKIP LOCKED"));
+        assert!(claim_select_sql("mysql").ends_with("FOR UPDATE SKIP LOCKED"));
+        assert!(!claim_select_sql("sqlite").contains("FOR UPDATE"));
+        assert!(claim_select_sql("sqlite").contains("LIMIT ?"));
+        assert!(claim_update_sql("postgres").contains("$3"));
+        assert!(claim_update_sql("sqlite").ends_with("wake_at <= ?"));
     }
 
     #[tokio::test]
@@ -759,5 +858,108 @@ mod tests {
         );
         assert!(store.load(&RunId::from("b")).await.expect("load").is_none());
         assert_eq!(store.list(RunFilter::new()).await.expect("list").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_claim_due_leases_runs_and_ignores_ineligible_ones() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::new(backend);
+        store.ensure_schema().await.expect("schema");
+
+        for (id, created) in [
+            ("sleeping", 100),
+            ("pending-wake", 110),
+            ("waiting", 120),
+            ("completed", 130),
+            ("future", 140),
+        ] {
+            store
+                .create(NewRun {
+                    id: RunId::from(id),
+                    name: "wf".to_string(),
+                    input: b"input".to_vec(),
+                    created_at: at(created),
+                })
+                .await
+                .expect("create");
+        }
+        set_status(
+            &store,
+            "sleeping",
+            RunStatus::Sleeping,
+            Some(200),
+            None,
+            150,
+        )
+        .await;
+        set_status(
+            &store,
+            "pending-wake",
+            RunStatus::Pending,
+            Some(210),
+            None,
+            160,
+        )
+        .await;
+        set_status(&store, "waiting", RunStatus::Waiting, None, None, 170).await;
+        set_status(
+            &store,
+            "completed",
+            RunStatus::Completed,
+            Some(100),
+            None,
+            180,
+        )
+        .await;
+        set_status(&store, "future", RunStatus::Sleeping, Some(500), None, 190).await;
+
+        let lease = Duration::from_secs(60);
+        let claimed = store.claim_due(at(300), lease, 10).await.expect("claim");
+        assert_eq!(
+            claimed
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sleeping", "pending-wake"]
+        );
+        assert!(claimed.iter().all(|run| run.wake_at == Some(at(360))));
+
+        let stored = store
+            .load(&RunId::from("sleeping"))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(stored.wake_at, Some(at(360)));
+
+        assert!(
+            store
+                .claim_due(at(300), lease, 10)
+                .await
+                .expect("claim")
+                .is_empty()
+        );
+
+        let after_lease = store.claim_due(at(360), lease, 10).await.expect("claim");
+        assert_eq!(
+            after_lease
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pending-wake", "sleeping"]
+        );
+
+        let limited = store.claim_due(at(420), lease, 1).await.expect("claim");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id.as_str(), "pending-wake");
+
+        assert!(
+            store
+                .claim_due(at(420), lease, 0)
+                .await
+                .expect("claim")
+                .is_empty()
+        );
     }
 }
