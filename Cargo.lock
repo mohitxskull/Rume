@@ -5986,6 +5986,7 @@ name = "rume-workflow"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rume-data",
  "rume-foundation",
  "serde",
  "serde_json",
