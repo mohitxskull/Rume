@@ -239,12 +239,27 @@ async fn inspect_mode_sets_booted_live_then_returns() {
 #[derive(Debug, Clone)]
 struct RecordingRuntime {
     name: &'static str,
+    role: rume_foundation::runtime::RuntimeRole,
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RecordingRuntime {
+    fn new(
+        name: &'static str,
+        role: rume_foundation::runtime::RuntimeRole,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Self {
+        Self { name, role, log }
+    }
 }
 
 impl rume_foundation::runtime::RuntimeService for RecordingRuntime {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        self.role
     }
 
     fn start(
@@ -276,14 +291,16 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
     RumeBuilder::new(test_ctx())
-        .service(RecordingRuntime {
-            name: "a",
-            log: std::sync::Arc::clone(&log),
-        })
-        .service(RecordingRuntime {
-            name: "b",
-            log: std::sync::Arc::clone(&log),
-        })
+        .service(RecordingRuntime::new(
+            "a",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .service(RecordingRuntime::new(
+            "b",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
         .run_with_listener_and_signal(listener, std::future::ready(()))
         .await
         .expect("application runs");
@@ -296,6 +313,65 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
             "drain:b".to_string(),
             "drain:a".to_string()
         ]
+    );
+}
+
+#[tokio::test]
+async fn worker_role_runs_only_matching_services_and_skips_http_binding() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    RumeBuilder::new(test_ctx())
+        .role(rume_foundation::runtime::RuntimeRole::Worker)
+        // An invalid bind address proves the worker role never touches the listener.
+        .bind("not-a-valid-address")
+        .service(RecordingRuntime::new(
+            "worker",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .service(RecordingRuntime::new(
+            "relay",
+            rume_foundation::runtime::RuntimeRole::Relay,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_signal(std::future::ready(()))
+        .await
+        .expect("worker role must not bind the HTTP listener");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["start:worker".to_string(), "drain:worker".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn server_role_does_not_start_background_services() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .role(rume_foundation::runtime::RuntimeRole::Server)
+        .service(RecordingRuntime::new(
+            "worker",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("server role runs");
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "server role must not start background runtime services"
+    );
+}
+
+#[test]
+fn explicit_role_wins_over_ambient_configuration() {
+    let builder = RumeBuilder::new(test_ctx()).role(rume_foundation::runtime::RuntimeRole::Relay);
+    assert_eq!(
+        builder.effective_role(),
+        rume_foundation::runtime::RuntimeRole::Relay
     );
 }
 

@@ -1310,6 +1310,10 @@ impl<Q: JobQueue> rume_foundation::runtime::RuntimeService for JobWorker<Q> {
         "job-worker"
     }
 
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        rume_foundation::runtime::RuntimeRole::Worker
+    }
+
     fn start(
         &self,
     ) -> rume_foundation::runtime::BoxFuture<

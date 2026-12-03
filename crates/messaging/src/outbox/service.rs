@@ -37,6 +37,10 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
         "outbox-relay"
     }
 
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        rume_foundation::runtime::RuntimeRole::Relay
+    }
+
     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
         let relay = self.relay.clone();
         let interval = self.interval;

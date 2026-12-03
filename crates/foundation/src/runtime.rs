@@ -132,10 +132,69 @@ impl RuntimeHandle {
     }
 }
 
+/// Role a runtime service belongs to.
+///
+/// `All` is the default when no role is requested: serve HTTP and run every
+/// registered service. `Server` serves HTTP only. The remaining roles run
+/// services of that kind without binding a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimeRole {
+    /// Serve HTTP and run every registered runtime service.
+    All,
+    /// Serve HTTP only.
+    Server,
+    /// Background job processing.
+    Worker,
+    /// Cron scheduling.
+    Scheduler,
+    /// Transactional outbox relay.
+    Relay,
+}
+
+impl RuntimeRole {
+    /// Stable lowercase name used by `RUME_ROLE` and `--rume-role`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Server => "server",
+            Self::Worker => "worker",
+            Self::Scheduler => "scheduler",
+            Self::Relay => "relay",
+        }
+    }
+
+    /// Parses a role name (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "server" | "http" => Some(Self::Server),
+            "worker" | "jobs" => Some(Self::Worker),
+            "scheduler" | "cron" => Some(Self::Scheduler),
+            "relay" | "outbox" => Some(Self::Relay),
+            _ => None,
+        }
+    }
+
+    /// Whether this role binds and serves the HTTP listener.
+    pub fn runs_server(self) -> bool {
+        matches!(self, Self::All | Self::Server)
+    }
+
+    /// Whether a service of `service_role` should run under this role.
+    pub fn includes(self, service_role: RuntimeRole) -> bool {
+        self == Self::All || self == service_role
+    }
+}
+
 /// A long-lived service owned by the application runtime.
 pub trait RuntimeService: fmt::Debug + Send + Sync + 'static {
     /// Stable service name used in logs, manifests, and ops endpoints.
     fn name(&self) -> &'static str;
+
+    /// Role this service belongs to. Defaults to [`RuntimeRole::Worker`].
+    fn role(&self) -> RuntimeRole {
+        RuntimeRole::Worker
+    }
 
     /// Starts the service and returns its drain handle.
     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>>;
@@ -369,6 +428,23 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn runtime_roles_parse_and_match() {
+        for role in [
+            RuntimeRole::All,
+            RuntimeRole::Server,
+            RuntimeRole::Worker,
+            RuntimeRole::Scheduler,
+            RuntimeRole::Relay,
+        ] {
+            assert_eq!(RuntimeRole::parse(role.as_str()), Some(role));
+        }
+        assert!(RuntimeRole::All.includes(RuntimeRole::Relay));
+        assert!(!RuntimeRole::Server.includes(RuntimeRole::Worker));
+        assert!(RuntimeRole::Server.runs_server());
+        assert!(!RuntimeRole::Worker.runs_server());
     }
 
     #[tokio::test]

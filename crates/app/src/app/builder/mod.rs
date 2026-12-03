@@ -267,6 +267,8 @@ where
     /// Supervised long-lived services (workers, relays, schedulers) started
     /// after modules and drained in reverse order during shutdown.
     runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
+    /// Selected runtime role for this process (`RUME_ROLE` / `--rume-role`).
+    role: Option<rume_foundation::runtime::RuntimeRole>,
     bind: String,
     mode: ApplicationMode,
     on_ready: Vec<ReadyHook<E, C, S>>,
@@ -347,6 +349,7 @@ where
             route_registry,
             modules: Vec::new(),
             runtime_services: Vec::new(),
+            role: None,
             bind: "127.0.0.1:3000".to_string(),
             mode: ApplicationMode::Run,
             on_ready: Vec::new(),
@@ -403,6 +406,40 @@ where
     {
         self.runtime_services.push(Arc::new(service));
         self
+    }
+
+    /// Selects the runtime role for this process.
+    ///
+    /// Overrides `RUME_ROLE` and `--rume-role`. `All` (the default when unset)
+    /// serves HTTP and runs every registered runtime service. `Server` serves
+    /// HTTP only; `Worker`, `Scheduler`, and `Relay` run matching services
+    /// without binding a port.
+    pub fn role(mut self, role: rume_foundation::runtime::RuntimeRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Resolves the effective role from the builder, `RUME_ROLE`, or `--rume-role`.
+    pub fn effective_role(&self) -> rume_foundation::runtime::RuntimeRole {
+        use rume_foundation::runtime::RuntimeRole;
+
+        if let Some(role) = self.role {
+            return role;
+        }
+        if let Ok(value) = std::env::var("RUME_ROLE")
+            && let Some(role) = RuntimeRole::parse(&value)
+        {
+            return role;
+        }
+        for arg in std::env::args_os() {
+            let arg = arg.to_string_lossy();
+            if let Some(value) = arg.strip_prefix("--rume-role=")
+                && let Some(role) = RuntimeRole::parse(value)
+            {
+                return role;
+            }
+        }
+        RuntimeRole::All
     }
 
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
@@ -847,6 +884,7 @@ where
     }
 
     fn prepare_serve(mut self) -> Result<PreparedServe<E, C, S>, std::io::Error> {
+        let role = self.effective_role();
         let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
         let on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
@@ -868,6 +906,7 @@ where
             on_shutdown,
             shutdown_timeout,
             runtime_services,
+            role,
             #[cfg(feature = "tls")]
             tls,
             realtime,
@@ -888,6 +927,11 @@ where
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
             ApplicationMode::Task => return self.run_task_mode().await,
             ApplicationMode::Run => {}
+        }
+
+        let role = self.effective_role();
+        if !role.runs_server() {
+            return self.run_background_role(role, signal).await;
         }
 
         let bind_addr = self.bind.clone();
@@ -919,8 +963,92 @@ where
             ApplicationMode::Run => {}
         }
 
+        let role = self.effective_role();
+        if !role.runs_server() {
+            drop(listener);
+            return self.run_background_role(role, signal).await;
+        }
+
         let prepared = self.prepare_serve()?;
         Self::run_with_bound_listener(prepared, listener, signal).await
+    }
+
+    /// Boots modules, runs only the runtime services matching `role`, waits for
+    /// the shutdown signal, drains services, then shuts modules down.
+    ///
+    /// Used for `worker`, `scheduler`, and `relay` processes. It never binds an
+    /// HTTP listener.
+    async fn run_background_role<F>(
+        mut self,
+        role: rume_foundation::runtime::RuntimeRole,
+        signal: F,
+    ) -> Result<(), std::io::Error>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
+        let on_ready = std::mem::take(&mut self.on_ready);
+        let runtime_services = std::mem::take(&mut self.runtime_services);
+        let shutdown_timeout = self.shutdown_timeout;
+        let ctx = self.ctx.clone();
+
+        if let Err(err) = crate::app::lifecycle::run_startup(
+            &ctx,
+            &resolved.startup,
+            on_ready,
+            &mut on_shutdown,
+            shutdown_timeout,
+            None,
+        )
+        .await
+        {
+            crate::app::observability::shutdown_global_observability_async().await;
+            return Err(std::io::Error::other(err.to_string()));
+        }
+
+        let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
+        for service in runtime_services {
+            if role.includes(service.role()) {
+                supervisor = supervisor.add_shared(service);
+            }
+        }
+        if supervisor.services().is_empty() {
+            tracing::warn!(
+                role = role.as_str(),
+                "no runtime services registered for this role; process will idle until shutdown"
+            );
+        }
+
+        let handles = match supervisor.start().await {
+            Ok(handles) => handles,
+            Err(err) => {
+                crate::app::lifecycle::run_shutdown(
+                    &ctx,
+                    on_shutdown,
+                    resolved.shutdown,
+                    shutdown_timeout,
+                )
+                .await;
+                crate::app::observability::shutdown_global_observability_async().await;
+                return Err(std::io::Error::other(err.to_string()));
+            }
+        };
+
+        signal.await;
+
+        let report = handles.shutdown(shutdown_timeout).await;
+        if !report.all_drained() {
+            tracing::error!(
+                failed = ?report.failed().collect::<Vec<_>>(),
+                "runtime services failed to drain within the shutdown timeout"
+            );
+        }
+
+        crate::app::lifecycle::run_shutdown(&ctx, on_shutdown, resolved.shutdown, shutdown_timeout)
+            .await;
+        crate::app::observability::shutdown_global_observability_async().await;
+        Ok(())
     }
 
     async fn run_with_bound_listener<F>(
@@ -940,6 +1068,7 @@ where
             mut on_shutdown,
             shutdown_timeout,
             runtime_services,
+            role,
             #[cfg(feature = "tls")]
             tls,
             realtime,
@@ -983,7 +1112,9 @@ where
         // --- Step 6b: Start supervised runtime services (workers, relays, schedulers) ---
         let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
         for service in runtime_services {
-            supervisor = supervisor.add_shared(service);
+            if role.includes(service.role()) {
+                supervisor = supervisor.add_shared(service);
+            }
         }
         let runtime_handles = match supervisor.start().await {
             Ok(handles) => handles,
@@ -1110,6 +1241,7 @@ where
     on_shutdown: Vec<ShutdownHook<E, C, S>>,
     shutdown_timeout: Duration,
     runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
+    role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
     realtime: Option<rume_http::realtime::RealtimeHub>,
