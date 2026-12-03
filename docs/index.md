@@ -64,7 +64,7 @@ async fn main() -> Result<(), std::io::Error> {
 | [Runtime and services](guides/runtime-and-services.md) | `RuntimeService`, roles, service bindings, HTTP transport. |
 | [Ops surface](guides/ops.md) | Protected `/_ops` inspection, capabilities, fail-closed auth. |
 | [Dev dashboard](guides/dev-dashboard.md) | `rume dev` supervisor, dashboard endpoints, infrastructure provisioning. |
-| [MCP servers](guides/mcp.md) | `rume mcp`, `rume docs:mcp`, and the installable skill. |
+| [MCP servers](guides/mcp.md) | `rume mcp` (stdio or HTTP), `rume docs:mcp`, AI rule/prompt commands, and the installable skill. |
 | [Testing](guides/testing.md) | `TestApp`, `TestServer`, fluent `TestClient`, assertion suite. |
 | [Observability](guides/observability.md) | Tracing, metrics, health probes. |
 

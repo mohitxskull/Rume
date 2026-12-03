@@ -5,7 +5,7 @@ tags: [cli, commands, scaffolding, migrations, openapi, codegen, workflow, packa
 crate: tooling
 capability: cli
 version: 0.1
-summary: The rume binary (crate rume-cli) scaffolds projects and packages, inspects env and config, runs diagnostics, lists routes, generates code and migrations, manages the database, validates SQL, runs app tasks, administers workflow runs, exports OpenAPI or TypeScript clients, serves MCP endpoints, and runs a live-reload dev server. Most inspection commands support JSON output.
+summary: The rume binary (crate rume-cli) scaffolds projects and packages, inspects env and config, runs diagnostics, lists routes, generates code and migrations, manages the database, validates SQL, runs app tasks, administers workflow runs, exports OpenAPI or TypeScript clients, serves MCP endpoints, renders agent rules and prompts, and runs a live-reload dev server. Most inspection commands support JSON output.
 ---
 
 # CLI reference
@@ -200,12 +200,29 @@ project binary.
 ## `mcp`
 
 ```bash
-rume mcp [--bin <name>] [--no-openapi] [--json]
+rume mcp [--bin <name>] [--no-openapi] [--json] \
+  [--read-only | --allow run-task]
+rume mcp --http [ADDR] [--token <token>] [--allow-remote] [--no-auth]
 ```
 
-Runs the local, read-only project MCP server over stdio. `--json` prints the
-tool/resource catalog and exits; `--no-openapi` skips loading the OpenAPI spec
-(avoiding a second application boot).
+Runs the local project MCP server: stdio by default, or the stateless
+Streamable HTTP transport with `--http`. `--json` prints the tool/resource
+catalog and exits; `--no-openapi` skips loading the OpenAPI spec (avoiding a
+second application boot).
+
+- `--read-only` is the explicit default and hides mutating tools; it conflicts
+  with `--allow`.
+- `--allow <TOOL>` opts into a mutating tool (repeatable). The only supported
+  value is `run-task` (alias `run_task`); each call is audited on stderr.
+- `--http [ADDR]` serves `POST /mcp` (JSON-RPC request or batch), `GET /mcp`
+  (bounded SSE with `Accept: text/event-stream`), and refuses `DELETE` with
+  `405`. The address defaults to `127.0.0.1:9401`.
+- `--token <TOKEN>` sets the bearer token (defaults to `RUME_MCP_TOKEN`).
+  `--allow-remote` permits a non-loopback bind; `--no-auth` disables auth on a
+  loopback bind only and conflicts with `--token`.
+
+Prompts: `new-module`, `new-route`, `add-migration`, `write-test`, `debug-500`,
+and `review-sql`.
 
 ## `docs:mcp`
 
@@ -216,7 +233,42 @@ rume docs:mcp [--source <repo-root>] [--version <ver>] [--sha <sha>]
 Alias: `docs-mcp`. Runs the read-only docs/source MCP server over stdio,
 indexing the docs tree and allowlisted source from `--source` (defaults to the
 current directory). `--version` defaults to `RUME_DOCS_VERSION` or the CLI
-version; `--sha` defaults to `RUME_DOCS_SHA` or `unknown`.
+version; `--sha` defaults to `RUME_DOCS_SHA` or `unknown`. The standalone
+`rume-docs-mcp` binary adds `--json` and multi-version indexing via
+`RUME_DOCS_VERSIONS` (`label=path,...`).
+
+## `ai:rules`
+
+```bash
+rume ai:rules [--format agents|claude|cursor|copilot|all] [--out <dir>]
+```
+
+Alias: `ai-rules`. Renders editor/agent rule files from the project manifest
+(`AGENTS.md`, `CLAUDE.md`, `rume.mdc`, `copilot-instructions.md`). Without
+`--out` the selected formats print to stdout; with `--out` one file per format
+is written under the directory. `all` is only valid for `ai:rules`.
+
+## `ai:context`
+
+```bash
+rume ai:context [--json]
+```
+
+Alias: `ai-context`. Prints compact project context for an AI prompt
+(identity, modules, routes, config keys, tasks, jobs, events, capabilities).
+`--json` emits the same manifest slice as structured JSON.
+
+## `ai:prompt`
+
+```bash
+rume ai:prompt "<request>" [--format <format>] [--include <doc>]...
+```
+
+Alias: `ai-prompt`. Assembles a prompt from the request, project context, Rume
+conventions, and documentation. `--format` selects the conventions embedded
+(agents, claude, cursor, or copilot). `--include` may be repeated and must
+resolve to a Markdown file under `docs/`; without it, request keywords select
+at most three pages.
 
 ## `dev`
 

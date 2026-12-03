@@ -91,15 +91,35 @@ rume dev --no-ui --no-migrate
 migrations, and `Cargo.toml`, serves a dashboard on `127.0.0.1:9400` unless
 `--no-ui`, and runs migrations before first boot unless `--no-migrate`.
 
+## MCP and AI tooling
+
+```bash
+rume mcp                              # project MCP over stdio
+rume mcp --http 127.0.0.1:9401         # stateless Streamable HTTP
+rume mcp --allow run-task             # opt into the mutating task tool
+rume mcp --json                       # print the catalog and exit
+rume docs:mcp --source .              # docs/source MCP over stdio
+rume ai:context                       # compact project map
+rume ai:rules --format cursor         # render one rule format
+rume ai:rules --format all --out rules # write every format
+rume ai:prompt "add a route" --include docs/guides/routing.md
+```
+
+- `rume mcp` is read-only by default; `--read-only` is explicit and conflicts
+  with `--allow`. With `--http`, pass `--token` (or `RUME_MCP_TOKEN`), and add
+  `--allow-remote` for a non-loopback bind. `--no-auth` is loopback-only.
+- `rume docs:mcp` indexes a checkout; `--source` defaults to the current
+  directory and `--version`/`--sha` label every response.
+- `ai:rules` formats are `agents`, `claude`, `cursor`, `copilot`, and `all`
+  (rules only). `ai:prompt --include` paths must stay under `docs/`; without
+  `--include`, at most three pages are selected by keyword.
+
 ## Planned commands
 
 These are planned (not yet shipped) and are not in the current CLI:
 
 | Command | Status | Purpose |
 |---|---|---|
-| `rume mcp` | planned | Local project MCP server |
-| `rume ai:rules`, `rume ai:context`, `rume ai:prompt` | planned | Agent rules, context, prompt assembly |
-| `rume docs:mcp --source .` | planned | Local docs MCP over a checkout |
 | `rume skill install` | planned | Install this skill |
 
-Do not rely on them until `rume --help` lists them.
+Do not rely on it until `rume --help` lists it.

@@ -1,29 +1,45 @@
 ---
 title: MCP servers
-description: The local project MCP, the docs/source MCP, and the installable Rume skill.
-tags: [mcp, ai, cli, docs, tooling, skill]
+description: The local project MCP (stdio and HTTP), the docs/source MCP, AI prompt commands, and the installable Rume skill.
+tags: [mcp, ai, cli, docs, tooling, skill, http]
 crate: tooling
 capability: mcp
 version: 0.1
-summary: The rume CLI ships two read-only MCP servers over stdio. rume mcp exposes a project's manifest, routes, modules, config, OpenAPI, SQL linting, and diagnostics; rume docs:mcp indexes documentation and allowlisted source. The rume skill packages guidance and references for agents.
+summary: The rume CLI ships two MCP servers. rume mcp exposes a project's manifest, routes, modules, config, OpenAPI, SQL linting, diagnostics, and prompts over stdio or stateless Streamable HTTP; rume docs:mcp indexes documentation and allowlisted source over stdio. The CLI also renders agent rules, context, and prompts, and the rume skill packages guidance for agents.
 ---
 
 # MCP servers
 
-Both servers speak newline-delimited JSON-RPC 2.0 over stdio and are read-only.
-stdout carries protocol messages only; diagnostics go to stderr.
+Both servers speak JSON-RPC 2.0 and are read-only by default. The project
+server uses newline-delimited stdio by default, or the stateless Streamable
+HTTP transport with `--http`; the docs server is stdio-only. stdout carries
+protocol messages only; diagnostics go to stderr.
 
 ## Project MCP: `rume mcp`
 
 ```bash
-rume mcp [--bin <name>] [--no-openapi] [--json]
+rume mcp [--bin <name>] [--no-openapi] [--json] \
+  [--read-only | --allow run-task]
+rume mcp --http [ADDR] [--token <token>] [--allow-remote] [--no-auth]
 ```
 
 The server loads the project manifest through the same machinery as
 `rume inspect`, optionally attaches the OpenAPI spec and redacted
-configuration, and serves until stdin closes. `--json` prints the
-tool/resource catalog and exits; `--no-openapi` skips loading the spec (which
-avoids a second application boot).
+configuration, and serves until stdin closes (or until the HTTP server is
+stopped). `--json` prints the tool/resource catalog and exits; `--no-openapi`
+skips loading the spec (which avoids a second application boot).
+
+- `--read-only` is the explicit default and hides mutating tools; it conflicts
+  with `--allow`.
+- `--allow run-task` (alias `run_task`, repeatable) opts into the mutating
+  `run_task` tool. Every call writes a redacted audit line to stderr, and task
+  output is capped at 32 KB.
+- `--http [ADDR]` serves the stateless Streamable HTTP transport instead of
+  stdio; the address defaults to `127.0.0.1:9401`.
+- `--token <token>` sets the HTTP bearer token (defaults to
+  `RUME_MCP_TOKEN`). `--allow-remote` is required to bind a non-loopback
+  address. `--no-auth` disables bearer auth and is accepted only for a
+  loopback bind; it conflicts with `--token`.
 
 Resources:
 
@@ -38,8 +54,28 @@ Resources:
 Tools: `list_routes` (`method`, `module`, `path`), `get_route` (`name` or
 `method` + `path`), `module_graph` (optional `module`), `openapi_export` (when a
 spec was loaded), `sql_check` (`path`, `dialect`, `production`), and `doctor`.
-The catalog is capability-negotiated: if a tool is missing, its prerequisite is
-not configured.
+`run_task` (`name`) appears only with `--allow run-task`. The catalog is
+capability-negotiated: if a tool is missing, its prerequisite is not
+configured.
+
+Prompts: `new-module`, `new-route`, `add-migration`, `write-test`,
+`debug-500`, and `review-sql`. Each prompt validates its typed arguments and
+embeds the relevant manifest slice plus Rume conventions.
+
+### HTTP transport
+
+With `--http`, the endpoint is `POST /mcp`:
+
+- `POST /mcp` accepts one JSON-RPC request or a batch. Notifications return
+  `202 Accepted`; malformed JSON returns a JSON-RPC `-32700` error.
+- `GET /mcp` with `Accept: text/event-stream` returns a bounded SSE stream with
+  keep-alive comments.
+- `DELETE /mcp` is refused with `405 Method Not Allowed`. The transport is
+  stateless: no session id is issued or retained.
+
+Every request is authenticated with a bearer token unless `--no-auth` was
+passed on a loopback bind. Non-loopback binds require both `--allow-remote`
+and a token.
 
 ## Docs/source MCP: `rume docs:mcp`
 
@@ -59,7 +95,25 @@ allowlisted repository files.
 
 The standalone `rume-docs-mcp` binary serves the same tools and additionally
 accepts `--json` and a multi-version `RUME_DOCS_VERSIONS` list of
-`label=path` entries.
+`label=path` entries. `rume docs:mcp` itself is single-version.
+
+## AI tooling: `rume ai:*`
+
+```bash
+rume ai:rules [--format agents|claude|cursor|copilot|all] [--out <dir>]
+rume ai:context [--json]
+rume ai:prompt "<request>" [--format <format>] [--include <doc>]...
+```
+
+- `ai:rules` renders agent rule files from the manifest. Formats write
+  `AGENTS.md`, `CLAUDE.md`, `rume.mdc`, and `copilot-instructions.md`;
+  `--out` writes one file per selected format instead of printing.
+- `ai:context` prints the compact project context (identity, modules, routes,
+  config keys, tasks, jobs, events, capabilities); `--json` emits the same
+  manifest slice as JSON.
+- `ai:prompt` assembles a request, project context, Rume conventions, and
+  documentation. `--include` paths must stay under `docs/`; without it, the
+  request keywords select at most three pages.
 
 ## Installable skill
 
@@ -76,14 +130,14 @@ Prefer a project-local install so the skill matches the project's Rume version.
 
 ## Shipped vs planned
 
-Shipped: the `rume mcp` and `rume docs:mcp` stdio servers, the
-`rume-docs-mcp` binary, and the `rume` skill directory.
+Shipped: the `rume mcp` stdio and HTTP transports, the `rume docs:mcp` stdio
+server, the `rume-docs-mcp` binary, `rume ai:rules`, `rume ai:context`,
+`rume ai:prompt`, and the `rume` skill directory.
 
-Planned (documented in the skill references, not implemented in this
-repository): a hosted public docs MCP at `https://rume.dev/docs/mcp` (final host
-may change), HTTP transport for the project MCP, mutating project tools behind
-`--allow`, and `rume skill install` / `rume ai:rules`. The project catalog
-deliberately excludes mutating tools such as `run_task`, `dlq_replay`,
+Planned (not implemented in this repository): a hosted public docs MCP at
+`https://rume.dev/docs/mcp` (final host may change), per-version site content,
+`rume skill install`, and mutating project tools beyond `run_task`. The project
+catalog deliberately excludes mutating tools such as `dlq_replay`,
 `workflow_retry`, and `workflow_cancel`.
 
 ## Related
