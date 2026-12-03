@@ -22,6 +22,7 @@ members = [
     "crates/cli",
     "crates/macro",
     "crates/xtask",
+    "apps/docs",
     "workbench/simple-api",
     "workbench/modular-monolith",
     "workbench/multi-instance",

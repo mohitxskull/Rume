@@ -1,0 +1,22 @@
+[package]
+name = "rume-docs-site"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Documentation site for Rume, served by Rume."
+
+[[bin]]
+name = "rume-docs"
+path = "src/main.rs"
+
+[dependencies]
+rume = { path = "../../crates/core", default-features = false }
+rume-docs-mcp.workspace = true
+rume-foundation.workspace = true
+axum.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

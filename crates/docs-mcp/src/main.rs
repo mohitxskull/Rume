@@ -65,39 +65,7 @@ async fn main() {
         return;
     }
 
-    serve_stdio(&server).await;
-}
-
-async fn serve_stdio(server: &DocsMcpServer) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Some(response) = server.handle_line(&line).await else {
-                    continue;
-                };
-                if stdout.write_all(response.as_bytes()).await.is_err()
-                    || stdout.write_all(b"\n").await.is_err()
-                    || stdout.flush().await.is_err()
-                {
-                    eprintln!("error: failed to write an MCP response to stdout");
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("error: failed to read an MCP request from stdin: {error}");
-                break;
-            }
-        }
-    }
+    rume_docs_mcp::run_stdio(&server).await;
 }
 
 fn print_help() {

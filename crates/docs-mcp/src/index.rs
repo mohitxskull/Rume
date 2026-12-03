@@ -142,7 +142,27 @@ impl DocsIndex {
         version: impl Into<String>,
         sha: impl Into<String>,
     ) -> Result<Self, DocsError> {
-        let raw_root = root.as_ref();
+        Self::build_inner(root.as_ref(), version.into(), sha.into(), true)
+    }
+
+    /// Builds a documentation-only index, skipping source files and the crate map.
+    ///
+    /// Used by the docs site, which only needs `docs/*.md` and the shared
+    /// deterministic search in [`DocsIndex::search_docs`].
+    pub fn build_docs_only(
+        root: impl AsRef<Path>,
+        version: impl Into<String>,
+        sha: impl Into<String>,
+    ) -> Result<Self, DocsError> {
+        Self::build_inner(root.as_ref(), version.into(), sha.into(), false)
+    }
+
+    fn build_inner(
+        raw_root: &Path,
+        version: String,
+        sha: String,
+        include_sources: bool,
+    ) -> Result<Self, DocsError> {
         let root = raw_root.canonicalize().map_err(|error| {
             DocsError::Internal(format!(
                 "cannot open repository root {}: {error}",
@@ -156,14 +176,22 @@ impl DocsIndex {
             )));
         }
 
-        let crates = load_crates(&root);
+        let crates = if include_sources {
+            load_crates(&root)
+        } else {
+            Vec::new()
+        };
         let docs = load_docs(&root)?;
-        let sources = load_sources(&root, &crates);
+        let sources = if include_sources {
+            load_sources(&root, &crates)
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             root,
-            version: version.into(),
-            sha: sha.into(),
+            version,
+            sha,
             docs,
             sources,
             crates,
@@ -1410,6 +1438,16 @@ mod tests {
         assert_eq!(page.sections[1].level, 2);
         assert!(page.sections[1].start_line < page.sections[2].start_line);
         assert_eq!(page.sections[1].end_line + 1, page.sections[2].start_line);
+    }
+
+    #[test]
+    fn docs_only_index_skips_sources_but_keeps_search() {
+        let (dir, _) = fixture();
+        let index = DocsIndex::build_docs_only(dir.path(), "0.1.0", "sha").expect("docs index");
+        assert!(!index.docs.is_empty());
+        assert!(index.sources.is_empty());
+        assert!(index.crates.is_empty());
+        assert!(!index.search_docs("RouteSpec", 10).is_empty());
     }
 
     #[test]

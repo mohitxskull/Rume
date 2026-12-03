@@ -19,6 +19,7 @@ mod error;
 mod frontmatter;
 mod index;
 mod server;
+mod stdio;
 #[cfg(test)]
 mod test_support;
 mod tools;
@@ -27,5 +28,7 @@ pub use error::DocsError;
 pub use index::{
     CrateNode, DEFAULT_SEARCH_LIMIT, DocPage, DocSection, DocsIndex, Frontmatter,
     MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, SOURCE_ALLOWLIST, SourceFile,
+    doc_slug, slugify,
 };
 pub use server::DocsMcpServer;
+pub use stdio::{run_stdio, serve};

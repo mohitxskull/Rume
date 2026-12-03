@@ -6,6 +6,7 @@ mod dev_dashboard;
 pub(crate) mod dev_infra;
 mod dev_logs;
 mod dev_supervisor;
+mod docs_mcp;
 mod doctor;
 mod env;
 mod generate;
@@ -75,6 +76,13 @@ pub async fn run(cli: Cli) {
         }) => {
             require_rume_project();
             inspect::run(bin.as_deref(), section.as_deref(), compact);
+        }
+        Some(Commands::DocsMcp {
+            source,
+            version,
+            sha,
+        }) => {
+            docs_mcp::run(source, version, sha).await;
         }
         Some(Commands::Mcp {
             json,

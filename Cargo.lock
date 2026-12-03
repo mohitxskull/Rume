@@ -5684,6 +5684,7 @@ dependencies = [
  "redis",
  "rume",
  "rume-ai",
+ "rume-docs-mcp",
  "serde",
  "serde_json",
  "sqlparser",
@@ -5751,6 +5752,19 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "walkdir",
+]
+
+[[package]]
+name = "rume-docs-site"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rume",
+ "rume-docs-mcp",
+ "rume-foundation",
+ "serde",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -6013,8 +6027,13 @@ dependencies = [
 name = "rume-views"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "futures-util",
  "rume-foundation",
  "rume-macros",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
