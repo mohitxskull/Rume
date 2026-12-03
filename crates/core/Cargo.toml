@@ -25,6 +25,8 @@ rume-enterprise.workspace = true
 rume-app.workspace = true
 # Versioned, redacted application manifest for introspection and tooling.
 rume-manifest.workspace = true
+# Optional HTML view layer: trusted markup, layouts, and typed head metadata.
+rume-views = { workspace = true, optional = true }
 # Optional durable workflow engine.
 rume-workflow = { workspace = true, optional = true }
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
@@ -86,6 +88,7 @@ mailer = ["rume-messaging/mailer"]
 scim = ["rume-http/scim"]
 grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
+views = ["dep:rume-views"]
 workflow = ["dep:rume-workflow"]
 
 [dev-dependencies]

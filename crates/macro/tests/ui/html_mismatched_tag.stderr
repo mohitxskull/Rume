@@ -1,0 +1,5 @@
+error: mismatched closing tag `</div>`; expected `</span>`
+ --> tests/ui/html_mismatched_tag.rs:2:47
+  |
+2 |     let _ = rume_macros::html! { <div><span></div> };
+  |                                               ^^^

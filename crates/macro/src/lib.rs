@@ -13,6 +13,7 @@ use syn::{Ident, LitStr, Token, Visibility, parse_macro_input};
 
 mod from_row;
 mod openapi_schema;
+mod views;
 
 struct SqlAssetsArgs {
     vis: Visibility,
@@ -749,6 +750,19 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+/// Renders HTML with compile-time tag balancing and escaped interpolation.
+///
+/// Interpolated values (`{ expr }` in text position) are escaped unless they
+/// are already `Html`. Attributes accept literals (`class="card"`) or
+/// expressions (`data-id=(post.id)`), and are always escaped.
+///
+/// The expansion expects `::rume::views` to be in scope. Callers that depend on
+/// `rume-views` directly can prefix the markup with `crate = rume_views;`.
+#[proc_macro]
+pub fn html(input: TokenStream) -> TokenStream {
+    views::expand(input)
 }
 
 /// Derives `HasOpenApiSchema` for a struct, reflecting field types, `Option<T>`
