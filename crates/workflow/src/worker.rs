@@ -56,6 +56,11 @@ pub enum AdvanceOutcome {
         /// Next wake time, if known.
         wake_at: Option<DateTime<Utc>>,
     },
+    /// Another advance holds the run lease; nothing was done.
+    Busy {
+        /// Expiry of the other advance's lease, when known.
+        leased_until: Option<DateTime<Utc>>,
+    },
     /// The run was already terminal.
     AlreadyFinished(RunStatus),
 }
@@ -65,6 +70,7 @@ impl<O> From<Advance<O>> for AdvanceOutcome {
         match advance {
             Advance::Completed(_) => Self::Completed,
             Advance::Suspended { wake_at } => Self::Suspended { wake_at },
+            Advance::Busy { leased_until } => Self::Busy { leased_until },
             Advance::AlreadyFinished(status) => Self::AlreadyFinished(status),
         }
     }
@@ -226,6 +232,9 @@ impl<S: Store> JobHandler<AdvanceJob> for WorkflowWorker<S> {
                         .await
                         .map_err(JobError::Retryable)?;
                 }
+                // Another worker owns the run (and its continuation); recovery
+                // requeues it if that worker dies before releasing the lease.
+                Ok(AdvanceOutcome::Busy { .. }) => {}
                 // No wake time means the run waits for an external resume; the
                 // resume path enqueues the next advance.
                 Ok(_) => {}

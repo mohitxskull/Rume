@@ -1,6 +1,7 @@
 //! The replay engine.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -9,6 +10,13 @@ use crate::error::Error;
 use crate::run::Run;
 use crate::store::{Commit, NewRun, RunId, RunStatus, Store, StoreError};
 use crate::workflow::Workflow;
+
+/// Default lease held by one advance before another worker may reclaim it.
+///
+/// The lease is not renewed in this engine yet, so a step that runs longer
+/// than this can be reclaimed by recovery. Keep it comfortably above the
+/// longest expected step, or make steps idempotent (they are at-least-once).
+pub const DEFAULT_ADVANCE_LEASE: Duration = Duration::from_secs(300);
 
 /// Result of one advance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +27,15 @@ pub enum Advance<O> {
     Suspended {
         /// Next wake time, if known.
         wake_at: Option<DateTime<Utc>>,
+    },
+    /// Another advance holds the run lease; no work was done.
+    ///
+    /// `leased_until` is best effort: it is read after the claim fails, so it
+    /// is `None` when the lease expired (or the run changed) in between. A
+    /// busy advance is not an error; the lease holder owns the continuation.
+    Busy {
+        /// Expiry of the lease held by the other advance, when known.
+        leased_until: Option<DateTime<Utc>>,
     },
     /// The run had already finished; no work was done.
     AlreadyFinished(RunStatus),
@@ -64,19 +81,35 @@ impl<S: Store> Engine<S> {
     /// Replays the workflow from the top, returns recorded step results, runs
     /// new steps, and commits new journal entries with the resulting status in
     /// one store operation.
+    ///
+    /// The advance claims the run lease first. If another advance already holds
+    /// it, [`Advance::Busy`] is returned and no workflow code runs. A panic or a
+    /// failed commit leaves the lease in place until it expires, so recovery can
+    /// reclaim the run; no fire-and-forget cleanup is spawned.
     pub async fn advance<W: Workflow>(&self, id: &RunId) -> Result<Advance<W::Output>, Error> {
-        let record = self
+        let now = rume_foundation::time::now();
+        let Some(record) = self
             .store
-            .load(id)
+            .claim_run(id, DEFAULT_ADVANCE_LEASE, now)
             .await
             .map_err(store_error)?
-            .ok_or_else(|| Error::Store(format!("workflow run '{id}' not found")))?;
+        else {
+            let record = self.store.load(id).await.map_err(store_error)?;
+            return match record {
+                None => Err(Error::Store(format!("workflow run '{id}' not found"))),
+                Some(record) if record.status.is_terminal() => {
+                    Ok(Advance::AlreadyFinished(record.status))
+                }
+                Some(record) => Ok(Advance::Busy {
+                    leased_until: record.leased_until,
+                }),
+            };
+        };
+        let lease_token = record
+            .lease_token
+            .clone()
+            .ok_or_else(|| Error::Store(format!("claimed run '{id}' has no lease token")))?;
 
-        if record.status.is_terminal() {
-            return Ok(Advance::AlreadyFinished(record.status));
-        }
-
-        let now = rume_foundation::time::now();
         let workflow: W = serde_json::from_slice(&record.input).map_err(Error::from)?;
         let recorded = index_entries(&record.entries)?;
         let run = Run::new(id.clone(), now, recorded);
@@ -96,6 +129,7 @@ impl<S: Store> Engine<S> {
                             wake_at: None,
                             output: Some(bytes),
                             error: None,
+                            lease_token: Some(lease_token),
                             updated_at: now,
                         },
                     )
@@ -113,6 +147,7 @@ impl<S: Store> Engine<S> {
                             wake_at,
                             output: None,
                             error: None,
+                            lease_token: Some(lease_token),
                             updated_at: now,
                         },
                     )
@@ -130,6 +165,7 @@ impl<S: Store> Engine<S> {
                             wake_at: None,
                             output: None,
                             error: Some(err.to_string()),
+                            lease_token: Some(lease_token),
                             updated_at: now,
                         },
                     )

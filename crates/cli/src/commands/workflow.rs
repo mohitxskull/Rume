@@ -382,6 +382,8 @@ mod tests {
             output: Some(b"secret-output".to_vec()),
             error: Some("step failed".to_string()),
             wake_at: None,
+            lease_token: None,
+            leased_until: None,
             created_at: at(1_000),
             updated_at: at(1_100),
         }

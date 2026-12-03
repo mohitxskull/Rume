@@ -68,7 +68,7 @@ mod store;
 mod worker;
 mod workflow;
 
-pub use engine::{Advance, Engine};
+pub use engine::{Advance, DEFAULT_ADVANCE_LEASE, Engine};
 pub use entry::{Entry, StepStatus};
 pub use error::Error;
 pub use recovery::{
@@ -76,7 +76,10 @@ pub use recovery::{
     WorkflowRecovery,
 };
 pub use run::{Run, StepBuilder};
-pub use sql::{SqlWorkflowStore, WORKFLOW_MIGRATION_ID, migrator as workflow_migrator};
+pub use sql::{
+    SqlWorkflowStore, WORKFLOW_LEASE_MIGRATION_ID, WORKFLOW_MIGRATION_ID,
+    migrator as workflow_migrator,
+};
 pub use store::{
     BoxFuture, Commit, InMemoryStore, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store,
     StoreError,

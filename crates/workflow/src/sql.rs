@@ -15,22 +15,34 @@ use rume_data::persistence::{
 use crate::entry::Entry;
 use crate::store::{
     BoxFuture, Commit, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store, StoreError,
-    claim_wake_at,
+    lease_deadline,
 };
 
 /// Migration ID for the workflow journal schema.
 pub const WORKFLOW_MIGRATION_ID: &str = "20261203_001_rume_workflow_runs";
 
+/// Migration ID for the advance lease columns.
+pub const WORKFLOW_LEASE_MIGRATION_ID: &str = "20261204_001_rume_workflow_run_leases";
+
 /// Migration registry for the workflow tables, selected by dialect.
 pub fn migrator(dialect: &str) -> Migrator {
-    Migrator::new().add_migration(
-        Migration::from_sql(
-            WORKFLOW_MIGRATION_ID,
-            "Initialize Rume workflow runs",
-            schema_sql(dialect),
+    Migrator::new()
+        .add_migration(
+            Migration::from_sql(
+                WORKFLOW_MIGRATION_ID,
+                "Initialize Rume workflow runs",
+                schema_sql(dialect),
+            )
+            .with_down("DROP TABLE IF EXISTS rume_workflow_runs;"),
         )
-        .with_down("DROP TABLE IF EXISTS rume_workflow_runs;"),
-    )
+        .add_migration(
+            Migration::from_sql(
+                WORKFLOW_LEASE_MIGRATION_ID,
+                "Add advance leases to Rume workflow runs",
+                lease_schema_sql(dialect),
+            )
+            .with_down(lease_down_sql(dialect)),
+        )
 }
 
 fn schema_sql(dialect: &str) -> &'static str {
@@ -86,16 +98,49 @@ CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_name ON rume_workflow_runs (na
     }
 }
 
-const COLUMNS: &str =
-    "id, name, input, status, entries, output, error, wake_at, created_at, updated_at";
+// Why: the lease columns are a separate append-only migration so the original
+// `WORKFLOW_MIGRATION_ID` checksum never changes on deployed databases.
+fn lease_schema_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            r#"ALTER TABLE rume_workflow_runs ADD COLUMN lease_token VARCHAR(64) NULL;
+ALTER TABLE rume_workflow_runs ADD COLUMN leased_until BIGINT NULL;"#
+        }
+        "mysql" => {
+            r#"ALTER TABLE rume_workflow_runs
+  ADD COLUMN lease_token VARCHAR(64) NULL,
+  ADD COLUMN leased_until BIGINT NULL;"#
+        }
+        _ => {
+            r#"ALTER TABLE rume_workflow_runs ADD COLUMN lease_token TEXT NULL;
+ALTER TABLE rume_workflow_runs ADD COLUMN leased_until INTEGER NULL;"#
+        }
+    }
+}
+
+fn lease_down_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS leased_until; ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS lease_token;"
+        }
+        "mysql" => {
+            "ALTER TABLE rume_workflow_runs DROP COLUMN leased_until, DROP COLUMN lease_token;"
+        }
+        _ => {
+            "ALTER TABLE rume_workflow_runs DROP COLUMN leased_until; ALTER TABLE rume_workflow_runs DROP COLUMN lease_token;"
+        }
+    }
+}
+
+const COLUMNS: &str = "id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at";
 
 fn insert_sql(dialect: &str) -> &'static str {
     match dialect {
         "postgres" => {
-            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
         }
         _ => {
-            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         }
     }
 }
@@ -107,21 +152,34 @@ fn select_sql(dialect: &str) -> String {
     }
 }
 
-fn select_entries_for_update_sql(dialect: &str) -> &'static str {
+fn select_for_update_sql(dialect: &str) -> String {
+    let mut sql = format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
+        placeholder(dialect, 1)
+    );
+    if matches!(dialect, "postgres" | "mysql") {
+        sql.push_str(" FOR UPDATE");
+    }
+    sql
+}
+
+fn select_commit_state_for_update_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => "SELECT entries FROM rume_workflow_runs WHERE id = $1 FOR UPDATE",
-        "mysql" => "SELECT entries FROM rume_workflow_runs WHERE id = ? FOR UPDATE",
-        _ => "SELECT entries FROM rume_workflow_runs WHERE id = ?",
+        "postgres" => {
+            "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = $1 FOR UPDATE"
+        }
+        "mysql" => "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = ? FOR UPDATE",
+        _ => "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = ?",
     }
 }
 
 fn update_sql(dialect: &str) -> &'static str {
     match dialect {
         "postgres" => {
-            "UPDATE rume_workflow_runs SET entries = $1, status = $2, wake_at = $3, output = $4, error = $5, updated_at = $6 WHERE id = $7"
+            "UPDATE rume_workflow_runs SET entries = $1, status = $2, wake_at = $3, output = $4, error = $5, updated_at = $6, lease_token = NULL, leased_until = NULL WHERE id = $7"
         }
         _ => {
-            "UPDATE rume_workflow_runs SET entries = ?, status = ?, wake_at = ?, output = ?, error = ?, updated_at = ? WHERE id = ?"
+            "UPDATE rume_workflow_runs SET entries = ?, status = ?, wake_at = ?, output = ?, error = ?, updated_at = ?, lease_token = NULL, leased_until = NULL WHERE id = ?"
         }
     }
 }
@@ -166,10 +224,10 @@ fn list_sql(dialect: &str, filter: &RunFilter) -> (String, Vec<DbValue>) {
 fn cancel_sql(dialect: &str) -> &'static str {
     match dialect {
         "postgres" => {
-            "UPDATE rume_workflow_runs SET status = $1, wake_at = NULL, error = $2, updated_at = $3 WHERE id = $4 AND status NOT IN ('completed', 'failed', 'cancelled')"
+            "UPDATE rume_workflow_runs SET status = $1, wake_at = NULL, error = $2, updated_at = $3, lease_token = NULL, leased_until = NULL WHERE id = $4 AND status NOT IN ('completed', 'failed', 'cancelled')"
         }
         _ => {
-            "UPDATE rume_workflow_runs SET status = ?, wake_at = NULL, error = ?, updated_at = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')"
+            "UPDATE rume_workflow_runs SET status = ?, wake_at = NULL, error = ?, updated_at = ?, lease_token = NULL, leased_until = NULL WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')"
         }
     }
 }
@@ -226,6 +284,17 @@ fn claim_update_sql(dialect: &str) -> &'static str {
     }
 }
 
+fn claim_lease_update_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "UPDATE rume_workflow_runs SET lease_token = $1, leased_until = $2 WHERE id = $3 AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= $4)"
+        }
+        _ => {
+            "UPDATE rume_workflow_runs SET lease_token = ?, leased_until = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= ?)"
+        }
+    }
+}
+
 fn persistence_error(err: PersistenceError) -> StoreError {
     StoreError::Backend(err.to_string())
 }
@@ -255,6 +324,13 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
         .get::<Option<i64>>("wake_at")
         .map_err(persistence_error)?
         .and_then(DateTime::from_timestamp_millis);
+    let lease_token = row
+        .get::<Option<String>>("lease_token")
+        .map_err(persistence_error)?;
+    let leased_until = row
+        .get::<Option<i64>>("leased_until")
+        .map_err(persistence_error)?
+        .and_then(DateTime::from_timestamp_millis);
     let created_at = from_millis(row.get::<i64>("created_at").map_err(persistence_error)?)?;
     let updated_at = from_millis(row.get::<i64>("updated_at").map_err(persistence_error)?)?;
 
@@ -267,6 +343,8 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
         output,
         error,
         wake_at,
+        lease_token,
+        leased_until,
         created_at,
         updated_at,
     })
@@ -314,6 +392,8 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                 DbValue::Null,
                 DbValue::Null,
                 DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
                 DbValue::Int(created_ms),
                 DbValue::Int(created_ms),
             ];
@@ -342,6 +422,86 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         })
     }
 
+    fn claim_run(
+        &self,
+        id: &RunId,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let dialect = self.backend.dialect();
+            let now_ms = now.timestamp_millis();
+            let leased_until = lease_deadline(now, lease);
+            let token = uuid::Uuid::new_v4().to_string();
+
+            // Why: the read and the lease stamp share one transaction. On
+            // PostgreSQL/MySQL the row lock serializes competing claims;
+            // SQLite's `BEGIN IMMEDIATE` serializes writers instead.
+            let tx = self
+                .backend
+                .begin_immediate_transaction()
+                .await
+                .map_err(persistence_error)?;
+
+            let row = match tx
+                .fetch_optional(
+                    &select_for_update_sql(dialect),
+                    &[DbValue::Text(id.as_str().to_string())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+
+            let Some(row) = row else {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            };
+            let mut record = match row_to_record(row) {
+                Ok(record) => record,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+            if record.status.is_terminal() || record.leased_until.is_some_and(|until| until > now) {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+
+            let params = [
+                DbValue::Text(token.clone()),
+                DbValue::Int(leased_until.timestamp_millis()),
+                DbValue::Text(id.as_str().to_string()),
+                DbValue::Int(now_ms),
+            ];
+            let affected = match tx
+                .execute_params(claim_lease_update_sql(dialect), &params)
+                .await
+            {
+                Ok(affected) => affected,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+            if affected == 0 {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+
+            tx.commit().await.map_err(persistence_error)?;
+            record.lease_token = Some(token);
+            record.leased_until = Some(leased_until);
+            Ok(Some(record))
+        })
+    }
+
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
         let id = id.clone();
         Box::pin(async move {
@@ -354,7 +514,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
 
             let row = match tx
                 .fetch_optional(
-                    select_entries_for_update_sql(dialect),
+                    select_commit_state_for_update_sql(dialect),
                     &[DbValue::Text(id.as_str().to_string())],
                 )
                 .await
@@ -370,6 +530,18 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                 let _ = tx.rollback().await;
                 return Err(StoreError::NotFound(id));
             };
+
+            let existing_lease = match row.get::<Option<String>>("lease_token") {
+                Ok(lease) => lease,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+            if existing_lease != commit.lease_token {
+                let _ = tx.rollback().await;
+                return Err(StoreError::LeaseLost(id));
+            }
 
             let existing = match row.get::<String>("entries") {
                 Ok(entries) => entries,
@@ -504,7 +676,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             }
             let dialect = self.backend.dialect();
             let now_ms = now.timestamp_millis();
-            let claimed_wake = claim_wake_at(now, lease);
+            let claimed_wake = lease_deadline(now, lease);
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
 
             // Why: the select and the wake-time push share one transaction. On
@@ -577,13 +749,23 @@ mod tests {
         assert!(schema_sql("sqlite").contains("BLOB"));
         assert!(schema_sql("postgres").contains("CREATE INDEX IF NOT EXISTS"));
 
-        assert!(insert_sql("postgres").contains("$10"));
+        assert!(insert_sql("postgres").contains("$12"));
         assert!(insert_sql("sqlite").contains('?'));
         assert!(!insert_sql("mysql").contains('$'));
 
-        assert!(select_entries_for_update_sql("postgres").contains("FOR UPDATE"));
-        assert!(select_entries_for_update_sql("mysql").contains("FOR UPDATE"));
-        assert!(!select_entries_for_update_sql("sqlite").contains("FOR UPDATE"));
+        assert!(select_commit_state_for_update_sql("postgres").contains("FOR UPDATE"));
+        assert!(select_commit_state_for_update_sql("mysql").contains("FOR UPDATE"));
+        assert!(!select_commit_state_for_update_sql("sqlite").contains("FOR UPDATE"));
+        assert!(select_commit_state_for_update_sql("postgres").contains("lease_token"));
+
+        assert!(select_for_update_sql("postgres").ends_with("FOR UPDATE"));
+        assert!(select_for_update_sql("mysql").ends_with("FOR UPDATE"));
+        assert!(!select_for_update_sql("sqlite").contains("FOR UPDATE"));
+
+        assert!(lease_schema_sql("postgres").contains("lease_token"));
+        assert!(lease_schema_sql("mysql").contains("leased_until"));
+        assert!(lease_schema_sql("sqlite").contains("leased_until INTEGER"));
+        assert!(lease_down_sql("sqlite").contains("DROP COLUMN"));
 
         assert!(update_sql("postgres").contains("$7"));
         assert!(update_sql("sqlite").ends_with("WHERE id = ?"));
@@ -610,6 +792,7 @@ mod tests {
 
         assert!(cancel_sql("postgres").contains("$4"));
         assert!(cancel_sql("sqlite").contains('?'));
+        assert!(cancel_sql("sqlite").contains("lease_token = NULL"));
         assert!(retry_sql("postgres").contains("$2"));
         assert!(prune_sql("mysql").ends_with("updated_at < ?"));
         assert!(overdue_sql("postgres").contains("wake_at <= $1"));
@@ -622,6 +805,10 @@ mod tests {
         assert!(claim_select_sql("sqlite").contains("LIMIT ?"));
         assert!(claim_update_sql("postgres").contains("$3"));
         assert!(claim_update_sql("sqlite").ends_with("wake_at <= ?"));
+        assert!(claim_lease_update_sql("postgres").contains("$4"));
+        assert!(claim_lease_update_sql("sqlite").ends_with("leased_until <= ?)"));
+        assert!(update_sql("sqlite").contains("lease_token = NULL"));
+        assert!(update_sql("postgres").contains("leased_until = NULL"));
     }
 
     #[tokio::test]
@@ -658,6 +845,7 @@ mod tests {
                     wake_at: Some(at(2_000)),
                     output: None,
                     error: None,
+                    lease_token: None,
                     updated_at: at(1_100),
                 },
             )
@@ -701,6 +889,7 @@ mod tests {
                         wake_at: Some(at(at_secs)),
                         output: None,
                         error: None,
+                        lease_token: None,
                         updated_at: at(at_secs),
                     },
                 )
@@ -723,6 +912,7 @@ mod tests {
                     wake_at: None,
                     output: None,
                     error: None,
+                    lease_token: None,
                     updated_at: at(40),
                 },
             )
@@ -752,6 +942,7 @@ mod tests {
                     wake_at: wake_at.map(at),
                     output: None,
                     error: error.map(str::to_string),
+                    lease_token: None,
                     updated_at: at(updated),
                 },
             )

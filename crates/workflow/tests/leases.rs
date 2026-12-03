@@ -1,0 +1,255 @@
+//! Lease fencing conformance for the in-memory and SQLite workflow stores.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use rume_data::persistence::SqliteBackend;
+use rume_foundation::time::{TestClock, scope};
+use rume_workflow::{
+    Advance, Commit, DEFAULT_ADVANCE_LEASE, Engine, Error, InMemoryStore, NewRun, Run, RunId,
+    RunStatus, SqlWorkflowStore, Store, StoreError, Workflow,
+};
+use serde::{Deserialize, Serialize};
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(seconds, 0).single().expect("instant")
+}
+
+fn commit(status: RunStatus, lease_token: Option<String>, updated: i64) -> Commit {
+    Commit {
+        entries: Vec::new(),
+        status,
+        wake_at: None,
+        output: None,
+        error: None,
+        lease_token,
+        updated_at: at(updated),
+    }
+}
+
+async fn seed(store: &impl Store, id: &str) -> RunId {
+    let id = RunId::from(id);
+    store
+        .create(NewRun {
+            id: id.clone(),
+            name: "wf".to_string(),
+            input: b"{}".to_vec(),
+            created_at: at(10),
+        })
+        .await
+        .expect("create");
+    id
+}
+
+async fn lease_conformance(store: impl Store) {
+    let id = seed(&store, "run-1").await;
+    let lease = Duration::from_secs(30);
+
+    // Two workers at the same instant: exactly one claims.
+    let first = store
+        .claim_run(&id, lease, at(100))
+        .await
+        .expect("claim")
+        .expect("first claim");
+    assert_eq!(first.leased_until, Some(at(130)));
+    let first_token = first.lease_token.expect("token");
+    assert!(
+        store
+            .claim_run(&id, lease, at(100))
+            .await
+            .expect("claim")
+            .is_none(),
+        "a held lease cannot be claimed twice"
+    );
+
+    // An expired lease is reclaimable with a fresh token.
+    assert!(
+        store
+            .claim_run(&id, lease, at(129))
+            .await
+            .expect("claim")
+            .is_none(),
+        "a lease is held until it expires"
+    );
+    let reclaimed = store
+        .claim_run(&id, lease, at(130))
+        .await
+        .expect("claim")
+        .expect("an expired lease is reclaimable");
+    let reclaimed_token = reclaimed.lease_token.expect("token");
+    assert_ne!(first_token, reclaimed_token);
+
+    // Fencing: a stale token, or no token while leased, cannot commit.
+    let stale = store
+        .commit(&id, commit(RunStatus::Completed, Some(first_token), 131))
+        .await
+        .expect_err("a stale token must not commit");
+    assert_eq!(stale, StoreError::LeaseLost(id.clone()));
+
+    let missing = store
+        .commit(&id, commit(RunStatus::Completed, None, 131))
+        .await
+        .expect_err("a leased run needs its token");
+    assert_eq!(missing, StoreError::LeaseLost(id.clone()));
+
+    // The lease holder commits and the lease is released atomically.
+    store
+        .commit(
+            &id,
+            commit(RunStatus::Completed, Some(reclaimed_token), 132),
+        )
+        .await
+        .expect("the lease holder commits");
+    let record = store.load(&id).await.expect("load").expect("exists");
+    assert_eq!(record.status, RunStatus::Completed);
+    assert!(record.lease_token.is_none());
+    assert!(record.leased_until.is_none());
+
+    // Terminal runs cannot be claimed.
+    assert!(
+        store
+            .claim_run(&id, lease, at(200))
+            .await
+            .expect("claim")
+            .is_none(),
+        "terminal runs cannot be claimed"
+    );
+
+    // Cancellation revokes the lease, so an in-flight advance cannot resurrect
+    // a cancelled run.
+    let cancelled = seed(&store, "run-2").await;
+    let holder = store
+        .claim_run(&cancelled, lease, at(300))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    let holder_token = holder.lease_token.expect("token");
+    assert!(
+        store
+            .cancel(&cancelled, Some("tenant closed".into()))
+            .await
+            .expect("cancel")
+    );
+    let err = store
+        .commit(
+            &cancelled,
+            commit(RunStatus::Completed, Some(holder_token), 301),
+        )
+        .await
+        .expect_err("cancellation revokes the lease");
+    assert_eq!(err, StoreError::LeaseLost(cancelled.clone()));
+    let record = store.load(&cancelled).await.expect("load").expect("exists");
+    assert_eq!(record.status, RunStatus::Cancelled);
+    assert!(record.lease_token.is_none());
+    assert!(record.leased_until.is_none());
+}
+
+#[tokio::test]
+async fn in_memory_store_enforces_leases() {
+    lease_conformance(InMemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn sqlite_store_enforces_leases() {
+    let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+    let store = SqlWorkflowStore::new(backend);
+    store.ensure_schema().await.expect("schema");
+    lease_conformance(store).await;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Quick;
+
+impl Workflow for Quick {
+    const NAME: &'static str = "quick";
+    type Output = u8;
+
+    async fn run(self, _run: &Run) -> Result<u8, Error> {
+        Ok(7)
+    }
+}
+
+// Why: the gate lets the test hold one advance inside a step while a second
+// advance runs, without sleeps or timing assumptions.
+static GATE: std::sync::LazyLock<(tokio::sync::Notify, tokio::sync::Notify)> =
+    std::sync::LazyLock::new(|| (tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Gated;
+
+impl Workflow for Gated {
+    const NAME: &'static str = "gated";
+    type Output = u8;
+
+    async fn run(self, run: &Run) -> Result<u8, Error> {
+        run.step("gate", async {
+            GATE.0.notify_one();
+            GATE.1.notified().await;
+            Ok::<_, Error>(1)
+        })
+        .await?;
+        Ok(2)
+    }
+}
+
+#[tokio::test]
+async fn two_concurrent_advances_claim_once() {
+    let engine = Arc::new(Engine::new(InMemoryStore::new()));
+    let id = engine.start(&Gated).await.expect("start");
+
+    let first = {
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        tokio::spawn(async move { engine.advance::<Gated>(&id).await })
+    };
+    GATE.0.notified().await;
+
+    let second = engine.advance::<Gated>(&id).await.expect("second advance");
+    assert!(
+        matches!(
+            second,
+            Advance::Busy {
+                leased_until: Some(_)
+            }
+        ),
+        "the second advance must be busy, got {second:?}"
+    );
+
+    GATE.1.notify_one();
+    let first = first.await.expect("join the first advance");
+    assert_eq!(first.expect("first advance"), Advance::Completed(2));
+}
+
+#[tokio::test]
+async fn advance_reports_busy_while_a_lease_is_held() {
+    let store = InMemoryStore::new();
+    let engine = Engine::new(store.clone());
+    let clock = Arc::new(TestClock::frozen_at(at(1_000)));
+    let id = scope(clock.clone(), async { engine.start(&Quick).await })
+        .await
+        .expect("start");
+
+    let claimed = store
+        .claim_run(&id, DEFAULT_ADVANCE_LEASE, at(1_000))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert!(claimed.lease_token.is_some());
+
+    let busy = scope(clock.clone(), async { engine.advance::<Quick>(&id).await })
+        .await
+        .expect("busy is an outcome, not an error");
+    assert_eq!(
+        busy,
+        Advance::Busy {
+            leased_until: Some(at(1_300))
+        }
+    );
+
+    clock.advance(DEFAULT_ADVANCE_LEASE);
+    let done = scope(clock.clone(), async { engine.advance::<Quick>(&id).await })
+        .await
+        .expect("advance after the lease expires");
+    assert_eq!(done, Advance::Completed(7));
+}

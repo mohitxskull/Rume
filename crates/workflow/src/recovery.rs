@@ -302,6 +302,7 @@ mod tests {
                     wake_at: wake_at.map(at),
                     output: None,
                     error: None,
+                    lease_token: None,
                     updated_at: at(created),
                 },
             )

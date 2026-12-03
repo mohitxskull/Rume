@@ -137,6 +137,10 @@ pub struct RunRecord {
     pub error: Option<String>,
     /// Next wake time when sleeping.
     pub wake_at: Option<DateTime<Utc>>,
+    /// Fencing token held by the advance that currently owns the run.
+    pub lease_token: Option<String>,
+    /// When the current lease expires and another advance may claim the run.
+    pub leased_until: Option<DateTime<Utc>>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last mutation time.
@@ -156,6 +160,12 @@ pub struct Commit {
     pub output: Option<Vec<u8>>,
     /// Rendered error for a failed run.
     pub error: Option<String>,
+    /// Fencing token from [`Store::claim_run`].
+    ///
+    /// A commit is accepted only when this matches the run's current lease
+    /// token (both `None` for an unleased run); a successful commit releases
+    /// the lease.
+    pub lease_token: Option<String>,
     /// Mutation time.
     pub updated_at: DateTime<Utc>,
 }
@@ -202,6 +212,9 @@ pub enum StoreError {
     /// The run does not exist.
     #[error("workflow run '{0}' not found")]
     NotFound(RunId),
+    /// The commit's lease token no longer matches the run's lease.
+    #[error("workflow run '{0}' lease lost")]
+    LeaseLost(RunId),
     /// The in-process lock was poisoned.
     #[error("workflow store lock poisoned")]
     Poisoned,
@@ -218,7 +231,24 @@ pub trait Store: Send + Sync + 'static {
     /// Loads a run by ID.
     fn load(&self, id: &RunId) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>>;
 
+    /// Atomically claims a run for one advance.
+    ///
+    /// Returns the record only when the run is non-terminal and unleased (or
+    /// its lease expired at `now`), stamping it with a fresh random lease token
+    /// and `leased_until = now + lease`. Returns `None` when the run is
+    /// missing, terminal, or still leased by another advance.
+    fn claim_run(
+        &self,
+        id: &RunId,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>>;
+
     /// Atomically appends entries and applies the resulting status/output.
+    ///
+    /// Rejects a stale lease token (or a missing token while the run is
+    /// leased) with [`StoreError::LeaseLost`], and releases the lease on
+    /// success.
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Lists runs matching `filter`, newest first.
@@ -262,8 +292,8 @@ pub trait Store: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
 }
 
-/// Wake time applied to a claimed run: `now` pushed forward by `lease`.
-pub(crate) fn claim_wake_at(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
+/// Lease deadline: `now` pushed forward by `lease`.
+pub(crate) fn lease_deadline(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
     let millis = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
     now.checked_add_signed(chrono::Duration::milliseconds(millis))
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -331,6 +361,8 @@ impl Store for InMemoryStore {
                     output: None,
                     error: None,
                     wake_at: None,
+                    lease_token: None,
+                    leased_until: None,
                     created_at: run.created_at,
                     updated_at: run.created_at,
                 },
@@ -351,6 +383,30 @@ impl Store for InMemoryStore {
         })
     }
 
+    fn claim_run(
+        &self,
+        id: &RunId,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(run) = runs.get_mut(&id) else {
+                return Ok(None);
+            };
+            if run.status.is_terminal() || run.leased_until.is_some_and(|until| until > now) {
+                return Ok(None);
+            }
+            run.lease_token = Some(uuid::Uuid::new_v4().to_string());
+            run.leased_until = Some(lease_deadline(now, lease));
+            Ok(Some(run.clone()))
+        })
+    }
+
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
         let id = id.clone();
         Box::pin(async move {
@@ -361,12 +417,17 @@ impl Store for InMemoryStore {
             let run = runs
                 .get_mut(&id)
                 .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            if run.lease_token != commit.lease_token {
+                return Err(StoreError::LeaseLost(id));
+            }
 
             run.entries.extend(commit.entries);
             run.status = commit.status;
             run.wake_at = commit.wake_at;
             run.output = commit.output;
             run.error = commit.error;
+            run.lease_token = None;
+            run.leased_until = None;
             run.updated_at = commit.updated_at;
             Ok(())
         })
@@ -416,6 +477,8 @@ impl Store for InMemoryStore {
             run.status = RunStatus::Cancelled;
             run.wake_at = None;
             run.error = reason;
+            run.lease_token = None;
+            run.leased_until = None;
             run.updated_at = rume_foundation::time::now();
             Ok(true)
         })
@@ -481,7 +544,7 @@ impl Store for InMemoryStore {
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            let claimed_wake = claim_wake_at(now, lease);
+            let claimed_wake = lease_deadline(now, lease);
             let mut runs = self
                 .runs
                 .write()
@@ -549,6 +612,7 @@ mod tests {
                     wake_at: Some(at(2_000)),
                     output: None,
                     error: None,
+                    lease_token: None,
                     updated_at: at(1_100),
                 },
             )
@@ -574,6 +638,7 @@ mod tests {
                     wake_at: None,
                     output: None,
                     error: None,
+                    lease_token: None,
                     updated_at: at(1),
                 },
             )
@@ -611,6 +676,7 @@ mod tests {
                     wake_at: wake_at.map(at),
                     output: None,
                     error: error.map(str::to_string),
+                    lease_token: None,
                     updated_at: at(updated),
                 },
             )
@@ -827,5 +893,150 @@ mod tests {
                 .expect("claim")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn claim_run_fences_commits_and_reclaims_expired_leases() {
+        let store = InMemoryStore::new();
+        seed(&store, "run-1", "wf", 100).await;
+        let id = RunId::from("run-1");
+        let lease = Duration::from_secs(30);
+
+        let first = store
+            .claim_run(&id, lease, at(200))
+            .await
+            .expect("claim")
+            .expect("first claim");
+        assert_eq!(first.leased_until, Some(at(230)));
+        let first_token = first.lease_token.clone().expect("token");
+        assert!(
+            store
+                .claim_run(&id, lease, at(200))
+                .await
+                .expect("claim")
+                .is_none(),
+            "a held lease cannot be claimed twice"
+        );
+        assert!(
+            store
+                .claim_run(&id, lease, at(229))
+                .await
+                .expect("claim")
+                .is_none(),
+            "a lease is held until it expires"
+        );
+
+        let reclaimed = store
+            .claim_run(&id, lease, at(230))
+            .await
+            .expect("claim")
+            .expect("an expired lease is reclaimable");
+        let reclaimed_token = reclaimed.lease_token.expect("token");
+        assert_ne!(first_token, reclaimed_token);
+
+        let stale = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(first_token),
+                    updated_at: at(231),
+                },
+            )
+            .await
+            .expect_err("a stale token must not commit");
+        assert_eq!(stale, StoreError::LeaseLost(id.clone()));
+
+        let missing = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: None,
+                    updated_at: at(231),
+                },
+            )
+            .await
+            .expect_err("a leased run needs its token");
+        assert_eq!(missing, StoreError::LeaseLost(id.clone()));
+
+        store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(reclaimed_token),
+                    updated_at: at(232),
+                },
+            )
+            .await
+            .expect("the lease holder commits");
+        let record = store.record(&id).expect("record");
+        assert_eq!(record.status, RunStatus::Completed);
+        assert!(record.lease_token.is_none());
+        assert!(record.leased_until.is_none());
+        assert!(
+            store
+                .claim_run(&id, lease, at(300))
+                .await
+                .expect("claim")
+                .is_none(),
+            "terminal runs cannot be claimed"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_revokes_the_advance_lease() {
+        let store = InMemoryStore::new();
+        seed(&store, "run-1", "wf", 100).await;
+        let id = RunId::from("run-1");
+
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), at(200))
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("token");
+
+        assert!(
+            store
+                .cancel(&id, Some("tenant closed".into()))
+                .await
+                .expect("cancel")
+        );
+
+        let err = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token),
+                    updated_at: at(201),
+                },
+            )
+            .await
+            .expect_err("cancellation revokes the lease");
+        assert_eq!(err, StoreError::LeaseLost(id.clone()));
+
+        let record = store.record(&id).expect("record");
+        assert_eq!(record.status, RunStatus::Cancelled);
+        assert!(record.lease_token.is_none());
+        assert!(record.leased_until.is_none());
     }
 }
