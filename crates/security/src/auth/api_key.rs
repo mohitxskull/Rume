@@ -145,7 +145,7 @@ fn generate_api_key(
     let mut secret_bytes = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(secret_bytes.as_mut());
     let secret_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
-    let plaintext = format!("rk_{prefix_rand}_{}", &*secret_b64);
+    let plaintext = format!("rk_{prefix_rand}_{}", *secret_b64);
     let prefix = plaintext[..12].to_string();
     let key_hash: [u8; 32] = Sha256::digest(plaintext.as_bytes()).into();
 
