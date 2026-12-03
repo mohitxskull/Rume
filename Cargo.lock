@@ -5610,6 +5610,7 @@ dependencies = [
  "rume-observability",
  "rume-security",
  "rume-testing",
+ "rume-workflow",
  "rustls",
  "rustls-pki-types",
  "sea-query",
@@ -5977,6 +5978,19 @@ dependencies = [
  "serde_urlencoded",
  "tokio",
  "tower",
+ "uuid",
+]
+
+[[package]]
+name = "rume-workflow"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rume-foundation",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "uuid",
 ]
 

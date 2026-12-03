@@ -25,6 +25,8 @@ rume-enterprise.workspace = true
 rume-app.workspace = true
 # Versioned, redacted application manifest for introspection and tooling.
 rume-manifest.workspace = true
+# Optional durable workflow engine.
+rume-workflow = { workspace = true, optional = true }
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
 rume-testing = { workspace = true, optional = true }
 # Optional gRPC server integration.
@@ -84,6 +86,7 @@ mailer = ["rume-messaging/mailer"]
 scim = ["rume-http/scim"]
 grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
+workflow = ["dep:rume-workflow"]
 
 [dev-dependencies]
 # Why: `tokio`, `sqlx`, and `uuid` belong in `[dev-dependencies]` rather than runtime

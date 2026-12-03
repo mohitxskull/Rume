@@ -68,6 +68,8 @@ pub use rume_security::security;
 pub use rume_security::tenant;
 #[cfg(feature = "testing")]
 pub use rume_testing as testing;
+#[cfg(feature = "workflow")]
+pub use rume_workflow as workflow;
 
 pub mod prelude;
 
