@@ -129,7 +129,10 @@ impl IntoResponse for RealtimeError {
                 (StatusCode::BAD_REQUEST, self.to_string()).into_response()
             }
             Self::PubSub(msg) => {
-                AppError::internal(format!("realtime pubsub error: {msg}")).into_response()
+                // Why: log raw broker/TLS diagnostics server-side only and return an opaque
+                // RFC 9457 error so internal hosts/credentials never leak even in dev mode.
+                tracing::error!(error = %msg, "realtime pubsub error");
+                AppError::internal("realtime pubsub error").into_response()
             }
             Self::ShuttingDown => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string()).into_response()
