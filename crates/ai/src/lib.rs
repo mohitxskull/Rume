@@ -7,8 +7,13 @@
 //! diagnostics. Mutating tools are opt-in through [`MutationPolicy`]; the
 //! default is read-only.
 //!
-//! It performs no I/O of its own: the CLI loads a [`ProjectSnapshot`] and owns
-//! the stdio transport, so the server is testable without a running project.
+//! It also renders the `rume ai:*` documents: editor rules ([`render_rules`]),
+//! compact project context ([`render_context`]), and assembled prompts
+//! ([`render_prompt`], [`rank_docs`]).
+//!
+//! It performs no I/O of its own: the CLI loads a [`ProjectSnapshot`], reads
+//! documentation files, and owns the stdio transport, so the server and the
+//! renderers are testable without a running project.
 //!
 //! # Example
 //!
@@ -32,18 +37,24 @@
 
 #![forbid(unsafe_code)]
 
+mod context;
 mod error;
+mod prompt;
 mod prompts;
 mod protocol;
+mod rules;
 mod server;
 mod snapshot;
 mod tools;
 
+pub use context::{context_json, render_context};
 pub use error::McpError;
+pub use prompt::{MAX_AUTO_DOCS, rank_docs, render_prompt};
 pub use prompts::{PromptArgument, PromptDef};
 pub use protocol::{
     Id, PROTOCOL_VERSION, Request, Response, RpcError, SUPPORTED_PROTOCOL_VERSIONS,
 };
+pub use rules::{RuleFormat, render_rules};
 pub use server::{
     Catalog, HostFuture, HostTools, McpServer, ModuleEdge, ModuleGraph, ModuleNode, Mutation,
     MutationPolicy, ResourceDef, ToolDef,

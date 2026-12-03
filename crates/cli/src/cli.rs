@@ -16,6 +16,21 @@ pub enum AllowTool {
     RunTask,
 }
 
+/// Rule formats for `rume ai:rules` and `rume ai:prompt`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiFormat {
+    /// `AGENTS.md`, the agent-agnostic repository instruction file.
+    Agents,
+    /// `CLAUDE.md`, Claude Code's project memory file.
+    Claude,
+    /// A Cursor rule (`.mdc`) with YAML frontmatter.
+    Cursor,
+    /// GitHub Copilot repository instructions.
+    Copilot,
+    /// Every format (only valid for `ai:rules`).
+    All,
+}
+
 #[derive(Parser)]
 #[command(name = "rume", version, about = "Rume framework CLI")]
 pub struct Cli {
@@ -121,6 +136,35 @@ pub enum Commands {
         /// Opt into a mutating MCP tool (repeatable): run-task.
         #[arg(long, value_enum, value_name = "TOOL")]
         allow: Vec<AllowTool>,
+    },
+    /// Generate editor/agent rule files from the project manifest.
+    #[command(name = "ai:rules", alias = "ai-rules")]
+    AiRules {
+        /// Rule format to render: agents, claude, cursor, copilot, or all.
+        #[arg(long, value_enum, default_value_t = AiFormat::Agents)]
+        format: AiFormat,
+        /// Write one file per format under this directory instead of printing.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Print compact project context for an AI prompt.
+    #[command(name = "ai:context", alias = "ai-context")]
+    AiContext {
+        /// Emit the raw manifest slice as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Assemble a prompt from a request, project context, conventions, and docs.
+    #[command(name = "ai:prompt", alias = "ai-prompt")]
+    AiPrompt {
+        /// What the agent should do.
+        request: String,
+        /// Rule format whose conventions are embedded.
+        #[arg(long, value_enum, default_value_t = AiFormat::Agents)]
+        format: AiFormat,
+        /// Documentation page to include (repeatable, must stay under docs/).
+        #[arg(long = "include", value_name = "DOC")]
+        include: Vec<std::path::PathBuf>,
     },
     /// Generate shell completions.
     Completions {
@@ -603,6 +647,110 @@ mod tests {
             Cli::try_parse_from(["rume", "mcp", "--read-only", "--allow", "run-task"]).is_err(),
             "--read-only conflicts with --allow"
         );
+    }
+
+    #[test]
+    fn parses_ai_rules_flags() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "ai:rules",
+            "--format",
+            "cursor",
+            "--out",
+            "agent-rules",
+        ])
+        .expect("ai:rules parses");
+        match cli.command {
+            Some(Commands::AiRules { format, out }) => {
+                assert_eq!(format, AiFormat::Cursor);
+                assert_eq!(out, Some(std::path::PathBuf::from("agent-rules")));
+            }
+            _ => panic!("expected the ai:rules command"),
+        }
+    }
+
+    #[test]
+    fn ai_rules_defaults_to_agents_on_stdout() {
+        let cli = Cli::try_parse_from(["rume", "ai:rules"]).expect("ai:rules parses");
+        match cli.command {
+            Some(Commands::AiRules { format, out }) => {
+                assert_eq!(format, AiFormat::Agents);
+                assert!(out.is_none());
+            }
+            _ => panic!("expected the ai:rules command"),
+        }
+
+        let cli = Cli::try_parse_from(["rume", "ai:rules", "--format", "all"]).expect("all parses");
+        match cli.command {
+            Some(Commands::AiRules { format, .. }) => assert_eq!(format, AiFormat::All),
+            _ => panic!("expected the ai:rules command"),
+        }
+
+        assert!(Cli::try_parse_from(["rume", "ai:rules", "--format", "nope"]).is_err());
+    }
+
+    #[test]
+    fn parses_ai_context_json() {
+        let cli = Cli::try_parse_from(["rume", "ai:context", "--json"]).expect("ai:context parses");
+        match cli.command {
+            Some(Commands::AiContext { json }) => assert!(json),
+            _ => panic!("expected the ai:context command"),
+        }
+
+        let cli = Cli::try_parse_from(["rume", "ai:context"]).expect("ai:context parses");
+        match cli.command {
+            Some(Commands::AiContext { json }) => assert!(!json),
+            _ => panic!("expected the ai:context command"),
+        }
+    }
+
+    #[test]
+    fn parses_ai_prompt_format_and_includes() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "ai:prompt",
+            "add an endpoint",
+            "--format",
+            "claude",
+            "--include",
+            "docs/guides/mcp.md",
+            "--include",
+            "guides/routing.md",
+        ])
+        .expect("ai:prompt parses");
+        match cli.command {
+            Some(Commands::AiPrompt {
+                request,
+                format,
+                include,
+            }) => {
+                assert_eq!(request, "add an endpoint");
+                assert_eq!(format, AiFormat::Claude);
+                assert_eq!(
+                    include,
+                    vec![
+                        std::path::PathBuf::from("docs/guides/mcp.md"),
+                        std::path::PathBuf::from("guides/routing.md")
+                    ]
+                );
+            }
+            _ => panic!("expected the ai:prompt command"),
+        }
+    }
+
+    #[test]
+    fn ai_prompt_requires_a_request() {
+        assert!(Cli::try_parse_from(["rume", "ai:prompt"]).is_err());
+        let cli = Cli::try_parse_from(["rume", "ai:prompt", "ship it"]).expect("ai:prompt parses");
+        match cli.command {
+            Some(Commands::AiPrompt {
+                format, include, ..
+            }) => {
+                assert_eq!(format, AiFormat::Agents);
+                assert!(include.is_empty());
+            }
+            _ => panic!("expected the ai:prompt command"),
+        }
     }
 
     #[test]

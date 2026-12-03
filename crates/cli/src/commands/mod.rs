@@ -1,3 +1,4 @@
+mod ai;
 mod codegen;
 mod config;
 mod db;
@@ -111,6 +112,22 @@ pub async fn run(cli: Cli) {
         }) => {
             require_rume_project();
             mcp::run(json, bin.as_deref(), !no_openapi, read_only, &allow).await;
+        }
+        Some(Commands::AiRules { format, out }) => {
+            require_rume_project();
+            ai::run_rules(format, out);
+        }
+        Some(Commands::AiContext { json }) => {
+            require_rume_project();
+            ai::run_context(json);
+        }
+        Some(Commands::AiPrompt {
+            request,
+            format,
+            include,
+        }) => {
+            require_rume_project();
+            ai::run_prompt(&request, format, &include);
         }
         Some(Commands::Codegen { dry_run }) => {
             require_rume_project();
