@@ -1,7 +1,8 @@
 //! The in-memory docs/source index and its deterministic search.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -118,9 +119,28 @@ pub struct CrateNode {
     pub dependencies: Vec<String>,
 }
 
+/// One documentation version to serve: a label and the checkout that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionSource {
+    /// Version label echoed in responses, e.g. `0.2.0`.
+    pub label: String,
+    /// Repository checkout containing this version's `docs/` and source tree.
+    pub root: PathBuf,
+}
+
+impl VersionSource {
+    /// Creates a version source from a label and checkout root.
+    pub fn new(label: impl Into<String>, root: impl Into<PathBuf>) -> Self {
+        Self {
+            label: label.into(),
+            root: root.into(),
+        }
+    }
+}
+
 /// The docs and source index for one repository checkout.
 #[derive(Debug, Clone)]
-pub struct DocsIndex {
+pub struct VersionIndex {
     /// Canonical repository root.
     pub root: PathBuf,
     /// Rume version served by this index.
@@ -135,28 +155,150 @@ pub struct DocsIndex {
     pub crates: Vec<CrateNode>,
 }
 
+/// A set of versioned indexes with one default version.
+///
+/// Dereferences to the default [`VersionIndex`], so single-version callers can
+/// keep reading `index.docs` or calling `index.search_docs(..)` directly.
+///
+/// Versions are indexed eagerly when the set is built. Each indexed file is
+/// bounded by [`MAX_SOURCE_FILE_BYTES`] and only the [`SOURCE_ALLOWLIST`]
+/// trees are read, so startup cost and memory stay linear in the number of
+/// served checkouts.
+#[derive(Debug, Clone)]
+pub struct DocsIndex {
+    versions: BTreeMap<String, VersionIndex>,
+    default_version: String,
+}
+
 impl DocsIndex {
-    /// Builds the index from `root`, indexing only allowlisted content.
+    /// Builds a single-version index from `root`, indexing only allowlisted content.
     pub fn build(
         root: impl AsRef<Path>,
         version: impl Into<String>,
         sha: impl Into<String>,
     ) -> Result<Self, DocsError> {
-        Self::build_inner(root.as_ref(), version.into(), sha.into(), true)
+        Self::build_inner(root.as_ref(), version, sha, true)
     }
 
-    /// Builds a documentation-only index, skipping source files and the crate map.
+    /// Builds a documentation-only single-version index, skipping source files
+    /// and the crate map.
     ///
     /// Used by the docs site, which only needs `docs/*.md` and the shared
-    /// deterministic search in [`DocsIndex::search_docs`].
+    /// deterministic search in [`VersionIndex::search_docs`].
     pub fn build_docs_only(
         root: impl AsRef<Path>,
         version: impl Into<String>,
         sha: impl Into<String>,
     ) -> Result<Self, DocsError> {
-        Self::build_inner(root.as_ref(), version.into(), sha.into(), false)
+        Self::build_inner(root.as_ref(), version, sha, false)
     }
 
+    fn build_inner(
+        root: &Path,
+        version: impl Into<String>,
+        sha: impl Into<String>,
+        include_sources: bool,
+    ) -> Result<Self, DocsError> {
+        let label = version.into();
+        let index = VersionIndex::build_inner(root, label.clone(), sha.into(), include_sources)?;
+        Ok(Self {
+            versions: BTreeMap::from([(label.clone(), index)]),
+            default_version: label,
+        })
+    }
+
+    /// Builds one index per version source, serving `default_label` when a
+    /// request omits `version`.
+    ///
+    /// Every version is indexed eagerly; duplicate or empty labels are
+    /// rejected, and `default_label` must name one of `sources`.
+    pub fn from_versions<I>(sources: I, default_label: impl Into<String>) -> Result<Self, DocsError>
+    where
+        I: IntoIterator<Item = VersionSource>,
+    {
+        let default_label = default_label.into().trim().to_string();
+        let mut versions = BTreeMap::new();
+        for source in sources {
+            let label = source.label.trim().to_string();
+            if label.is_empty() {
+                return Err(DocsError::InvalidParams(
+                    "version label must not be empty".to_string(),
+                ));
+            }
+            if versions.contains_key(&label) {
+                return Err(DocsError::InvalidParams(format!(
+                    "duplicate version label '{label}'"
+                )));
+            }
+            let index = VersionIndex::build_inner(
+                &source.root,
+                label.clone(),
+                "unknown".to_string(),
+                true,
+            )?;
+            versions.insert(label, index);
+        }
+        if versions.is_empty() {
+            return Err(DocsError::InvalidParams(
+                "at least one version source is required".to_string(),
+            ));
+        }
+        if !versions.contains_key(&default_label) {
+            return Err(DocsError::VersionUnavailable {
+                requested: default_label,
+                available: versions.keys().cloned().collect(),
+            });
+        }
+        Ok(Self {
+            versions,
+            default_version: default_label,
+        })
+    }
+
+    /// Applies one source identifier to every version.
+    pub fn set_sha(&mut self, sha: impl Into<String>) {
+        let sha = sha.into();
+        for version in self.versions.values_mut() {
+            version.sha = sha.clone();
+        }
+    }
+
+    /// The version served when a request omits `version`.
+    pub fn default_version(&self) -> &str {
+        &self.default_version
+    }
+
+    /// Every served version label, sorted.
+    pub fn available_versions(&self) -> Vec<String> {
+        self.versions.keys().cloned().collect()
+    }
+
+    /// Resolves an optional requested version to its index.
+    ///
+    /// `None` selects [`Self::default_version`]; an unknown label returns
+    /// [`DocsError::VersionUnavailable`] with the served labels.
+    pub fn resolve(&self, requested: Option<&str>) -> Result<&VersionIndex, DocsError> {
+        let label = requested.unwrap_or(&self.default_version);
+        self.versions
+            .get(label)
+            .ok_or_else(|| DocsError::VersionUnavailable {
+                requested: label.to_string(),
+                available: self.available_versions(),
+            })
+    }
+}
+
+impl Deref for DocsIndex {
+    type Target = VersionIndex;
+
+    fn deref(&self) -> &Self::Target {
+        self.versions
+            .get(&self.default_version)
+            .expect("the default version is validated at construction")
+    }
+}
+
+impl VersionIndex {
     fn build_inner(
         raw_root: &Path,
         version: String,
@@ -211,17 +353,6 @@ impl DocsIndex {
         map.insert("version".to_string(), json!(self.version));
         map.insert("sha".to_string(), json!(self.sha));
         Value::Object(map)
-    }
-
-    /// Rejects a requested version that this server does not serve.
-    pub fn check_version(&self, requested: Option<&str>) -> Result<(), DocsError> {
-        match requested {
-            Some(version) if version != self.version => Err(DocsError::VersionUnavailable {
-                requested: version.to_string(),
-                available: vec![self.version.clone()],
-            }),
-            _ => Ok(()),
-        }
     }
 
     /// Searches docs sections, ranking heading and title matches above body
@@ -659,8 +790,7 @@ impl DocsIndex {
     }
 
     /// Explains a compiler-style error by searching docs, source, and hints.
-    pub fn explain_error(&self, message: &str, version: Option<&str>) -> Result<Value, DocsError> {
-        self.check_version(version)?;
+    pub fn explain_error(&self, message: &str) -> Result<Value, DocsError> {
         let error_code = extract_error_code(message);
         let primary = error_code.as_deref().unwrap_or(message);
         let mut docs = self.search_docs(primary, 5);
@@ -1415,7 +1545,7 @@ fn json_len(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::fixture;
+    use crate::test_support::{fixture, version_fixture};
 
     #[test]
     fn sections_split_on_headings() {
@@ -1657,12 +1787,209 @@ mod tests {
     fn explain_error_searches_docs_and_source() {
         let (_dir, index) = fixture();
         let explanation = index
-            .explain_error(
-                "error[E0277]: the trait bound `X: Y` is not satisfied",
-                None,
-            )
+            .explain_error("error[E0277]: the trait bound `X: Y` is not satisfied")
             .expect("explain");
         assert_eq!(explanation["error_code"], "E0277");
         assert!(!explanation["hints"].as_array().expect("hints").is_empty());
+    }
+
+    #[test]
+    fn from_versions_rejects_duplicate_labels_and_unknown_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let duplicate = DocsIndex::from_versions(
+            vec![
+                VersionSource::new("0.1", root),
+                VersionSource::new("0.1", root),
+            ],
+            "0.1",
+        );
+        assert!(matches!(duplicate, Err(DocsError::InvalidParams(_))));
+
+        let unknown = DocsIndex::from_versions(vec![VersionSource::new("0.1", root)], "9.9");
+        assert!(matches!(unknown, Err(DocsError::VersionUnavailable { .. })));
+
+        let empty = DocsIndex::from_versions(Vec::new(), "0.1");
+        assert!(matches!(empty, Err(DocsError::InvalidParams(_))));
+    }
+
+    #[test]
+    fn versions_index_distinct_docs_and_sources() {
+        let (_dir, index) = version_fixture();
+        assert_eq!(index.default_version(), "0.2");
+        assert_eq!(index.available_versions(), ["0.1", "0.2"]);
+
+        let old = index.resolve(Some("0.1")).expect("0.1 index");
+        let new = index.resolve(Some("0.2")).expect("0.2 index");
+        let old_docs = old.docs[0].lines.join("\n");
+        let new_docs = new.docs[0].lines.join("\n");
+        assert!(old_docs.contains("in 0.1"));
+        assert!(!old_docs.contains("in 0.2"));
+        assert!(new_docs.contains("in 0.2"));
+        assert!(!new_docs.contains("in 0.1"));
+
+        assert!(
+            old.sources
+                .iter()
+                .any(|file| file.path == "crates/alpha/src/lib.rs")
+        );
+        assert!(
+            !old.sources
+                .iter()
+                .any(|file| file.path.starts_with("crates/beta"))
+        );
+        assert!(
+            new.sources
+                .iter()
+                .any(|file| file.path == "crates/beta/src/lib.rs")
+        );
+        assert!(
+            !new.sources
+                .iter()
+                .any(|file| file.path.starts_with("crates/alpha"))
+        );
+    }
+
+    #[test]
+    fn search_and_read_resolve_the_requested_version() {
+        let (_dir, index) = version_fixture();
+
+        let old = index.resolve(Some("0.1")).expect("0.1 index");
+        let old_hits = old.search_docs("RouteSpec", 10);
+        assert!(!old_hits.is_empty());
+        assert!(old_hits[0]["snippet"].as_str().unwrap().contains("0.1"));
+        let old_read = old.read_doc("guides/routing", None, 1).expect("0.1 read");
+        assert_eq!(old_read["version"], "0.1");
+        assert_eq!(old_read["sha"], "test-sha");
+        assert!(old_read["content"].as_str().unwrap().contains("in 0.1"));
+
+        let new = index.resolve(Some("0.2")).expect("0.2 index");
+        let new_hits = new.search_docs("RouteSpec", 10);
+        assert!(!new_hits.is_empty());
+        assert!(new_hits[0]["snippet"].as_str().unwrap().contains("0.2"));
+        let new_read = new.read_doc("guides/routing", None, 1).expect("0.2 read");
+        assert_eq!(new_read["version"], "0.2");
+        assert!(new_read["content"].as_str().unwrap().contains("in 0.2"));
+    }
+
+    #[test]
+    fn omitted_version_uses_the_default() {
+        let (_dir, index) = version_fixture();
+        let default = index.resolve(None).expect("default index");
+        assert_eq!(default.version, "0.2");
+        assert_eq!(default.sha, "test-sha");
+        let read = default.read_doc("guides/routing", None, 1).expect("read");
+        assert!(read["content"].as_str().unwrap().contains("in 0.2"));
+    }
+
+    #[test]
+    fn unknown_version_lists_every_available_version() {
+        let (_dir, index) = version_fixture();
+        let error = index.resolve(Some("9.9")).expect_err("unknown version");
+        match error {
+            DocsError::VersionUnavailable {
+                requested,
+                available,
+            } => {
+                assert_eq!(requested, "9.9");
+                assert_eq!(available, ["0.1", "0.2"]);
+            }
+            other => panic!("expected VersionUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grep_and_crate_map_are_version_scoped() {
+        let (_dir, index) = version_fixture();
+        let old = index.resolve(Some("0.1")).expect("0.1 index");
+        let new = index.resolve(Some("0.2")).expect("0.2 index");
+
+        let old_grep = old.grep_source("alpha_handler", &[], 0).expect("old grep");
+        assert_eq!(old_grep["returned"], 1);
+        assert_eq!(old_grep["matches"][0]["path"], "crates/alpha/src/lib.rs");
+        let new_grep = new.grep_source("alpha_handler", &[], 0).expect("new grep");
+        assert_eq!(new_grep["returned"], 0);
+
+        let old_map = old.crate_map();
+        assert_eq!(old_map["crates"][0]["name"], "rume-alpha");
+        let new_map = new.crate_map();
+        assert_eq!(new_map["crates"][0]["name"], "rume-beta");
+    }
+
+    #[test]
+    fn allowlist_and_paths_are_enforced_per_version_root() {
+        let (_dir, index) = version_fixture();
+        let old = index.resolve(Some("0.1")).expect("0.1 index");
+        let new = index.resolve(Some("0.2")).expect("0.2 index");
+
+        for (version, path) in [
+            (old, "AGENTS.md"),
+            (old, ".env"),
+            (old, "plans/secret.md"),
+            (new, "AGENTS.md"),
+            (new, ".env"),
+            (new, "target/secret.rs"),
+        ] {
+            let result = version.read_source(path, None, None);
+            assert!(
+                matches!(result, Err(DocsError::PathNotAllowed(_))),
+                "{path} must be rejected in {}",
+                version.version
+            );
+        }
+
+        // A file that exists in 0.1 is not visible through 0.2.
+        let cross = new.read_source("crates/alpha/src/lib.rs", None, None);
+        assert!(matches!(cross, Err(DocsError::NotFound(_))));
+
+        // An absolute path into 0.1 cannot escape into the 0.2 root.
+        let old_file = old.root.join("crates/alpha/src/lib.rs");
+        let escape = new.read_source(old_file.to_str().expect("path"), None, None);
+        assert!(matches!(escape, Err(DocsError::PathNotAllowed(_))));
+    }
+
+    #[test]
+    fn truncation_applies_within_a_version() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let old = root.join("0.1");
+        std::fs::create_dir_all(old.join("crates/big/src")).expect("dirs");
+        let mut source = String::new();
+        for number in 0..2000 {
+            source.push_str(&format!(
+                "pub const LINE_{number}: &str = \"{pad}\";\n",
+                pad = "x".repeat(80)
+            ));
+        }
+        std::fs::write(old.join("crates/big/src/lib.rs"), source).expect("write source");
+        let new = root.join("0.2");
+        std::fs::create_dir_all(new.join("docs")).expect("dirs");
+        std::fs::write(new.join("docs/index.md"), "# Small\n").expect("write docs");
+
+        let index = DocsIndex::from_versions(
+            vec![
+                VersionSource::new("0.1", old),
+                VersionSource::new("0.2", new),
+            ],
+            "0.2",
+        )
+        .expect("versioned index");
+
+        let read = index
+            .resolve(Some("0.1"))
+            .expect("0.1 index")
+            .read_source("crates/big/src/lib.rs", None, None)
+            .expect("bounded read");
+        assert_eq!(read["truncated"], true);
+        assert!(read["content"].as_str().expect("content").len() <= MAX_CONTENT_BYTES);
+        assert!(read["next_start"].as_u64().expect("next_start") > 1);
+
+        // The same path is absent from the other version.
+        let other = index.resolve(Some("0.2")).expect("0.2 index").read_source(
+            "crates/big/src/lib.rs",
+            None,
+            None,
+        );
+        assert!(matches!(other, Err(DocsError::NotFound(_))));
     }
 }

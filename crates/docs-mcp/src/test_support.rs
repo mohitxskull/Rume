@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use crate::index::DocsIndex;
+use crate::index::{DocsIndex, VersionSource};
 
 pub fn write(root: &Path, path: &str, contents: &str) {
     let full = root.join(path);
@@ -76,5 +76,76 @@ serde = "1"
     write(root, ".agents/skill.md", "# Secret skill\n");
 
     let index = DocsIndex::build(root, "0.1.0", "test-sha").expect("fixture index");
+    (dir, index)
+}
+
+/// Two version directories with distinct docs, source files, and crate maps.
+pub fn version_fixture() -> (TempDir, DocsIndex) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let old = root.join("0.1");
+    let new = root.join("0.2");
+
+    write(
+        &old,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/alpha\"]\n",
+    );
+    write(
+        &old,
+        "crates/alpha/Cargo.toml",
+        "[package]\nname = \"rume-alpha\"\nversion = \"0.1.0\"\ndescription = \"Alpha crate for docs tests.\"\n",
+    );
+    write(
+        &old,
+        "crates/alpha/src/lib.rs",
+        "//! Alpha crate.\n\npub fn alpha_handler() -> &'static str {\n    \"alpha\"\n}\n",
+    );
+    write(
+        &old,
+        "docs/guides/routing.md",
+        "---\ntitle: Routing\ndescription: Routes and handlers.\ntags: [routing]\nversion: 0.1\nsummary: Routing in 0.1.\n---\n\n# Routing\n\nIntro to routing in 0.1.\n\n## RouteSpec\n\nRouteSpec records metadata in 0.1.\n",
+    );
+    write(&old, "AGENTS.md", "old agent notes\n");
+    write(&old, ".env", "OLD_SECRET=1\n");
+    write(&old, "plans/secret.md", "# Old plan\n");
+
+    write(
+        &new,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/beta\"]\n",
+    );
+    write(
+        &new,
+        "crates/beta/Cargo.toml",
+        "[package]\nname = \"rume-beta\"\nversion = \"0.2.0\"\ndescription = \"Beta crate for docs tests.\"\n",
+    );
+    write(
+        &new,
+        "crates/beta/src/lib.rs",
+        "//! Beta crate.\n\npub fn beta_handler() -> &'static str {\n    \"beta\"\n}\n",
+    );
+    write(
+        &new,
+        "docs/guides/routing.md",
+        "---\ntitle: Routing\ndescription: Routes and handlers.\ntags: [routing]\nversion: 0.2\nsummary: Routing in 0.2.\n---\n\n# Routing\n\nIntro to routing in 0.2.\n\n## RouteSpec\n\nRouteSpec records metadata in 0.2.\n",
+    );
+    write(&new, "AGENTS.md", "new agent notes\n");
+    write(&new, ".env", "NEW_SECRET=1\n");
+    write(
+        &new,
+        "target/secret.rs",
+        "pub const SECRET: &str = \"target\";\n",
+    );
+
+    let mut index = DocsIndex::from_versions(
+        vec![
+            VersionSource::new("0.1", old),
+            VersionSource::new("0.2", new),
+        ],
+        "0.2",
+    )
+    .expect("version fixture index");
+    index.set_sha("test-sha");
     (dir, index)
 }

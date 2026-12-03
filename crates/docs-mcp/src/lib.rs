@@ -1,11 +1,12 @@
 //! Read-only documentation and source MCP server for Rume.
 //!
-//! [`DocsIndex`] builds an in-memory index from a repository checkout:
-//! Markdown pages under `docs/` split into heading-scoped sections, and
-//! text source files from a strict allowlist (`crates/`, `workbench/`,
-//! `Cargo.toml`, `README.md`, `SECURITY.md`, `docs/`). Never indexed:
-//! `.git`, `target`, `plans`, `prompts`, `.agents`, `AGENTS.md`, `.env`, or
-//! any hidden path.
+//! [`DocsIndex`] builds one in-memory [`VersionIndex`] per served version from
+//! repository checkouts: Markdown pages under `docs/` split into
+//! heading-scoped sections, and text source files from a strict allowlist
+//! (`crates/`, `workbench/`, `Cargo.toml`, `README.md`, `SECURITY.md`,
+//! `docs/`). Never indexed: `.git`, `target`, `plans`, `prompts`, `.agents`,
+//! `AGENTS.md`, `.env`, or any hidden path. Each version root is canonicalized
+//! and allowlisted independently.
 //!
 //! [`DocsMcpServer`] exposes that index over the MCP subset a docs/source
 //! agent needs: `initialize`, `ping`, `tools/list`, and `tools/call`, framed as
@@ -28,7 +29,7 @@ pub use error::DocsError;
 pub use index::{
     CrateNode, DEFAULT_SEARCH_LIMIT, DocPage, DocSection, DocsIndex, Frontmatter,
     MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, SOURCE_ALLOWLIST, SourceFile,
-    doc_slug, slugify,
+    VersionIndex, VersionSource, doc_slug, slugify,
 };
 pub use server::{DocsMcpServer, HttpReply};
 pub use stdio::{run_stdio, serve};

@@ -251,7 +251,7 @@ fn extract_id(value: &Value) -> Id {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::fixture;
+    use crate::test_support::{fixture, version_fixture};
 
     fn server() -> (tempfile::TempDir, DocsMcpServer) {
         let (dir, index) = fixture();
@@ -361,6 +361,60 @@ mod tests {
         assert_eq!(response["error"]["data"]["requested"], "9.9.9");
         assert_eq!(response["error"]["data"]["available"][0], "0.1.0");
         assert!(response["error"]["data"]["help"].is_string());
+    }
+
+    #[test]
+    fn tools_resolve_requested_and_default_versions() {
+        let (_dir, index) = version_fixture();
+        let server = DocsMcpServer::new(index);
+
+        let old = tool_value(&call(
+            &server,
+            "tools/call",
+            json!({
+                "name": "search_docs",
+                "arguments": { "query": "RouteSpec", "version": "0.1" }
+            }),
+        ));
+        assert_eq!(old["version"], "0.1");
+        assert_eq!(old["sha"], "test-sha");
+        assert!(
+            old["results"][0]["snippet"]
+                .as_str()
+                .expect("snippet")
+                .contains("0.1")
+        );
+
+        let default = tool_value(&call(
+            &server,
+            "tools/call",
+            json!({ "name": "search_docs", "arguments": { "query": "RouteSpec" } }),
+        ));
+        assert_eq!(default["version"], "0.2");
+        assert!(
+            default["results"][0]["snippet"]
+                .as_str()
+                .expect("snippet")
+                .contains("0.2")
+        );
+
+        let map = tool_value(&call(
+            &server,
+            "tools/call",
+            json!({ "name": "crate_map", "arguments": { "version": "0.1" } }),
+        ));
+        assert_eq!(map["crates"][0]["name"], "rume-alpha");
+
+        let unknown = call(
+            &server,
+            "tools/call",
+            json!({
+                "name": "read_source",
+                "arguments": { "path": "crates/alpha/src/lib.rs", "version": "9.9" }
+            }),
+        );
+        assert_eq!(unknown["error"]["code"], crate::error::VERSION_UNAVAILABLE);
+        assert_eq!(unknown["error"]["data"]["available"], json!(["0.1", "0.2"]));
     }
 
     #[test]

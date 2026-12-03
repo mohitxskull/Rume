@@ -4,7 +4,7 @@ use rume_ai::ToolDef;
 use serde_json::{Map, Value, json};
 
 use crate::error::DocsError;
-use crate::index::{DEFAULT_SEARCH_LIMIT, DocsIndex, MAX_SEARCH_LIMIT};
+use crate::index::{DEFAULT_SEARCH_LIMIT, DocsIndex, MAX_SEARCH_LIMIT, VersionIndex};
 
 /// Every tool this server exposes, with its JSON Schema.
 pub fn catalog() -> Vec<ToolDef> {
@@ -31,7 +31,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "path": { "type": "string", "description": "Docs path or slug, e.g. docs/guides/routing.md or guides/routing." },
                     "heading": { "type": "string", "description": "Heading text or anchor to scope the read." },
-                    "page": { "type": "integer", "minimum": 1, "description": "1-based page for long sections." }
+                    "page": { "type": "integer", "minimum": 1, "description": "1-based page for long sections." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -43,7 +44,8 @@ pub fn catalog() -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "prefix": { "type": "string", "description": "Slug prefix such as guides or concepts/modules." }
+                    "prefix": { "type": "string", "description": "Slug prefix such as guides or concepts/modules." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "additionalProperties": false
             }),
@@ -56,7 +58,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "pattern": { "type": "string", "description": "Literal text to find (case-insensitive)." },
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional docs path or slug prefixes." },
-                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines before and after each match." }
+                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines before and after each match." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -84,7 +87,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "path": { "type": "string", "description": "Repository-relative path, e.g. crates/http/src/lib.rs." },
                     "start": { "type": "integer", "minimum": 1, "description": "First line (1-based, default 1)." },
-                    "end": { "type": "integer", "minimum": 1, "description": "Last line (inclusive)." }
+                    "end": { "type": "integer", "minimum": 1, "description": "Last line (inclusive)." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -96,7 +100,8 @@ pub fn catalog() -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "prefix": { "type": "string", "description": "Path prefix such as crates/http or workbench." }
+                    "prefix": { "type": "string", "description": "Path prefix such as crates/http or workbench." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "additionalProperties": false
             }),
@@ -109,7 +114,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "pattern": { "type": "string", "description": "Literal text to find (case-insensitive)." },
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional path prefixes or crate names." },
-                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines before and after each match." }
+                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines before and after each match." },
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -120,7 +126,9 @@ pub fn catalog() -> Vec<ToolDef> {
             description: "Return the workspace crate DAG with one-line crate purposes and workspace-internal dependencies.".to_string(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "version": { "type": "string", "description": "Rume docs version (defaults to the served version)." }
+                },
                 "additionalProperties": false
             }),
         },
@@ -150,7 +158,7 @@ pub fn call(
         "search_docs" => {
             deny_unknown(arguments, &["query", "version", "limit"])?;
             let query = required_string(arguments, "query")?;
-            index.check_version(optional_string(arguments, "version")?.as_deref())?;
+            let index = resolve_version(index, arguments)?;
             let limit = optional_usize(arguments, "limit")?
                 .unwrap_or(DEFAULT_SEARCH_LIMIT)
                 .clamp(1, MAX_SEARCH_LIMIT);
@@ -166,19 +174,22 @@ pub fn call(
             Ok(value)
         }
         "read_doc" => {
-            deny_unknown(arguments, &["path", "heading", "page"])?;
+            deny_unknown(arguments, &["path", "heading", "page", "version"])?;
             let path = required_string(arguments, "path")?;
+            let index = resolve_version(index, arguments)?;
             let heading = optional_string(arguments, "heading")?;
             let page = optional_usize(arguments, "page")?.unwrap_or(1);
             index.read_doc(&path, heading.as_deref(), page)
         }
         "list_docs" => {
-            deny_unknown(arguments, &["prefix"])?;
+            deny_unknown(arguments, &["prefix", "version"])?;
+            let index = resolve_version(index, arguments)?;
             index.list_docs(optional_string(arguments, "prefix")?.as_deref())
         }
         "grep_docs" => {
-            deny_unknown(arguments, &["pattern", "paths", "context"])?;
+            deny_unknown(arguments, &["pattern", "paths", "context", "version"])?;
             let pattern = required_string(arguments, "pattern")?;
+            let index = resolve_version(index, arguments)?;
             let paths = optional_string_array(arguments, "paths")?;
             let context = optional_usize(arguments, "context")?.unwrap_or(0);
             index.grep_docs(&pattern, &paths, context)
@@ -186,7 +197,7 @@ pub fn call(
         "search_source" => {
             deny_unknown(arguments, &["query", "crate", "version"])?;
             let query = required_string(arguments, "query")?;
-            index.check_version(optional_string(arguments, "version")?.as_deref())?;
+            let index = resolve_version(index, arguments)?;
             let crate_filter = optional_string(arguments, "crate")?;
             let results =
                 index.search_source(&query, crate_filter.as_deref(), DEFAULT_SEARCH_LIMIT);
@@ -202,36 +213,48 @@ pub fn call(
             Ok(value)
         }
         "read_source" => {
-            deny_unknown(arguments, &["path", "start", "end"])?;
+            deny_unknown(arguments, &["path", "start", "end", "version"])?;
             let path = required_string(arguments, "path")?;
+            let index = resolve_version(index, arguments)?;
             let start = optional_usize(arguments, "start")?;
             let end = optional_usize(arguments, "end")?;
             index.read_source(&path, start, end)
         }
         "list_source" => {
-            deny_unknown(arguments, &["prefix"])?;
+            deny_unknown(arguments, &["prefix", "version"])?;
+            let index = resolve_version(index, arguments)?;
             index.list_source(optional_string(arguments, "prefix")?.as_deref())
         }
         "grep_source" => {
-            deny_unknown(arguments, &["pattern", "paths", "context"])?;
+            deny_unknown(arguments, &["pattern", "paths", "context", "version"])?;
             let pattern = required_string(arguments, "pattern")?;
+            let index = resolve_version(index, arguments)?;
             let paths = optional_string_array(arguments, "paths")?;
             let context = optional_usize(arguments, "context")?.unwrap_or(0);
             index.grep_source(&pattern, &paths, context)
         }
         "crate_map" => {
-            deny_unknown(arguments, &[])?;
+            deny_unknown(arguments, &["version"])?;
+            let index = resolve_version(index, arguments)?;
             Ok(index.crate_map())
         }
         "explain_error" => {
             deny_unknown(arguments, &["message", "version"])?;
             let message = required_string(arguments, "message")?;
-            index.explain_error(&message, optional_string(arguments, "version")?.as_deref())
+            let index = resolve_version(index, arguments)?;
+            index.explain_error(&message)
         }
         other => Err(DocsError::InvalidParams(format!(
             "unknown tool '{other}' (run tools/list to see available tools)"
         ))),
     }
+}
+
+fn resolve_version<'a>(
+    index: &'a DocsIndex,
+    arguments: &Map<String, Value>,
+) -> Result<&'a VersionIndex, DocsError> {
+    index.resolve(optional_string(arguments, "version")?.as_deref())
 }
 
 /// Rejects arguments not declared by a tool schema.
