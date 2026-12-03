@@ -48,6 +48,18 @@ pub fn run(command: OpenapiCommands) {
 }
 
 fn fetch_openapi_from_binary(bin: Option<&str>) -> Value {
+    match try_fetch_openapi_from_binary(bin) {
+        Some(spec) => spec,
+        None => std::process::exit(1),
+    }
+}
+
+/// Boots the application in OpenAPI inspect mode, returning `None` (with a
+/// diagnostic on stderr) when the spec cannot be produced.
+///
+/// Shared with `rume mcp`, where OpenAPI is an optional capability rather than
+/// a hard requirement.
+pub(crate) fn try_fetch_openapi_from_binary(bin: Option<&str>) -> Option<Value> {
     crate::commands::require_rume_project();
 
     let mut args = vec!["run", "--quiet"];
@@ -65,7 +77,7 @@ fn fetch_openapi_from_binary(bin: Option<&str>) -> Value {
         Ok(o) => o,
         Err(err) => {
             eprintln!("error: failed to execute cargo to export OpenAPI spec: {err}");
-            std::process::exit(1);
+            return None;
         }
     };
 
@@ -73,15 +85,15 @@ fn fetch_openapi_from_binary(bin: Option<&str>) -> Value {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         eprintln!("error: failed to export OpenAPI spec.\n{stderr}\n{stdout}");
-        std::process::exit(output.status.code().unwrap_or(1));
+        return None;
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     match parse_openapi_json(&stdout) {
-        Ok(spec) => spec,
+        Ok(spec) => Some(spec),
         Err(err) => {
             eprintln!("error: {err}");
-            std::process::exit(1);
+            None
         }
     }
 }

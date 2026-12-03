@@ -78,6 +78,18 @@ pub enum Commands {
         #[arg(long)]
         compact: bool,
     },
+    /// Run a local, read-only MCP server for the current project over stdio.
+    Mcp {
+        /// Print the MCP tool/resource catalog as JSON and exit.
+        #[arg(long)]
+        json: bool,
+        /// Name of the binary to run if the project has multiple binaries.
+        #[arg(long)]
+        bin: Option<String>,
+        /// Skip loading the OpenAPI spec (avoids a second application boot).
+        #[arg(long)]
+        no_openapi: bool,
+    },
     /// Generate shell completions.
     Completions {
         #[arg(value_enum)]
@@ -368,4 +380,44 @@ pub enum ConfigCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mcp_command_flags() {
+        let cli = Cli::try_parse_from(["rume", "mcp", "--json", "--bin", "api", "--no-openapi"])
+            .expect("mcp command parses");
+        match cli.command {
+            Some(Commands::Mcp {
+                json,
+                bin,
+                no_openapi,
+            }) => {
+                assert!(json);
+                assert_eq!(bin.as_deref(), Some("api"));
+                assert!(no_openapi);
+            }
+            _ => panic!("expected the mcp command"),
+        }
+    }
+
+    #[test]
+    fn mcp_defaults_to_stdio_with_openapi() {
+        let cli = Cli::try_parse_from(["rume", "mcp"]).expect("mcp command parses");
+        match cli.command {
+            Some(Commands::Mcp {
+                json,
+                bin,
+                no_openapi,
+            }) => {
+                assert!(!json);
+                assert!(bin.is_none());
+                assert!(!no_openapi);
+            }
+            _ => panic!("expected the mcp command"),
+        }
+    }
 }

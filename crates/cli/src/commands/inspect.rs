@@ -24,40 +24,7 @@ pub fn run(bin: Option<&str>, section: Option<&str>, compact: bool) {
         None => None,
     };
 
-    let mut args = vec!["run", "--quiet"];
-    if let Some(bin) = bin {
-        args.push("--bin");
-        args.push(bin);
-    }
-    args.extend(["--", "--rume-inspect=manifest"]);
-
-    let output = match Command::new("cargo")
-        .args(&args)
-        .env("RUME_INSPECT", "manifest")
-        .output()
-    {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!("error: failed to execute cargo to inspect the application: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("error: failed to inspect the application.\n{stderr}\n{stdout}");
-        std::process::exit(output.status.code().unwrap_or(1));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let manifest = match parse_manifest_json(&stdout) {
-        Ok(manifest) => manifest,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-    };
+    let manifest = load_manifest(bin);
 
     let value = match section {
         Some(section) => match manifest.section_json(section) {
@@ -90,7 +57,48 @@ pub fn run(bin: Option<&str>, section: Option<&str>, compact: bool) {
     }
 }
 
-fn parse_manifest_json(stdout: &str) -> Result<Manifest, String> {
+/// Boots the application in Inspect mode and returns its parsed manifest.
+///
+/// Shared by `rume inspect` and `rume mcp` so both speak the exact same
+/// tagged-stdout protocol.
+pub(crate) fn load_manifest(bin: Option<&str>) -> Manifest {
+    let mut args = vec!["run", "--quiet"];
+    if let Some(bin) = bin {
+        args.push("--bin");
+        args.push(bin);
+    }
+    args.extend(["--", "--rume-inspect=manifest"]);
+
+    let output = match Command::new("cargo")
+        .args(&args)
+        .env("RUME_INSPECT", "manifest")
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => {
+            eprintln!("error: failed to execute cargo to inspect the application: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprintln!("error: failed to inspect the application.\n{stderr}\n{stdout}");
+        std::process::exit(output.status.code().unwrap_or(1));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match parse_manifest_json(&stdout) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+pub(crate) fn parse_manifest_json(stdout: &str) -> Result<Manifest, String> {
     let json = stdout
         .find(START_TAG)
         .and_then(|start| {

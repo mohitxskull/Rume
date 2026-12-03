@@ -5636,6 +5636,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rume-ai"
+version = "0.1.0"
+dependencies = [
+ "rume-manifest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rume-app"
 version = "0.1.0"
 dependencies = [
@@ -5672,6 +5683,7 @@ dependencies = [
  "proc-macro2",
  "redis",
  "rume",
+ "rume-ai",
  "serde",
  "serde_json",
  "sqlparser",

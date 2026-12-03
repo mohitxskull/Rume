@@ -7,19 +7,27 @@ use syn::parse_file;
 use syn::visit::{self, Visit};
 
 #[derive(Serialize)]
-struct DoctorOutput {
+pub(crate) struct DoctorOutput {
     all_passed: bool,
     checks: Vec<DoctorCheck>,
 }
 
 #[derive(Serialize)]
-struct DoctorCheck {
+pub(crate) struct DoctorCheck {
     label: String,
     status: String,
     ok: bool,
 }
 
 pub async fn run(format: &str) {
+    let output = collect_checks().await;
+    render(output, format);
+}
+
+/// Collects every doctor check without printing or exiting.
+///
+/// Shared with the `doctor` MCP tool so both report identical diagnostics.
+pub(crate) async fn collect_checks() -> DoctorOutput {
     let mut ok = true;
     let mut checks: Vec<DoctorCheck> = Vec::new();
 
@@ -169,11 +177,14 @@ pub async fn run(format: &str) {
     }
     checks.push(migration_check);
 
-    let output = DoctorOutput {
+    DoctorOutput {
         all_passed: ok,
         checks,
-    };
+    }
+}
 
+fn render(output: DoctorOutput, format: &str) {
+    let ok = output.all_passed;
     match format {
         "json" => {
             println!(

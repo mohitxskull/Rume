@@ -10,6 +10,7 @@ mod env;
 mod generate;
 mod inspect;
 mod list_routes;
+mod mcp;
 mod new;
 mod openapi;
 mod sql_check;
@@ -73,6 +74,14 @@ pub async fn run(cli: Cli) {
         }) => {
             require_rume_project();
             inspect::run(bin.as_deref(), section.as_deref(), compact);
+        }
+        Some(Commands::Mcp {
+            json,
+            bin,
+            no_openapi,
+        }) => {
+            require_rume_project();
+            mcp::run(json, bin.as_deref(), !no_openapi).await;
         }
         Some(Commands::Codegen { dry_run }) => {
             require_rume_project();
