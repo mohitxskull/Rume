@@ -11,9 +11,11 @@
 //! compact project context ([`render_context`]), and assembled prompts
 //! ([`render_prompt`], [`rank_docs`]).
 //!
-//! It performs no I/O of its own: the CLI loads a [`ProjectSnapshot`], reads
-//! documentation files, and owns the stdio transport, so the server and the
-//! renderers are testable without a running project.
+//! The CLI loads a [`ProjectSnapshot`], reads documentation files, and owns the
+//! stdio transport, so the server and the renderers are testable without a
+//! running project. The optional stateless Streamable HTTP transport
+//! ([`HttpTransportConfig`]) lives here as well so it can be exercised directly
+//! with in-process requests.
 //!
 //! # Example
 //!
@@ -39,6 +41,7 @@
 
 mod context;
 mod error;
+mod http;
 mod prompt;
 mod prompts;
 mod protocol;
@@ -49,6 +52,7 @@ mod tools;
 
 pub use context::{context_json, render_context};
 pub use error::McpError;
+pub use http::{HttpTransportConfig, MAX_HTTP_REQUEST_BYTES, McpToken, SSE_KEEP_ALIVE};
 pub use prompt::{MAX_AUTO_DOCS, rank_docs, render_prompt};
 pub use prompts::{PromptArgument, PromptDef};
 pub use protocol::{

@@ -119,7 +119,7 @@ pub enum Commands {
         #[arg(long)]
         sha: Option<String>,
     },
-    /// Run a local MCP server for the current project over stdio.
+    /// Run a local MCP server for the current project (stdio by default, optional HTTP).
     Mcp {
         /// Print the MCP tool/resource catalog as JSON and exit.
         #[arg(long)]
@@ -136,6 +136,18 @@ pub enum Commands {
         /// Opt into a mutating MCP tool (repeatable): run-task.
         #[arg(long, value_enum, value_name = "TOOL")]
         allow: Vec<AllowTool>,
+        /// Serve the stateless Streamable HTTP transport on this address instead of stdio.
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9401")]
+        http: Option<std::net::SocketAddr>,
+        /// Bearer token for HTTP (defaults to RUME_MCP_TOKEN).
+        #[arg(long, value_name = "TOKEN", requires = "http")]
+        token: Option<String>,
+        /// Allow binding HTTP to a non-loopback address (requires a token).
+        #[arg(long, requires = "http")]
+        allow_remote: bool,
+        /// Disable bearer auth; only allowed for a loopback HTTP bind.
+        #[arg(long, requires = "http", conflicts_with = "token")]
+        no_auth: bool,
     },
     /// Generate editor/agent rule files from the project manifest.
     #[command(name = "ai:rules", alias = "ai-rules")]
@@ -500,6 +512,7 @@ mod tests {
                 no_openapi,
                 read_only,
                 allow,
+                ..
             }) => {
                 assert!(json);
                 assert_eq!(bin.as_deref(), Some("api"));
@@ -616,6 +629,7 @@ mod tests {
                 no_openapi,
                 read_only,
                 allow,
+                ..
             }) => {
                 assert!(!json);
                 assert!(bin.is_none());
@@ -647,6 +661,90 @@ mod tests {
             Cli::try_parse_from(["rume", "mcp", "--read-only", "--allow", "run-task"]).is_err(),
             "--read-only conflicts with --allow"
         );
+    }
+
+    #[test]
+    fn mcp_http_is_off_by_default() {
+        let cli = Cli::try_parse_from(["rume", "mcp"]).expect("mcp command parses");
+        match cli.command {
+            Some(Commands::Mcp {
+                http,
+                token,
+                allow_remote,
+                no_auth,
+                ..
+            }) => {
+                assert!(http.is_none());
+                assert!(token.is_none());
+                assert!(!allow_remote);
+                assert!(!no_auth);
+            }
+            _ => panic!("expected the mcp command"),
+        }
+    }
+
+    #[test]
+    fn mcp_http_parses_address_token_and_remote_flags() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "mcp",
+            "--http",
+            "127.0.0.1:9401",
+            "--token",
+            "s3cret",
+            "--allow-remote",
+        ])
+        .expect("mcp --http parses");
+        match cli.command {
+            Some(Commands::Mcp {
+                http,
+                token,
+                allow_remote,
+                no_auth,
+                ..
+            }) => {
+                assert_eq!(http, Some("127.0.0.1:9401".parse().expect("address")));
+                assert_eq!(token.as_deref(), Some("s3cret"));
+                assert!(allow_remote);
+                assert!(!no_auth);
+            }
+            _ => panic!("expected the mcp command"),
+        }
+    }
+
+    #[test]
+    fn mcp_http_without_an_address_defaults_to_loopback() {
+        let cli = Cli::try_parse_from(["rume", "mcp", "--http"]).expect("mcp --http parses");
+        match cli.command {
+            Some(Commands::Mcp { http, .. }) => {
+                assert_eq!(http, Some("127.0.0.1:9401".parse().expect("address")));
+            }
+            _ => panic!("expected the mcp command"),
+        }
+    }
+
+    #[test]
+    fn mcp_http_no_auth_conflicts_with_a_token() {
+        assert!(
+            Cli::try_parse_from([
+                "rume",
+                "mcp",
+                "--http",
+                "127.0.0.1:9401",
+                "--token",
+                "s3cret",
+                "--no-auth",
+            ])
+            .is_err(),
+            "--no-auth and --token are mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn mcp_http_transport_flags_require_http() {
+        assert!(Cli::try_parse_from(["rume", "mcp", "--token", "s3cret"]).is_err());
+        assert!(Cli::try_parse_from(["rume", "mcp", "--allow-remote"]).is_err());
+        assert!(Cli::try_parse_from(["rume", "mcp", "--no-auth"]).is_err());
     }
 
     #[test]

@@ -2,17 +2,20 @@
 //!
 //! Loads the project manifest through the same inspect machinery as
 //! `rume inspect`, optionally attaches the OpenAPI spec and redacted
-//! configuration, then speaks newline-delimited JSON-RPC 2.0 over stdio.
+//! configuration, then speaks JSON-RPC 2.0 over stdio (the default) or the
+//! stateless Streamable HTTP transport.
 //!
 //! stdout carries protocol messages only; every diagnostic (including the
 //! audit line for each mutating tool call) goes to stderr so it can never
 //! corrupt the MCP stream.
 
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use rume_ai::{
-    Catalog, HostFuture, HostTools, McpServer, Mutation, MutationPolicy, ProjectSnapshot,
-    RunTaskArgs, SqlCheckArgs,
+    Catalog, HostFuture, HostTools, HttpTransportConfig, McpServer, Mutation, MutationPolicy,
+    ProjectSnapshot, RunTaskArgs, SqlCheckArgs,
 };
 use serde_json::{Value, json};
 
@@ -25,12 +28,20 @@ use super::{config, doctor, inspect, openapi, sql_check, task};
 const MAX_CAPTURED_OUTPUT: usize = 32 * 1024;
 
 /// Runs the MCP server, or prints its catalog when `json_output` is set.
+///
+/// stdio is the default transport; `http` opts into the stateless Streamable
+/// HTTP transport instead.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     json_output: bool,
     bin: Option<&str>,
     load_openapi: bool,
     read_only: bool,
     allow: &[AllowTool],
+    http: Option<SocketAddr>,
+    token: Option<String>,
+    allow_remote: bool,
+    no_auth: bool,
 ) {
     let mutations = mutation_policy(read_only, allow);
 
@@ -42,6 +53,14 @@ pub async fn run(
         }
         return;
     }
+
+    let http = match http_config(http, token, allow_remote, no_auth) {
+        Ok(http) => http,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let manifest = inspect::load_manifest(bin);
     let mut snapshot = ProjectSnapshot::new(manifest);
@@ -70,8 +89,37 @@ pub async fn run(
     )
     .with_mutations(mutations);
 
+    if let Some(config) = http {
+        if let Err(err) = config.serve(Arc::new(server)).await {
+            eprintln!("error: MCP HTTP server failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut stdout = tokio::io::stdout();
     serve(&server, tokio::io::stdin(), &mut stdout).await;
+}
+
+/// Resolves and validates the HTTP transport configuration.
+///
+/// The token comes from `--token` first, then `RUME_MCP_TOKEN`. Returning
+/// `Ok(None)` keeps the stdio transport.
+fn http_config(
+    http: Option<SocketAddr>,
+    token: Option<String>,
+    allow_remote: bool,
+    no_auth: bool,
+) -> Result<Option<HttpTransportConfig>, String> {
+    let Some(addr) = http else {
+        return Ok(None);
+    };
+    let token = token.or_else(|| {
+        std::env::var("RUME_MCP_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    });
+    HttpTransportConfig::new(addr, token, allow_remote, no_auth).map(Some)
 }
 
 /// Builds the mutation policy from the CLI flags. The default is read-only.
@@ -251,8 +299,7 @@ fn sql_path(explicit: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     use rume::manifest::{ManifestBuilder, ProjectInfo};
     use rume_ai::{
@@ -265,7 +312,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingHost {
-        calls: Rc<RefCell<Vec<RunTaskArgs>>>,
+        calls: Arc<Mutex<Vec<RunTaskArgs>>>,
     }
 
     impl HostTools for RecordingHost {
@@ -279,7 +326,7 @@ mod tests {
 
         fn run_task<'a>(&'a self, args: &'a RunTaskArgs) -> HostFuture<'a> {
             Box::pin(async move {
-                self.calls.borrow_mut().push(args.clone());
+                self.calls.lock().expect("calls lock").push(args.clone());
                 Ok(json!({ "task": args.name, "success": true }))
             })
         }
@@ -315,7 +362,7 @@ mod tests {
             assert_eq!(value["jsonrpc"], "2.0");
         }
         assert_eq!(
-            calls.borrow().as_slice(),
+            calls.lock().expect("calls lock").as_slice(),
             &[RunTaskArgs {
                 name: "cleanup".to_string()
             }]
@@ -350,7 +397,7 @@ mod tests {
             .await
             .expect("tools/call response");
         assert_eq!(denied["error"]["code"], -32602);
-        assert!(calls.borrow().is_empty());
+        assert!(calls.lock().expect("calls lock").is_empty());
     }
 
     #[test]
@@ -360,6 +407,28 @@ mod tests {
 
         let read_only = mutation_policy(true, &[]);
         assert!(!read_only.allows(Mutation::RunTask));
+    }
+
+    #[test]
+    fn http_config_resolves_transport_flags() {
+        let addr: SocketAddr = "127.0.0.1:9401".parse().expect("address");
+        let remote: SocketAddr = "0.0.0.0:9401".parse().expect("address");
+
+        assert!(
+            http_config(None, None, false, false)
+                .expect("stdio")
+                .is_none()
+        );
+        let loopback = http_config(Some(addr), Some("s3cret".into()), false, false)
+            .expect("loopback token")
+            .expect("http config");
+        assert!(loopback.requires_auth());
+        assert_eq!(loopback.addr(), addr);
+
+        assert!(http_config(Some(remote), Some("s3cret".into()), false, false).is_err());
+        assert!(http_config(Some(remote), Some("s3cret".into()), true, false).is_ok());
+        assert!(http_config(Some(addr), Some("s3cret".into()), false, true).is_err());
+        assert!(http_config(Some(addr), None, false, true).is_ok());
     }
 
     #[test]

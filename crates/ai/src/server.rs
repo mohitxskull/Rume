@@ -21,7 +21,7 @@ use crate::tools::{
 };
 
 /// Future returned by host-provided tools.
-pub type HostFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
+pub type HostFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// Tools the host application implements outside the snapshot.
 ///
@@ -29,7 +29,7 @@ pub type HostFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + '
 /// live in `rume-cli`; the MCP server itself never shells out or touches the
 /// disk. `run_task` is mutating and is only dispatched when the server was
 /// explicitly configured to allow it.
-pub trait HostTools {
+pub trait HostTools: Send + Sync {
     /// Runs SQL validation and linting.
     fn sql_check<'a>(&'a self, args: &'a SqlCheckArgs) -> HostFuture<'a>;
     /// Collects project diagnostics.
@@ -900,7 +900,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingHost {
-        calls: std::rc::Rc<std::cell::RefCell<Vec<RunTaskArgs>>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<RunTaskArgs>>>,
     }
 
     impl HostTools for RecordingHost {
@@ -914,7 +914,7 @@ mod tests {
 
         fn run_task<'a>(&'a self, args: &'a RunTaskArgs) -> HostFuture<'a> {
             Box::pin(async move {
-                self.calls.borrow_mut().push(args.clone());
+                self.calls.lock().expect("calls lock").push(args.clone());
                 Ok(json!({ "task": args.name, "success": true }))
             })
         }
@@ -1148,7 +1148,7 @@ mod tests {
                 .expect("message")
                 .contains("--allow run-task")
         );
-        assert!(calls.borrow().is_empty());
+        assert!(calls.lock().expect("calls lock").is_empty());
 
         let host = RecordingHost::default();
         let calls = host.calls.clone();
@@ -1162,7 +1162,7 @@ mod tests {
         .await;
         assert_eq!(tool_text_value(&response)["task"], "deploy");
         assert_eq!(
-            calls.borrow().as_slice(),
+            calls.lock().expect("calls lock").as_slice(),
             &[RunTaskArgs {
                 name: "deploy".to_string()
             }]
