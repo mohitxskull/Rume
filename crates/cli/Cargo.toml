@@ -32,3 +32,4 @@ walkdir.workspace = true
 [dev-dependencies]
 cargo_metadata = "0.23.1"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

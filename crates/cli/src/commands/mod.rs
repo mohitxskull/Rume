@@ -2,6 +2,7 @@ mod codegen;
 mod config;
 mod db;
 mod dev;
+mod dev_supervisor;
 mod doctor;
 mod env;
 mod generate;
@@ -143,9 +144,10 @@ pub async fn run(cli: Cli) {
             watch,
             no_migrate,
             debounce_ms,
+            role,
         }) => {
             require_rume_project();
-            dev::run(bin, watch, no_migrate, debounce_ms).await;
+            dev::run(bin, watch, no_migrate, debounce_ms, role).await;
         }
         Some(Commands::Completions { shell }) => {
             use clap::CommandFactory;

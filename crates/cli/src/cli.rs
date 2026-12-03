@@ -176,6 +176,9 @@ pub enum Commands {
         /// Debounce window in milliseconds before restarting on changes.
         #[arg(long, default_value_t = 300)]
         debounce_ms: u64,
+        /// Roles to supervise (repeatable or comma-separated): server, worker, scheduler, relay.
+        #[arg(long, value_delimiter = ',')]
+        role: Vec<String>,
     },
 }
 
