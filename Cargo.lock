@@ -5988,6 +5988,7 @@ dependencies = [
  "chrono",
  "rume-data",
  "rume-foundation",
+ "rume-messaging",
  "serde",
  "serde_json",
  "thiserror",

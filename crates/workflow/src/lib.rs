@@ -64,6 +64,7 @@ mod error;
 mod run;
 mod sql;
 mod store;
+mod worker;
 mod workflow;
 
 pub use engine::{Advance, Engine};
@@ -73,6 +74,9 @@ pub use run::{Run, StepBuilder};
 pub use sql::{SqlWorkflowStore, WORKFLOW_MIGRATION_ID, migrator as workflow_migrator};
 pub use store::{
     BoxFuture, Commit, InMemoryStore, NewRun, RunId, RunRecord, RunStatus, Store, StoreError,
+};
+pub use worker::{
+    AdvanceJob, AdvanceOutcome, QueueScheduler, WorkflowRegistry, WorkflowScheduler, WorkflowWorker,
 };
 pub use workflow::Workflow;
 
