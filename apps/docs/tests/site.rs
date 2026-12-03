@@ -5,6 +5,7 @@ use std::path::Path;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use futures_util::StreamExt;
 use rume_docs_site::{DocsSite, router};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -47,6 +48,24 @@ async fn request(
 
 async fn get(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
     request(app, Method::GET, uri, &[], "").await
+}
+
+async fn get_response(
+    app: Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> axum::response::Response {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    app.oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("infallible response")
+}
+
+fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
 fn content_type(headers: &HeaderMap) -> &str {
@@ -359,6 +378,206 @@ async fn mcp_get_is_405_with_a_json_error() {
     );
     let value: Value = serde_json::from_str(&body).expect("JSON error");
     assert_eq!(value["error"]["code"], -32600);
+}
+
+#[tokio::test]
+async fn mcp_get_with_sse_accept_streams_an_endpoint_event() {
+    let response = get_response(
+        router(site()),
+        "/docs/mcp",
+        &[("accept", "application/json, text/event-stream")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(content_type(response.headers()), "text/event-stream");
+    assert_eq!(
+        header_value(response.headers(), header::CACHE_CONTROL),
+        Some("no-cache")
+    );
+    assert_eq!(
+        header_value(response.headers(), header::CONNECTION),
+        Some("keep-alive")
+    );
+    assert_eq!(
+        header_value(response.headers(), header::VARY),
+        Some("Accept")
+    );
+
+    let mut stream = response.into_body().into_data_stream();
+    let chunk = stream.next().await.expect("initial event").expect("chunk");
+    let chunk = String::from_utf8(chunk.to_vec()).expect("utf-8 SSE");
+    assert!(chunk.contains("event: endpoint"), "{chunk}");
+    assert!(chunk.contains("data: /docs/mcp"), "{chunk}");
+    drop(stream);
+}
+
+#[tokio::test]
+async fn mcp_get_without_sse_accept_is_405_with_allow() {
+    let (status, headers, body) = request(
+        router(site()),
+        Method::GET,
+        "/docs/mcp",
+        &[("accept", "application/json")],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(header_value(&headers, header::ALLOW), Some("POST"));
+    let value: Value = serde_json::from_str(&body).expect("JSON error");
+    assert_eq!(value["error"]["code"], -32600);
+}
+
+#[tokio::test]
+async fn mcp_post_remains_stateless_after_sse_get() {
+    let response = get_response(
+        router(site()),
+        "/docs/mcp",
+        &[("accept", "text/event-stream")],
+    )
+    .await;
+    drop(response.into_body());
+
+    let (status, _, response) = mcp(
+        router(site()),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+}
+
+#[tokio::test]
+async fn mcp_sse_stream_is_bounded_and_stops_when_dropped() {
+    use futures_util::FutureExt;
+
+    let response = get_response(
+        router(site()),
+        "/docs/mcp",
+        &[("accept", "text/event-stream")],
+    )
+    .await;
+    let mut stream = response.into_body().into_data_stream();
+    let first = stream.next().await.expect("initial event").expect("chunk");
+    assert!(String::from_utf8_lossy(&first).contains("event: endpoint"));
+
+    // Keep-alives are 15s apart, so the next item is not ready on the first
+    // poll: the stream is idle rather than buffering or busy-looping.
+    assert!(
+        stream.next().now_or_never().is_none(),
+        "unexpected event before the keep-alive interval"
+    );
+
+    // Dropping the body (client disconnect) releases the stream and its timer.
+    drop(stream);
+}
+
+#[tokio::test]
+async fn llms_txt_supports_etag_revalidation() {
+    let (status, headers, _) = get(router(site()), "/llms.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = header_value(&headers, header::ETAG)
+        .expect("llms.txt has an ETag")
+        .to_string();
+    assert!(header_value(&headers, header::CACHE_CONTROL).is_some());
+
+    let (status, headers, body) = request(
+        router(site()),
+        Method::GET,
+        "/llms.txt",
+        &[("if-none-match", &etag)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_value(&headers, header::ETAG), Some(etag.as_str()));
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn markdown_suffix_supports_etag_revalidation() {
+    let (status, headers, _) = get(router(site()), "/docs/guides/routing.md").await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = header_value(&headers, header::ETAG)
+        .expect("markdown has an ETag")
+        .to_string();
+
+    // A strong form of the same opaque tag must still match (weak comparison).
+    let strong = etag.trim_start_matches("W/");
+    let (status, _, body) = request(
+        router(site()),
+        Method::GET,
+        "/docs/guides/routing.md",
+        &[("if-none-match", strong)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn negotiated_markdown_sends_vary_accept_and_supports_etag() {
+    let (status, headers, _) = request(
+        router(site()),
+        Method::GET,
+        "/docs/guides/routing",
+        &[("accept", "text/markdown")],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type(&headers), "text/markdown; charset=utf-8");
+    assert_eq!(header_value(&headers, header::VARY), Some("Accept"));
+    let etag = header_value(&headers, header::ETAG)
+        .expect("negotiated markdown has an ETag")
+        .to_string();
+
+    let (status, _, body) = request(
+        router(site()),
+        Method::GET,
+        "/docs/guides/routing",
+        &[("accept", "text/markdown"), ("if-none-match", &etag)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn agent_text_is_compressed_when_accepted() {
+    let response = get_response(
+        router(site()),
+        "/llms-full.txt",
+        &[("accept-encoding", "gzip")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(response.headers(), header::CONTENT_ENCODING),
+        Some("gzip")
+    );
+    let vary = header_value(response.headers(), header::VARY).unwrap_or_default();
+    assert!(
+        vary.to_ascii_lowercase().contains("accept-encoding"),
+        "{vary}"
+    );
+}
+
+#[tokio::test]
+async fn agent_text_endpoints_are_cacheable() {
+    for uri in ["/llms.txt", "/llms-full.txt", "/sitemap.xml", "/robots.txt"] {
+        let (status, headers, _) = get(router(site()), uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(
+            header_value(&headers, header::ETAG).is_some(),
+            "{uri} must send an ETag"
+        );
+        assert!(
+            header_value(&headers, header::CACHE_CONTROL).is_some(),
+            "{uri} must send Cache-Control"
+        );
+    }
 }
 
 #[tokio::test]

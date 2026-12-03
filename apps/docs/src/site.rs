@@ -5,14 +5,18 @@
 //! configuration (`RUME_DOCS_VERSIONS`), not a second content tree.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Extension, Path as AxumPath, Query};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use futures_util::{StreamExt, stream};
 use rume::RumeBuilder;
 use rume_docs_mcp::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
 use rume_foundation::util::html::escape_html;
@@ -26,6 +30,14 @@ pub const DEFAULT_DOCS_VERSION: &str = "0.1";
 pub const DEFAULT_BASE_URL: &str = "https://rume.dev";
 /// Upper bound for the concatenated `llms-full.txt` response.
 const MAX_LLMS_FULL_BYTES: usize = 512 * 1024;
+/// Interval between SSE keep-alive comments on the MCP GET stream.
+const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// Cache policy for generated agent-facing text (`llms.txt`, sitemap, robots).
+const AGENT_TEXT_CACHE_CONTROL: &str = "public, max-age=300, must-revalidate";
+/// Cache policy for Markdown representations of documentation pages.
+const MARKDOWN_CACHE_CONTROL: &str = "public, max-age=60, must-revalidate";
+/// Cache policy for HTML documentation pages, which change with each release.
+const HTML_CACHE_CONTROL: &str = "no-cache";
 
 /// Shared docs site state built from the repository's Markdown tree.
 #[derive(Clone)]
@@ -158,9 +170,10 @@ where
         .get("/robots.txt", robots)
         .get("/search", search)
         .layer(Extension(site))
+        .compression(rume::transport::CompressionConfig::new())
 }
 
-/// A plain Axum router for the docs site, used by tests and embedders.
+/// An Axum router for the docs site, used by tests and embedders.
 pub fn router(site: DocsSite) -> Router {
     Router::new()
         .route("/", get(landing))
@@ -173,6 +186,7 @@ pub fn router(site: DocsSite) -> Router {
         .route("/robots.txt", get(robots))
         .route("/search", get(search))
         .layer(Extension(site))
+        .layer(rume::transport::CompressionConfig::new().build_layer())
 }
 
 async fn landing(Extension(site): Extension<DocsSite>) -> Html<String> {
@@ -262,14 +276,14 @@ async fn doc_page(
                 );
             };
             if markdown {
-                return markdown_page(page);
+                return markdown_page(page, &headers);
             }
-            html_page(&site, page, &version)
+            html_page(&site, page, &version, &headers)
         }
     }
 }
 
-fn html_page(site: &DocsSite, page: &DocPage, version: &str) -> Response {
+fn html_page(site: &DocsSite, page: &DocPage, version: &str, headers: &HeaderMap) -> Response {
     let markdown = page.lines[page.body_start.min(page.lines.len())..].join("\n");
     let title = page.frontmatter.title.as_deref().unwrap_or(&page.title);
     let description = page.frontmatter.description.as_deref();
@@ -285,15 +299,27 @@ fn html_page(site: &DocsSite, page: &DocPage, version: &str) -> Response {
     body.push_str(&render_markdown(&markdown));
     body.push_str("</div></article>");
 
-    Html(layout(site, title, description, &body, version, &page.slug)).into_response()
+    cached_text_response(
+        headers,
+        "text/html; charset=utf-8",
+        layout(site, title, description, &body, version, &page.slug),
+        HTML_CACHE_CONTROL,
+        true,
+    )
 }
 
-fn markdown_page(page: &DocPage) -> Response {
+fn markdown_page(page: &DocPage, headers: &HeaderMap) -> Response {
     let mut body = page.lines[page.body_start.min(page.lines.len())..].join("\n");
     if !body.ends_with('\n') {
         body.push('\n');
     }
-    text_response("text/markdown; charset=utf-8", body)
+    cached_text_response(
+        headers,
+        "text/markdown; charset=utf-8",
+        body,
+        MARKDOWN_CACHE_CONTROL,
+        true,
+    )
 }
 
 /// Resolves a wildcard `/docs/...` path into a version, page, or redirect.
@@ -365,17 +391,31 @@ fn looks_like_version(segment: &str) -> bool {
 }
 
 fn wants_markdown(path: &str, headers: &HeaderMap) -> bool {
-    path.trim_end().ends_with(".md")
-        || headers
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|accept| {
-                accept.split(',').any(|part| {
-                    part.split(';')
-                        .next()
-                        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/markdown"))
+    path.trim_end().ends_with(".md") || accepts_media_type(headers, "text/markdown")
+}
+
+/// Whether `Accept` lists `media_type` with a non-zero quality.
+fn accepts_media_type(headers: &HeaderMap, media_type: &str) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept.split(',').any(|part| {
+                let mut params = part.split(';');
+                let media = params.next().unwrap_or_default().trim();
+                if !media.eq_ignore_ascii_case(media_type) {
+                    return false;
+                }
+                !params.any(|param| {
+                    param
+                        .trim()
+                        .split_once('=')
+                        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+                        .and_then(|(_, value)| value.trim().parse::<f32>().ok())
+                        .is_some_and(|quality| quality <= 0.0)
                 })
             })
+        })
 }
 
 #[derive(Deserialize)]
@@ -585,10 +625,16 @@ fn normalize_doc_path(raw: &str) -> Result<String, ()> {
     Ok(slug)
 }
 
-async fn llms_txt(Extension(site): Extension<DocsSite>) -> Response {
+async fn llms_txt(Extension(site): Extension<DocsSite>, headers: HeaderMap) -> Response {
     let path = site.index.root.join("docs").join("llms.txt");
     match std::fs::read_to_string(path) {
-        Ok(text) => text_response("text/plain; charset=utf-8", text),
+        Ok(text) => cached_text_response(
+            &headers,
+            "text/plain; charset=utf-8",
+            text,
+            AGENT_TEXT_CACHE_CONTROL,
+            false,
+        ),
         Err(_) => not_found(
             &site,
             StatusCode::NOT_FOUND,
@@ -598,7 +644,7 @@ async fn llms_txt(Extension(site): Extension<DocsSite>) -> Response {
     }
 }
 
-async fn llms_full(Extension(site): Extension<DocsSite>) -> Response {
+async fn llms_full(Extension(site): Extension<DocsSite>, headers: HeaderMap) -> Response {
     let marker = "\n\n--- truncated at the llms-full.txt size bound ---\n";
     let mut out = String::from("# Rume documentation (full)\n\n");
     for page in &site.index.docs {
@@ -613,10 +659,16 @@ async fn llms_full(Extension(site): Extension<DocsSite>) -> Response {
         }
         out.push_str(&section);
     }
-    text_response("text/plain; charset=utf-8", out)
+    cached_text_response(
+        &headers,
+        "text/plain; charset=utf-8",
+        out,
+        AGENT_TEXT_CACHE_CONTROL,
+        false,
+    )
 }
 
-async fn sitemap(Extension(site): Extension<DocsSite>) -> Response {
+async fn sitemap(Extension(site): Extension<DocsSite>, headers: HeaderMap) -> Response {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
@@ -633,7 +685,13 @@ async fn sitemap(Extension(site): Extension<DocsSite>) -> Response {
         }
     }
     out.push_str("</urlset>\n");
-    text_response("application/xml; charset=utf-8", out)
+    cached_text_response(
+        &headers,
+        "application/xml; charset=utf-8",
+        out,
+        AGENT_TEXT_CACHE_CONTROL,
+        false,
+    )
 }
 
 fn push_sitemap_url(out: &mut String, url: &str) {
@@ -642,7 +700,7 @@ fn push_sitemap_url(out: &mut String, url: &str) {
     out.push_str("</loc></url>\n");
 }
 
-async fn robots(Extension(site): Extension<DocsSite>) -> Response {
+async fn robots(Extension(site): Extension<DocsSite>, headers: HeaderMap) -> Response {
     let body = format!(
         "User-agent: *\n\
          Allow: /\n\
@@ -651,7 +709,13 @@ async fn robots(Extension(site): Extension<DocsSite>) -> Response {
          Sitemap: {}\n",
         site.absolute_url("/sitemap.xml"),
     );
-    text_response("text/plain; charset=utf-8", body)
+    cached_text_response(
+        &headers,
+        "text/plain; charset=utf-8",
+        body,
+        AGENT_TEXT_CACHE_CONTROL,
+        false,
+    )
 }
 
 async fn mcp_post(Extension(site): Extension<DocsSite>, body: String) -> Response {
@@ -662,7 +726,32 @@ async fn mcp_post(Extension(site): Extension<DocsSite>, body: String) -> Respons
     }
 }
 
-async fn mcp_get() -> Response {
+/// MCP Streamable HTTP GET: an optional SSE stream for server messages.
+///
+/// The stream is stateless and bounded: it emits one `endpoint` event naming the
+/// POST URL and then only keep-alive comments. No session id is issued or
+/// retained because POST /docs/mcp is stateless. The stream owns its timer, so
+/// dropping the response body (client disconnect) cancels it without a spawned
+/// task.
+async fn mcp_get(headers: HeaderMap, version: Version) -> Response {
+    if !accepts_media_type(&headers, "text/event-stream") {
+        return mcp_get_not_allowed();
+    }
+
+    let endpoint = Event::default().event("endpoint").data("/docs/mcp");
+    let events = stream::iter([Ok::<_, Infallible>(endpoint)]).chain(stream::pending());
+    let mut response = Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE).text("keep-alive"))
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("Accept"));
+    if version <= Version::HTTP_11 {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    }
+    response
+}
+
+fn mcp_get_not_allowed() -> Response {
     let mut response = json_response(
         StatusCode::METHOD_NOT_ALLOWED,
         serde_json::json!({
@@ -670,14 +759,74 @@ async fn mcp_get() -> Response {
             "id": null,
             "error": {
                 "code": -32600,
-                "message": "GET is not supported on /docs/mcp; POST a JSON-RPC request. SSE is not enabled in this slice."
+                "message": "GET on /docs/mcp requires Accept: text/event-stream; POST remains stateless."
             }
         })
         .to_string(),
     );
+    let headers = response.headers_mut();
+    headers.insert(header::ALLOW, HeaderValue::from_static("POST"));
+    headers.insert(header::VARY, HeaderValue::from_static("Accept"));
     response
-        .headers_mut()
-        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+}
+
+/// Returns a content-derived weak ETag.
+///
+/// Weak validators are used because the same body may be served identity- or
+/// content-encoded; `If-None-Match` compares them weakly regardless.
+fn content_etag(body: &str) -> String {
+    // FNV-1a: deterministic, dependency-free, and stable for the process lifetime.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in body.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("W/\"{:x}-{:x}\"", body.len(), hash)
+}
+
+/// Weak comparison of `If-None-Match` against `etag`, per RFC 9110.
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(value) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    if value.trim() == "*" {
+        return true;
+    }
+    let etag = etag.trim_start_matches("W/");
+    value
+        .split(',')
+        .any(|candidate| candidate.trim().trim_start_matches("W/") == etag)
+}
+
+/// A text response with `ETag`, `Cache-Control`, optional `Vary: Accept`, and
+/// `304 Not Modified` handling for `If-None-Match`.
+fn cached_text_response(
+    request: &HeaderMap,
+    content_type: &'static str,
+    body: String,
+    cache_control: &'static str,
+    vary_accept: bool,
+) -> Response {
+    let etag = content_etag(&body);
+    let mut response = if if_none_match(request, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        text_response(content_type, body)
+    };
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    if vary_accept {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept"));
+    }
     response
 }
 
@@ -999,6 +1148,28 @@ mod tests {
         ] {
             assert!(normalize_doc_path(path).is_err(), "{path} must be rejected");
         }
+    }
+
+    #[test]
+    fn content_etags_change_with_content_and_compare_weakly() {
+        let etag = content_etag("hello");
+        assert_eq!(etag, content_etag("hello"));
+        assert_ne!(etag, content_etag("hello!"));
+
+        let mut headers = HeaderMap::new();
+        assert!(!if_none_match(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"other\", W/\"x\""),
+        );
+        assert!(!if_none_match(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(etag.trim_start_matches("W/")).expect("header"),
+        );
+        assert!(if_none_match(&headers, &etag));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match(&headers, &etag));
     }
 
     #[test]
