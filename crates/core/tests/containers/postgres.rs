@@ -1233,9 +1233,21 @@ async fn test_postgres_outbox_superseded_worker_cannot_change_state_after_reclai
 #[tokio::test]
 async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_before_reclaim() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    let queue = PostgresJobQueue::from_backend(pool.backend())
-        .with_lease_duration(Duration::from_millis(100));
+    let queue = PostgresJobQueue::from_backend(pool.backend());
     queue.init_schema().await.expect("init job schema failed");
+
+    let expire_job = |job_id: String| {
+        let backend = pool.backend();
+        async move {
+            backend
+                .execute_params(
+                    "UPDATE rume_jobs SET lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - 1000 WHERE id = $1",
+                    &[DbValue::Text(job_id)],
+                )
+                .await
+                .expect("backdate lease_expires_at");
+        }
+    };
 
     // 1. Test ack rejection on expired lease
     let job1_id = queue
@@ -1248,8 +1260,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
     let job1 = queue.dequeue().await.unwrap().unwrap();
     let token1 = job1.lease_token.clone().unwrap();
 
-    // Wait until lease expires (> 100ms)
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    expire_job(job1_id.clone()).await;
 
     let ack_res = queue.ack(&job1_id, &token1).await;
     assert!(
@@ -1258,7 +1269,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
     );
 
     // 2. Test nack rejection on expired lease
-    let _job2_id = queue
+    let job2_id = queue
         .enqueue(SendInvoiceJob {
             invoice_id: "inv-exp-2".into(),
             amount: 200,
@@ -1268,7 +1279,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
     let job2 = queue.dequeue().await.unwrap().unwrap();
     let token2 = job2.lease_token.clone().unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    expire_job(job2_id).await;
 
     let nack_res = queue.nack(job2, &token2, Duration::from_secs(1)).await;
     assert!(
@@ -1277,7 +1288,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
     );
 
     // 3. Test dead_letter rejection on expired lease
-    let _job3_id = queue
+    let job3_id = queue
         .enqueue(SendInvoiceJob {
             invoice_id: "inv-exp-3".into(),
             amount: 300,
@@ -1287,7 +1298,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
     let job3 = queue.dequeue().await.unwrap().unwrap();
     let token3 = job3.lease_token.clone().unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    expire_job(job3_id).await;
 
     let dl_res = queue
         .dead_letter(job3, &token3, "expired lease".into())
@@ -1301,8 +1312,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
 #[tokio::test]
 async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    let queue = PostgresJobQueue::from_backend(pool.backend())
-        .with_lease_duration(Duration::from_millis(300));
+    let queue = PostgresJobQueue::from_backend(pool.backend());
     queue.init_schema().await.expect("init job schema failed");
 
     let job_id = queue
@@ -1317,23 +1327,20 @@ async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims(
     let job_a = queue.dequeue_for("worker-A").await.unwrap().unwrap();
     let token_a = job_a.lease_token.unwrap();
 
-    // Sleep past lease duration
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    // Expire worker A's lease deterministically on the database clock.
+    pool.backend()
+        .execute_params(
+            "UPDATE rume_jobs SET lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - 1000 WHERE id = $1",
+            &[DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("backdate worker A lease");
 
-    // Worker B dequeues (claims after lease expired)
+    // Worker B dequeues (reclaims expired job with a full default 30s lease).
     let job_b = queue.dequeue_for("worker-B").await.unwrap().unwrap();
     let token_b = job_b.lease_token.unwrap();
     assert_eq!(job_b.id, job_id);
     assert_ne!(token_a, token_b);
-
-    // Give worker B a comfortable lease via the public API so its ack does not
-    // race with the 300ms lease expiring under loaded DB round trips. Renewal is
-    // token-fenced, so this succeeds deterministically; worker A's stale token
-    // is still rejected below.
-    queue
-        .renew_lease(&job_id, &token_b, Duration::from_secs(60))
-        .await
-        .expect("worker B lease renewal must succeed");
 
     // Worker A attempts to ack -> rejected
     let ack_a = queue.ack(&job_id, &token_a).await;
@@ -1350,8 +1357,8 @@ async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims(
 #[tokio::test]
 async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    let queue = PostgresJobQueue::from_backend(pool.backend())
-        .with_lease_duration(Duration::from_millis(400));
+    let queue =
+        PostgresJobQueue::from_backend(pool.backend()).with_lease_duration(Duration::from_secs(2));
     queue.init_schema().await.expect("init job schema failed");
 
     let job_id = queue
@@ -1365,24 +1372,48 @@ async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
     let job = queue.dequeue_for("worker-renew").await.unwrap().unwrap();
     let token = job.lease_token.unwrap();
 
-    // Before initial 400ms lease expires, renew it for 5 seconds
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let original_expires_at: i64 = pool
+        .backend()
+        .query_scalar_params(
+            "SELECT lease_expires_at::TEXT FROM rume_jobs WHERE id = $1",
+            &[DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("query original lease_expires_at")
+        .expect("row must exist")
+        .parse()
+        .expect("parse original lease_expires_at");
+
+    // Renew the active lease to 30 seconds before it expires.
     queue
-        .renew_lease(&job_id, &token, Duration::from_secs(5))
+        .renew_lease(&job_id, &token, Duration::from_secs(30))
         .await
         .expect("renew lease should succeed");
 
-    // Wait until initial 400ms lease would have expired (600ms total)
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let renewed_expires_at: i64 = pool
+        .backend()
+        .query_scalar_params(
+            "SELECT lease_expires_at::TEXT FROM rume_jobs WHERE id = $1",
+            &[DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("query renewed lease_expires_at")
+        .expect("row must exist")
+        .parse()
+        .expect("parse renewed lease_expires_at");
+    assert!(
+        renewed_expires_at > original_expires_at + 10_000,
+        "renew_lease must extend lease_expires_at well past initial 2s window (before={original_expires_at}, after={renewed_expires_at})"
+    );
 
-    // Try to dequeue or reclaim abandoned jobs: another worker cannot claim because lease is still active
+    // Peer worker cannot reclaim while renewed lease is active.
     let peer_dequeue = queue.dequeue_for("peer-worker").await.unwrap();
     assert!(
         peer_dequeue.is_none(),
         "renewed job lease must prevent other workers from reclaiming"
     );
 
-    // Worker can still successfully ack with renewed lease
+    // Worker can still successfully ack with renewed lease.
     let ack_res = queue.ack(&job_id, &token).await;
     assert!(
         ack_res.is_ok(),
@@ -1390,16 +1421,13 @@ async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
     );
 }
 
-/// A job whose lease has expired but which no peer has reclaimed is still owned by
-/// the original worker: the lease token is the fencing mechanism, not wall-clock
 /// Once a job's lease expires on the database clock (`P2-02`), `renew_lease` MUST
 /// fail closed (matching `jobs_ack.sql` and `outbox_renew_lease.sql`) so a stalled
 /// worker cannot resurrect an expired lease before a peer reclaims the job.
 #[tokio::test]
 async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    let queue = PostgresJobQueue::from_backend(pool.backend())
-        .with_lease_duration(Duration::from_millis(100));
+    let queue = PostgresJobQueue::from_backend(pool.backend());
     queue.init_schema().await.expect("init job schema failed");
 
     let job_id = queue
@@ -1410,7 +1438,7 @@ async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
         .await
         .expect("enqueue job");
 
-    // Obtain the lease token under a very short lease.
+    // Obtain the lease token under the default 30s lease.
     let job = queue
         .dequeue_for("worker-original")
         .await
@@ -1551,7 +1579,7 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
         _job: LongRunningWorkerJob,
     ) -> BoxFuture<'a, Result<(), JobError>> {
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             self.completed.fetch_add(1, Ordering::SeqCst);
             self.done.notify_one();
             Ok(())
@@ -1562,10 +1590,11 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
 #[tokio::test]
 async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    // Configure a short lease of 300ms
+    // Configure a 600ms lease (heartbeat fires every ~200ms, giving ample headroom
+    // under CI load while still requiring multiple renewals for a 1200ms handler).
     let queue = Arc::new(
         PostgresJobQueue::from_backend(pool.backend())
-            .with_lease_duration(Duration::from_millis(300)),
+            .with_lease_duration(Duration::from_millis(600)),
     );
     queue.init_schema().await.expect("init job schema failed");
 
@@ -1573,7 +1602,7 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
     let job_completed = Arc::new(AtomicUsize::new(0));
     let job_done = Arc::new(tokio::sync::Notify::new());
 
-    // Handler runs for 600ms (2x longer than the initial 300ms lease duration!)
+    // Handler runs for 1200ms (2x longer than the initial 600ms lease duration).
     registry.register(LongRunningWorkerHandler {
         completed: Arc::clone(&job_completed),
         done: Arc::clone(&job_done),
