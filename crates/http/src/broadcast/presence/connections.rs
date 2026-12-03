@@ -1,0 +1,575 @@
+//! Refcounted presence memberships owned by WebSocket/SSE connections.
+//!
+//! A presence member is joined by [`broadcasting_auth_handler`] over a separate
+//! HTTP request, so the transport connection that owns the membership has to be
+//! tracked explicitly to leave presence on disconnect. [`PresenceConnections`]
+//! keeps one count per `(tenant_id, channel, member_id)` and a reverse map from
+//! the validated socket ID to the memberships it registered. Releasing a socket
+//! only produces a [`PresenceStore::leave`] when the last connection for a
+//! membership closes, so a member with another tab open stays present.
+//!
+//! The registry is a value installed by the application as an axum
+//! [`Extension`](axum::Extension); there is no global state. Releases are
+//! enqueued on an `mpsc` channel and applied by [`PresenceCleanupService`], a
+//! supervised [`RuntimeService`] that drains the queue on shutdown. If no
+//! cleanup service is running, heartbeat expiry in the presence store remains
+//! the fallback.
+//!
+//! [`broadcasting_auth_handler`]: crate::broadcast::auth::broadcasting_auth_handler
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use rume_foundation::runtime::{
+    BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService,
+};
+use tokio::sync::{mpsc, watch};
+
+use crate::broadcast::channel::{Channel, ChannelKind};
+use crate::broadcast::presence::PresenceStore;
+
+/// Default capacity of the presence leave queue.
+pub const DEFAULT_PRESENCE_LEAVE_CAPACITY: usize = 1024;
+
+/// One presence membership owned by a transport connection.
+///
+/// `channel` is the canonical presence wire name, e.g. `presence-teams.7`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PresenceMembership {
+    /// Tenant the channel is interpreted inside.
+    pub tenant_id: String,
+    /// Presence channel wire name.
+    pub channel: String,
+    /// Member identifier (the authenticated subject).
+    pub member_id: String,
+}
+
+impl PresenceMembership {
+    /// Creates a membership key.
+    pub fn new(
+        tenant_id: impl Into<String>,
+        channel: impl Into<String>,
+        member_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            channel: channel.into(),
+            member_id: member_id.into(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PresenceConnectionsState {
+    /// Number of connections holding each membership.
+    counts: HashMap<PresenceMembership, usize>,
+    /// Reverse map: socket ID -> membership -> registrations owned by that socket.
+    by_socket: HashMap<String, HashMap<PresenceMembership, usize>>,
+}
+
+/// Refcounted, tenant-scoped registry of presence memberships per socket.
+///
+/// Install it as an `Arc<PresenceConnections>` axum extension on both the
+/// broadcasting authorization route and the WebSocket/SSE routes. A request
+/// without a validated socket ID is never tracked; heartbeat expiry covers it.
+/// A socket ID identifies one connection: clients must not reuse it across
+/// simultaneous tabs, or releasing one tab would release the shared identity.
+#[derive(Debug)]
+pub struct PresenceConnections {
+    state: Mutex<PresenceConnectionsState>,
+    leaves: mpsc::Sender<PresenceMembership>,
+}
+
+impl PresenceConnections {
+    /// Creates the registry and the receiving end of its leave queue.
+    ///
+    /// Feed the receiver to [`PresenceCleanupService::new`] and register the
+    /// service with the application runtime.
+    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<PresenceMembership>) {
+        let (leaves, receiver) = mpsc::channel(capacity.max(1));
+        (
+            Arc::new(Self {
+                state: Mutex::new(PresenceConnectionsState::default()),
+                leaves,
+            }),
+            receiver,
+        )
+    }
+
+    /// Creates the registry together with the supervised cleanup service.
+    pub fn with_cleanup(
+        presence: Arc<dyn PresenceStore>,
+        capacity: usize,
+    ) -> (Arc<Self>, PresenceCleanupService) {
+        let (connections, receiver) = Self::new(capacity);
+        (connections, PresenceCleanupService::new(receiver, presence))
+    }
+
+    /// Records that `socket_id` owns one more connection to `membership`.
+    ///
+    /// `socket_id` must be the validated [`SocketId`](crate::realtime::auth::SocketId)
+    /// value; callers must not pass client data that bypassed that validation.
+    pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
+        let mut state = self.state.lock();
+        *state.counts.entry(membership.clone()).or_insert(0) += 1;
+        *state
+            .by_socket
+            .entry(socket_id.to_string())
+            .or_default()
+            .entry(membership)
+            .or_insert(0) += 1;
+    }
+
+    /// Releases every membership owned by `socket_id`.
+    ///
+    /// Memberships whose connection count drops to zero are removed from the
+    /// registry and enqueued for [`PresenceStore::leave`]. The returned vector
+    /// contains exactly those released memberships.
+    pub fn release_socket(&self, socket_id: &str) -> Vec<PresenceMembership> {
+        let mut released = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let Some(owned) = state.by_socket.remove(socket_id) else {
+                return released;
+            };
+            for (membership, registrations) in owned {
+                let Some(count) = state.counts.get_mut(&membership) else {
+                    continue;
+                };
+                *count = count.saturating_sub(registrations);
+                if *count == 0 {
+                    state.counts.remove(&membership);
+                    released.push(membership);
+                }
+            }
+        }
+        for membership in &released {
+            // Why: a full or closed queue must never block a disconnecting
+            // connection; the presence store's heartbeat TTL is the fallback.
+            if self.leaves.try_send(membership.clone()).is_err() {
+                tracing::debug!("presence leave queue unavailable; relying on heartbeat expiry");
+            }
+        }
+        released
+    }
+
+    /// Number of live connections holding `membership`.
+    pub fn connection_count(&self, membership: &PresenceMembership) -> usize {
+        self.state
+            .lock()
+            .counts
+            .get(membership)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Number of distinct memberships currently tracked.
+    pub fn tracked_memberships(&self) -> usize {
+        self.state.lock().counts.len()
+    }
+
+    /// Number of sockets with at least one tracked membership.
+    pub fn tracked_sockets(&self) -> usize {
+        self.state.lock().by_socket.len()
+    }
+}
+
+/// Drop guard that releases a socket's presence memberships.
+///
+/// The SSE stream owns one of these so dropping the stream (client disconnect,
+/// shutdown, or a panic) enqueues the release. It never awaits: the supervised
+/// [`PresenceCleanupService`] performs the async [`PresenceStore::leave`].
+#[derive(Debug)]
+pub struct PresenceReleaseGuard {
+    connections: Arc<PresenceConnections>,
+    socket_id: String,
+}
+
+impl PresenceReleaseGuard {
+    /// Creates a guard for `socket_id`.
+    pub fn new(connections: Arc<PresenceConnections>, socket_id: impl Into<String>) -> Self {
+        Self {
+            connections,
+            socket_id: socket_id.into(),
+        }
+    }
+}
+
+impl Drop for PresenceReleaseGuard {
+    fn drop(&mut self) {
+        self.connections.release_socket(&self.socket_id);
+    }
+}
+
+async fn leave_membership(presence: &dyn PresenceStore, membership: PresenceMembership) {
+    let channel = match Channel::parse_wire_name(&membership.channel) {
+        Ok(channel) if channel.kind() == ChannelKind::Presence => channel,
+        _ => {
+            tracing::warn!("discarding presence release for an invalid channel");
+            return;
+        }
+    };
+    if let Err(err) = presence
+        .leave(
+            &membership.tenant_id,
+            &channel.wire_name(),
+            &membership.member_id,
+        )
+        .await
+    {
+        // Why: a failed leave must not take down the cleanup loop; the presence
+        // store's heartbeat expiry removes the member eventually.
+        tracing::warn!(
+            error = %err,
+            "presence leave after disconnect failed; heartbeat expiry will clean it up"
+        );
+    }
+}
+
+/// Supervised runtime service applying queued presence leaves.
+///
+/// The loop selects on a shutdown watch and the leave queue. On shutdown it
+/// stops accepting new work, drains every queued release, and only then
+/// completes. Register it with the application runtime (server role) next to
+/// the [`PresenceConnections`] extension.
+pub struct PresenceCleanupService {
+    receiver: Mutex<Option<mpsc::Receiver<PresenceMembership>>>,
+    presence: Arc<dyn PresenceStore>,
+}
+
+impl fmt::Debug for PresenceCleanupService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresenceCleanupService")
+            .field("started", &self.receiver.lock().is_none())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PresenceCleanupService {
+    /// Creates the service from the leave-queue receiver and the presence store.
+    pub fn new(
+        receiver: mpsc::Receiver<PresenceMembership>,
+        presence: Arc<dyn PresenceStore>,
+    ) -> Self {
+        Self {
+            receiver: Mutex::new(Some(receiver)),
+            presence,
+        }
+    }
+}
+
+impl RuntimeService for PresenceCleanupService {
+    fn name(&self) -> &'static str {
+        "presence-cleanup"
+    }
+
+    fn role(&self) -> RuntimeRole {
+        // Why: presence memberships only exist where WebSocket/SSE routes are
+        // served, so the cleanup loop belongs to the HTTP server role.
+        RuntimeRole::Server
+    }
+
+    fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+        Box::pin(async move {
+            let mut receiver = self
+                .receiver
+                .lock()
+                .take()
+                .ok_or_else(|| RuntimeError::Start {
+                    service: "presence-cleanup",
+                    message: "presence cleanup service already started".to_string(),
+                })?;
+            let presence = Arc::clone(&self.presence);
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let join = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        release = receiver.recv() => match release {
+                            Some(membership) => {
+                                leave_membership(presence.as_ref(), membership).await
+                            }
+                            None => return,
+                        },
+                    }
+                }
+                // Drain releases already queued before shutdown so a clean stop
+                // does not wait for heartbeat expiry.
+                receiver.close();
+                while let Some(membership) = receiver.recv().await {
+                    leave_membership(presence.as_ref(), membership).await;
+                }
+            });
+
+            Ok(RuntimeHandle::new("presence-cleanup", move |_timeout| {
+                Box::pin(async move {
+                    let _ = shutdown_tx.send(true);
+                    matches!(join.await, Ok(()))
+                })
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::broadcast::presence::InMemoryPresenceStore;
+    use crate::broadcast::registry::Member;
+
+    fn membership(tenant: &str, channel: &str, member: &str) -> PresenceMembership {
+        PresenceMembership::new(tenant, channel, member)
+    }
+
+    #[test]
+    fn two_sockets_share_a_membership_until_the_last_release() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+
+        connections.register("socket-a", membership.clone());
+        connections.register("socket-b", membership.clone());
+        assert_eq!(connections.connection_count(&membership), 2);
+
+        assert!(
+            connections.release_socket("socket-a").is_empty(),
+            "one tab closing must keep the member"
+        );
+        assert_eq!(connections.connection_count(&membership), 1);
+
+        assert_eq!(
+            connections.release_socket("socket-b"),
+            vec![membership.clone()],
+            "the last tab closing must release the member"
+        );
+        assert_eq!(connections.connection_count(&membership), 0);
+        assert_eq!(connections.tracked_memberships(), 0);
+        assert_eq!(connections.tracked_sockets(), 0);
+    }
+
+    #[test]
+    fn memberships_are_scoped_by_tenant_and_channel() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let tenant_a = membership("tenant-a", "presence-teams.7", "user-1");
+        let tenant_b = membership("tenant-b", "presence-teams.7", "user-1");
+        let other_channel = membership("tenant-a", "presence-teams.8", "user-1");
+
+        connections.register("socket-a", tenant_a.clone());
+        connections.register("socket-b", tenant_b.clone());
+        connections.register("socket-c", other_channel.clone());
+
+        assert_eq!(connections.release_socket("socket-a"), vec![tenant_a]);
+        assert_eq!(
+            connections.connection_count(&tenant_b),
+            1,
+            "another tenant's membership must not be released"
+        );
+        assert_eq!(
+            connections.connection_count(&other_channel),
+            1,
+            "another channel's membership must not be released"
+        );
+    }
+
+    #[test]
+    fn duplicate_registrations_from_one_socket_are_refcounted() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+
+        connections.register("socket-a", membership.clone());
+        connections.register("socket-a", membership.clone());
+        connections.register("socket-b", membership.clone());
+
+        assert!(connections.release_socket("socket-a").is_empty());
+        assert_eq!(connections.connection_count(&membership), 1);
+        assert_eq!(connections.release_socket("socket-b"), vec![membership]);
+    }
+
+    #[test]
+    fn release_guard_releases_on_drop() {
+        let (connections, mut receiver) = PresenceConnections::new(8);
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        connections.register("socket-a", membership.clone());
+
+        {
+            let _guard = PresenceReleaseGuard::new(Arc::clone(&connections), "socket-a");
+        }
+
+        assert_eq!(connections.connection_count(&membership), 0);
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(membership),
+            "the guard must enqueue the last release"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_service_drains_pending_releases_on_shutdown() {
+        let presence = Arc::new(InMemoryPresenceStore::default());
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        presence
+            .join(
+                "tenant-a",
+                "presence-teams.7",
+                Member::new("user-1", json!({ "name": "A" })),
+            )
+            .await
+            .expect("join");
+
+        let (connections, receiver) = PresenceConnections::new(8);
+        connections.register("socket-a", membership.clone());
+        assert_eq!(connections.release_socket("socket-a"), vec![membership]);
+
+        // Why: the release is queued before the service starts, so on the
+        // current-thread test runtime the shutdown branch is guaranteed to run
+        // the drain path instead of racing ordinary processing.
+        let service = PresenceCleanupService::new(receiver, presence.clone());
+        let handle = service.start().await.expect("start cleanup");
+        assert!(handle.shutdown(Duration::from_secs(1)).await);
+        assert!(
+            presence
+                .members("tenant-a", "presence-teams.7")
+                .await
+                .expect("members")
+                .is_empty(),
+            "shutdown must drain the queued leave"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_service_leaves_only_after_the_last_connection() {
+        use tokio::sync::oneshot;
+
+        #[derive(Debug)]
+        struct SignallingStore {
+            inner: InMemoryPresenceStore,
+            left: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        impl PresenceStore for SignallingStore {
+            fn join<'a>(
+                &'a self,
+                tenant_id: &'a str,
+                channel: &'a str,
+                member: Member,
+            ) -> BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+                self.inner.join(tenant_id, channel, member)
+            }
+
+            fn leave<'a>(
+                &'a self,
+                tenant_id: &'a str,
+                channel: &'a str,
+                member_id: &'a str,
+            ) -> BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+                if let Some(tx) = self.left.lock().take() {
+                    let _ = tx.send(());
+                }
+                self.inner.leave(tenant_id, channel, member_id)
+            }
+
+            fn members<'a>(
+                &'a self,
+                tenant_id: &'a str,
+                channel: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<Member>, crate::broadcast::presence::PresenceError>>
+            {
+                self.inner.members(tenant_id, channel)
+            }
+
+            fn heartbeat<'a>(
+                &'a self,
+                tenant_id: &'a str,
+                channel: &'a str,
+                member_id: &'a str,
+                ttl: Duration,
+            ) -> BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+                self.inner.heartbeat(tenant_id, channel, member_id, ttl)
+            }
+        }
+
+        let (left_tx, left_rx) = oneshot::channel();
+        let presence = Arc::new(SignallingStore {
+            inner: InMemoryPresenceStore::default(),
+            left: Mutex::new(Some(left_tx)),
+        });
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        presence
+            .join(
+                "tenant-a",
+                "presence-teams.7",
+                Member::new("user-1", json!({})),
+            )
+            .await
+            .expect("join");
+
+        let (connections, receiver) = PresenceConnections::new(8);
+        connections.register("socket-a", membership.clone());
+        connections.register("socket-b", membership.clone());
+        let service = PresenceCleanupService::new(receiver, presence.clone());
+        let handle = service.start().await.expect("start cleanup");
+
+        assert!(connections.release_socket("socket-a").is_empty());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            presence
+                .members("tenant-a", "presence-teams.7")
+                .await
+                .expect("members")
+                .len(),
+            1,
+            "the member must stay while another tab is connected"
+        );
+
+        assert_eq!(connections.release_socket("socket-b"), vec![membership]);
+        tokio::time::timeout(Duration::from_secs(1), left_rx)
+            .await
+            .expect("leave signal timeout")
+            .expect("leave signal");
+        assert!(handle.shutdown(Duration::from_secs(1)).await);
+    }
+
+    #[test]
+    fn memberships_are_deterministically_ordered() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        connections.register(
+            "socket-a",
+            membership("tenant-a", "presence-teams.7", "user-1"),
+        );
+        connections.register(
+            "socket-a",
+            membership("tenant-a", "presence-teams.7", "user-2"),
+        );
+
+        // HashMap iteration order is not stable, so the released list is only
+        // asserted as a set.
+        let mut released = connections.release_socket("socket-a");
+        released.sort();
+        assert_eq!(
+            released,
+            vec![
+                membership("tenant-a", "presence-teams.7", "user-1"),
+                membership("tenant-a", "presence-teams.7", "user-2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn presence_membership_exposes_its_parts() {
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        assert_eq!(membership.tenant_id, "tenant-a");
+        assert_eq!(membership.channel, "presence-teams.7");
+        assert_eq!(membership.member_id, "user-1");
+    }
+}

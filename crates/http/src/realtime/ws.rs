@@ -1,28 +1,45 @@
 //! Axum WebSocket upgrade handler with ping/pong heartbeats and graceful drain.
 
+use std::sync::Arc;
+
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Path, WebSocketUpgrade};
 use axum::response::Response;
 
+use crate::broadcast::presence::PresenceConnections;
 use crate::realtime::auth::{RealtimeAuth, SocketId};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv, RealtimeSubscription};
 
 /// Axum handler upgrading a request to a tenant-scoped WebSocket room stream.
+///
+/// When an `Arc<PresenceConnections>` extension is installed, the socket's
+/// presence memberships are released when the WebSocket ends. A request without
+/// a socket ID is not tracked and relies on presence heartbeat expiry.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth: RealtimeAuth,
     socket_id: SocketId,
+    presence: Option<Extension<Arc<PresenceConnections>>>,
     Path(room): Path<String>,
     Extension(hub): Extension<RealtimeHub>,
 ) -> Result<Response, RealtimeError> {
     auth.authorize_room(&room)?;
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     let max_size = hub.config().max_message_size;
+    let presence = presence.map(|Extension(connections)| connections);
 
     Ok(ws.max_message_size(max_size).on_upgrade(move |socket| {
-        handle_ws_socket(socket, hub, sub, auth, room, socket_id.into_socket_id())
+        handle_ws_socket(
+            socket,
+            hub,
+            sub,
+            auth,
+            room,
+            socket_id.into_socket_id(),
+            presence,
+        )
     }))
 }
 
@@ -46,6 +63,7 @@ async fn handle_ws_socket(
     auth: RealtimeAuth,
     room: String,
     socket_id: String,
+    presence: Option<Arc<PresenceConnections>>,
 ) {
     let _conn_guard = hub.track_connection();
     let hb_interval = hub.config().heartbeat_interval;
@@ -153,5 +171,11 @@ async fn handle_ws_socket(
                 Some(Ok(_)) => {}
             }
         }
+    }
+
+    if let Some(connections) = presence {
+        // Why: release is synchronous state bookkeeping plus a queue send; the
+        // supervised presence cleanup service performs the async store leave.
+        connections.release_socket(&socket_id);
     }
 }

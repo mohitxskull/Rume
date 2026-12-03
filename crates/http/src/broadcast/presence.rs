@@ -33,8 +33,13 @@ use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::registry::Member;
 use crate::realtime::hub::RealtimeHub;
 
+mod connections;
 mod sql;
 
+pub use connections::{
+    DEFAULT_PRESENCE_LEAVE_CAPACITY, PresenceCleanupService, PresenceConnections,
+    PresenceMembership, PresenceReleaseGuard,
+};
 pub use sql::{RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, presence_migration};
 
 /// Default presence time-to-live used by [`InMemoryPresenceStore::default`].

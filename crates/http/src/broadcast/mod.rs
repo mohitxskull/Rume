@@ -7,6 +7,9 @@
 //! - [`BroadcastDispatcher`] delivers an event to each channel's tenant-scoped room.
 //! - [`BroadcastJob`] carries a broadcast through a durable [`JobQueue`](rume_messaging::jobs::JobQueue).
 //! - [`PresenceStore`] tracks presence members with heartbeat expiry.
+//! - [`PresenceConnections`] refcounts presence memberships per socket so a
+//!   disconnect only leaves when the last connection closes; its
+//!   [`PresenceCleanupService`] applies queued leaves as a supervised runtime service.
 //! - [`ChannelRegistry`] authorizes private/presence subscriptions by pattern.
 //! - [`broadcasting_auth_router`] serves `POST /broadcasting/auth`.
 //! - [`BroadcastFake`] records deliveries for instance-scoped test assertions.
@@ -36,8 +39,10 @@ pub use error::BroadcastError;
 pub use event::Broadcast;
 pub use job::{BroadcastJob, BroadcastJobHandler, DEFAULT_BROADCAST_QUEUE};
 pub use presence::{
-    DEFAULT_PRESENCE_TTL, InMemoryPresenceStore, PresenceError, PresenceStore,
-    RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, presence_migration,
+    DEFAULT_PRESENCE_LEAVE_CAPACITY, DEFAULT_PRESENCE_TTL, InMemoryPresenceStore,
+    PresenceCleanupService, PresenceConnections, PresenceError, PresenceMembership,
+    PresenceReleaseGuard, PresenceStore, RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore,
+    presence_migration,
 };
 #[cfg(feature = "redis")]
 pub use presence::{REDIS_PRESENCE_KEY_PREFIX, RedisPresenceStore};
