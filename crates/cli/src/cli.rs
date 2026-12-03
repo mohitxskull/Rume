@@ -34,6 +34,11 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = NewProjectDialect::Sqlite)]
         dialect: NewProjectDialect,
     },
+    /// Scaffold and test Rume packages.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommands,
+    },
     /// Inspect and validate environment/configuration.
     Env {
         #[command(subcommand)]
@@ -68,7 +73,7 @@ pub enum Commands {
     },
     /// Inspect the application manifest or one of its sections.
     Inspect {
-        /// Manifest section to print (project, modules, routes, config, tasks, ...).
+        /// Manifest section to print (project, modules, packages, routes, config, tasks, ...).
         #[arg(long)]
         section: Option<String>,
         /// Name of the binary to run if the project has multiple binaries.
@@ -259,6 +264,21 @@ pub enum OpenapiCommands {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum PackageCommands {
+    /// Scaffold a new Rume package library crate.
+    New {
+        /// Package name.
+        name: Option<String>,
+        /// Path to local Rume framework crate (for local development or testing).
+        #[arg(long)]
+        path: Option<String>,
+        /// Rume version to depend on (defaults to CLI version).
+        #[arg(long)]
+        rume_version: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum TaskCommands {
     /// List registered application tasks.
     List {
@@ -426,6 +446,57 @@ mod tests {
                 assert!(no_openapi);
             }
             _ => panic!("expected the mcp command"),
+        }
+    }
+
+    #[test]
+    fn parses_package_new_flags() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "package",
+            "new",
+            "rume-billing",
+            "--path",
+            "../crates/core",
+            "--rume-version",
+            "0.1.0",
+        ])
+        .expect("package new command parses");
+        match cli.command {
+            Some(Commands::Package {
+                command:
+                    PackageCommands::New {
+                        name,
+                        path,
+                        rume_version,
+                    },
+            }) => {
+                assert_eq!(name.as_deref(), Some("rume-billing"));
+                assert_eq!(path.as_deref(), Some("../crates/core"));
+                assert_eq!(rume_version.as_deref(), Some("0.1.0"));
+            }
+            _ => panic!("expected the package new command"),
+        }
+    }
+
+    #[test]
+    fn package_new_defaults_are_optional() {
+        let cli =
+            Cli::try_parse_from(["rume", "package", "new"]).expect("package new command parses");
+        match cli.command {
+            Some(Commands::Package {
+                command:
+                    PackageCommands::New {
+                        name,
+                        path,
+                        rume_version,
+                    },
+            }) => {
+                assert!(name.is_none());
+                assert!(path.is_none());
+                assert!(rume_version.is_none());
+            }
+            _ => panic!("expected the package new command"),
         }
     }
 

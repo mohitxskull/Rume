@@ -397,6 +397,7 @@ where
             dev,
             service_error,
             package_error,
+            packages,
             package_boots,
             #[cfg(feature = "static-embed")]
             package_assets,
@@ -578,8 +579,14 @@ where
         let inspection_manifest = if ops.is_some() || dev.is_some() {
             let modules = super::inspect::module_entries(startup_modules);
             Some(
-                super::inspect::assemble(&ctx.paths, &modules, &[], ctx.route_registry.routes())
-                    .map_err(|err| BuildError::Ops(err.to_string()))?,
+                super::inspect::assemble(
+                    &ctx.paths,
+                    &modules,
+                    &packages,
+                    &[],
+                    ctx.route_registry.routes(),
+                )
+                .map_err(|err| BuildError::Ops(err.to_string()))?,
             )
         } else {
             None

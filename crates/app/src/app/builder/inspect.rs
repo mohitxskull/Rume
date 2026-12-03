@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rume_http::routing::{Matcher, RouteInfo};
 use rume_manifest::{
     ConfigEntry, Manifest, ManifestBuilder, ManifestError, MigrationsInfo, ModuleEntry,
-    ProjectInfo, RouteEntry, RouteParam, TaskEntry,
+    PackageEntry, ProjectInfo, RouteEntry, RouteParam, TaskEntry,
 };
 
 use crate::app::ProjectPaths;
@@ -125,6 +125,7 @@ pub(crate) fn task_entries(tasks: &[TaskInfo]) -> Vec<TaskEntry> {
 pub(crate) fn assemble(
     paths: &ProjectPaths,
     modules: &[ModuleEntry],
+    packages: &[PackageEntry],
     tasks: &[TaskEntry],
     routes: &[RouteInfo],
 ) -> Result<Manifest, ManifestError> {
@@ -132,6 +133,9 @@ pub(crate) fn assemble(
 
     for module in modules {
         builder = builder.module(module.clone());
+    }
+    for package in packages {
+        builder = builder.package(package.clone());
     }
     for route in route_entries(routes) {
         builder = builder.route(route);
@@ -304,7 +308,9 @@ mod tests {
             .with_matchers(vec![("id".to_string(), Matcher::Number)]),
         ];
 
-        let manifest = assemble(&paths, &modules, &tasks, &routes).expect("valid manifest");
+        let packages = vec![PackageEntry::new("billing", "1.2.3").with_rume_version_req("^0.1.0")];
+        let manifest =
+            assemble(&paths, &modules, &packages, &tasks, &routes).expect("valid manifest");
 
         assert_eq!(manifest.project.name, "rume-manifest-assemble-test");
         assert_eq!(
@@ -316,6 +322,7 @@ mod tests {
             ["orders", "users"]
         );
         assert_eq!(manifest.modules[0].dependencies, ["users"]);
+        assert_eq!(manifest.packages, packages);
         assert_eq!(manifest.tasks, tasks);
         assert_eq!(manifest.routes.len(), 1);
         assert_eq!(manifest.routes[0].name.as_deref(), Some("orders.show"));

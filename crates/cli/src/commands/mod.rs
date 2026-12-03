@@ -15,6 +15,7 @@ mod list_routes;
 mod mcp;
 mod new;
 mod openapi;
+mod package;
 mod sql_check;
 mod sql_lint;
 mod task;
@@ -51,6 +52,23 @@ pub async fn run(cli: Cli) {
             }
             new::run(&name, path.as_deref(), version.as_deref(), dialect);
         }
+        Some(Commands::Package { command }) => match command {
+            crate::cli::PackageCommands::New {
+                name,
+                path,
+                rume_version,
+            } => {
+                let name = match name {
+                    Some(n) => n,
+                    None => crate::prompts::ask("package name"),
+                };
+                if name.is_empty() {
+                    eprintln!("error: package name is required");
+                    std::process::exit(1);
+                }
+                package::run(&name, path.as_deref(), rume_version.as_deref());
+            }
+        },
         Some(Commands::Env { command }) => {
             require_rume_project();
             env::run(command);

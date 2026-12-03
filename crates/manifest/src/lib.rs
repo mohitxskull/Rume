@@ -1,9 +1,9 @@
 //! Versioned application manifest for Rume.
 //!
 //! The manifest is the single machine-readable description of a Rume
-//! application: modules and their dependency edges, routes, configuration
-//! keys (never values), tasks, jobs, events, workflows, channels, migrations,
-//! and capabilities. The dev dashboard, MCP servers, code generators, and
+//! application: modules and their dependency edges, installed packages,
+//! routes, configuration keys (never values), tasks, jobs, events, workflows,
+//! channels, migrations, and capabilities. The dev dashboard, MCP servers, code generators, and
 //! `rume doctor` all consume it instead of inventing their own inspection
 //! protocols.
 //!
@@ -41,6 +41,7 @@ pub mod error;
 pub mod manifest;
 pub mod messaging;
 pub mod module;
+pub mod package;
 pub mod project;
 pub mod route;
 pub mod task;
@@ -53,6 +54,7 @@ pub use manifest::{
 };
 pub use messaging::{ChannelEntry, ChannelVisibility, EventEntry, JobEntry, WorkflowEntry};
 pub use module::ModuleEntry;
+pub use package::PackageEntry;
 pub use project::ProjectInfo;
 pub use route::{RouteAuth, RouteEntry, RouteParam};
 pub use task::TaskEntry;

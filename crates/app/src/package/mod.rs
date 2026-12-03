@@ -90,6 +90,11 @@ pub enum PackageError {
         /// Conflicting route path.
         path: String,
     },
+    /// A package with the same name is already installed.
+    DuplicatePackage {
+        /// Conflicting package name.
+        package: String,
+    },
     /// A package was built against an incompatible Rume version.
     IncompatibleRumeVersion {
         /// Package that declared the requirement.
@@ -160,6 +165,9 @@ impl fmt::Display for PackageError {
                 f,
                 "package '{package}' asset namespace '{namespace}' collides with route '{path}'"
             ),
+            Self::DuplicatePackage { package } => {
+                write!(f, "package '{package}' is already installed")
+            }
             Self::IncompatibleRumeVersion {
                 package,
                 required,

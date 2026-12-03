@@ -9,6 +9,7 @@ use crate::config::ConfigEntry;
 use crate::error::ManifestError;
 use crate::messaging::{ChannelEntry, EventEntry, JobEntry, WorkflowEntry};
 use crate::module::ModuleEntry;
+use crate::package::PackageEntry;
 use crate::project::ProjectInfo;
 use crate::route::RouteEntry;
 use crate::task::TaskEntry;
@@ -43,6 +44,9 @@ pub struct Manifest {
     /// Registered modules and dependency edges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<ModuleEntry>,
+    /// Installed packages, sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<PackageEntry>,
     /// Registered HTTP routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteEntry>,
@@ -81,6 +85,7 @@ impl Manifest {
             rume_version: env!("CARGO_PKG_VERSION").to_string(),
             project,
             modules: Vec::new(),
+            packages: Vec::new(),
             routes: Vec::new(),
             config: Vec::new(),
             tasks: Vec::new(),
@@ -103,6 +108,7 @@ impl Manifest {
             module.routes.dedup();
         }
 
+        self.packages.sort_by(|a, b| a.name.cmp(&b.name));
         self.routes
             .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.method.cmp(&b.method)));
         self.config.sort_by(|a, b| a.key.cmp(&b.key));
@@ -197,6 +203,16 @@ impl Manifest {
             }
         }
 
+        ensure_unique(self.packages.iter().map(|e| e.name.as_str()), "package")?;
+        for package in &self.packages {
+            if package.version.trim().is_empty() {
+                return Err(ManifestError::Invalid {
+                    field: "packages[].version",
+                    reason: format!("package '{}' must declare a version", package.name),
+                });
+            }
+        }
+
         ensure_unique(self.config.iter().map(|e| e.key.as_str()), "config key")?;
         ensure_unique(self.tasks.iter().map(|e| e.name.as_str()), "task")?;
         ensure_unique(self.jobs.iter().map(|e| e.name.as_str()), "job")?;
@@ -254,6 +270,7 @@ impl Manifest {
         let value = match section {
             ManifestSection::Project => serde_json::to_value(&self.project)?,
             ManifestSection::Modules => serde_json::to_value(&self.modules)?,
+            ManifestSection::Packages => serde_json::to_value(&self.packages)?,
             ManifestSection::Routes => serde_json::to_value(&self.routes)?,
             ManifestSection::Config => serde_json::to_value(&self.config)?,
             ManifestSection::Tasks => serde_json::to_value(&self.tasks)?,
@@ -297,6 +314,8 @@ pub enum ManifestSection {
     Project,
     /// Module graph.
     Modules,
+    /// Installed packages.
+    Packages,
     /// Route registry.
     Routes,
     /// Configuration keys.
@@ -322,6 +341,7 @@ impl ManifestSection {
     pub const ALL: &'static [Self] = &[
         Self::Project,
         Self::Modules,
+        Self::Packages,
         Self::Routes,
         Self::Config,
         Self::Tasks,
@@ -338,6 +358,7 @@ impl ManifestSection {
         match self {
             Self::Project => "project",
             Self::Modules => "modules",
+            Self::Packages => "packages",
             Self::Routes => "routes",
             Self::Config => "config",
             Self::Tasks => "tasks",
@@ -358,6 +379,7 @@ impl FromStr for ManifestSection {
         match s {
             "project" => Ok(Self::Project),
             "modules" => Ok(Self::Modules),
+            "packages" => Ok(Self::Packages),
             "routes" => Ok(Self::Routes),
             "config" => Ok(Self::Config),
             "tasks" => Ok(Self::Tasks),
@@ -396,6 +418,12 @@ impl ManifestBuilder {
     /// Adds a module.
     pub fn module(mut self, module: ModuleEntry) -> Self {
         self.manifest.modules.push(module);
+        self
+    }
+
+    /// Adds an installed package.
+    pub fn package(mut self, package: PackageEntry) -> Self {
+        self.manifest.packages.push(package);
         self
     }
 
@@ -465,12 +493,15 @@ impl ManifestBuilder {
 mod tests {
     use super::*;
     use crate::config::ConfigEntry;
+    use crate::package::PackageEntry;
     use crate::route::RouteEntry;
 
     fn sample() -> Manifest {
         ManifestBuilder::new(ProjectInfo::new("test-app"))
             .module(ModuleEntry::new("b"))
             .module(ModuleEntry::new("a").depends_on("b"))
+            .package(PackageEntry::new("zeta", "1.0.0"))
+            .package(PackageEntry::new("alpha", "2.0.0").with_rume_version_req("^0.1.0"))
             .route(RouteEntry::new("GET", "/z"))
             .route(RouteEntry::new("POST", "/a"))
             .route(RouteEntry::new("GET", "/a"))
@@ -495,6 +526,18 @@ mod tests {
                 .map(|m| m.name.as_str())
                 .collect::<Vec<_>>(),
             ["a", "b"]
+        );
+        assert_eq!(
+            manifest
+                .packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+        assert_eq!(
+            manifest.packages[0].rume_version_req.as_deref(),
+            Some("^0.1.0")
         );
         assert_eq!(
             manifest
@@ -533,6 +576,37 @@ mod tests {
         assert!(matches!(
             err,
             ManifestError::Duplicate { kind: "module", .. }
+        ));
+    }
+
+    #[test]
+    fn duplicate_package_is_rejected() {
+        let err = ManifestBuilder::new(ProjectInfo::new("app"))
+            .package(PackageEntry::new("billing", "1.0.0"))
+            .package(PackageEntry::new("billing", "2.0.0"))
+            .build()
+            .expect_err("duplicate package");
+        assert!(matches!(
+            err,
+            ManifestError::Duplicate {
+                kind: "package",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn package_without_version_is_rejected() {
+        let err = ManifestBuilder::new(ProjectInfo::new("app"))
+            .package(PackageEntry::new("billing", ""))
+            .build()
+            .expect_err("empty version");
+        assert!(matches!(
+            err,
+            ManifestError::Invalid {
+                field: "packages[].version",
+                ..
+            }
         ));
     }
 
@@ -588,6 +662,18 @@ mod tests {
             .section_json(ManifestSection::Routes)
             .expect("section");
         assert_eq!(routes, serde_json::to_value(&manifest.routes).unwrap());
+
+        let packages = manifest
+            .section_json(ManifestSection::Packages)
+            .expect("packages section");
+        assert_eq!(packages, serde_json::to_value(&manifest.packages).unwrap());
+    }
+
+    #[test]
+    fn empty_packages_are_omitted_from_json() {
+        let manifest = Manifest::new(ProjectInfo::new("app"));
+        let json = manifest.to_json().expect("json");
+        assert!(!json.contains("\"packages\""));
     }
 
     #[test]

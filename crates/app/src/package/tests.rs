@@ -323,6 +323,57 @@ async fn boot_failure_aborts_build() {
 }
 
 #[tokio::test]
+async fn duplicate_package_name_fails_closed() {
+    let first = TestPackage::new("billing");
+    let second = TestPackage {
+        module_name: "billing-two",
+        health_name: "billing-two",
+        ..TestPackage::new("billing")
+    };
+
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(first)
+            .package(second)
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::DuplicatePackage { package }) if package == "billing"
+    ));
+}
+
+#[tokio::test]
+async fn packages_are_recorded_in_the_manifest() {
+    let zeta = TestPackage {
+        rume_version_req: Some("^0.1.0"),
+        ..TestPackage::new("zeta")
+    };
+    let alpha = TestPackage::new("alpha");
+
+    let manifest = Rume::builder(test_ctx(BTreeMap::new()))
+        .package(zeta)
+        .package(alpha)
+        .build_manifest()
+        .expect("manifest builds");
+
+    assert_eq!(
+        manifest
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "zeta"]
+    );
+    assert_eq!(manifest.packages[0].version, "1.2.3");
+    assert_eq!(
+        manifest.packages[1].rume_version_req.as_deref(),
+        Some("^0.1.0")
+    );
+}
+
+#[tokio::test]
 async fn packages_register_modules_in_installation_order() {
     let parts = Rume::builder(test_ctx(BTreeMap::new()))
         .package(TestPackage::new("first"))

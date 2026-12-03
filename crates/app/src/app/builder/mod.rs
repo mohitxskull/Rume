@@ -31,6 +31,7 @@ use crate::package::{
 use crate::service::ServiceError;
 use rume_data::persistence::migration::Migrator;
 use rume_http::routing::RouteRegistry;
+use rume_manifest::PackageEntry;
 
 pub use self::middleware::MiddlewareConfigError;
 
@@ -375,6 +376,8 @@ where
     service_error: Option<ServiceError>,
     /// Deferred package registration error surfaced during preflight.
     package_error: Option<PackageError>,
+    /// Installed package identities in installation order.
+    packages: Vec<PackageEntry>,
     /// Package boot hooks in installation order.
     package_boots: Vec<(String, &'static str, PackageBoot)>,
     /// Package migrations in installation order.
@@ -434,6 +437,7 @@ where
             task_error: None,
             service_error: None,
             package_error: None,
+            packages: Vec::new(),
             package_boots: Vec::new(),
             package_migrations: Migrator::new(),
             #[cfg(feature = "static-embed")]
@@ -506,6 +510,18 @@ where
     where
         P: RumePackage,
     {
+        if self
+            .packages
+            .iter()
+            .any(|installed| installed.name == package.name())
+        {
+            if self.package_error.is_none() {
+                self.package_error = Some(PackageError::DuplicatePackage {
+                    package: package.name().to_string(),
+                });
+            }
+            return self;
+        }
         if let Some(requirement) = package.rume_version_req() {
             match rume_version_matches(requirement, RUME_VERSION) {
                 Ok(true) => {}
@@ -531,6 +547,11 @@ where
                 }
             }
         }
+        let mut entry = PackageEntry::new(package.name(), package.version());
+        if let Some(requirement) = package.rume_version_req() {
+            entry = entry.with_rume_version_req(requirement);
+        }
+        self.packages.push(entry);
         let registration = {
             let mut registrar =
                 crate::package::PackageRegistrar::new(package.name(), package.version(), &mut self);
@@ -697,13 +718,14 @@ where
     pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
+        let packages = self.packages.clone();
         let tasks = inspect::task_entries(&self.tasks.list());
 
         let registry = self
             .inspect_routes_preflight()
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
 
-        inspect::assemble(&paths, &modules, &tasks, registry.routes())
+        inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
             .map_err(|err| BuildError::Manifest(err.to_string()))
     }
 
@@ -1002,6 +1024,7 @@ where
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
+        let packages = self.packages.clone();
         let tasks = inspect::task_entries(&self.tasks.list());
 
         let registry = self.inspect_routes_preflight()?;
@@ -1013,8 +1036,9 @@ where
                 println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
             }
             Some(inspect::InspectTarget::Manifest) | None => {
-                let manifest = inspect::assemble(&paths, &modules, &tasks, registry.routes())
-                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                let manifest =
+                    inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
+                        .map_err(|err| std::io::Error::other(err.to_string()))?;
                 let json = manifest
                     .to_json_pretty()
                     .map_err(|err| std::io::Error::other(err.to_string()))?;

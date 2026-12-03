@@ -23,6 +23,9 @@ pub use observability::{
 };
 pub use ops::{OpsAuth, OpsCapability, OpsConfig, OpsConfigError, OpsState};
 pub use paths::ProjectPaths;
+// Why: packages are part of the public application surface; re-export the
+// module here so `rume::app::package::RumePackage` resolves through the facade.
+pub use crate::package;
 pub use state::{
     ApplicationMode, Availability, AvailabilityState, Environment, Lifecycle, LifecycleState,
 };
