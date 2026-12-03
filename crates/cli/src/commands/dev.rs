@@ -15,7 +15,8 @@ use tokio::sync::mpsc;
 
 use crate::commands::dev_dashboard::{DashboardConfig, DashboardHandle, start as start_dashboard};
 use crate::commands::dev_infra::{
-    DevInfra, InfraMode, InfraOutcome, InfraPlan, PlannedInfra, detect_branch, namespace_for,
+    DEFAULT_STALE_AFTER, DevInfra, DockerRuntime, GcReport, InfraMode, InfraOutcome, InfraPlan,
+    PlannedInfra, STATE_DIR, detect_branch, gc_stale_namespaces, namespace_for, should_gc,
 };
 use crate::commands::dev_logs::LogBuffer;
 use crate::commands::dev_supervisor::{
@@ -34,10 +35,13 @@ pub async fn run(
     roles: Vec<String>,
     infra_mode: InfraMode,
     keep: bool,
+    fresh: bool,
+    stale_after: Option<Duration>,
     no_ui: bool,
     ui_addr: SocketAddr,
     app_addr: SocketAddr,
 ) {
+    let stale_after = stale_after.unwrap_or(DEFAULT_STALE_AFTER);
     let roles = match parse_roles(&roles) {
         Ok(roles) => roles,
         Err(err) => {
@@ -107,12 +111,29 @@ pub async fn run(
         ))
         .cyan()
     );
-    let mut infra = PlannedInfra::docker(plan, infra_mode, &project_root, namespace, keep);
+    if should_gc(infra_mode, keep) {
+        // Why: `--keep` and `--infra none` both promise not to touch
+        // infrastructure, so the stale sweep only runs on managed runs. It
+        // never touches the active namespace.
+        let report = gc_stale_namespaces(
+            &project_root.join(STATE_DIR),
+            &namespace,
+            stale_after,
+            DockerRuntime::new(),
+            rume::now(),
+        )
+        .await;
+        print_gc_report(&report);
+    }
+    let mut infra =
+        PlannedInfra::docker(plan, infra_mode, &project_root, namespace, keep).with_fresh(fresh);
     let infra_outcome = match infra.provision().await {
         Ok(outcome) => outcome,
         Err(err) => {
             eprintln!("{}", style(format!("error: {err}")).red());
-            infra.shutdown().await;
+            if let Err(err) = infra.shutdown().await {
+                eprintln!("{}", style(format!("error: {err}")).red().bold());
+            }
             std::process::exit(1);
         }
     };
@@ -126,7 +147,9 @@ pub async fn run(
         .await
         {
             eprintln!("{}", style(err).red());
-            infra.shutdown().await;
+            if let Err(err) = infra.shutdown().await {
+                eprintln!("{}", style(format!("error: {err}")).red().bold());
+            }
             std::process::exit(1);
         }
     }
@@ -278,7 +301,10 @@ pub async fn run(
     stop_dashboard(&mut dashboard).await;
     // Why: the supervisor has already drained every child; infrastructure is
     // the last thing to go so no server is ever left pointing at a dead service.
-    infra.shutdown().await;
+    if let Err(err) = infra.shutdown().await {
+        eprintln!("{}", style(format!("error: {err}")).red().bold());
+        std::process::exit(1);
+    }
 }
 
 /// A resolved command that launches the application binary (or `cargo run` fallback).
@@ -359,6 +385,18 @@ fn print_infra_outcome(outcome: &InfraOutcome) {
             service.kind.as_str(),
             service.source.as_str(),
             service.endpoint.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+fn print_gc_report(report: &GcReport) {
+    for warning in &report.warnings {
+        eprintln!("{}", style(format!("warning: {warning}")).yellow());
+    }
+    for namespace in &report.removed {
+        println!(
+            "{}",
+            style(format!("Swept stale dev namespace {namespace}.")).cyan()
         );
     }
 }

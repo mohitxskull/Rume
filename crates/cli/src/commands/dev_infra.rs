@@ -9,6 +9,11 @@
 //! State (endpoints and container ids, never credentials) lives in
 //! `.rume/dev/<namespace>.json` with mode `0600` on Unix. Connection URLs are
 //! passed to supervised children through their environment only.
+//!
+//! Namespaces that have not been touched for [`DEFAULT_STALE_AFTER`] are
+//! swept on the next managed run: their containers are stopped through the
+//! runtime seam before the state file is removed. The active namespace is
+//! never swept, and corrupt state files are reported and left alone.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use testcontainers_modules::testcontainers::core::client::docker_client_instance;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -32,6 +38,9 @@ pub const STATE_DIR: &str = ".rume/dev";
 
 /// Bound applied to endpoint probes so a dead host cannot stall startup.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Retention for inactive dev namespaces before they are swept (7 days).
+pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// A boxed, sendable future used by the infra traits so they stay object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -58,6 +67,41 @@ impl InfraMode {
             Self::None => "none",
         }
     }
+}
+
+/// Parses `--stale-after` values: `7d`, `24h`, `90m`, `30s`, or plain seconds.
+///
+/// Only integer amounts with an optional `s`, `m`, `h`, or `d` suffix are
+/// accepted; fractional or negative values are rejected.
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
+    let value = value.trim();
+    let split = value
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, suffix) = value.split_at(split);
+    if digits.is_empty() {
+        return Err(format!(
+            "invalid duration '{value}': expected a value like 7d, 24h, 90m, or seconds"
+        ));
+    }
+    let amount: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid duration '{value}': number is too large"))?;
+    let multiplier = match suffix.to_ascii_lowercase().as_str() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => {
+            return Err(format!(
+                "invalid duration '{value}': expected suffix s, m, h, or d"
+            ));
+        }
+    };
+    let seconds = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("invalid duration '{value}': overflows"))?;
+    Ok(Duration::from_secs(seconds))
 }
 
 /// A local service the application may need.
@@ -524,6 +568,205 @@ pub fn write_state(path: &Path, state: &InfraState) -> io::Result<()> {
     Ok(())
 }
 
+/// Removes a file if it exists, treating a missing file as success.
+fn remove_if_exists(path: &Path) -> Result<(), InfraError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(InfraError::StateCleanup {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// Why a namespace survived a stale sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcReason {
+    /// It belongs to the current run.
+    Active,
+    /// Its state is newer than the retention window.
+    Fresh,
+    /// Its state file is not valid JSON.
+    Corrupt,
+    /// Neither `updated_at` nor the file mtime could be read.
+    UnknownAge,
+    /// Containers could not be stopped, so state is kept for a retry.
+    TeardownFailed,
+    /// The state file or its local database could not be removed.
+    RemoveFailed,
+}
+
+/// A namespace left in place by a stale sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptNamespace {
+    /// Namespace name (the state file stem).
+    pub namespace: String,
+    /// Why it was kept.
+    pub reason: GcReason,
+}
+
+/// Outcome of a stale-namespace sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Namespaces whose containers were stopped and state removed.
+    pub removed: Vec<String>,
+    /// Namespaces left in place.
+    pub kept: Vec<KeptNamespace>,
+    /// Diagnostics for corrupt state, failed teardown, or unreadable state.
+    pub warnings: Vec<String>,
+}
+
+impl GcReport {
+    fn keep(&mut self, namespace: impl Into<String>, reason: GcReason) {
+        self.kept.push(KeptNamespace {
+            namespace: namespace.into(),
+            reason,
+        });
+    }
+}
+
+/// Whether `rume dev` should sweep stale namespaces for this run.
+///
+/// The sweep never touches the active namespace. It is skipped when the run
+/// does not manage infrastructure (`--infra none`) or was asked to keep
+/// containers alive (`--keep`), so those flags retain their meaning.
+pub fn should_gc(mode: InfraMode, keep: bool) -> bool {
+    mode != InfraMode::None && !keep
+}
+
+/// Removes namespaces whose state has not changed within `stale_after`.
+///
+/// Containers recorded in a stale state file are stopped through `runtime`
+/// before the state file and its local SQLite fallback are deleted. Corrupt
+/// state files, unreadable ages, and teardown failures are reported and kept
+/// for a later run; the active namespace is never removed.
+///
+/// `now` is injected so the sweep is deterministic under a test clock.
+pub async fn gc_stale_namespaces<R: ContainerRuntime>(
+    state_dir: &Path,
+    active_namespace: &str,
+    stale_after: Duration,
+    mut runtime: R,
+    now: DateTime<Utc>,
+) -> GcReport {
+    let mut report = GcReport::default();
+    let entries = match fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return report,
+        Err(err) => {
+            report
+                .warnings
+                .push(format!("failed to scan {}: {err}", state_dir.display()));
+            return report;
+        }
+    };
+
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let namespace = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if namespace.is_empty() {
+            continue;
+        }
+
+        let state = match InfraState::load(&path) {
+            Ok(state) => state,
+            Err(err) => {
+                report.warnings.push(format!(
+                    "skipping corrupt dev state {}: {err}",
+                    path.display()
+                ));
+                report.keep(namespace, GcReason::Corrupt);
+                continue;
+            }
+        };
+        if namespace == active_namespace || state.namespace == active_namespace {
+            report.keep(namespace, GcReason::Active);
+            continue;
+        }
+
+        let Some(updated) = state_updated_at(&path, &state) else {
+            report.warnings.push(format!(
+                "skipping dev state {}: no usable timestamp",
+                path.display()
+            ));
+            report.keep(namespace, GcReason::UnknownAge);
+            continue;
+        };
+        if !is_stale(now, updated, stale_after) {
+            report.keep(namespace, GcReason::Fresh);
+            continue;
+        }
+
+        for service in &state.services {
+            if let Some(container_id) = &service.container_id {
+                runtime.adopt(container_id.clone());
+            }
+        }
+        if let Err(err) = runtime.stop_all().await {
+            report.warnings.push(format!(
+                "failed to stop containers for stale namespace {namespace}: {err}"
+            ));
+            report.keep(namespace, GcReason::TeardownFailed);
+            continue;
+        }
+
+        let sqlite = path.with_extension("sqlite");
+        if sqlite.exists()
+            && let Err(err) = fs::remove_file(&sqlite)
+        {
+            report.warnings.push(format!(
+                "failed to remove dev database {}: {err}",
+                sqlite.display()
+            ));
+            report.keep(namespace, GcReason::RemoveFailed);
+            continue;
+        }
+        if let Err(err) = fs::remove_file(&path) {
+            report.warnings.push(format!(
+                "failed to remove dev state {}: {err}",
+                path.display()
+            ));
+            report.keep(namespace, GcReason::RemoveFailed);
+            continue;
+        }
+        report.removed.push(namespace);
+    }
+
+    report
+}
+
+fn state_updated_at(path: &Path, state: &InfraState) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(state.updated_at.trim())
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+        .or_else(|| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .map(DateTime::<Utc>::from)
+        })
+}
+
+fn is_stale(now: DateTime<Utc>, updated: DateTime<Utc>, stale_after: Duration) -> bool {
+    now.signed_duration_since(updated)
+        .to_std()
+        .is_ok_and(|age| age >= stale_after)
+}
+
 /// Errors from infrastructure provisioning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfraError {
@@ -546,6 +789,20 @@ pub enum InfraError {
         /// Underlying error.
         message: String,
     },
+    /// State could not be removed.
+    StateCleanup {
+        /// State path.
+        path: PathBuf,
+        /// Underlying error.
+        message: String,
+    },
+    /// A previous namespace could not be torn down.
+    TeardownFailed {
+        /// Namespace being torn down.
+        namespace: String,
+        /// Underlying error.
+        message: String,
+    },
 }
 
 impl fmt::Display for InfraError {
@@ -564,6 +821,19 @@ impl fmt::Display for InfraError {
                     f,
                     "failed to write infra state {}: {message}",
                     path.display()
+                )
+            }
+            Self::StateCleanup { path, message } => {
+                write!(
+                    f,
+                    "failed to remove infra state {}: {message}",
+                    path.display()
+                )
+            }
+            Self::TeardownFailed { namespace, message } => {
+                write!(
+                    f,
+                    "failed to tear down dev namespace {namespace}: {message}"
                 )
             }
         }
@@ -595,8 +865,9 @@ pub trait ContainerRuntime: Send {
     ) -> BoxFuture<'_, Result<StartedService, String>>;
     /// Takes ownership of a container left running by a previous `--keep` run.
     fn adopt(&mut self, container_id: String);
-    /// Removes every container this run owns.
-    fn stop_all(&mut self) -> BoxFuture<'_, ()>;
+    /// Removes every container this run owns, returning a combined error when
+    /// any container could not be removed.
+    fn stop_all(&mut self) -> BoxFuture<'_, Result<(), String>>;
     /// Leaves every container running (`--keep`).
     fn keep_all(&mut self) -> BoxFuture<'_, ()>;
 }
@@ -606,7 +877,7 @@ pub trait DevInfra: Send {
     /// Starts or reuses services and returns the environment to inject.
     fn provision(&mut self) -> BoxFuture<'_, Result<InfraOutcome, InfraError>>;
     /// Releases services unless the run was configured to keep them.
-    fn shutdown(&mut self) -> BoxFuture<'_, ()>;
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), InfraError>>;
 }
 
 /// Plan-driven provisioning over a [`ContainerRuntime`].
@@ -618,6 +889,7 @@ pub struct PlannedInfra<R: ContainerRuntime> {
     sqlite_path: PathBuf,
     runtime: R,
     keep: bool,
+    fresh: bool,
     probe_timeout: Duration,
 }
 
@@ -640,6 +912,7 @@ impl<R: ContainerRuntime> PlannedInfra<R> {
             sqlite_path,
             runtime,
             keep,
+            fresh: false,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
@@ -649,6 +922,37 @@ impl<R: ContainerRuntime> PlannedInfra<R> {
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
         self
+    }
+
+    /// Discards this namespace's previous state and containers before provisioning.
+    pub fn with_fresh(mut self, fresh: bool) -> Self {
+        self.fresh = fresh;
+        self
+    }
+
+    /// Stops every container recorded for this namespace and removes its state.
+    ///
+    /// Fails closed: when teardown fails the state file is kept so a later run
+    /// can retry instead of leaking orphaned containers.
+    async fn discard(&mut self) -> Result<(), InfraError> {
+        // Why: the state path is authoritative for this namespace; adopt every
+        // recorded container even if the file's namespace field is stale.
+        if let Ok(state) = InfraState::load(&self.state_path) {
+            for service in state.services {
+                if let Some(container_id) = service.container_id {
+                    self.runtime.adopt(container_id);
+                }
+            }
+        }
+        self.runtime
+            .stop_all()
+            .await
+            .map_err(|message| InfraError::TeardownFailed {
+                namespace: self.namespace.clone(),
+                message,
+            })?;
+        remove_if_exists(&self.sqlite_path)?;
+        remove_if_exists(&self.state_path)
     }
 
     fn record(
@@ -691,6 +995,10 @@ impl PlannedInfra<DockerRuntime> {
 impl<R: ContainerRuntime> DevInfra for PlannedInfra<R> {
     fn provision(&mut self) -> BoxFuture<'_, Result<InfraOutcome, InfraError>> {
         Box::pin(async move {
+            if self.fresh {
+                self.discard().await?;
+            }
+
             let database_kind = self
                 .plan
                 .database()
@@ -826,7 +1134,13 @@ impl<R: ContainerRuntime> DevInfra for PlannedInfra<R> {
                         }
                         Err(message) => {
                             // Fail closed and never leave half an environment behind.
-                            self.runtime.stop_all().await;
+                            let teardown = self.runtime.stop_all().await;
+                            let message = match teardown {
+                                Ok(()) => message,
+                                Err(teardown) => format!(
+                                    "{message}; also failed to stop containers started by this run: {teardown}"
+                                ),
+                            };
                             return Err(InfraError::StartFailed {
                                 service: service.kind,
                                 message,
@@ -863,7 +1177,7 @@ impl<R: ContainerRuntime> DevInfra for PlannedInfra<R> {
                 version: 1,
                 namespace: self.namespace.clone(),
                 mode: self.mode,
-                updated_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: rume::now().to_rfc3339(),
                 services: outcome.services.clone(),
             };
             write_state(&self.state_path, &state).map_err(|err| InfraError::StateFile {
@@ -875,13 +1189,20 @@ impl<R: ContainerRuntime> DevInfra for PlannedInfra<R> {
         })
     }
 
-    fn shutdown(&mut self) -> BoxFuture<'_, ()> {
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), InfraError>> {
         Box::pin(async move {
             if self.keep {
                 self.runtime.keep_all().await;
+                Ok(())
             } else {
-                self.runtime.stop_all().await;
-                let _ = fs::remove_file(&self.state_path);
+                self.runtime
+                    .stop_all()
+                    .await
+                    .map_err(|message| InfraError::TeardownFailed {
+                        namespace: self.namespace.clone(),
+                        message,
+                    })?;
+                remove_if_exists(&self.state_path)
             }
         })
     }
@@ -912,24 +1233,15 @@ enum ContainerHandle {
 }
 
 impl ContainerHandle {
-    async fn remove(self) {
-        match self {
-            Self::Postgres(container) => {
-                let _ = container.rm().await;
-            }
-            Self::Mysql(container) => {
-                let _ = container.rm().await;
-            }
-            Self::Redis(container) => {
-                let _ = container.rm().await;
-            }
-            Self::Nats(container) => {
-                let _ = container.rm().await;
-            }
-            Self::RabbitMq(container) => {
-                let _ = container.rm().await;
-            }
-        }
+    async fn remove(self) -> Result<(), String> {
+        let result = match self {
+            Self::Postgres(container) => container.rm().await,
+            Self::Mysql(container) => container.rm().await,
+            Self::Redis(container) => container.rm().await,
+            Self::Nats(container) => container.rm().await,
+            Self::RabbitMq(container) => container.rm().await,
+        };
+        result.map_err(|err| format!("failed to remove dev container: {err}"))
     }
 }
 
@@ -1071,20 +1383,36 @@ impl ContainerRuntime for DockerRuntime {
         self.adopted.push(container_id);
     }
 
-    fn stop_all(&mut self) -> BoxFuture<'_, ()> {
+    fn stop_all(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            let mut errors = Vec::new();
             for handle in std::mem::take(&mut self.handles) {
-                handle.remove().await;
-            }
-            if !self.adopted.is_empty()
-                && let Ok(client) = docker_client_instance().await
-            {
-                for id in std::mem::take(&mut self.adopted) {
-                    let options = testcontainers_modules::testcontainers::bollard::query_parameters::RemoveContainerOptionsBuilder::new()
-                        .force(true)
-                        .build();
-                    let _ = client.remove_container(&id, Some(options)).await;
+                if let Err(err) = handle.remove().await {
+                    errors.push(err);
                 }
+            }
+            if !self.adopted.is_empty() {
+                match docker_client_instance().await {
+                    Ok(client) => {
+                        for id in std::mem::take(&mut self.adopted) {
+                            let options = testcontainers_modules::testcontainers::bollard::query_parameters::RemoveContainerOptionsBuilder::new()
+                                .v(true)
+                                .force(true)
+                                .build();
+                            if let Err(err) = client.remove_container(&id, Some(options)).await {
+                                errors.push(format!("failed to remove container {id}: {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => errors.push(format!(
+                        "cannot reach Docker to remove kept containers: {err}"
+                    )),
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
             }
         })
     }
@@ -1103,6 +1431,7 @@ impl ContainerRuntime for DockerRuntime {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
 
     use tempfile::TempDir;
 
@@ -1129,6 +1458,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeRuntime {
         available: bool,
+        fail_stop: bool,
         endpoint: Endpoint,
         log: Arc<Mutex<Vec<String>>>,
     }
@@ -1137,8 +1467,16 @@ mod tests {
         fn new(available: bool, endpoint: Endpoint) -> Self {
             Self {
                 available,
+                fail_stop: false,
                 endpoint,
                 log: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn failing_stop(available: bool, endpoint: Endpoint) -> Self {
+            Self {
+                fail_stop: true,
+                ..Self::new(available, endpoint)
             }
         }
 
@@ -1181,9 +1519,16 @@ mod tests {
                 .push(format!("adopt:{container_id}"));
         }
 
-        fn stop_all(&mut self) -> BoxFuture<'_, ()> {
+        fn stop_all(&mut self) -> BoxFuture<'_, Result<(), String>> {
             self.log.lock().expect("log").push("stop_all".to_string());
-            Box::pin(async {})
+            let fail = self.fail_stop;
+            Box::pin(async move {
+                if fail {
+                    Err("fake teardown failure".to_string())
+                } else {
+                    Ok(())
+                }
+            })
         }
 
         fn keep_all(&mut self) -> BoxFuture<'_, ()> {
@@ -1434,7 +1779,7 @@ mod tests {
         );
 
         infra.provision().await.expect("provision");
-        infra.shutdown().await;
+        infra.shutdown().await.expect("shutdown");
         assert_eq!(
             runtime.log(),
             vec![
@@ -1448,7 +1793,7 @@ mod tests {
         let kept_runtime = FakeRuntime::new(true, dead_endpoint());
         let mut kept = make_infra(plan, InfraMode::Docker, kept_runtime.clone(), true, &dir);
         kept.provision().await.expect("provision");
-        kept.shutdown().await;
+        kept.shutdown().await.expect("shutdown");
         assert_eq!(
             kept_runtime.log(),
             vec![
@@ -1551,5 +1896,324 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("falling back to SQLite"))
         );
+    }
+
+    fn state_with(namespace: &str, updated_at: &str, container_id: Option<&str>) -> InfraState {
+        InfraState {
+            version: 1,
+            namespace: namespace.to_string(),
+            mode: InfraMode::Auto,
+            updated_at: updated_at.to_string(),
+            services: container_id
+                .map(|container_id| {
+                    vec![ProvisionedService {
+                        kind: ServiceKind::Redis,
+                        env_var: "REDIS_URL".to_string(),
+                        source: ServiceSource::Started,
+                        endpoint: Some("127.0.0.1:6379".to_string()),
+                        container_id: Some(container_id.to_string()),
+                    }]
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn duration_parsing_accepts_suffixes_and_plain_seconds() {
+        assert_eq!(parse_duration("7d"), Ok(DEFAULT_STALE_AFTER));
+        assert_eq!(parse_duration("24h"), Ok(Duration::from_secs(86_400)));
+        assert_eq!(parse_duration("90m"), Ok(Duration::from_secs(5_400)));
+        assert_eq!(parse_duration("45"), Ok(Duration::from_secs(45)));
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration(" 2D "), Ok(Duration::from_secs(2 * 86_400)));
+        assert_eq!(parse_duration("0"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn duration_parsing_rejects_invalid_input() {
+        for value in ["", "d", "-5", "1.5h", "7w", "abc", "99999999999999999999d"] {
+            assert!(
+                parse_duration(value).is_err(),
+                "expected '{value}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_policy_respects_infra_none_and_keep() {
+        assert!(should_gc(InfraMode::Auto, false));
+        assert!(should_gc(InfraMode::Docker, false));
+        assert!(!should_gc(InfraMode::None, false));
+        assert!(!should_gc(InfraMode::Auto, true));
+        assert!(!should_gc(InfraMode::None, true));
+    }
+
+    #[tokio::test]
+    async fn gc_removes_only_stale_namespaces_and_keeps_active_and_fresh() {
+        use chrono::TimeZone;
+
+        let dir = TempDir::new().expect("temp dir");
+        let state_dir = dir.path().join(STATE_DIR);
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 4, 12, 0, 0)
+            .single()
+            .expect("valid instant");
+
+        let day = 86_400;
+        write_state(
+            &state_dir.join("active.json"),
+            &state_with(
+                "active",
+                &(now - chrono::Duration::days(30)).to_rfc3339(),
+                None,
+            ),
+        )
+        .expect("active state");
+        write_state(
+            &state_dir.join("fresh.json"),
+            &state_with(
+                "fresh",
+                &(now - chrono::Duration::days(1)).to_rfc3339(),
+                None,
+            ),
+        )
+        .expect("fresh state");
+        write_state(
+            &state_dir.join("stale.json"),
+            &state_with(
+                "stale",
+                &(now - chrono::Duration::days(8)).to_rfc3339(),
+                Some("stale-container"),
+            ),
+        )
+        .expect("stale state");
+        fs::write(state_dir.join("stale.sqlite"), b"local db").expect("stale sqlite");
+        fs::write(state_dir.join("corrupt.json"), b"{ not json").expect("corrupt state");
+
+        let runtime = FakeRuntime::new(false, dead_endpoint());
+        let report = gc_stale_namespaces(
+            &state_dir,
+            "active",
+            Duration::from_secs(7 * day),
+            runtime.clone(),
+            now,
+        )
+        .await;
+
+        assert_eq!(report.removed, vec!["stale".to_string()]);
+        assert!(report.kept.contains(&KeptNamespace {
+            namespace: "active".to_string(),
+            reason: GcReason::Active,
+        }));
+        assert!(report.kept.contains(&KeptNamespace {
+            namespace: "fresh".to_string(),
+            reason: GcReason::Fresh,
+        }));
+        assert!(report.kept.contains(&KeptNamespace {
+            namespace: "corrupt".to_string(),
+            reason: GcReason::Corrupt,
+        }));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("corrupt dev state")),
+            "corrupt state must be reported: {:?}",
+            report.warnings
+        );
+
+        assert!(state_dir.join("active.json").exists());
+        assert!(state_dir.join("fresh.json").exists());
+        assert!(!state_dir.join("stale.json").exists());
+        assert!(!state_dir.join("stale.sqlite").exists());
+        assert!(state_dir.join("corrupt.json").exists());
+        assert_eq!(
+            runtime.log(),
+            vec!["adopt:stale-container".to_string(), "stop_all".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_falls_back_to_file_mtime_when_timestamp_is_invalid() {
+        use chrono::TimeZone;
+
+        let dir = TempDir::new().expect("temp dir");
+        let state_dir = dir.path().join(STATE_DIR);
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let path = state_dir.join("old.json");
+        write_state(&path, &state_with("old", "not-a-timestamp", None)).expect("state");
+
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 4, 12, 0, 0)
+            .single()
+            .expect("valid instant");
+        let mtime = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(u64::try_from(now.timestamp()).expect("positive") - 10 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open state")
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .expect("set mtime");
+
+        let report = gc_stale_namespaces(
+            &state_dir,
+            "active",
+            Duration::from_secs(7 * 86_400),
+            FakeRuntime::new(false, dead_endpoint()),
+            now,
+        )
+        .await;
+
+        assert_eq!(report.removed, vec!["old".to_string()]);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_state_when_teardown_fails() {
+        let dir = TempDir::new().expect("temp dir");
+        let state_dir = dir.path().join(STATE_DIR);
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let path = state_dir.join("stale.json");
+        write_state(
+            &path,
+            &state_with(
+                "stale",
+                &(Utc::now() - chrono::Duration::days(30)).to_rfc3339(),
+                Some("stuck-container"),
+            ),
+        )
+        .expect("state");
+
+        let runtime = FakeRuntime::failing_stop(false, dead_endpoint());
+        let report = gc_stale_namespaces(
+            &state_dir,
+            "active",
+            DEFAULT_STALE_AFTER,
+            runtime,
+            Utc::now(),
+        )
+        .await;
+
+        assert!(report.removed.is_empty());
+        assert!(report.kept.contains(&KeptNamespace {
+            namespace: "stale".to_string(),
+            reason: GcReason::TeardownFailed,
+        }));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("failed to stop containers"))
+        );
+        assert!(path.exists(), "state must survive a failed teardown");
+    }
+
+    #[tokio::test]
+    async fn fresh_tears_down_previous_namespace_then_provisions() {
+        let dir = TempDir::new().expect("temp dir");
+        let state_path = dir.path().join("state.json");
+        write_state(
+            &state_path,
+            &state_with(
+                "test-namespace",
+                "2026-01-01T00:00:00Z",
+                Some("old-container"),
+            ),
+        )
+        .expect("old state");
+        let sqlite = dir.path().join("fallback.sqlite");
+        fs::write(&sqlite, b"old db").expect("old sqlite");
+
+        let plan = plan_from(&[("REDIS_URL", "redis://127.0.0.1:6379")]);
+        let runtime = FakeRuntime::new(true, dead_endpoint());
+        let mut infra =
+            make_infra(plan, InfraMode::Docker, runtime.clone(), false, &dir).with_fresh(true);
+
+        let outcome = infra.provision().await.expect("fresh provision");
+        assert!(
+            outcome
+                .services
+                .iter()
+                .any(|service| service.kind == ServiceKind::Redis
+                    && service.source == ServiceSource::Started)
+        );
+        assert_eq!(
+            runtime.log(),
+            vec![
+                "adopt:old-container".to_string(),
+                "stop_all".to_string(),
+                "available".to_string(),
+                "start:redis".to_string(),
+            ]
+        );
+        assert!(!sqlite.exists(), "fresh must drop the local database");
+        let state = InfraState::load(&state_path).expect("new state");
+        assert_eq!(state.namespace, "test-namespace");
+    }
+
+    #[tokio::test]
+    async fn fresh_fails_closed_when_teardown_fails() {
+        let dir = TempDir::new().expect("temp dir");
+        let state_path = dir.path().join("state.json");
+        write_state(
+            &state_path,
+            &state_with(
+                "test-namespace",
+                "2026-01-01T00:00:00Z",
+                Some("stuck-container"),
+            ),
+        )
+        .expect("old state");
+        let sqlite = dir.path().join("fallback.sqlite");
+        fs::write(&sqlite, b"old db").expect("old sqlite");
+
+        let plan = plan_from(&[("REDIS_URL", "redis://127.0.0.1:6379")]);
+        let runtime = FakeRuntime::failing_stop(true, dead_endpoint());
+        let mut infra =
+            make_infra(plan, InfraMode::Docker, runtime.clone(), false, &dir).with_fresh(true);
+
+        let error = infra.provision().await.expect_err("teardown must fail");
+        assert!(matches!(error, InfraError::TeardownFailed { .. }));
+        assert_eq!(
+            runtime.log(),
+            vec!["adopt:stuck-container".to_string(), "stop_all".to_string()]
+        );
+        assert!(state_path.exists(), "state must survive a failed teardown");
+        assert!(sqlite.exists(), "database must survive a failed teardown");
+    }
+
+    #[tokio::test]
+    async fn shutdown_surfaces_teardown_failure_and_keeps_state() {
+        let dir = TempDir::new().expect("temp dir");
+        let state_path = dir.path().join("state.json");
+        write_state(
+            &state_path,
+            &state_with(
+                "test-namespace",
+                "2026-01-01T00:00:00Z",
+                Some("stuck-container"),
+            ),
+        )
+        .expect("state");
+
+        let runtime = FakeRuntime::failing_stop(false, dead_endpoint());
+        let mut infra = make_infra(plan_from(&[]), InfraMode::Auto, runtime, false, &dir);
+        let error = infra.shutdown().await.expect_err("teardown must fail");
+        assert!(matches!(error, InfraError::TeardownFailed { .. }));
+        assert!(state_path.exists());
+
+        let kept_runtime = FakeRuntime::failing_stop(false, dead_endpoint());
+        let mut kept = make_infra(
+            plan_from(&[]),
+            InfraMode::Auto,
+            kept_runtime.clone(),
+            true,
+            &dir,
+        );
+        kept.shutdown().await.expect("--keep never tears down");
+        assert_eq!(kept_runtime.log(), vec!["keep_all".to_string()]);
+        assert!(state_path.exists());
     }
 }

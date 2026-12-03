@@ -215,6 +215,12 @@ pub enum Commands {
         /// Leave provisioned containers running on exit.
         #[arg(long)]
         keep: bool,
+        /// Discard this namespace's containers and state, then provision from scratch.
+        #[arg(long)]
+        fresh: bool,
+        /// Sweep inactive dev namespaces older than this (7d, 24h, 90m, or seconds; default 7d).
+        #[arg(long, value_parser = crate::commands::dev_infra::parse_duration)]
+        stale_after: Option<std::time::Duration>,
         /// Do not start the dashboard UI.
         #[arg(long)]
         no_ui: bool,
@@ -482,5 +488,55 @@ mod tests {
             }
             _ => panic!("expected the mcp command"),
         }
+    }
+
+    #[test]
+    fn dev_parses_fresh_and_stale_after() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "dev",
+            "--fresh",
+            "--stale-after",
+            "24h",
+            "--keep",
+            "--infra",
+            "docker",
+        ])
+        .expect("dev command parses");
+        match cli.command {
+            Some(Commands::Dev {
+                fresh,
+                stale_after,
+                keep,
+                infra,
+                ..
+            }) => {
+                assert!(fresh);
+                assert_eq!(stale_after, Some(std::time::Duration::from_secs(86_400)));
+                assert!(keep);
+                assert_eq!(infra, crate::commands::dev_infra::InfraMode::Docker);
+            }
+            _ => panic!("expected the dev command"),
+        }
+    }
+
+    #[test]
+    fn dev_stale_after_is_optional() {
+        let cli = Cli::try_parse_from(["rume", "dev"]).expect("dev command parses");
+        match cli.command {
+            Some(Commands::Dev {
+                fresh, stale_after, ..
+            }) => {
+                assert!(!fresh);
+                assert!(stale_after.is_none());
+            }
+            _ => panic!("expected the dev command"),
+        }
+    }
+
+    #[test]
+    fn dev_rejects_invalid_stale_after() {
+        assert!(Cli::try_parse_from(["rume", "dev", "--stale-after", "7w"]).is_err());
+        assert!(Cli::try_parse_from(["rume", "dev", "--stale-after", "soon"]).is_err());
     }
 }
