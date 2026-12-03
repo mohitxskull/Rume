@@ -1,9 +1,10 @@
 //! HTML-first views for Rume: trusted markup, escaped interpolation, typed head
-//! metadata, layouts, and an inspectable `html!` macro.
+//! metadata, layouts, async components, and streaming suspense boundaries.
 //!
 //! Every interpolated value is escaped unless it is already [`Html`]; raw
 //! markup requires the explicit [`Html::raw`] constructor. Components are plain
-//! functions over [`ViewContext`] — there is no runtime component registry.
+//! functions or values over [`ViewContext`] — there is no runtime component
+//! registry.
 //!
 //! # Example
 //!
@@ -27,19 +28,49 @@
 //! assert!(page.as_str().contains("data-tenant=\"acme\""));
 //! ```
 //!
+//! # Streaming and suspense
+//!
+//! [`View::render_stream`] flushes the document shell first and then emits body
+//! fragments in declaration order, even when a later fragment resolves first.
+//! A suspense boundary is a fragment with a fallback and an optional timeout:
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use rume_views::{Html, View, ViewContext, ViewError};
+//!
+//! let view = View::page("Dashboard").suspense_with_timeout(
+//!     Html::raw("<p>loading…</p>"),
+//!     async { Ok::<_, ViewError>(Html::raw("<p>metrics</p>")) },
+//!     Duration::from_secs(5),
+//! );
+//!
+//! let _stream = view.render_stream(&ViewContext::new());
+//! ```
+//!
+//! V2 ships the builder API ([`View::suspense`], [`View::suspense_with_timeout`],
+//! [`Fragment::suspense`]). The `@suspense` form inside [`html!`] is not part of
+//! V2: `html!` stays a synchronous markup builder.
+//!
 //! When rendering through the `rume` facade (`rume::views`), the
 //! `crate = rume_views;` prefix is unnecessary: the macro defaults to
 //! `::rume::views`.
 
 #![forbid(unsafe_code)]
 
+pub mod component;
 pub mod context;
+pub mod fragment;
 pub mod html;
+pub mod stream;
 pub mod view;
 
-pub use context::{Component, ViewContext};
+pub use component::{AsyncComponent, Component, ComponentFuture, ViewError};
+pub use context::ViewContext;
+pub use fragment::Fragment;
 pub use html::{Html, escape_attribute, escape_text};
 pub use rume_macros::html;
+pub use stream::{StreamingView, ViewStream};
 pub use view::{Head, Layout, Page, View};
 
 #[doc(hidden)]

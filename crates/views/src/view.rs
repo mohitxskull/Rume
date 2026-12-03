@@ -1,7 +1,14 @@
-//! Full-page composition: typed head metadata, layouts, and [`View`].
+//! Full-page composition: typed head metadata, layouts, [`View`], and
+//! streaming.
 
+use std::future::Future;
+use std::time::Duration;
+
+use crate::component::Component;
 use crate::context::ViewContext;
+use crate::fragment::Fragment;
 use crate::html::{Html, escape_attribute, escape_text};
+use crate::stream::ViewStream;
 
 /// Typed document metadata rendered into `<head>`.
 ///
@@ -129,6 +136,11 @@ pub struct Page {
 }
 
 /// A layout renders a [`Page`] into a complete HTML document.
+///
+/// Layouts are synchronous in V2. When a view with a custom layout is
+/// streamed, the document is rendered as a single chunk and deferred
+/// fragments contribute their fallbacks; use the default layout (or
+/// [`View::render_stream`] directly) for true streaming.
 pub type Layout = fn(&ViewContext, Page) -> Html;
 
 /// A complete HTML page.
@@ -147,10 +159,10 @@ pub type Layout = fn(&ViewContext, Page) -> Html;
 /// assert!(html.as_str().contains("<title>Home · Example</title>"));
 /// assert!(html.as_str().contains("<h1>Hello</h1>"));
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct View {
     head: Head,
-    body: Html,
+    body: Vec<Fragment>,
     layout: Option<Layout>,
 }
 
@@ -159,7 +171,7 @@ impl View {
     pub fn page(title: impl Into<String>) -> Self {
         Self {
             head: Head::new().title(title),
-            body: Html::empty(),
+            body: Vec::new(),
             layout: None,
         }
     }
@@ -176,44 +188,133 @@ impl View {
         self
     }
 
-    /// Sets the rendered body.
-    pub fn body(mut self, body: Html) -> Self {
-        self.body = body;
+    /// Appends a body fragment.
+    ///
+    /// Unlike V1, repeated calls append instead of replacing: a streaming body
+    /// is an ordered sequence of fragments.
+    pub fn body(mut self, body: impl Into<Fragment>) -> Self {
+        self.body.push(body.into());
         self
     }
 
-    /// Renders the page with `ctx`, using the configured layout or the default
-    /// document layout.
+    /// Appends an explicit fragment.
+    pub fn fragment(mut self, fragment: Fragment) -> Self {
+        self.body.push(fragment);
+        self
+    }
+
+    /// Appends a component.
+    pub fn component<C>(self, component: C) -> Self
+    where
+        C: Component + Send + 'static,
+        C::Future: 'static,
+    {
+        self.fragment(Fragment::component(component))
+    }
+
+    /// Appends a deferred fragment from a future.
+    pub fn deferred<F>(self, future: F) -> Self
+    where
+        F: Future<Output = Result<Html, crate::ViewError>> + Send + 'static,
+    {
+        self.fragment(Fragment::future(future))
+    }
+
+    /// Appends a suspense boundary.
+    pub fn suspense<F>(self, fallback: impl Into<Html>, future: F) -> Self
+    where
+        F: Future<Output = Result<Html, crate::ViewError>> + Send + 'static,
+    {
+        self.fragment(Fragment::suspense_future(fallback, future))
+    }
+
+    /// Appends a suspense boundary with a per-boundary timeout.
+    pub fn suspense_with_timeout<F>(
+        self,
+        fallback: impl Into<Html>,
+        future: F,
+        timeout: Duration,
+    ) -> Self
+    where
+        F: Future<Output = Result<Html, crate::ViewError>> + Send + 'static,
+    {
+        self.fragment(Fragment::suspense_future(fallback, future).with_timeout(timeout))
+    }
+
+    /// Renders the page synchronously.
+    ///
+    /// Deferred fragments cannot be awaited here: each contributes its fallback
+    /// (empty for plain deferred fragments). Use [`View::render_stream`] to run
+    /// them.
     pub fn render(&self, ctx: &ViewContext) -> Html {
+        let mut body = Html::empty();
+        for fragment in &self.body {
+            body.push(fragment.fallback());
+        }
         let page = Page {
             head: self.head.clone(),
-            body: self.body.clone(),
+            body,
         };
         match self.layout {
             Some(layout) => layout(ctx, page),
             None => document_layout(ctx, page),
         }
     }
+
+    /// Renders the page as an ordered stream of HTML chunks.
+    ///
+    /// The document shell (doctype, `<head>`, and the opening `<body>`) is the
+    /// first chunk, before any body fragment is awaited. Body fragments are
+    /// then emitted in declaration order even when later fragments resolve
+    /// first, and the closing tags are the final chunk.
+    ///
+    /// Suspense boundaries record their errors on the returned
+    /// [`ViewStream`] instead of failing the page. Timeouts need a Tokio
+    /// runtime with time enabled.
+    pub fn render_stream(self, ctx: &ViewContext) -> ViewStream {
+        let View { head, body, layout } = self;
+        if let Some(layout) = layout {
+            let mut fallback_body = Html::empty();
+            for fragment in &body {
+                fallback_body.push(fragment.fallback());
+            }
+            let page = Page {
+                head,
+                body: fallback_body,
+            };
+            return ViewStream::single(layout(ctx, page));
+        }
+
+        let (prefix, suffix) = document_shell(&head);
+        ViewStream::streaming(Html::raw(prefix), Html::raw(suffix), body, ctx)
+    }
 }
 
 /// The default layout: a complete, standards-shaped HTML document.
 fn document_layout(_ctx: &ViewContext, page: Page) -> Html {
-    let mut doc = String::from(
+    let (mut doc, suffix) = document_shell(&page.head);
+    doc.push_str(page.body.as_str());
+    doc.push_str(&suffix);
+    Html::raw(doc)
+}
+
+/// The streaming document shell: everything through `<body>`, plus the closing
+/// suffix.
+fn document_shell(head: &Head) -> (String, String) {
+    let mut prefix = String::from(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n\
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
     );
 
-    let head = page.head.render();
+    let head = head.render();
     if !head.is_empty() {
-        doc.push_str(head.as_str());
-        doc.push('\n');
+        prefix.push_str(head.as_str());
+        prefix.push('\n');
     }
 
-    doc.push_str("</head>\n<body>");
-    doc.push_str(page.body.as_str());
-    doc.push_str("</body>\n</html>");
-    Html::raw(doc)
+    prefix.push_str("</head>\n<body>");
+    (prefix, String::from("</body>\n</html>"))
 }
 
 #[cfg(test)]
@@ -306,5 +407,16 @@ mod tests {
             "<!DOCTYPE html><html><head><title>Dashboard</title></head>\
              <body data-tenant=\"acme\"><h1>Dashboard</h1></body></html>"
         );
+    }
+
+    #[test]
+    fn synchronous_render_uses_deferred_fallbacks() {
+        let view = View::page("Slow").suspense(
+            Html::raw("<p>loading</p>"),
+            std::future::pending::<Result<Html, crate::ViewError>>(),
+        );
+
+        let rendered = view.render(&ViewContext::new());
+        assert!(rendered.as_str().contains("<p>loading</p>"));
     }
 }

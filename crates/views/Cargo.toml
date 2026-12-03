@@ -11,3 +11,17 @@ description = "Typed, escaped HTML views, layouts, and head metadata for Rume."
 rume-foundation.workspace = true
 # `html!` markup macro.
 rume-macros = { path = "../macro", version = "=0.1.0" }
+# Streaming responses and the `IntoResponse` adapter.
+axum.workspace = true
+# Stream combinators for the streaming renderer.
+futures-util.workspace = true
+# Per-boundary suspense timeouts.
+tokio = { workspace = true, features = ["time"] }
+# Typed view errors.
+thiserror.workspace = true
+# Redacted fragment-failure logs.
+tracing.workspace = true
+
+[dev-dependencies]
+# Paused-clock timeout tests and the async test runtime.
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
