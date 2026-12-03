@@ -40,7 +40,11 @@ pub use rume_grpc as grpc;
 pub use rume_http::client;
 pub use rume_http::http_cache;
 pub use rume_http::pagination;
-pub use rume_http::realtime;
+/// Real-time WebSocket/SSE transport plus presence migration registration.
+pub mod realtime {
+    pub use rume_http::broadcast::presence::{RUME_PRESENCE_MIGRATION_ID, presence_migration};
+    pub use rume_http::realtime::*;
+}
 pub use rume_http::resilience;
 #[cfg(feature = "scim")]
 pub use rume_http::scim;
@@ -130,3 +134,43 @@ pub use rume_data::{MetricsRegistryPoolExt, params};
 #[cfg(feature = "model")]
 pub use rume_macros::Model;
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_migration_is_registered_through_the_facade() {
+        for dialect in ["postgres", "mysql", "sqlite"] {
+            let migration = realtime::presence_migration(dialect)
+                .unwrap_or_else(|| panic!("{dialect} presence migration"));
+            assert_eq!(migration.id, realtime::RUME_PRESENCE_MIGRATION_ID);
+            let migrator = persistence::migration::Migrator::new().add_migration(migration);
+            assert_eq!(migrator.migrations().len(), 1);
+            assert_eq!(
+                migrator.migrations()[0].id,
+                realtime::RUME_PRESENCE_MIGRATION_ID
+            );
+        }
+        assert!(realtime::presence_migration("oracle").is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn presence_migration_applies_on_sqlite_through_the_facade() {
+        let backend = persistence::sqlite::SqliteBackend::in_memory()
+            .await
+            .expect("sqlite in-memory backend");
+        let migrator = persistence::migration::Migrator::new().add_migration(
+            realtime::presence_migration("sqlite").expect("sqlite presence migration"),
+        );
+        let summary = migrator
+            .run_pending(&backend)
+            .await
+            .expect("apply presence migration");
+        assert_eq!(
+            summary.applied,
+            vec![realtime::RUME_PRESENCE_MIGRATION_ID.to_string()]
+        );
+    }
+}

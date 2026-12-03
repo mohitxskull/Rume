@@ -50,6 +50,7 @@ postgres = [
     "rume-data/postgres",
     "rume-messaging/postgres",
     "rume-security/postgres",
+    "rume-http/postgres",
     "rume-enterprise/postgres",
     "rume-testing?/postgres",
 ]
