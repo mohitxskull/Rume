@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod dev;
 mod dev_dashboard;
+pub(crate) mod dev_infra;
 mod dev_logs;
 mod dev_supervisor;
 mod doctor;
@@ -161,6 +162,8 @@ pub async fn run(cli: Cli) {
             no_migrate,
             debounce_ms,
             role,
+            infra,
+            keep,
             no_ui,
             ui_addr,
             app_addr,
@@ -172,6 +175,8 @@ pub async fn run(cli: Cli) {
                 no_migrate,
                 debounce_ms,
                 role,
+                infra,
+                keep,
                 no_ui,
                 ui_addr,
                 app_addr,

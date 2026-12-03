@@ -5689,6 +5689,7 @@ dependencies = [
  "sqlparser",
  "syn 3.0.10",
  "tempfile",
+ "testcontainers-modules",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "unicode-width",

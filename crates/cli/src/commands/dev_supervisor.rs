@@ -463,6 +463,7 @@ pub struct ProcessSpawner {
     base_args: Vec<String>,
     log_buffer: Option<LogBuffer>,
     dev_token: Option<String>,
+    env: BTreeMap<String, String>,
 }
 
 impl ProcessSpawner {
@@ -473,7 +474,14 @@ impl ProcessSpawner {
             base_args,
             log_buffer: None,
             dev_token: None,
+            env: BTreeMap::new(),
         }
+    }
+
+    /// Injects environment variables (for example provisioned infrastructure URLs).
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
     }
 
     /// Captures child output into `buffer` in addition to printing it.
@@ -504,6 +512,9 @@ impl RoleSpawner for ProcessSpawner {
 
         if let Some(token) = &self.dev_token {
             command.env("RUME_DEV_TOKEN", token);
+        }
+        for (key, value) in &self.env {
+            command.env(key, value);
         }
 
         let mut child = command

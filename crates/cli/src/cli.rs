@@ -196,6 +196,12 @@ pub enum Commands {
         /// Roles to supervise (repeatable or comma-separated): server, worker, scheduler, relay.
         #[arg(long, value_delimiter = ',')]
         role: Vec<String>,
+        /// Local infrastructure policy: auto (reuse, then Docker, then local fallback), docker, or none.
+        #[arg(long, value_enum, default_value = "auto")]
+        infra: crate::commands::dev_infra::InfraMode,
+        /// Leave provisioned containers running on exit.
+        #[arg(long)]
+        keep: bool,
         /// Do not start the dashboard UI.
         #[arg(long)]
         no_ui: bool,

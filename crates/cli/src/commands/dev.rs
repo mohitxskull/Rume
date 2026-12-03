@@ -14,6 +14,9 @@ use console::style;
 use tokio::sync::mpsc;
 
 use crate::commands::dev_dashboard::{DashboardConfig, DashboardHandle, start as start_dashboard};
+use crate::commands::dev_infra::{
+    DevInfra, InfraMode, InfraOutcome, InfraPlan, PlannedInfra, detect_branch, namespace_for,
+};
 use crate::commands::dev_logs::LogBuffer;
 use crate::commands::dev_supervisor::{
     DevRole, ProcessSpawner, Supervisor, SupervisorCommand, SupervisorConfig, SupervisorReport,
@@ -29,15 +32,12 @@ pub async fn run(
     no_migrate: bool,
     debounce_ms: u64,
     roles: Vec<String>,
+    infra_mode: InfraMode,
+    keep: bool,
     no_ui: bool,
     ui_addr: SocketAddr,
     app_addr: SocketAddr,
 ) {
-    if !no_migrate && Path::new("migrations").is_dir() {
-        println!("{}", style("Running pending database migrations...").cyan());
-        crate::commands::db::migrate().await;
-    }
-
     let roles = match parse_roles(&roles) {
         Ok(roles) => roles,
         Err(err) => {
@@ -54,6 +54,81 @@ pub async fn run(
             )
             .yellow()
         );
+    }
+
+    let explicit_watch = !watch.is_empty();
+    let mut watch_paths = resolve_watch_paths(watch);
+    if watch_paths.is_empty() {
+        if explicit_watch {
+            eprintln!(
+                "{}",
+                style("error: none of the specified --watch paths exist").red()
+            );
+            std::process::exit(1);
+        }
+        watch_paths.push(PathBuf::from("."));
+    }
+
+    // Provision infrastructure before migrations: the migrator must target the
+    // same database the supervised children will use.
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let branch = detect_branch(&project_root);
+    let namespace = namespace_for(&project_root, branch.as_deref());
+    let plan = match rume::env::ResolvedEnv::load() {
+        Ok(env) => {
+            // `DATABASE_URL` may also come from `[database] url` in config/app*.toml;
+            // reuse the migrator's resolution so the plan matches what migrations see.
+            let config_database_url = crate::commands::db::resolve_db_url().ok().flatten();
+            InfraPlan::from_lookup(|key| {
+                let value = env.get(key).map(str::to_string);
+                if key == "DATABASE_URL" {
+                    value.or_else(|| config_database_url.clone())
+                } else {
+                    value
+                }
+            })
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                style(format!(
+                    "warning: failed to resolve environment for infrastructure planning: {err}"
+                ))
+                .yellow()
+            );
+            InfraPlan::from_lookup(|_| None)
+        }
+    };
+    println!(
+        "{}",
+        style(format!(
+            "Provisioning local infrastructure (namespace {namespace}, mode {}).",
+            infra_mode.as_str()
+        ))
+        .cyan()
+    );
+    let mut infra = PlannedInfra::docker(plan, infra_mode, &project_root, namespace, keep);
+    let infra_outcome = match infra.provision().await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("{}", style(format!("error: {err}")).red());
+            infra.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    print_infra_outcome(&infra_outcome);
+
+    if !no_migrate && Path::new("migrations").is_dir() {
+        println!("{}", style("Running pending database migrations...").cyan());
+        if let Err(err) = crate::commands::db::migrate_checked(
+            infra_outcome.env.get("DATABASE_URL").map(String::as_str),
+        )
+        .await
+        {
+            eprintln!("{}", style(err).red());
+            infra.shutdown().await;
+            std::process::exit(1);
+        }
     }
 
     let log_buffer = LogBuffer::new(2000);
@@ -90,19 +165,6 @@ pub async fn run(
         }
     };
 
-    let explicit_watch = !watch.is_empty();
-    let mut watch_paths = resolve_watch_paths(watch);
-    if watch_paths.is_empty() {
-        if explicit_watch {
-            eprintln!(
-                "{}",
-                style("error: none of the specified --watch paths exist").red()
-            );
-            std::process::exit(1);
-        }
-        watch_paths.push(PathBuf::from("."));
-    }
-
     let mut prev_snapshot = snapshot_tree(&watch_paths);
     let mut debouncer = Debouncer::new(Duration::from_millis(debounce_ms));
     let poll_ms = (debounce_ms / 3).clamp(50, 200);
@@ -111,7 +173,7 @@ pub async fn run(
 
     let mut pending_spec: Option<CommandSpec> = None;
 
-    loop {
+    'run: loop {
         let spec = match pending_spec.take() {
             Some(spec) => spec,
             None => match build_command_spec(bin.as_deref()).await {
@@ -128,8 +190,7 @@ pub async fn run(
                         .await,
                         WaitOutcome::Interrupted
                     ) {
-                        stop_dashboard(&mut dashboard).await;
-                        return;
+                        break 'run;
                     }
                     continue;
                 }
@@ -152,7 +213,8 @@ pub async fn run(
 
         let spawner = ProcessSpawner::new(spec.program, spec.args)
             .with_log_buffer(log_buffer.clone())
-            .with_dev_token(dev_token.clone());
+            .with_dev_token(dev_token.clone())
+            .with_env(infra_outcome.env.clone());
         let supervisor = Supervisor::new(
             spawner,
             SupervisorConfig {
@@ -171,13 +233,12 @@ pub async fn run(
                     let _ = commands_tx.send(SupervisorCommand::Shutdown).await;
                     let report = supervisor_task.await.unwrap_or_default();
                     print_supervisor_report(&report);
-                    stop_dashboard(&mut dashboard).await;
-                    return;
+                    break 'run;
                 }
                 result = &mut supervisor_task => {
                     let report = result.unwrap_or_default();
                     print_supervisor_report(&report);
-                    return;
+                    break 'run;
                 }
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -213,6 +274,11 @@ pub async fn run(
             }
         }
     }
+
+    stop_dashboard(&mut dashboard).await;
+    // Why: the supervisor has already drained every child; infrastructure is
+    // the last thing to go so no server is ever left pointing at a dead service.
+    infra.shutdown().await;
 }
 
 /// A resolved command that launches the application binary (or `cargo run` fallback).
@@ -280,6 +346,20 @@ async fn wait_for_change(
 async fn stop_dashboard(dashboard: &mut Option<DashboardHandle>) {
     if let Some(handle) = dashboard.take() {
         handle.shutdown().await;
+    }
+}
+
+fn print_infra_outcome(outcome: &InfraOutcome) {
+    for warning in &outcome.warnings {
+        eprintln!("{}", style(format!("warning: {warning}")).yellow().bold());
+    }
+    for service in &outcome.services {
+        println!(
+            "  {:<10} {:<9} {}",
+            service.kind.as_str(),
+            service.source.as_str(),
+            service.endpoint.as_deref().unwrap_or("-")
+        );
     }
 }
 

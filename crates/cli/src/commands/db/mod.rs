@@ -498,25 +498,40 @@ pub async fn status() {
 }
 
 pub async fn migrate() {
-    let db_url = match resolve_db_url() {
-        Ok(Some(url)) => url,
-        Ok(None) => {
-            eprintln!("{}", style("error: DATABASE_URL is not set and database.url was not found in config/app.toml").red());
-            std::process::exit(1);
-        }
-        Err(err) => {
-            eprintln!("{}", style(format!("error: {err}")).red());
-            std::process::exit(1);
-        }
+    migrate_with_url(None).await;
+}
+
+/// Runs pending migrations against `url_override` when provided.
+///
+/// `rume dev` provisions infrastructure first and passes the final
+/// `DATABASE_URL` here so migrations target the same database as the children.
+pub async fn migrate_with_url(url_override: Option<&str>) {
+    if let Err(err) = migrate_checked(url_override).await {
+        eprintln!("{}", style(err).red());
+        std::process::exit(1);
+    }
+}
+
+/// Runs pending migrations and returns the error instead of exiting.
+///
+/// Used by `rume dev` so provisioned infrastructure can be shut down before
+/// the process exits.
+pub async fn migrate_checked(url_override: Option<&str>) -> Result<(), String> {
+    let db_url = match url_override {
+        Some(url) => url.to_string(),
+        None => match resolve_db_url() {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                return Err(
+                    "error: DATABASE_URL is not set and database.url was not found in config/app.toml"
+                        .to_string(),
+                );
+            }
+            Err(err) => return Err(format!("error: {err}")),
+        },
     };
 
-    let (handle, dialect) = match connect_backend(&db_url).await {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("{}", style(err).red());
-            std::process::exit(1);
-        }
-    };
+    let (handle, dialect) = connect_backend(&db_url).await?;
 
     let migrator = discover_local_migrations().with_rume_core(dialect);
 
@@ -547,11 +562,9 @@ pub async fn migrate() {
                     .bold()
                 );
             }
+            Ok(())
         }
-        Err(e) => {
-            eprintln!("{}", style(format!("error: migration failed: {e}")).red());
-            std::process::exit(1);
-        }
+        Err(e) => Err(format!("error: migration failed: {e}")),
     }
 }
 
