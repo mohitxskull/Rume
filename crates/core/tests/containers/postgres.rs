@@ -1248,6 +1248,18 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
                 .expect("backdate lease_expires_at");
         }
     };
+    let delete_job = |job_id: String| {
+        let backend = pool.backend();
+        async move {
+            backend
+                .execute_params(
+                    "DELETE FROM rume_jobs WHERE id = $1",
+                    &[DbValue::Text(job_id)],
+                )
+                .await
+                .expect("delete test job");
+        }
+    };
 
     // 1. Test ack rejection on expired lease
     let job1_id = queue
@@ -1258,6 +1270,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
         .await
         .expect("enqueue job 1");
     let job1 = queue.dequeue().await.unwrap().unwrap();
+    assert_eq!(job1.id, job1_id);
     let token1 = job1.lease_token.clone().unwrap();
 
     expire_job(job1_id.clone()).await;
@@ -1267,6 +1280,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
         ack_res.is_err(),
         "ack must be rejected when lease has expired, even before peer worker claims"
     );
+    delete_job(job1_id).await;
 
     // 2. Test nack rejection on expired lease
     let job2_id = queue
@@ -1277,15 +1291,17 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
         .await
         .expect("enqueue job 2");
     let job2 = queue.dequeue().await.unwrap().unwrap();
+    assert_eq!(job2.id, job2_id);
     let token2 = job2.lease_token.clone().unwrap();
 
-    expire_job(job2_id).await;
+    expire_job(job2_id.clone()).await;
 
     let nack_res = queue.nack(job2, &token2, Duration::from_secs(1)).await;
     assert!(
         nack_res.is_err(),
         "nack must be rejected when lease has expired"
     );
+    delete_job(job2_id).await;
 
     // 3. Test dead_letter rejection on expired lease
     let job3_id = queue
@@ -1296,6 +1312,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
         .await
         .expect("enqueue job 3");
     let job3 = queue.dequeue().await.unwrap().unwrap();
+    assert_eq!(job3.id, job3_id);
     let token3 = job3.lease_token.clone().unwrap();
 
     expire_job(job3_id).await;
