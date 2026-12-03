@@ -38,6 +38,9 @@ pub enum BroadcastError {
     /// Broadcasting is temporarily unavailable (for example during shutdown).
     #[error("broadcasting is temporarily unavailable")]
     Unavailable,
+    /// No broadcast job queue is configured on the dispatcher.
+    #[error("broadcast queue is not configured")]
+    QueueUnavailable,
     /// The event payload could not be serialized.
     #[error("broadcast payload could not be serialized")]
     Payload,
@@ -59,7 +62,7 @@ impl IntoResponse for BroadcastError {
                 AppError::internal("broadcast failed").into_response()
             }
             Self::Denied => AppError::Forbidden.into_response(),
-            Self::Unavailable => AppError::Public {
+            Self::Unavailable | Self::QueueUnavailable => AppError::Public {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "BROADCAST_UNAVAILABLE",
                 message: "broadcasting is temporarily unavailable".to_string(),

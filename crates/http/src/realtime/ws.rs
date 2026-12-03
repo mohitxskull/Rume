@@ -6,13 +6,14 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Path, WebSocketUpgrade};
 use axum::response::Response;
 
-use crate::realtime::auth::RealtimeAuth;
+use crate::realtime::auth::{RealtimeAuth, SocketId};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv, RealtimeSubscription};
 
 /// Axum handler upgrading a request to a tenant-scoped WebSocket room stream.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth: RealtimeAuth,
+    socket_id: SocketId,
     Path(room): Path<String>,
     Extension(hub): Extension<RealtimeHub>,
 ) -> Result<Response, RealtimeError> {
@@ -20,9 +21,9 @@ pub async fn ws_handler(
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     let max_size = hub.config().max_message_size;
 
-    Ok(ws
-        .max_message_size(max_size)
-        .on_upgrade(move |socket| handle_ws_socket(socket, hub, sub, auth, room)))
+    Ok(ws.max_message_size(max_size).on_upgrade(move |socket| {
+        handle_ws_socket(socket, hub, sub, auth, room, socket_id.into_socket_id())
+    }))
 }
 
 async fn send_with_timeout(
@@ -44,6 +45,7 @@ async fn handle_ws_socket(
     mut sub: RealtimeSubscription,
     auth: RealtimeAuth,
     room: String,
+    socket_id: String,
 ) {
     let _conn_guard = hub.track_connection();
     let hb_interval = hub.config().heartbeat_interval;
@@ -64,6 +66,9 @@ async fn handle_ws_socket(
         tokio::select! {
             recv = sub.recv() => match recv {
                 RealtimeRecv::Event(ev) => {
+                    if ev.is_excluded_for(&socket_id) {
+                        continue;
+                    }
                     match serde_json::to_string(&ev) {
                         Ok(json) => {
                             if !send_with_timeout(&mut socket, Message::Text(json.into()), hb_timeout).await {

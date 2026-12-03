@@ -81,7 +81,7 @@ pub enum ChannelNameError {
 /// Constructors are infallible for ergonomics; call [`Channel::validate`]
 /// (or use [`Channel::parse_wire_name`]) before delivering to reject invalid
 /// names with a typed [`BroadcastError`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Channel {
     /// Open channel, e.g. `orders.42`.
     Public(String),

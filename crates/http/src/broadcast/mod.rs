@@ -5,6 +5,8 @@
 //!
 //! - [`Broadcast`] declares the channels and payload of a broadcastable event.
 //! - [`BroadcastDispatcher`] delivers an event to each channel's tenant-scoped room.
+//! - [`BroadcastJob`] carries a broadcast through a durable [`JobQueue`](rume_messaging::jobs::JobQueue).
+//! - [`PresenceStore`] tracks presence members with heartbeat expiry.
 //! - [`ChannelRegistry`] authorizes private/presence subscriptions by pattern.
 //! - [`broadcasting_auth_router`] serves `POST /broadcasting/auth`.
 //! - [`BroadcastFake`] records deliveries for instance-scoped test assertions.
@@ -17,6 +19,8 @@ pub mod channel;
 pub mod dispatcher;
 pub mod error;
 pub mod event;
+pub mod job;
+pub mod presence;
 pub mod registry;
 
 pub use auth::{
@@ -24,9 +28,14 @@ pub use auth::{
     broadcasting_auth_handler, broadcasting_auth_route, broadcasting_auth_router,
 };
 pub use channel::{Channel, ChannelKind, ChannelNameError, MAX_CHANNEL_WIRE_NAME_LEN};
-pub use dispatcher::{BroadcastDelivery, BroadcastDispatcher, BroadcastFake, RecordedBroadcast};
+pub use dispatcher::{
+    BoundChannelSend, BroadcastDelivery, BroadcastDispatcher, BroadcastFake, BroadcastOptions,
+    BroadcastOutcome, ChannelSend, RecordedBroadcast, presence, private, public,
+};
 pub use error::BroadcastError;
 pub use event::Broadcast;
+pub use job::{BroadcastJob, BroadcastJobHandler, DEFAULT_BROADCAST_QUEUE};
+pub use presence::{DEFAULT_PRESENCE_TTL, InMemoryPresenceStore, PresenceError, PresenceStore};
 pub use registry::{
     BroadcastAuthContext, ChannelAuthorization, ChannelParams, ChannelRegistry, Member,
 };
