@@ -159,6 +159,42 @@ pub struct Commit {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Filter applied by [`Store::list`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunFilter {
+    /// Only return runs with this status.
+    pub status: Option<RunStatus>,
+    /// Only return runs of this workflow name.
+    pub name: Option<String>,
+    /// Maximum number of runs to return.
+    pub limit: Option<usize>,
+}
+
+impl RunFilter {
+    /// Creates an empty filter (all runs, no limit).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restricts the result to `status`.
+    pub fn status(mut self, status: RunStatus) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Restricts the result to runs of `name`.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Caps the number of returned runs.
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
 /// Store failures.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -183,6 +219,33 @@ pub trait Store: Send + Sync + 'static {
 
     /// Atomically appends entries and applies the resulting status/output.
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Lists runs matching `filter`, newest first.
+    fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
+
+    /// Cancels a non-terminal run.
+    ///
+    /// `reason`, when present, is kept in the run's error column so `show` can
+    /// display it. Returns `false` when the run does not exist or is already
+    /// terminal.
+    fn cancel(&self, id: &RunId, reason: Option<String>)
+    -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    /// Moves a failed run back to `Pending`, clearing its error and wake time.
+    ///
+    /// The journal is kept, so replay still returns every recorded step result
+    /// (including recorded failures) and completed steps are never re-executed.
+    /// A run that failed inside a recorded step will replay that same failure
+    /// unless the workflow code no longer reaches the failed entry; retry is
+    /// intended for runs that failed outside a step (for example after a crash)
+    /// or after the workflow was fixed.
+    fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    /// Deletes terminal runs last updated before `before`, returning the count.
+    fn prune(&self, before: DateTime<Utc>) -> BoxFuture<'_, Result<u64, StoreError>>;
+
+    /// Returns sleeping runs whose wake time is at or before `now`, earliest first.
+    fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
 }
 
 /// In-memory store for tests and local tooling.
@@ -287,6 +350,105 @@ impl Store for InMemoryStore {
             Ok(())
         })
     }
+
+    fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            let runs = self
+                .runs
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut records: Vec<RunRecord> = runs
+                .values()
+                .filter(|run| filter.status.is_none_or(|status| run.status == status))
+                .filter(|run| filter.name.as_deref().is_none_or(|name| run.name == name))
+                .cloned()
+                .collect();
+            records.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            if let Some(limit) = filter.limit {
+                records.truncate(limit);
+            }
+            Ok(records)
+        })
+    }
+
+    fn cancel(
+        &self,
+        id: &RunId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(run) = runs.get_mut(&id) else {
+                return Ok(false);
+            };
+            if run.status.is_terminal() {
+                return Ok(false);
+            }
+            run.status = RunStatus::Cancelled;
+            run.wake_at = None;
+            run.error = reason;
+            run.updated_at = rume_foundation::time::now();
+            Ok(true)
+        })
+    }
+
+    fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(run) = runs.get_mut(&id) else {
+                return Ok(false);
+            };
+            if run.status != RunStatus::Failed {
+                return Ok(false);
+            }
+            run.status = RunStatus::Pending;
+            run.wake_at = None;
+            run.error = None;
+            run.updated_at = rume_foundation::time::now();
+            Ok(true)
+        })
+    }
+
+    fn prune(&self, before: DateTime<Utc>) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let previous = runs.len();
+            runs.retain(|_, run| !(run.status.is_terminal() && run.updated_at < before));
+            Ok((previous - runs.len()) as u64)
+        })
+    }
+
+    fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            let runs = self
+                .runs
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut records: Vec<RunRecord> = runs
+                .values()
+                .filter(|run| run.status == RunStatus::Sleeping)
+                .filter(|run| run.wake_at.is_some_and(|wake_at| wake_at <= now))
+                .cloned()
+                .collect();
+            records.sort_by(|a, b| a.wake_at.cmp(&b.wake_at).then_with(|| a.id.cmp(&b.id)));
+            Ok(records)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -359,5 +521,165 @@ mod tests {
             .await
             .expect_err("must fail");
         assert!(matches!(err, StoreError::NotFound(_)));
+    }
+
+    async fn seed(store: &InMemoryStore, id: &str, name: &str, created: i64) {
+        store
+            .create(NewRun {
+                id: RunId::from(id),
+                name: name.to_string(),
+                input: b"input".to_vec(),
+                created_at: at(created),
+            })
+            .await
+            .expect("create");
+    }
+
+    async fn set_status(
+        store: &InMemoryStore,
+        id: &str,
+        status: RunStatus,
+        wake_at: Option<i64>,
+        error: Option<&str>,
+        updated: i64,
+    ) {
+        store
+            .commit(
+                &RunId::from(id),
+                Commit {
+                    entries: Vec::new(),
+                    status,
+                    wake_at: wake_at.map(at),
+                    output: None,
+                    error: error.map(str::to_string),
+                    updated_at: at(updated),
+                },
+            )
+            .await
+            .expect("commit");
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_status_and_name_and_returns_newest_first() {
+        let store = InMemoryStore::new();
+        seed(&store, "a", "alpha", 100).await;
+        seed(&store, "b", "beta", 200).await;
+        seed(&store, "c", "alpha", 300).await;
+        seed(&store, "d", "alpha", 400).await;
+        set_status(&store, "c", RunStatus::Failed, None, Some("boom"), 310).await;
+
+        let all = store.list(RunFilter::new()).await.expect("list");
+        assert_eq!(
+            all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d", "c", "b", "a"]
+        );
+
+        let failed = store
+            .list(RunFilter::new().status(RunStatus::Failed))
+            .await
+            .expect("list");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].id.as_str(), "c");
+
+        let alpha = store
+            .list(RunFilter::new().name("alpha").limit(2))
+            .await
+            .expect("list");
+        assert_eq!(
+            alpha.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d", "c"]
+        );
+
+        assert!(
+            store
+                .list(RunFilter::new().limit(0))
+                .await
+                .expect("list")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_and_retry_only_transition_eligible_runs() {
+        let store = InMemoryStore::new();
+        seed(&store, "active", "wf", 100).await;
+        seed(&store, "failed", "wf", 200).await;
+        seed(&store, "done", "wf", 300).await;
+        set_status(&store, "failed", RunStatus::Failed, None, Some("boom"), 210).await;
+        set_status(&store, "done", RunStatus::Completed, None, None, 310).await;
+
+        assert!(
+            store
+                .cancel(&RunId::from("active"), Some("tenant closed".into()))
+                .await
+                .expect("cancel")
+        );
+        let cancelled = store.record(&RunId::from("active")).expect("record");
+        assert_eq!(cancelled.status, RunStatus::Cancelled);
+        assert_eq!(cancelled.error.as_deref(), Some("tenant closed"));
+        assert!(
+            !store
+                .cancel(&RunId::from("active"), None)
+                .await
+                .expect("cancel")
+        );
+        assert!(
+            !store
+                .cancel(&RunId::from("done"), None)
+                .await
+                .expect("cancel")
+        );
+        assert!(
+            !store
+                .cancel(&RunId::from("missing"), None)
+                .await
+                .expect("cancel")
+        );
+
+        assert!(store.retry(&RunId::from("failed")).await.expect("retry"));
+        let retried = store.record(&RunId::from("failed")).expect("record");
+        assert_eq!(retried.status, RunStatus::Pending);
+        assert!(retried.error.is_none());
+        assert!(retried.wake_at.is_none());
+        assert!(!store.retry(&RunId::from("failed")).await.expect("retry"));
+        assert!(!store.retry(&RunId::from("done")).await.expect("retry"));
+        assert!(!store.retry(&RunId::from("missing")).await.expect("retry"));
+    }
+
+    #[tokio::test]
+    async fn prune_removes_old_terminal_runs_and_overdue_returns_due_sleeps() {
+        let store = InMemoryStore::new();
+        seed(&store, "pending", "wf", 100).await;
+        seed(&store, "sleeping", "wf", 200).await;
+        seed(&store, "failed", "wf", 300).await;
+        seed(&store, "completed", "wf", 400).await;
+        set_status(
+            &store,
+            "sleeping",
+            RunStatus::Sleeping,
+            Some(500),
+            None,
+            210,
+        )
+        .await;
+        set_status(&store, "failed", RunStatus::Failed, None, Some("boom"), 310).await;
+        set_status(&store, "completed", RunStatus::Completed, None, None, 410).await;
+
+        let overdue = store.overdue(at(499)).await.expect("overdue");
+        assert!(overdue.is_empty());
+        let overdue = store.overdue(at(500)).await.expect("overdue");
+        assert_eq!(
+            overdue.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["sleeping"]
+        );
+
+        assert_eq!(store.prune(at(350)).await.expect("prune"), 1);
+        assert_eq!(store.len(), 3);
+        assert!(store.record(&RunId::from("failed")).is_none());
+        assert!(store.record(&RunId::from("completed")).is_some());
+
+        assert_eq!(store.prune(at(1_000)).await.expect("prune"), 1);
+        assert_eq!(store.len(), 2);
+        assert!(store.record(&RunId::from("pending")).is_some());
     }
 }

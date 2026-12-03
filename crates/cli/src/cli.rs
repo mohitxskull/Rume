@@ -157,6 +157,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
+    /// Inspect and administer durable workflow runs.
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommands,
+    },
     /// Export OpenAPI v3.1 JSON or generate a typed TypeScript SDK client.
     Openapi {
         #[command(subcommand)]
@@ -237,6 +242,58 @@ pub enum TaskCommands {
         /// Name of the binary to run if the project has multiple binaries.
         #[arg(long)]
         bin: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowCommands {
+    /// List workflow runs, newest first.
+    List {
+        /// Only show runs with this status (pending, running, sleeping, waiting, completed, failed, cancelled).
+        #[arg(long)]
+        status: Option<String>,
+        /// Only show runs of this workflow name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Maximum number of runs to show.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Output runs as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one workflow run and its journal.
+    Show {
+        /// Run ID.
+        id: String,
+        /// Output the run as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a workflow run.
+    Cancel {
+        /// Run ID.
+        id: String,
+        /// Reason recorded with the cancellation.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Retry a failed workflow run.
+    Retry {
+        /// Run ID.
+        id: String,
+    },
+    /// Delete terminal runs older than a cutoff.
+    Prune {
+        /// Only delete runs last updated more than this many hours ago.
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
+    /// List overdue sleeping runs that need recovery.
+    Recover {
+        /// Output runs as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 

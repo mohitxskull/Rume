@@ -12,7 +12,9 @@ use rume_data::persistence::{
 };
 
 use crate::entry::Entry;
-use crate::store::{BoxFuture, Commit, NewRun, RunId, RunRecord, RunStatus, Store, StoreError};
+use crate::store::{
+    BoxFuture, Commit, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store, StoreError,
+};
 
 /// Migration ID for the workflow journal schema.
 pub const WORKFLOW_MIGRATION_ID: &str = "20261203_001_rume_workflow_runs";
@@ -120,6 +122,83 @@ fn update_sql(dialect: &str) -> &'static str {
             "UPDATE rume_workflow_runs SET entries = ?, status = ?, wake_at = ?, output = ?, error = ?, updated_at = ? WHERE id = ?"
         }
     }
+}
+
+/// Returns the parameter placeholder for `index` (1-based) in `dialect`.
+fn placeholder(dialect: &str, index: usize) -> String {
+    if dialect == "postgres" {
+        format!("${index}")
+    } else {
+        "?".to_string()
+    }
+}
+
+fn list_sql(dialect: &str, filter: &RunFilter) -> (String, Vec<DbValue>) {
+    let mut params = Vec::new();
+    let mut clauses = Vec::new();
+
+    if let Some(status) = filter.status {
+        params.push(DbValue::Text(status.as_str().to_string()));
+        clauses.push(format!("status = {}", placeholder(dialect, params.len())));
+    }
+    if let Some(name) = &filter.name {
+        params.push(DbValue::Text(name.clone()));
+        clauses.push(format!("name = {}", placeholder(dialect, params.len())));
+    }
+
+    let mut sql = format!("SELECT {COLUMNS} FROM rume_workflow_runs");
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY created_at DESC, id DESC");
+
+    if let Some(limit) = filter.limit {
+        params.push(DbValue::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
+        sql.push_str(&format!(" LIMIT {}", placeholder(dialect, params.len())));
+    }
+
+    (sql, params)
+}
+
+fn cancel_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "UPDATE rume_workflow_runs SET status = $1, wake_at = NULL, error = $2, updated_at = $3 WHERE id = $4 AND status NOT IN ('completed', 'failed', 'cancelled')"
+        }
+        _ => {
+            "UPDATE rume_workflow_runs SET status = ?, wake_at = NULL, error = ?, updated_at = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')"
+        }
+    }
+}
+
+fn retry_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "UPDATE rume_workflow_runs SET status = 'pending', wake_at = NULL, error = NULL, updated_at = $1 WHERE id = $2 AND status = 'failed'"
+        }
+        _ => {
+            "UPDATE rume_workflow_runs SET status = 'pending', wake_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = 'failed'"
+        }
+    }
+}
+
+fn prune_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => {
+            "DELETE FROM rume_workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at < $1"
+        }
+        _ => {
+            "DELETE FROM rume_workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at < ?"
+        }
+    }
+}
+
+fn overdue_sql(dialect: &str) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC",
+        placeholder(dialect, 1)
+    )
 }
 
 fn persistence_error(err: PersistenceError) -> StoreError {
@@ -315,6 +394,78 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             tx.commit().await.map_err(persistence_error)
         })
     }
+
+    fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            let (sql, params) = list_sql(self.backend.dialect(), &filter);
+            let rows = self
+                .backend
+                .fetch_all(&sql, &params)
+                .await
+                .map_err(persistence_error)?;
+            rows.into_iter().map(row_to_record).collect()
+        })
+    }
+
+    fn cancel(
+        &self,
+        id: &RunId,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let params = [
+                DbValue::Text(RunStatus::Cancelled.as_str().to_string()),
+                reason.map(DbValue::Text).unwrap_or(DbValue::Null),
+                DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+                DbValue::Text(id.as_str().to_string()),
+            ];
+            let affected = self
+                .backend
+                .execute_params(cancel_sql(self.backend.dialect()), &params)
+                .await
+                .map_err(persistence_error)?;
+            Ok(affected > 0)
+        })
+    }
+
+    fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            let params = [
+                DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+                DbValue::Text(id.as_str().to_string()),
+            ];
+            let affected = self
+                .backend
+                .execute_params(retry_sql(self.backend.dialect()), &params)
+                .await
+                .map_err(persistence_error)?;
+            Ok(affected > 0)
+        })
+    }
+
+    fn prune(&self, before: DateTime<Utc>) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let params = [DbValue::Int(before.timestamp_millis())];
+            self.backend
+                .execute_params(prune_sql(self.backend.dialect()), &params)
+                .await
+                .map_err(persistence_error)
+        })
+    }
+
+    fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        Box::pin(async move {
+            let params = [DbValue::Int(now.timestamp_millis())];
+            let rows = self
+                .backend
+                .fetch_all(&overdue_sql(self.backend.dialect()), &params)
+                .await
+                .map_err(persistence_error)?;
+            rows.into_iter().map(row_to_record).collect()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +496,33 @@ mod tests {
 
         assert!(update_sql("postgres").contains("$7"));
         assert!(update_sql("sqlite").ends_with("WHERE id = ?"));
+
+        let filter = RunFilter::new()
+            .status(RunStatus::Failed)
+            .name("wf")
+            .limit(5);
+        let (pg_list, pg_params) = list_sql("postgres", &filter);
+        assert!(pg_list.contains("status = $1"));
+        assert!(pg_list.contains("name = $2"));
+        assert!(pg_list.ends_with("LIMIT $3"));
+        assert_eq!(pg_params.len(), 3);
+
+        let (sqlite_list, sqlite_params) = list_sql("sqlite", &filter);
+        assert!(sqlite_list.contains("status = ? AND name = ?"));
+        assert!(sqlite_list.ends_with("LIMIT ?"));
+        assert_eq!(sqlite_params.len(), 3);
+
+        let (unfiltered, no_params) = list_sql("postgres", &RunFilter::new());
+        assert!(!unfiltered.contains("WHERE"));
+        assert!(!unfiltered.contains("LIMIT"));
+        assert!(no_params.is_empty());
+
+        assert!(cancel_sql("postgres").contains("$4"));
+        assert!(cancel_sql("sqlite").contains('?'));
+        assert!(retry_sql("postgres").contains("$2"));
+        assert!(prune_sql("mysql").ends_with("updated_at < ?"));
+        assert!(overdue_sql("postgres").contains("wake_at <= $1"));
+        assert!(overdue_sql("sqlite").contains("wake_at <= ?"));
     }
 
     #[tokio::test]
@@ -456,5 +634,130 @@ mod tests {
         // The in-memory store is a separate implementation; keep it in this
         // test module so both stores are covered by the same file.
         assert!(InMemoryStore::new().is_empty());
+    }
+
+    async fn set_status(
+        store: &SqlWorkflowStore<rume_data::persistence::SqliteBackend>,
+        id: &str,
+        status: RunStatus,
+        wake_at: Option<i64>,
+        error: Option<&str>,
+        updated: i64,
+    ) {
+        store
+            .commit(
+                &RunId::from(id),
+                Commit {
+                    entries: Vec::new(),
+                    status,
+                    wake_at: wake_at.map(at),
+                    output: None,
+                    error: error.map(str::to_string),
+                    updated_at: at(updated),
+                },
+            )
+            .await
+            .expect("commit");
+    }
+
+    #[tokio::test]
+    async fn sqlite_admin_operations_round_trip() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::new(backend);
+        store.ensure_schema().await.expect("schema");
+
+        for (id, name, created) in [
+            ("a", "alpha", 100),
+            ("b", "beta", 200),
+            ("c", "alpha", 300),
+            ("d", "alpha", 400),
+        ] {
+            store
+                .create(NewRun {
+                    id: RunId::from(id),
+                    name: name.to_string(),
+                    input: b"input".to_vec(),
+                    created_at: at(created),
+                })
+                .await
+                .expect("create");
+        }
+        set_status(&store, "b", RunStatus::Sleeping, Some(500), None, 210).await;
+        set_status(&store, "c", RunStatus::Failed, None, Some("boom"), 310).await;
+        set_status(&store, "d", RunStatus::Completed, None, None, 410).await;
+
+        let all = store.list(RunFilter::new()).await.expect("list");
+        assert_eq!(
+            all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d", "c", "b", "a"]
+        );
+
+        let failed = store
+            .list(RunFilter::new().status(RunStatus::Failed))
+            .await
+            .expect("list");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].id.as_str(), "c");
+
+        let alpha = store
+            .list(RunFilter::new().name("alpha").limit(2))
+            .await
+            .expect("list");
+        assert_eq!(
+            alpha.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d", "c"]
+        );
+
+        assert!(store.overdue(at(499)).await.expect("overdue").is_empty());
+        let overdue = store.overdue(at(500)).await.expect("overdue");
+        assert_eq!(
+            overdue.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+
+        assert!(
+            store
+                .cancel(&RunId::from("b"), Some("tenant closed".into()))
+                .await
+                .expect("cancel")
+        );
+        let cancelled = store
+            .load(&RunId::from("b"))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(cancelled.status, RunStatus::Cancelled);
+        assert_eq!(cancelled.error.as_deref(), Some("tenant closed"));
+        assert!(cancelled.wake_at.is_none());
+        assert!(!store.cancel(&RunId::from("b"), None).await.expect("cancel"));
+        assert!(!store.cancel(&RunId::from("d"), None).await.expect("cancel"));
+        assert!(
+            !store
+                .cancel(&RunId::from("missing"), None)
+                .await
+                .expect("cancel")
+        );
+
+        assert!(store.retry(&RunId::from("c")).await.expect("retry"));
+        let retried = store
+            .load(&RunId::from("c"))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(retried.status, RunStatus::Pending);
+        assert!(retried.error.is_none());
+        assert!(!store.retry(&RunId::from("c")).await.expect("retry"));
+        assert!(!store.retry(&RunId::from("d")).await.expect("retry"));
+
+        assert_eq!(store.prune(at(420)).await.expect("prune"), 1);
+        assert!(store.load(&RunId::from("d")).await.expect("load").is_none());
+        assert_eq!(
+            store.prune(DateTime::<Utc>::MAX_UTC).await.expect("prune"),
+            1
+        );
+        assert!(store.load(&RunId::from("b")).await.expect("load").is_none());
+        assert_eq!(store.list(RunFilter::new()).await.expect("list").len(), 2);
     }
 }

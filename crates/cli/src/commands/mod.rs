@@ -15,6 +15,7 @@ mod openapi;
 mod sql_check;
 mod sql_lint;
 mod task;
+mod workflow;
 
 use crate::cli::{Cli, Commands};
 pub fn require_rume_project() {
@@ -137,6 +138,10 @@ pub async fn run(cli: Cli) {
         Some(Commands::Task { command }) => {
             require_rume_project();
             task::run(command);
+        }
+        Some(Commands::Workflow { command }) => {
+            require_rume_project();
+            workflow::run(command).await;
         }
         Some(Commands::Openapi { command }) => {
             openapi::run(command);

@@ -73,7 +73,8 @@ pub use error::Error;
 pub use run::{Run, StepBuilder};
 pub use sql::{SqlWorkflowStore, WORKFLOW_MIGRATION_ID, migrator as workflow_migrator};
 pub use store::{
-    BoxFuture, Commit, InMemoryStore, NewRun, RunId, RunRecord, RunStatus, Store, StoreError,
+    BoxFuture, Commit, InMemoryStore, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store,
+    StoreError,
 };
 pub use worker::{
     AdvanceJob, AdvanceOutcome, QueueScheduler, WorkflowRegistry, WorkflowScheduler, WorkflowWorker,
