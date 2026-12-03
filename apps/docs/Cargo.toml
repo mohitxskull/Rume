@@ -16,6 +16,7 @@ rume-docs-mcp.workspace = true
 rume-foundation.workspace = true
 axum.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

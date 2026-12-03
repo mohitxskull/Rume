@@ -16,8 +16,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
     let sha = std::env::var("RUME_DOCS_SHA").unwrap_or_else(|_| "unknown".to_string());
     let addr = std::env::var("DOCS_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
+    let versions = std::env::var("RUME_DOCS_VERSIONS").ok();
+    let base_url = std::env::var("RUME_DOCS_BASE_URL").ok();
 
-    let site = DocsSite::load(&root, version, sha)?;
+    let site = DocsSite::load(&root, version, sha)?
+        .with_versions_env(versions.as_deref())
+        .with_base_url(
+            base_url
+                .as_deref()
+                .unwrap_or(rume_docs_site::DEFAULT_BASE_URL),
+        );
     rume_docs_site::mount(Rume::new(), site)
         .bind(addr)
         .run()

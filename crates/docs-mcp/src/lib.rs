@@ -30,5 +30,5 @@ pub use index::{
     MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, SOURCE_ALLOWLIST, SourceFile,
     doc_slug, slugify,
 };
-pub use server::DocsMcpServer;
+pub use server::{DocsMcpServer, HttpReply};
 pub use stdio::{run_stdio, serve};

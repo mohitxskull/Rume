@@ -10,4 +10,4 @@ mod markdown;
 mod site;
 
 pub use markdown::render_markdown;
-pub use site::{DocsSite, mount, router};
+pub use site::{DEFAULT_BASE_URL, DEFAULT_DOCS_VERSION, DocsSite, mount, router};

@@ -1,5 +1,7 @@
 //! Newline-delimited JSON-RPC 2.0 framing for the docs MCP.
 
+use std::sync::Arc;
+
 use rume_ai::{
     Id, McpError, PROTOCOL_VERSION, Request, Response, SUPPORTED_PROTOCOL_VERSIONS, ToolDef,
 };
@@ -9,14 +11,33 @@ use crate::error::DocsError;
 use crate::index::{DocsIndex, MAX_RESPONSE_BYTES};
 use crate::tools;
 
+/// Outcome of one HTTP POST carrying a JSON-RPC message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpReply {
+    /// A JSON-RPC response, sent with `application/json`.
+    Json(String),
+    /// A notification-only payload; HTTP transports answer `202 Accepted`.
+    Accepted,
+    /// The request body was not valid JSON; contains the JSON-RPC parse error.
+    BadRequest(String),
+}
+
 /// A read-only MCP server over one [`DocsIndex`].
+#[derive(Clone)]
 pub struct DocsMcpServer {
-    index: DocsIndex,
+    index: Arc<DocsIndex>,
 }
 
 impl DocsMcpServer {
     /// Creates a server over an already-built index.
     pub fn new(index: DocsIndex) -> Self {
+        Self {
+            index: Arc::new(index),
+        }
+    }
+
+    /// Creates a server that shares an index with another owner.
+    pub fn from_shared(index: Arc<DocsIndex>) -> Self {
         Self { index }
     }
 
@@ -76,6 +97,34 @@ impl DocsMcpServer {
                 }
             }
             other => self.handle_single(other),
+        }
+    }
+
+    /// Handles one JSON-RPC message received over a transport such as HTTP.
+    ///
+    /// Returns `None` for notifications and batches made only of
+    /// notifications. The stdio loop uses [`Self::handle_line`]; HTTP handlers
+    /// use [`Self::handle_http`], which adds status classification without
+    /// duplicating any dispatch logic.
+    pub async fn handle_message(&self, message: &str) -> Option<String> {
+        self.handle_line(message).await
+    }
+
+    /// Handles one HTTP POST body carrying a JSON-RPC request or batch.
+    ///
+    /// Invalid JSON is classified as [`HttpReply::BadRequest`] so an HTTP
+    /// transport can answer `400` while still returning a JSON-RPC parse error.
+    pub async fn handle_http(&self, body: &str) -> HttpReply {
+        match serde_json::from_str::<Value>(body) {
+            Err(error) => HttpReply::BadRequest(
+                Response::failure(Id::Null, &McpError::Parse(error.to_string()))
+                    .into_value()
+                    .to_string(),
+            ),
+            Ok(value) => match self.handle_value(value).await {
+                Some(response) => HttpReply::Json(response.to_string()),
+                None => HttpReply::Accepted,
+            },
         }
     }
 
@@ -334,5 +383,80 @@ mod tests {
             server.handle_value(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
         );
         assert!(response.is_none());
+    }
+
+    #[test]
+    fn http_reuses_json_rpc_dispatch() {
+        let (_dir, server) = server();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+        let reply = runtime.block_on(
+            server.handle_http(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+        );
+        let HttpReply::Json(body) = reply else {
+            panic!("initialize must return JSON, got {reply:?}");
+        };
+        let response: Value = serde_json::from_str(&body).expect("JSON response");
+        assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+
+        let reply = runtime.block_on(server.handle_http(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"RouteSpec"}}}"#,
+        ));
+        let HttpReply::Json(body) = reply else {
+            panic!("tools/call must return JSON, got {reply:?}");
+        };
+        let response: Value = serde_json::from_str(&body).expect("JSON response");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let value: Value = serde_json::from_str(text).expect("tool JSON");
+        assert!(!value["results"].as_array().expect("results").is_empty());
+    }
+
+    #[test]
+    fn http_handles_batches_and_notifications() {
+        let (_dir, server) = server();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+        let reply = runtime.block_on(server.handle_http(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]"#,
+        ));
+        let HttpReply::Json(body) = reply else {
+            panic!("batch must return JSON, got {reply:?}");
+        };
+        let responses: Value = serde_json::from_str(&body).expect("JSON batch");
+        assert_eq!(responses.as_array().expect("array").len(), 2);
+
+        let reply = runtime.block_on(
+            server.handle_http(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        );
+        assert_eq!(reply, HttpReply::Accepted);
+    }
+
+    #[test]
+    fn http_invalid_json_is_a_bad_request() {
+        let (_dir, server) = server();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let reply = runtime.block_on(server.handle_http("not json"));
+        let HttpReply::BadRequest(body) = reply else {
+            panic!("invalid JSON must be a bad request, got {reply:?}");
+        };
+        let response: Value = serde_json::from_str(&body).expect("JSON error");
+        assert_eq!(response["error"]["code"], -32700);
+        assert_eq!(response["id"], Value::Null);
+    }
+
+    #[test]
+    fn http_traversal_returns_structured_error() {
+        let (_dir, server) = server();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let reply = runtime.block_on(server.handle_http(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_doc","arguments":{"path":"../Cargo.toml"}}}"#,
+        ));
+        let HttpReply::Json(body) = reply else {
+            panic!("tools/call must return JSON, got {reply:?}");
+        };
+        let response: Value = serde_json::from_str(&body).expect("JSON response");
+        assert_eq!(response["error"]["code"], crate::error::PATH_NOT_ALLOWED);
     }
 }
