@@ -4,6 +4,8 @@
 
 pub mod app;
 pub mod module;
+pub mod package;
+pub mod service;
 
 pub use app::{
     AppContext, AppContextBuilder, ApplicationMode, Availability, AvailabilityState, BuildError,
@@ -16,3 +18,5 @@ pub use module::{
     ArchitectureRules, ArchitectureViolation, BoxFuture, Module, ModuleContext, ModuleError,
     ModuleHookResult, ModuleRegistry,
 };
+pub use package::{MiddlewareSlot, PackageContext, PackageError, PackageRegistrar, RumePackage};
+pub use service::{InProcess, ServiceError, ServiceFuture, ServiceRegistry};

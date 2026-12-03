@@ -3,6 +3,7 @@ use axum::routing::{MethodRouter, Router};
 use super::middleware::validate_middleware_config;
 use super::{BuildError, RumeBuilder};
 use crate::app::context::AppContext;
+use crate::package::{PackageContext, PackageError};
 use rume_http::routing::RouteRegistry;
 use std::sync::Arc;
 
@@ -392,8 +393,33 @@ where
             realtime,
             ops,
             dev,
+            service_error,
+            package_error,
+            package_boots,
+            config_defaults,
             ..
         } = self;
+
+        if let Some(err) = service_error {
+            return Err(BuildError::Service(err));
+        }
+        if let Some(err) = package_error {
+            return Err(BuildError::Package(err));
+        }
+
+        // Package config defaults run before the application's values are
+        // considered: each closure only fills missing entries, so application
+        // configuration always wins.
+        for default in config_defaults {
+            if !(default.apply)(&mut ctx.config as &mut dyn std::any::Any) {
+                return Err(BuildError::Package(PackageError::ConfigDefault {
+                    package: default.package,
+                    expected_type: default.expected_type,
+                    message: "application config type does not match this package default"
+                        .to_string(),
+                }));
+            }
+        }
 
         // --- Step 1: Module preflight & route mounting ---
         let app_routes = route_registry
@@ -404,6 +430,20 @@ where
             collect_and_validate_routes(startup_modules, &app_routes)?;
         for m in startup_modules {
             m.register_health_checks(&mut ctx.health_checks);
+        }
+
+        // Package boot hooks run once, after every package has registered and
+        // the module graph/health checks are known, but before serving traffic.
+        for (package, version, boot) in package_boots {
+            let package_ctx = PackageContext {
+                package,
+                version,
+                paths: ctx.paths.clone(),
+                availability: ctx.availability.clone(),
+                lifecycle: ctx.lifecycle.clone(),
+                services: ctx.services.clone(),
+            };
+            boot(package_ctx).map_err(BuildError::Package)?;
         }
 
         let router = merge_module_router(router, module_axum)?;

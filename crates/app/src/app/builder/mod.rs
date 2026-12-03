@@ -24,6 +24,8 @@ use crate::app::builder::router::{collect_and_validate_routes, merge_module_rout
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
+use crate::package::{PackageBoot, PackageConfigDefault, PackageError, RumePackage};
+use crate::service::ServiceError;
 use rume_http::routing::RouteRegistry;
 
 pub use self::middleware::MiddlewareConfigError;
@@ -47,6 +49,10 @@ pub enum BuildError {
     Ops(String),
     /// Dev instrumentation configuration or mounting error.
     Dev(String),
+    /// Service binding registration error.
+    Service(ServiceError),
+    /// Package registration, config-default, or boot error.
+    Package(PackageError),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -64,6 +70,8 @@ impl std::fmt::Display for BuildError {
             Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
             Self::Ops(msg) => write!(f, "ops surface error: {msg}"),
             Self::Dev(msg) => write!(f, "dev instrumentation error: {msg}"),
+            Self::Service(err) => write!(f, "{err}"),
+            Self::Package(err) => write!(f, "{err}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -86,6 +94,18 @@ impl From<rume_http::transport::CorsConfigError> for BuildError {
 impl From<crate::module::ModuleError> for BuildError {
     fn from(err: crate::module::ModuleError) -> Self {
         Self::Module(err)
+    }
+}
+
+impl From<ServiceError> for BuildError {
+    fn from(err: ServiceError) -> Self {
+        Self::Service(err)
+    }
+}
+
+impl From<PackageError> for BuildError {
+    fn from(err: PackageError) -> Self {
+        Self::Package(err)
     }
 }
 
@@ -334,6 +354,14 @@ where
     tasks: crate::app::task::TaskRegistry<E, C, S>,
     /// Deferred duplicate-task registration error surfaced during task execution.
     task_error: Option<crate::app::task::TaskError>,
+    /// Deferred service binding error surfaced during preflight.
+    service_error: Option<ServiceError>,
+    /// Deferred package registration error surfaced during preflight.
+    package_error: Option<PackageError>,
+    /// Package boot hooks in installation order.
+    package_boots: Vec<(String, &'static str, PackageBoot)>,
+    /// Package config defaults in installation order (applied at router build).
+    config_defaults: Vec<PackageConfigDefault>,
     /// Selected task name for [`ApplicationMode::Task`].
     task_name: Option<String>,
     /// OpenAPI metadata used by [`ApplicationMode::OpenApi`] (populated via `.openapi()` or `.openapi_info()`).
@@ -382,6 +410,10 @@ where
             dev: crate::app::dev::DevConfig::from_env(),
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
+            service_error: None,
+            package_error: None,
+            package_boots: Vec::new(),
+            config_defaults: Vec::new(),
             task_name: None,
             openapi_info: None,
         }
@@ -395,8 +427,89 @@ where
     }
 
     pub fn module(mut self, module: impl crate::module::Module) -> Self {
-        self.modules.push(Arc::new(module));
+        self.push_module(module);
         self
+    }
+
+    pub(crate) fn push_module(&mut self, module: impl crate::module::Module) {
+        self.modules.push(Arc::new(module));
+    }
+
+    /// Binds a typed service implementation for an object-safe API trait.
+    ///
+    /// Call sites resolve the binding through [`ServiceRegistry`](crate::service::ServiceRegistry)
+    /// and depend only on the trait, never on the transport:
+    ///
+    /// ```
+    /// use rume_app::app::Rume;
+    /// use rume_app::service::ServiceFuture;
+    /// use rume_foundation::AppError;
+    /// use std::sync::Arc;
+    ///
+    /// trait Greeter: Send + Sync + 'static {
+    ///     fn greet(&self, name: String) -> ServiceFuture<'_, Result<String, AppError>>;
+    /// }
+    ///
+    /// struct LocalGreeter;
+    /// impl Greeter for LocalGreeter {
+    ///     fn greet(&self, name: String) -> ServiceFuture<'_, Result<String, AppError>> {
+    ///         Box::pin(async move { Ok(format!("hello {name}")) })
+    ///     }
+    /// }
+    ///
+    /// let builder = Rume::new().bind_service::<dyn Greeter>(Arc::new(LocalGreeter));
+    /// ```
+    ///
+    /// Duplicate bindings for the same trait fail during preflight.
+    pub fn bind_service<A>(mut self, service: Arc<A>) -> Self
+    where
+        A: ?Sized + Send + Sync + 'static,
+    {
+        if let Err(err) = self.ctx.services.register(service)
+            && self.service_error.is_none()
+        {
+            self.service_error = Some(err);
+        }
+        self
+    }
+
+    /// Installs a package, registering its contributions in installation order.
+    ///
+    /// The package's `register` hook runs immediately; its `boot` hook runs once
+    /// after all packages have registered, when the router is built.
+    pub fn package<P>(mut self, package: P) -> Self
+    where
+        P: RumePackage,
+    {
+        let registration = {
+            let mut registrar =
+                crate::package::PackageRegistrar::new(package.name(), package.version(), &mut self);
+            package.register(&mut registrar)
+        };
+        if let Err(err) = registration
+            && self.package_error.is_none()
+        {
+            self.package_error = Some(err);
+        }
+        self.package_boots.push((
+            package.name().to_string(),
+            package.version(),
+            Box::new(move |ctx| package.boot(&ctx)),
+        ));
+        self
+    }
+
+    pub(crate) fn push_config_default(&mut self, default: PackageConfigDefault) {
+        self.config_defaults.push(default);
+    }
+
+    pub(crate) fn health_checks_mut(&mut self) -> &mut rume_http::routing::HealthChecks {
+        &mut self.ctx.health_checks
+    }
+
+    /// Access the typed service registry.
+    pub fn services(&self) -> &crate::service::ServiceRegistry {
+        &self.ctx.services
     }
 
     pub fn register_module(self, module: impl crate::module::Module) -> Self {
@@ -672,6 +785,20 @@ where
         Fut: Future<Output = R> + Send + 'static,
         R: IntoHookResult + 'static,
     {
+        self.register_task(name, description, handler);
+        self
+    }
+
+    pub(crate) fn register_task<F, Fut, R>(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        handler: F,
+    ) where
+        F: FnOnce(AppContext<E, C, S>) -> Fut + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoHookResult + 'static,
+    {
         if let Err(err) = self.tasks.register(
             name,
             description,
@@ -680,7 +807,6 @@ where
         {
             self.task_error = Some(err);
         }
-        self
     }
 
     /// Select the task name to run when executing in [`ApplicationMode::Task`].
@@ -716,6 +842,12 @@ where
     }
 
     fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
+        if let Some(err) = self.service_error.clone() {
+            return Err(BuildError::Service(err).into());
+        }
+        if let Some(err) = self.package_error.clone() {
+            return Err(BuildError::Package(err).into());
+        }
         // Why: `Inspect` and `OpenApi` modes run `ModuleRegistry` DAG validation,
         // middleware validation, CORS config validation, `collect_and_validate_routes`,
         // and the actual Axum router merge so module cycles, misconfigured

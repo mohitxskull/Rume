@@ -78,13 +78,24 @@ where
     where
         F: Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>> + Send + Sync + 'static,
     {
-        self.middleware_order.push(name.to_string());
-        self.middleware.insert(name.to_string(), Box::new(f));
+        self.register_middleware(name, f);
         self
     }
 
-    pub fn use_middleware(mut self, name: &str) -> Self {
+    pub(crate) fn register_middleware<F>(&mut self, name: &str, f: F)
+    where
+        F: Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>> + Send + Sync + 'static,
+    {
+        self.middleware_order.push(name.to_string());
+        self.middleware.insert(name.to_string(), Box::new(f));
+    }
+
+    pub(crate) fn apply_middleware(&mut self, name: &str) {
         self.applied_middleware.insert(name.to_string());
+    }
+
+    pub fn use_middleware(mut self, name: &str) -> Self {
+        self.apply_middleware(name);
         self
     }
 
