@@ -106,9 +106,11 @@ pub async fn run(cli: Cli) {
             json,
             bin,
             no_openapi,
+            read_only,
+            allow,
         }) => {
             require_rume_project();
-            mcp::run(json, bin.as_deref(), !no_openapi).await;
+            mcp::run(json, bin.as_deref(), !no_openapi, read_only, &allow).await;
         }
         Some(Commands::Codegen { dry_run }) => {
             require_rume_project();

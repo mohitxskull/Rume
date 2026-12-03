@@ -13,6 +13,58 @@ use crate::ui::table::TableBuilder;
 const TASKS_START_TAG: &str = "__RUME_TASKS_JSON_START__";
 const TASKS_END_TAG: &str = "__RUME_TASKS_JSON_END__";
 
+/// Outcome of one registered task execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskRun {
+    /// Whether the task process exited successfully.
+    pub success: bool,
+    /// Process exit code (`None` when terminated by a signal).
+    pub code: Option<i32>,
+    /// Captured stdout (empty when output was inherited).
+    pub stdout: String,
+    /// Captured stderr (empty when output was inherited).
+    pub stderr: String,
+}
+
+/// Executes a registered task through the same `cargo run` path as `rume task run`.
+///
+/// With `capture` the child's stdout/stderr are captured, which is required
+/// when the caller owns stdout (for example the MCP stdio server); otherwise
+/// the child inherits the terminal streams.
+pub(crate) fn execute(name: &str, bin: Option<&str>, capture: bool) -> Result<TaskRun, String> {
+    let mut args = vec!["run", "--quiet"];
+    if let Some(b) = bin {
+        args.push("--bin");
+        args.push(b);
+    }
+    args.extend(["--", "--rume-task", name]);
+
+    let mut command = Command::new("cargo");
+    command.args(&args).env("RUME_TASK", name);
+
+    if capture {
+        let output = command
+            .output()
+            .map_err(|err| format!("failed to execute cargo to run task '{name}': {err}"))?;
+        Ok(TaskRun {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    } else {
+        let status = command
+            .status()
+            .map_err(|err| format!("failed to execute cargo to run task '{name}': {err}"))?;
+        Ok(TaskRun {
+            success: status.success(),
+            code: status.code(),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
 pub fn parse_tasks_json(stdout: &str) -> Result<Vec<TaskInfo>, String> {
     let json_str = stdout
         .find(TASKS_START_TAG)
@@ -100,27 +152,13 @@ fn run_list(bin: Option<&str>, json_output: bool) {
 }
 
 fn run_task(name: &str, bin: Option<&str>) {
-    let mut args = vec!["run", "--quiet"];
-    if let Some(b) = bin {
-        args.push("--bin");
-        args.push(b);
-    }
-    args.extend(["--", "--rume-task", name]);
-
-    let status = match Command::new("cargo")
-        .args(&args)
-        .env("RUME_TASK", name)
-        .status()
-    {
-        Ok(s) => s,
+    match execute(name, bin, false) {
+        Ok(run) if run.success => {}
+        Ok(run) => std::process::exit(run.code.unwrap_or(1)),
         Err(err) => {
-            eprintln!("error: failed to execute cargo to run task '{name}': {err}");
+            eprintln!("error: {err}");
             std::process::exit(1);
         }
-    };
-
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
     }
 }
 

@@ -59,10 +59,10 @@ impl McpError {
                 "Requests need \"jsonrpc\":\"2.0\", a string \"method\", and an optional \"id\"."
             }
             Self::MethodNotFound(_) => {
-                "Supported methods: initialize, ping, resources/list, resources/read, tools/list, tools/call."
+                "Supported methods: initialize, ping, resources/list, resources/read, prompts/list, prompts/get, tools/list, tools/call."
             }
             Self::InvalidParams(_) => {
-                "Run tools/list or resources/list to see the accepted arguments and URIs."
+                "Run tools/list, prompts/list, or resources/list to see the accepted arguments and URIs."
             }
             Self::ResourceNotFound(_) => "Run resources/list to see the available resource URIs.",
             Self::Internal(_) => "Check the server diagnostics on stderr and retry.",

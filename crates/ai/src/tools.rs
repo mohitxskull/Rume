@@ -131,6 +131,23 @@ impl SqlCheckArgs {
     }
 }
 
+/// Arguments for the opt-in mutating `run_task` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTaskArgs {
+    /// Registered task name to execute.
+    pub name: String,
+}
+
+impl RunTaskArgs {
+    /// Parses and validates `arguments`.
+    pub fn parse(params: &Map<String, Value>) -> Result<Self, McpError> {
+        deny_unknown(params, &["name"])?;
+        Ok(Self {
+            name: required_string(params, "name")?,
+        })
+    }
+}
+
 pub(crate) fn deny_unknown(params: &Map<String, Value>, allowed: &[&str]) -> Result<(), McpError> {
     if let Some(key) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(McpError::InvalidParams(format!(
@@ -165,6 +182,17 @@ pub(crate) fn optional_bool(
         Some(_) => Err(McpError::InvalidParams(format!(
             "'{key}' must be a boolean"
         ))),
+    }
+}
+
+pub(crate) fn required_string(params: &Map<String, Value>, key: &str) -> Result<String, McpError> {
+    match params.get(key) {
+        Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) => Err(McpError::InvalidParams(format!(
+            "'{key}' must not be empty"
+        ))),
+        Some(_) => Err(McpError::InvalidParams(format!("'{key}' must be a string"))),
+        None => Err(McpError::InvalidParams(format!("missing '{key}'"))),
     }
 }
 
@@ -231,6 +259,17 @@ pub(crate) fn doctor_schema() -> Value {
     json!({
         "type": "object",
         "properties": {},
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn run_task_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "description": "Registered task name to execute." }
+        },
+        "required": ["name"],
         "additionalProperties": false
     })
 }

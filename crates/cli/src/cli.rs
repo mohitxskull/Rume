@@ -8,6 +8,14 @@ pub enum NewProjectDialect {
     Mysql,
 }
 
+/// Mutating MCP tools that can be opted into with `rume mcp --allow`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllowTool {
+    /// Execute a registered application task.
+    #[value(name = "run-task", alias = "run_task")]
+    RunTask,
+}
+
 #[derive(Parser)]
 #[command(name = "rume", version, about = "Rume framework CLI")]
 pub struct Cli {
@@ -96,7 +104,7 @@ pub enum Commands {
         #[arg(long)]
         sha: Option<String>,
     },
-    /// Run a local, read-only MCP server for the current project over stdio.
+    /// Run a local MCP server for the current project over stdio.
     Mcp {
         /// Print the MCP tool/resource catalog as JSON and exit.
         #[arg(long)]
@@ -107,6 +115,12 @@ pub enum Commands {
         /// Skip loading the OpenAPI spec (avoids a second application boot).
         #[arg(long)]
         no_openapi: bool,
+        /// Explicitly stay read-only (the default).
+        #[arg(long, conflicts_with = "allow")]
+        read_only: bool,
+        /// Opt into a mutating MCP tool (repeatable): run-task.
+        #[arg(long, value_enum, value_name = "TOOL")]
+        allow: Vec<AllowTool>,
     },
     /// Generate shell completions.
     Completions {
@@ -440,10 +454,14 @@ mod tests {
                 json,
                 bin,
                 no_openapi,
+                read_only,
+                allow,
             }) => {
                 assert!(json);
                 assert_eq!(bin.as_deref(), Some("api"));
                 assert!(no_openapi);
+                assert!(!read_only);
+                assert!(allow.is_empty());
             }
             _ => panic!("expected the mcp command"),
         }
@@ -552,13 +570,39 @@ mod tests {
                 json,
                 bin,
                 no_openapi,
+                read_only,
+                allow,
             }) => {
                 assert!(!json);
                 assert!(bin.is_none());
                 assert!(!no_openapi);
+                assert!(!read_only);
+                assert!(allow.is_empty());
             }
             _ => panic!("expected the mcp command"),
         }
+    }
+
+    #[test]
+    fn mcp_allow_is_repeatable_and_accepts_both_separators() {
+        let cli =
+            Cli::try_parse_from(["rume", "mcp", "--allow", "run-task", "--allow", "run_task"])
+                .expect("mcp --allow parses");
+        match cli.command {
+            Some(Commands::Mcp { allow, .. }) => {
+                assert_eq!(allow, vec![AllowTool::RunTask, AllowTool::RunTask]);
+            }
+            _ => panic!("expected the mcp command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["rume", "mcp", "--allow", "nope"]).is_err(),
+            "unknown tools must be rejected by clap"
+        );
+        assert!(
+            Cli::try_parse_from(["rume", "mcp", "--read-only", "--allow", "run-task"]).is_err(),
+            "--read-only conflicts with --allow"
+        );
     }
 
     #[test]
