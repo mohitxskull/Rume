@@ -1709,3 +1709,43 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
+    use crate::app::ops::{OpsAuth, OpsConfig};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let err = RumeBuilder::new(test_ctx())
+        .ops(OpsConfig::at("/_ops"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("missing ops auth must fail closed");
+    assert!(matches!(err, BuildError::Ops(_)));
+
+    let parts = RumeBuilder::new(test_ctx())
+        .ops(OpsConfig::at("/_ops").auth(OpsAuth::bearer("token")))
+        .into_test_parts()
+        .expect("ops surface builds");
+    let response = parts
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/_ops/info")
+                .header("authorization", "Bearer token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let err = RumeBuilder::new(test_ctx())
+        .get("/_ops/info", || async { "shadow" })
+        .ops(OpsConfig::at("/_ops").auth(OpsAuth::bearer("token")))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("ops path collision must fail");
+    assert!(matches!(err, BuildError::Ops(_)));
+}

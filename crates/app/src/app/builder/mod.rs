@@ -43,6 +43,8 @@ pub enum BuildError {
     DuplicateRoute { method: String, path: String },
     /// Manifest assembly error.
     Manifest(String),
+    /// Ops surface configuration or mounting error.
+    Ops(String),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -58,6 +60,7 @@ impl std::fmt::Display for BuildError {
                 write!(f, "duplicate route collision for {method} {path}")
             }
             Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
+            Self::Ops(msg) => write!(f, "ops surface error: {msg}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -318,6 +321,8 @@ where
     tls: Option<rume_http::tls::TlsConfig>,
     /// Optional real-time WebSocket/SSE hub.
     realtime: Option<rume_http::realtime::RealtimeHub>,
+    /// Optional protected operational surface.
+    ops: Option<crate::app::ops::OpsConfig>,
     /// Registered one-off application tasks.
     tasks: crate::app::task::TaskRegistry<E, C, S>,
     /// Deferred duplicate-task registration error surfaced during task execution.
@@ -362,6 +367,7 @@ where
             #[cfg(feature = "tls")]
             tls: None,
             realtime: None,
+            ops: None,
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
             task_name: None,
@@ -555,6 +561,15 @@ where
     /// Attach a [`rume_http::realtime::RealtimeHub`] to application extensions and graceful shutdown.
     pub fn realtime(mut self, hub: rume_http::realtime::RealtimeHub) -> Self {
         self.realtime = Some(hub);
+        self
+    }
+
+    /// Mounts the protected operational surface.
+    ///
+    /// The surface is disabled by default. [`crate::app::ops::OpsConfig`] must
+    /// configure authentication; otherwise the application fails to build.
+    pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
+        self.ops = Some(config);
         self
     }
 

@@ -4,6 +4,7 @@ pub mod builder;
 pub mod context;
 pub mod lifecycle;
 pub mod observability;
+pub mod ops;
 pub use rume_foundation::paths;
 pub mod shutdown;
 pub use rume_foundation::runtime;
@@ -18,6 +19,7 @@ pub use observability::{
     init_tracing, shutdown_global_observability, shutdown_global_observability_async,
     try_init_tracing,
 };
+pub use ops::{OpsAuth, OpsCapability, OpsConfig, OpsConfigError, OpsState};
 pub use paths::ProjectPaths;
 pub use state::{
     ApplicationMode, Availability, AvailabilityState, Environment, Lifecycle, LifecycleState,

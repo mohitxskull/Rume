@@ -389,6 +389,7 @@ where
             compression,
             redaction,
             realtime,
+            ops,
             ..
         } = self;
 
@@ -510,6 +511,37 @@ where
             {
                 router = mw(router);
             }
+        }
+
+        // 2b. Mount the protected ops surface outside user middleware but inside the
+        // framework transport layers. Ops has its own authentication and must not be
+        // gated by tenant/auth middleware.
+        if let Some(ops) = ops {
+            let base = ops.path().to_string();
+            if ctx
+                .route_registry
+                .routes()
+                .iter()
+                .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
+            {
+                return Err(BuildError::Ops(format!(
+                    "ops path '{base}' collides with a registered route"
+                )));
+            }
+
+            let modules = super::inspect::module_entries(startup_modules);
+            let manifest =
+                super::inspect::assemble(&ctx.paths, &modules, &[], ctx.route_registry.routes())
+                    .map_err(|err| BuildError::Ops(err.to_string()))?;
+            let state = crate::app::ops::OpsState::new(
+                manifest,
+                ctx.availability.clone(),
+                ctx.lifecycle.clone(),
+                ctx.health_checks.clone(),
+            );
+            let ops_router = crate::app::ops::router(ops, state)
+                .map_err(|err| BuildError::Ops(err.to_string()))?;
+            router = router.merge(ops_router);
         }
 
         // 3. Apply the 4-layer framework transport & observability onion.
