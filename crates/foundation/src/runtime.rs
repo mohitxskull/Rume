@@ -37,7 +37,7 @@
 //!
 //! # async fn example() {
 //! let handles = RuntimeSupervisor::new()
-//!     .add(Counter)
+//!     .with_service(Counter)
 //!     .start()
 //!     .await
 //!     .expect("starts");
@@ -170,7 +170,7 @@ impl RuntimeSupervisor {
     }
 
     /// Appends a service. Start order is registration order; drain reverses it.
-    pub fn add<S: RuntimeService>(mut self, service: S) -> Self {
+    pub fn with_service<S: RuntimeService>(mut self, service: S) -> Self {
         self.services.push(Arc::new(service));
         self
     }
@@ -255,10 +255,9 @@ impl RuntimeHandles {
             let drained = if remaining.is_zero() {
                 false
             } else {
-                match tokio::time::timeout(remaining, handle.shutdown(remaining)).await {
-                    Ok(drained) => drained,
-                    Err(_) => false,
-                }
+                tokio::time::timeout(remaining, handle.shutdown(remaining))
+                    .await
+                    .unwrap_or_default()
             };
 
             outcomes.push(RuntimeDrainOutcome { service, drained });
@@ -376,8 +375,8 @@ mod tests {
     async fn starts_in_order_and_drains_in_reverse() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let supervisor = RuntimeSupervisor::new()
-            .add(RecordingService::new("a", Arc::clone(&log)))
-            .add(RecordingService::new("b", Arc::clone(&log)));
+            .with_service(RecordingService::new("a", Arc::clone(&log)))
+            .with_service(RecordingService::new("b", Arc::clone(&log)));
 
         let handles = supervisor.start().await.expect("starts");
         assert_eq!(
@@ -410,8 +409,8 @@ mod tests {
     async fn failed_start_drains_already_started_services() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let supervisor = RuntimeSupervisor::new()
-            .add(RecordingService::new("a", Arc::clone(&log)))
-            .add(FailingService);
+            .with_service(RecordingService::new("a", Arc::clone(&log)))
+            .with_service(FailingService);
 
         let err = supervisor.start().await.expect_err("must fail");
         assert!(matches!(
@@ -430,8 +429,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_budget_is_shared_and_hanging_service_is_reported() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let supervisor =
-            RuntimeSupervisor::new().add(RecordingService::hanging("slow", Arc::clone(&log)));
+        let supervisor = RuntimeSupervisor::new()
+            .with_service(RecordingService::hanging("slow", Arc::clone(&log)));
 
         let handles = supervisor.start().await.expect("starts");
         let report = handles.shutdown(Duration::from_secs(60)).await;

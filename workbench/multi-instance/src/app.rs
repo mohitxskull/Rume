@@ -160,8 +160,8 @@ where
     // 7. Start supervised runtime. Registration order is start order; drain is
     // reversed, so the relay stops producing before the worker drains.
     let runtime = RuntimeSupervisor::new()
-        .add(worker.clone())
-        .add(OutboxRelayService::new(
+        .with_service(worker.clone())
+        .with_service(OutboxRelayService::new(
             relay.clone(),
             Duration::from_millis(250),
         ));

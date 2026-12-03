@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod assertions;
+pub mod client;
 pub mod events;
 pub mod ext;
 pub mod fixtures;
@@ -14,6 +16,7 @@ pub mod module_harness;
 pub mod server;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
+pub use client::{TestClient, TestRequest};
 pub use events::TestEventBus;
 pub use ext::RumeTestingExt;
 #[cfg(feature = "postgres")]
