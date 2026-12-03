@@ -24,8 +24,12 @@ use crate::app::builder::router::{collect_and_validate_routes, merge_module_rout
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
-use crate::package::{PackageBoot, PackageConfigDefault, PackageError, RumePackage};
+use crate::package::{
+    PackageBoot, PackageConfigDefault, PackageError, RUME_VERSION, RumePackage,
+    rume_version_matches,
+};
 use crate::service::ServiceError;
+use rume_data::persistence::migration::Migrator;
 use rume_http::routing::RouteRegistry;
 
 pub use self::middleware::MiddlewareConfigError;
@@ -272,6 +276,19 @@ where
     pub shutdown_timeout: Duration,
 }
 
+/// Embedded package assets mounted under `/vendor/<namespace>`.
+#[cfg(feature = "static-embed")]
+pub(crate) struct PackageAssetMount<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    pub(crate) package: String,
+    pub(crate) namespace: String,
+    pub(crate) router: Router<AppContext<E, C, S>>,
+}
+
 /// Builder for a [`Rume`] application.
 #[allow(clippy::type_complexity)]
 pub struct RumeBuilder<E, C, S = ()>
@@ -360,6 +377,11 @@ where
     package_error: Option<PackageError>,
     /// Package boot hooks in installation order.
     package_boots: Vec<(String, &'static str, PackageBoot)>,
+    /// Package migrations in installation order.
+    package_migrations: Migrator,
+    /// Embedded package asset mounts, keyed by validated namespace.
+    #[cfg(feature = "static-embed")]
+    package_assets: Vec<PackageAssetMount<E, C, S>>,
     /// Package config defaults in installation order (applied at router build).
     config_defaults: Vec<PackageConfigDefault>,
     /// Selected task name for [`ApplicationMode::Task`].
@@ -413,6 +435,9 @@ where
             service_error: None,
             package_error: None,
             package_boots: Vec::new(),
+            package_migrations: Migrator::new(),
+            #[cfg(feature = "static-embed")]
+            package_assets: Vec::new(),
             config_defaults: Vec::new(),
             task_name: None,
             openapi_info: None,
@@ -481,6 +506,31 @@ where
     where
         P: RumePackage,
     {
+        if let Some(requirement) = package.rume_version_req() {
+            match rume_version_matches(requirement, RUME_VERSION) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.package_error.is_none() {
+                        self.package_error = Some(PackageError::IncompatibleRumeVersion {
+                            package: package.name().to_string(),
+                            required: requirement.to_string(),
+                            actual: RUME_VERSION,
+                        });
+                    }
+                    return self;
+                }
+                Err(message) => {
+                    if self.package_error.is_none() {
+                        self.package_error = Some(PackageError::InvalidRumeVersionRequirement {
+                            package: package.name().to_string(),
+                            requirement: requirement.to_string(),
+                            message,
+                        });
+                    }
+                    return self;
+                }
+            }
+        }
         let registration = {
             let mut registrar =
                 crate::package::PackageRegistrar::new(package.name(), package.version(), &mut self);
@@ -501,6 +551,58 @@ where
 
     pub(crate) fn push_config_default(&mut self, default: PackageConfigDefault) {
         self.config_defaults.push(default);
+    }
+
+    /// Migration identifiers already contributed by installed packages.
+    pub(crate) fn package_migration_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.package_migrations
+            .migrations()
+            .iter()
+            .map(|migration| migration.id.as_str())
+    }
+
+    /// Appends package migrations, preserving their declaration order.
+    pub(crate) fn extend_package_migrations(&mut self, migrations: Migrator) {
+        for migration in migrations.migrations() {
+            let current = std::mem::take(&mut self.package_migrations);
+            self.package_migrations = current.add_migration(migration.clone());
+        }
+    }
+
+    /// Returns the migrations contributed by installed packages in installation order.
+    ///
+    /// Rume does not run migrations itself: the application merges this
+    /// [`Migrator`] with its own and decides when to call `run_pending`.
+    pub fn package_migrations(&self) -> Migrator {
+        self.package_migrations.clone()
+    }
+
+    /// Package that already owns `namespace`, if any.
+    #[cfg(feature = "static-embed")]
+    pub(crate) fn package_asset_namespace_owner(&self, namespace: &str) -> Option<&str> {
+        self.package_assets
+            .iter()
+            .find(|asset| asset.namespace == namespace)
+            .map(|asset| asset.package.as_str())
+    }
+
+    /// Stores an embedded asset router for mounting under `/vendor/<namespace>`.
+    #[cfg(feature = "static-embed")]
+    pub(crate) fn push_package_assets<A>(
+        &mut self,
+        package: &str,
+        namespace: &str,
+        config: rume_http::static_files::EmbeddedAssetsConfig,
+    ) where
+        A: rume_http::static_files::RustEmbed + Send + Sync + 'static,
+    {
+        self.package_assets.push(PackageAssetMount {
+            package: package.to_string(),
+            namespace: namespace.to_string(),
+            router: rume_http::static_files::embedded_assets_router::<A, AppContext<E, C, S>>(
+                config,
+            ),
+        });
     }
 
     pub(crate) fn health_checks_mut(&mut self) -> &mut rume_http::routing::HealthChecks {

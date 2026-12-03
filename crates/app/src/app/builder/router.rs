@@ -1,5 +1,7 @@
 use axum::routing::{MethodRouter, Router};
 
+#[cfg(feature = "static-embed")]
+use super::PackageAssetMount;
 use super::middleware::validate_middleware_config;
 use super::{BuildError, RumeBuilder};
 use crate::app::context::AppContext;
@@ -396,6 +398,8 @@ where
             service_error,
             package_error,
             package_boots,
+            #[cfg(feature = "static-embed")]
+            package_assets,
             config_defaults,
             ..
         } = self;
@@ -454,6 +458,19 @@ where
             reg.extend(module_routes);
             ctx.route_registry = reg.clone();
         }
+
+        // Package assets are mounted last, under `/vendor/<namespace>`, after
+        // every application and module route is known. A namespace that
+        // overlaps any route fails closed instead of silently shadowing it.
+        #[cfg(feature = "static-embed")]
+        let router = {
+            validate_package_asset_routes(&package_assets, &ctx.route_registry)?;
+            let mut router = router;
+            for asset in package_assets {
+                router = router.nest(&format!("/vendor/{}", asset.namespace), asset.router);
+            }
+            router
+        };
 
         // --- Step 2: Validation phase (fail closed, before any middleware wraps) ---
         validate_middleware_config(
@@ -668,6 +685,35 @@ where
 }
 
 type BuiltRouterWithCtx<E, C, S> = (Router<AppContext<E, C, S>>, AppContext<E, C, S>);
+
+/// Rejects package asset namespaces that overlap an application or module route.
+#[cfg(feature = "static-embed")]
+fn validate_package_asset_routes<E, C, S>(
+    assets: &[PackageAssetMount<E, C, S>],
+    registry: &RouteRegistry,
+) -> Result<(), BuildError>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    for asset in assets {
+        let base = format!("/vendor/{}", asset.namespace);
+        let prefix = format!("{base}/");
+        if let Some(route) = registry
+            .routes()
+            .iter()
+            .find(|route| route.path == base || route.path.starts_with(&prefix))
+        {
+            return Err(BuildError::Package(PackageError::AssetRouteCollision {
+                package: asset.package.clone(),
+                namespace: asset.namespace.clone(),
+                path: route.path.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
 
 /// Rejects mounting a reserved surface under a path already owned by a route.
 fn ensure_reserved_path_free<E, C, S>(

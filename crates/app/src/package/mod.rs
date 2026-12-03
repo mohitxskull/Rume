@@ -15,7 +15,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use axum::routing::Router;
+use rume_data::persistence::migration::Migrator;
 use rume_http::routing::HealthCheck;
+#[cfg(feature = "static-embed")]
+use rume_http::static_files::{EmbeddedAssetsConfig, RustEmbed};
 
 use crate::app::builder::{IntoHookResult, RumeBuilder};
 use crate::app::context::AppContext;
@@ -23,6 +26,9 @@ use crate::app::paths::ProjectPaths;
 use crate::app::state::{Availability, Lifecycle};
 use crate::module::Module;
 use crate::service::ServiceRegistry;
+
+/// Rume framework version this build was compiled against.
+pub const RUME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Errors raised while registering, configuring, or booting a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +56,58 @@ pub enum PackageError {
         /// Diagnostic message.
         message: String,
     },
+    /// Two packages registered the same migration identifier.
+    DuplicateMigration {
+        /// Package that attempted the duplicate registration.
+        package: String,
+        /// Conflicting migration identifier.
+        id: String,
+    },
+    /// A package asset namespace is empty or contains a forbidden character.
+    InvalidAssetNamespace {
+        /// Package that registered the namespace.
+        package: String,
+        /// Rejected namespace.
+        namespace: String,
+        /// Explanation of the rejection.
+        reason: &'static str,
+    },
+    /// Two packages registered the same asset namespace.
+    DuplicateAssetNamespace {
+        /// Package that attempted the duplicate registration.
+        package: String,
+        /// Conflicting namespace.
+        namespace: String,
+        /// Package that already owns the namespace.
+        existing_package: String,
+    },
+    /// Package assets collide with an application or module route.
+    AssetRouteCollision {
+        /// Package that owns the assets.
+        package: String,
+        /// Asset namespace.
+        namespace: String,
+        /// Conflicting route path.
+        path: String,
+    },
+    /// A package was built against an incompatible Rume version.
+    IncompatibleRumeVersion {
+        /// Package that declared the requirement.
+        package: String,
+        /// Declared version requirement.
+        required: String,
+        /// Rume version this application was built with.
+        actual: &'static str,
+    },
+    /// A package declared a version requirement that cannot be parsed.
+    InvalidRumeVersionRequirement {
+        /// Package that declared the requirement.
+        package: String,
+        /// Declared version requirement.
+        requirement: String,
+        /// Explanation of the parse failure.
+        message: String,
+    },
 }
 
 impl fmt::Display for PackageError {
@@ -72,6 +130,52 @@ impl fmt::Display for PackageError {
             Self::Boot { package, message } => {
                 write!(f, "package '{package}' failed to boot: {message}")
             }
+            Self::DuplicateMigration { package, id } => {
+                write!(
+                    f,
+                    "package '{package}' registered duplicate migration '{id}'"
+                )
+            }
+            Self::InvalidAssetNamespace {
+                package,
+                namespace,
+                reason,
+            } => write!(
+                f,
+                "package '{package}' registered invalid asset namespace '{namespace}': {reason}"
+            ),
+            Self::DuplicateAssetNamespace {
+                package,
+                namespace,
+                existing_package,
+            } => write!(
+                f,
+                "package '{package}' registered asset namespace '{namespace}' already owned by '{existing_package}'"
+            ),
+            Self::AssetRouteCollision {
+                package,
+                namespace,
+                path,
+            } => write!(
+                f,
+                "package '{package}' asset namespace '{namespace}' collides with route '{path}'"
+            ),
+            Self::IncompatibleRumeVersion {
+                package,
+                required,
+                actual,
+            } => write!(
+                f,
+                "package '{package}' requires Rume '{required}', but this application runs Rume '{actual}'"
+            ),
+            Self::InvalidRumeVersionRequirement {
+                package,
+                requirement,
+                message,
+            } => write!(
+                f,
+                "package '{package}' declared invalid Rume version requirement '{requirement}': {message}"
+            ),
         }
     }
 }
@@ -106,6 +210,15 @@ pub trait RumePackage: Send + Sync + 'static {
 
     /// Package version.
     fn version(&self) -> &'static str;
+
+    /// Rume version requirement this package was built against (e.g. `^0.1.0`).
+    ///
+    /// `None` opts out of the check. `RumeBuilder` validates the requirement
+    /// against [`RUME_VERSION`] when the package is installed and fails closed
+    /// on a mismatch or an unparseable requirement.
+    fn rume_version_req(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Registers modules, middleware, commands, config defaults, and health checks.
     ///
@@ -235,6 +348,87 @@ where
         self.command(name, description, handler)
     }
 
+    /// Registers package migrations in the order declared by `migrations`.
+    ///
+    /// Migrations are collected on the builder and exposed through
+    /// [`RumeBuilder::package_migrations`]; the application owns the database
+    /// lifecycle and decides when to run them. Installation order is preserved.
+    ///
+    /// # Errors
+    /// Returns [`PackageError::DuplicateMigration`] when a migration identifier
+    /// was already registered by this package or another installed package.
+    pub fn migration(&mut self, migrations: Migrator) -> Result<&mut Self, PackageError> {
+        let mut seen: std::collections::BTreeSet<String> = self
+            .builder
+            .package_migration_ids()
+            .map(str::to_string)
+            .collect();
+        for migration in migrations.migrations() {
+            if !seen.insert(migration.id.clone()) {
+                return Err(PackageError::DuplicateMigration {
+                    package: self.package.clone(),
+                    id: migration.id.clone(),
+                });
+            }
+        }
+        self.builder.extend_package_migrations(migrations);
+        Ok(self)
+    }
+
+    /// Mounts embedded package assets under `/vendor/<namespace>/...`.
+    ///
+    /// Asset responses inherit the ETag/`If-None-Match` behavior of
+    /// [`rume_http::static_files::embedded_assets_router`].
+    ///
+    /// # Errors
+    /// Returns [`PackageError::InvalidAssetNamespace`] for an unsafe namespace
+    /// or [`PackageError::DuplicateAssetNamespace`] when another package
+    /// already owns it.
+    #[cfg(feature = "static-embed")]
+    pub fn assets<A>(&mut self, namespace: &str) -> Result<&mut Self, PackageError>
+    where
+        A: RustEmbed + Send + Sync + 'static,
+    {
+        self.assets_with_config::<A>(namespace, EmbeddedAssetsConfig::new())
+    }
+
+    /// Mounts embedded package assets with an explicit
+    /// [`EmbeddedAssetsConfig`] (SPA fallback and cache-control).
+    ///
+    /// # Errors
+    /// See [`Self::assets`].
+    #[cfg(feature = "static-embed")]
+    pub fn assets_with_config<A>(
+        &mut self,
+        namespace: &str,
+        config: EmbeddedAssetsConfig,
+    ) -> Result<&mut Self, PackageError>
+    where
+        A: RustEmbed + Send + Sync + 'static,
+    {
+        validate_asset_namespace(namespace).map_err(|reason| {
+            PackageError::InvalidAssetNamespace {
+                package: self.package.clone(),
+                namespace: namespace.to_string(),
+                reason,
+            }
+        })?;
+        let existing_package = self
+            .builder
+            .package_asset_namespace_owner(namespace)
+            .map(str::to_string);
+        if let Some(existing_package) = existing_package {
+            return Err(PackageError::DuplicateAssetNamespace {
+                package: self.package.clone(),
+                namespace: namespace.to_string(),
+                existing_package,
+            });
+        }
+        self.builder
+            .push_package_assets::<A>(&self.package, namespace, config);
+        Ok(self)
+    }
+
     /// Contributes a typed config default.
     ///
     /// `apply` receives the application config only when its type is exactly
@@ -294,6 +488,126 @@ where
     }
 }
 
+/// Validates a package asset namespace before it is used as a URL path segment.
+#[cfg(feature = "static-embed")]
+pub(crate) fn validate_asset_namespace(namespace: &str) -> Result<(), &'static str> {
+    if namespace.is_empty() {
+        return Err("namespace must not be empty");
+    }
+    if namespace.chars().any(char::is_control) {
+        return Err("namespace must not contain control characters");
+    }
+    if namespace.contains("..") {
+        return Err("namespace must not contain '..'");
+    }
+    if namespace.contains('/') {
+        return Err("namespace must not contain '/'");
+    }
+    if namespace.contains('\\') {
+        return Err("namespace must not contain '\\'");
+    }
+    if namespace
+        .chars()
+        .any(|c| matches!(c, '{' | '}' | '*' | ':' | '?' | '#'))
+    {
+        return Err("namespace must not contain route syntax characters");
+    }
+    Ok(())
+}
+
+/// Parsed Rume version with optional minor/patch components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedVersion {
+    major: u64,
+    minor: Option<u64>,
+    patch: Option<u64>,
+}
+
+fn parse_version(input: &str) -> Option<ParsedVersion> {
+    let mut parts = input.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = match parts.next() {
+        Some(part) => Some(part.parse().ok()?),
+        None => None,
+    };
+    let patch = match parts.next() {
+        Some(part) => Some(part.parse().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+    })
+}
+
+fn exact_version_matches(required: ParsedVersion, current: ParsedVersion) -> bool {
+    current.major == required.major
+        && required
+            .minor
+            .is_none_or(|minor| current.minor == Some(minor))
+        && required
+            .patch
+            .is_none_or(|patch| current.patch == Some(patch))
+}
+
+fn caret_version_matches(required: ParsedVersion, current: ParsedVersion) -> bool {
+    if required.major > 0 {
+        return current.major == required.major
+            && (current.minor.unwrap_or(0), current.patch.unwrap_or(0))
+                >= (required.minor.unwrap_or(0), required.patch.unwrap_or(0));
+    }
+    match (required.minor, required.patch) {
+        // `^0.0.patch` only admits that exact patch.
+        (Some(0), Some(patch)) => {
+            current.major == 0 && current.minor == Some(0) && current.patch.unwrap_or(0) == patch
+        }
+        // `^0.minor[.patch]` admits later patches in the same minor.
+        (Some(minor), patch) => {
+            current.major == 0
+                && current.minor == Some(minor)
+                && current.patch.unwrap_or(0) >= patch.unwrap_or(0)
+        }
+        // `^0` admits any pre-1.0 version.
+        (None, _) => current.major == 0,
+    }
+}
+
+/// Checks a package's Rume version requirement against the compiled version.
+///
+/// Supports exact requirements (`0.1`, `0.1.0`, `=0.1.0`) and caret
+/// requirements (`^0.1.0`). No external semver crate is used.
+pub(crate) fn rume_version_matches(requirement: &str, actual: &str) -> Result<bool, String> {
+    let requirement = requirement.trim();
+    if requirement.is_empty() {
+        return Err("requirement must not be empty".to_string());
+    }
+    let (caret, rest) = if let Some(rest) = requirement.strip_prefix('^') {
+        (true, rest.trim())
+    } else if let Some(rest) = requirement.strip_prefix('=') {
+        (false, rest.trim())
+    } else {
+        (false, requirement)
+    };
+    if rest.is_empty() {
+        return Err("requirement is missing a version".to_string());
+    }
+    if matches!(rest.chars().next(), Some('<' | '>' | '~' | '*' | '^' | '=')) {
+        return Err(format!("unsupported version operator in '{requirement}'"));
+    }
+    let required = parse_version(rest).ok_or_else(|| format!("'{rest}' is not a valid version"))?;
+    let current = parse_version(actual)
+        .ok_or_else(|| format!("compiled Rume version '{actual}' is invalid"))?;
+    Ok(if caret {
+        caret_version_matches(required, current)
+    } else {
+        exact_version_matches(required, current)
+    })
+}
+
 /// Erased config default function applied to the application config at build time.
 pub(crate) type ConfigDefaultFn = dyn Fn(&mut dyn Any) -> bool + Send + Sync;
 
@@ -315,6 +629,10 @@ impl<T: RumePackage> RumePackage for Arc<T> {
 
     fn version(&self) -> &'static str {
         (**self).version()
+    }
+
+    fn rume_version_req(&self) -> Option<&'static str> {
+        (**self).rume_version_req()
     }
 
     fn register<E, C, S>(

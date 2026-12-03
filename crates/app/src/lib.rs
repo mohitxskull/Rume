@@ -18,5 +18,7 @@ pub use module::{
     ArchitectureRules, ArchitectureViolation, BoxFuture, Module, ModuleContext, ModuleError,
     ModuleHookResult, ModuleRegistry,
 };
-pub use package::{MiddlewareSlot, PackageContext, PackageError, PackageRegistrar, RumePackage};
+pub use package::{
+    MiddlewareSlot, PackageContext, PackageError, PackageRegistrar, RUME_VERSION, RumePackage,
+};
 pub use service::{InProcess, ServiceError, ServiceFuture, ServiceRegistry};

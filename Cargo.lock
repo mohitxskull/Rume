@@ -5657,6 +5657,7 @@ dependencies = [
  "rume-manifest",
  "rume-observability",
  "rume-security",
+ "rust-embed",
  "rustls",
  "rustls-pki-types",
  "serde",

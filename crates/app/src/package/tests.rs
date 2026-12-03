@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::routing::Router;
+use rume_data::persistence::migration::{Migration, Migrator};
 use rume_http::routing::{HealthCheck, HealthCheckResult};
 
 use super::*;
@@ -48,6 +49,8 @@ struct TestPackage {
     health_name: &'static str,
     default_key: &'static str,
     default_value: &'static str,
+    migration_ids: &'static [&'static str],
+    rume_version_req: Option<&'static str>,
     booted: Arc<AtomicBool>,
     fail_boot: bool,
 }
@@ -60,6 +63,8 @@ impl TestPackage {
             health_name: name,
             default_key: "billing.rate_limit",
             default_value: "10",
+            migration_ids: &[],
+            rume_version_req: None,
             booted: Arc::new(AtomicBool::new(false)),
             fail_boot: false,
         }
@@ -73,6 +78,10 @@ impl RumePackage for TestPackage {
 
     fn version(&self) -> &'static str {
         "1.2.3"
+    }
+
+    fn rume_version_req(&self) -> Option<&'static str> {
+        self.rume_version_req
     }
 
     fn register<E, C, S>(
@@ -95,6 +104,15 @@ impl RumePackage for TestPackage {
         registrar.command("billing:sync", "sync billing", |_ctx| async {
             Ok::<(), std::io::Error>(())
         });
+        if !self.migration_ids.is_empty() {
+            let migrator = self
+                .migration_ids
+                .iter()
+                .fold(Migrator::new(), |migrator, id| {
+                    migrator.add_migration(Migration::from_sql(*id, "test migration", "SELECT 1"))
+                });
+            registrar.migration(migrator)?;
+        }
         registrar.config_default::<BTreeMap<String, String>, _>(|config| {
             config
                 .entry(self.default_key.to_string())
@@ -302,4 +320,335 @@ async fn boot_failure_aborts_build() {
         err,
         BuildError::Package(PackageError::Boot { package, .. }) if package == "billing"
     ));
+}
+
+#[tokio::test]
+async fn packages_register_modules_in_installation_order() {
+    let parts = Rume::builder(test_ctx(BTreeMap::new()))
+        .package(TestPackage::new("first"))
+        .package(TestPackage::new("second"))
+        .into_test_parts()
+        .expect("package app builds");
+
+    let names: Vec<&str> = parts.modules.iter().map(|module| module.name()).collect();
+    assert_eq!(names, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn package_migrations_preserve_installation_order() {
+    let first = TestPackage {
+        migration_ids: &["20260101_001_first", "20260101_002_first"],
+        ..TestPackage::new("first")
+    };
+    let second = TestPackage {
+        migration_ids: &["20260102_001_second"],
+        ..TestPackage::new("second")
+    };
+
+    let builder = Rume::builder(test_ctx(BTreeMap::new()))
+        .package(first)
+        .package(second);
+
+    let ids: Vec<String> = builder
+        .package_migrations()
+        .migrations()
+        .iter()
+        .map(|migration| migration.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "20260101_001_first",
+            "20260101_002_first",
+            "20260102_001_second"
+        ]
+    );
+
+    builder.into_test_parts().expect("package app builds");
+}
+
+#[tokio::test]
+async fn duplicate_migration_across_packages_fails_closed() {
+    let first = TestPackage {
+        migration_ids: &["20260101_001_shared"],
+        ..TestPackage::new("first")
+    };
+    let second = TestPackage {
+        migration_ids: &["20260101_001_shared"],
+        ..TestPackage::new("second")
+    };
+
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(first)
+            .package(second)
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::DuplicateMigration { package, id })
+            if package == "second" && id == "20260101_001_shared"
+    ));
+}
+
+#[tokio::test]
+async fn duplicate_migration_within_package_fails_closed() {
+    let package = TestPackage {
+        migration_ids: &["20260101_001_dup", "20260101_001_dup"],
+        ..TestPackage::new("billing")
+    };
+
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(package)
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::DuplicateMigration { package, id })
+            if package == "billing" && id == "20260101_001_dup"
+    ));
+}
+
+fn leaked_requirement(requirement: String) -> &'static str {
+    Box::leak(requirement.into_boxed_str())
+}
+
+#[tokio::test]
+async fn package_version_requirement_matches_current_rume() {
+    let exact = TestPackage {
+        rume_version_req: Some(RUME_VERSION),
+        ..TestPackage::new("exact")
+    };
+    Rume::builder(test_ctx(BTreeMap::new()))
+        .package(exact)
+        .into_test_parts()
+        .expect("exact version requirement matches");
+
+    let caret = TestPackage {
+        rume_version_req: Some(leaked_requirement(format!("^{RUME_VERSION}"))),
+        ..TestPackage::new("caret")
+    };
+    Rume::builder(test_ctx(BTreeMap::new()))
+        .package(caret)
+        .into_test_parts()
+        .expect("caret version requirement matches");
+
+    let major_minor = RUME_VERSION
+        .rsplit_once('.')
+        .map_or(RUME_VERSION, |(v, _)| v);
+    let exact = TestPackage {
+        rume_version_req: Some(leaked_requirement(major_minor.to_string())),
+        ..TestPackage::new("major-minor")
+    };
+    Rume::builder(test_ctx(BTreeMap::new()))
+        .package(exact)
+        .into_test_parts()
+        .expect("exact major/minor requirement matches");
+}
+
+#[tokio::test]
+async fn package_version_mismatch_fails_closed() {
+    let package = TestPackage {
+        rume_version_req: Some("^999.0.0"),
+        ..TestPackage::new("outdated")
+    };
+
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(package)
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::IncompatibleRumeVersion {
+            package,
+            actual,
+            ..
+        }) if package == "outdated" && actual == RUME_VERSION
+    ));
+}
+
+#[tokio::test]
+async fn invalid_version_requirement_fails_closed() {
+    let package = TestPackage {
+        rume_version_req: Some("~0.1"),
+        ..TestPackage::new("invalid")
+    };
+
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(package)
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::InvalidRumeVersionRequirement { package, .. })
+            if package == "invalid"
+    ));
+}
+
+#[cfg(feature = "static-embed")]
+#[derive(rust_embed::RustEmbed)]
+#[folder = "src/package/test_assets"]
+struct TestAssets;
+
+#[cfg(feature = "static-embed")]
+struct AssetPackage {
+    name: &'static str,
+    namespace: &'static str,
+}
+
+#[cfg(feature = "static-embed")]
+impl RumePackage for AssetPackage {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn version(&self) -> &'static str {
+        "1.0.0"
+    }
+
+    fn register<E, C, S>(
+        &self,
+        registrar: &mut PackageRegistrar<'_, E, C, S>,
+    ) -> Result<(), PackageError>
+    where
+        E: Clone + Send + Sync + 'static,
+        C: Clone + Send + Sync + 'static,
+        S: Clone + Send + Sync + 'static,
+    {
+        registrar.assets::<TestAssets>(self.namespace)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "static-embed")]
+#[tokio::test]
+async fn package_asset_namespace_is_validated() {
+    for namespace in ["", "..", "a/b", "a\u{0}b"] {
+        let err = build_err(
+            Rume::builder(test_ctx(BTreeMap::new()))
+                .package(AssetPackage {
+                    name: "assets",
+                    namespace,
+                })
+                .into_test_parts(),
+        );
+        assert!(
+            matches!(
+                err,
+                BuildError::Package(PackageError::InvalidAssetNamespace { .. })
+            ),
+            "namespace {namespace:?} should be rejected, got {err:?}"
+        );
+    }
+}
+
+#[cfg(feature = "static-embed")]
+#[tokio::test]
+async fn duplicate_asset_namespace_across_packages_fails_closed() {
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(AssetPackage {
+                name: "first",
+                namespace: "billing",
+            })
+            .package(AssetPackage {
+                name: "second",
+                namespace: "billing",
+            })
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::DuplicateAssetNamespace {
+            package,
+            namespace,
+            existing_package,
+        }) if package == "second"
+            && namespace == "billing"
+            && existing_package == "first"
+    ));
+}
+
+#[cfg(feature = "static-embed")]
+#[tokio::test]
+async fn package_assets_colliding_with_application_route_fail_closed() {
+    let err = build_err(
+        Rume::builder(test_ctx(BTreeMap::new()))
+            .package(AssetPackage {
+                name: "assets",
+                namespace: "billing",
+            })
+            .get("/vendor/billing/app.js", || async { "app" })
+            .into_test_parts(),
+    );
+
+    assert!(matches!(
+        err,
+        BuildError::Package(PackageError::AssetRouteCollision { package, namespace, path })
+            if package == "assets"
+                && namespace == "billing"
+                && path == "/vendor/billing/app.js"
+    ));
+}
+
+#[cfg(feature = "static-embed")]
+#[tokio::test]
+async fn package_assets_serve_under_vendor_namespace_with_etag() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    let parts = Rume::builder(test_ctx(BTreeMap::new()))
+        .package(AssetPackage {
+            name: "assets",
+            namespace: "billing",
+        })
+        .into_test_parts()
+        .expect("asset package builds");
+
+    let router = parts.router;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/vendor/billing/hello.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    let etag = response
+        .headers()
+        .get(header::ETAG)
+        .expect("embedded assets set an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], b"hello from package assets\n");
+
+    let not_modified = router
+        .oneshot(
+            Request::builder()
+                .uri("/vendor/billing/hello.txt")
+                .header(header::IF_NONE_MATCH, etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
 }
