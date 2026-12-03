@@ -362,10 +362,7 @@ pub(super) fn parse_clock_or_now(clock_res: Result<Option<String>, PersistenceEr
     {
         ts
     } else {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        rume_foundation::time::now().timestamp().max(0) as u64
     };
     now as i64
 }

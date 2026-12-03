@@ -26,10 +26,7 @@ fn sign_hs256_jwt(secret: &[u8], claims: &serde_json::Value) -> String {
 #[tokio::test]
 async fn bearer_token_scheme_from_jwt_verifier_populates_auth_user_in_auth_layer() {
     let secret = b"0123456789abcdef0123456789abcdef";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = rume_foundation::time::now().timestamp().max(0) as u64;
 
     let mut allowed = BTreeSet::new();
     allowed.insert(JwtAlgorithm::Hs256);
@@ -89,10 +86,7 @@ async fn api_key_scheme_with_store_authenticates_and_maps_scopes_and_tenant() {
     migrator.run_pending(backend.as_ref()).await.unwrap();
 
     let store = SqlApiKeyStore::new(backend);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = rume_foundation::time::now().timestamp().max(0) as u64;
     let issued = store
         .create(
             "svc-user",

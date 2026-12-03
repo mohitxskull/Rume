@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderName, Request, StatusCode};
@@ -188,10 +188,7 @@ where
                 );
             };
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now = rume_foundation::time::now().timestamp().max(0) as u64;
             if now.abs_diff(ts) > config.max_age.as_secs() {
                 return Ok((
                     StatusCode::UNAUTHORIZED,
@@ -229,7 +226,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     use axum::Router;
     use axum::body::Body;
@@ -254,10 +251,7 @@ mod tests {
             .route("/webhook", post(ok_echo))
             .layer(VerifyWebhookSignatureLayer::new(config));
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = rume_foundation::time::now().timestamp().max(0) as u64;
         let payload = br#"{"event":"invoice.paid"}"#;
         let valid_sig = sign_webhook_payload(&secret, now, payload);
 
@@ -319,10 +313,7 @@ mod tests {
             .route("/webhook", post(ok_echo))
             .layer(VerifyWebhookSignatureLayer::new(config));
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = rume_foundation::time::now().timestamp().max(0) as u64;
         let payload = b"this payload is definitely longer than sixteen bytes";
         let sig = sign_webhook_payload(&secret, now, payload);
 

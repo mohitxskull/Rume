@@ -207,7 +207,7 @@ pub fn make_migration(name: Option<String>) {
         std::process::exit(1);
     }
 
-    let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
+    let timestamp = rume::now().format("%Y%m%d_%H%M%S").to_string();
     let migration_id = format!("{timestamp}_{clean_name}");
 
     let migrations_dir = Path::new("migrations");

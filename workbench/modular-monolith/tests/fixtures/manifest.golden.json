@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "rume_version": "0.1.0",
+  "project": {
+    "name": "modular-monolith",
+    "root": "."
+  },
+  "modules": [
+    {
+      "name": "catalog"
+    },
+    {
+      "name": "orders",
+      "dependencies": [
+        "catalog"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/catalog/products",
+      "auth": "unknown"
+    },
+    {
+      "method": "GET",
+      "path": "/catalog/products/{id}",
+      "params": [
+        {
+          "name": "id"
+        }
+      ],
+      "auth": "unknown"
+    },
+    {
+      "method": "GET",
+      "path": "/orders",
+      "auth": "unknown"
+    },
+    {
+      "method": "POST",
+      "path": "/orders",
+      "auth": "unknown"
+    }
+  ],
+  "capabilities": [
+    "http",
+    "manifest",
+    "modules",
+    "openapi",
+    "realtime"
+  ]
+}

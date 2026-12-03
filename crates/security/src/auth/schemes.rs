@@ -95,10 +95,7 @@ impl BearerTokenScheme {
                 let mapper = mapper.clone();
                 let token = token.to_owned();
                 Box::pin(async move {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
+                    let now = rume_foundation::time::now().timestamp().max(0) as u64;
                     let claims = verifier.verify(&token, now).await?;
                     let user = mapper.map(claims)?;
                     Ok(Some(user))
@@ -225,10 +222,7 @@ impl AuthenticationScheme for ApiKeyScheme {
             }
 
             if let Some(store) = &self.store {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let now = rume_foundation::time::now().timestamp().max(0) as u64;
                 if let Some(record) = store.verify_key(key_str, now).await? {
                     let _ = store.touch_last_used(&record.id, now).await;
                     let mut user = AuthUser::new(record.user_id).with_permissions(record.scopes);

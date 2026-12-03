@@ -244,7 +244,7 @@ mod tests {
         let store = SqlWebhookDeliveryStore::new(backend);
         store.ensure_schema().await.expect("ensure_schema");
 
-        let now = chrono::Utc::now();
+        let now = rume_foundation::time::now();
         let record = WebhookDeliveryRecord {
             id: "del-1".into(),
             endpoint_id: "ep-sql".into(),

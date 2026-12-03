@@ -2,6 +2,8 @@
 
 pub use crate::FromRow;
 pub use crate::HasOpenApiSchema;
+#[cfg(feature = "testing")]
+pub use crate::TestClock;
 pub use crate::app::{
     AppContext, ApplicationMode, Availability, AvailabilityState, BuildError, Environment,
     IntoBindAddr, Lifecycle, LifecycleState, ProjectPaths, RequestId, Rume, RumeBuilder,
@@ -77,6 +79,7 @@ pub use crate::validation::{
 pub use crate::webhooks::{
     VerifyWebhookSignatureLayer, WebhookDispatcher, WebhookEndpoint, WebhookSignatureConfig,
 };
+pub use crate::{Clock, SystemClock, now};
 pub use axum::Json;
 pub use axum::extract::Path;
 pub use axum::extract::State;

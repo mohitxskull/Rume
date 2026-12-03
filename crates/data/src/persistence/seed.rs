@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::persistence::backend::{BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue};
 use crate::persistence::error::PersistenceError;
@@ -298,11 +297,7 @@ fn insert_seed_query(dialect: &str) -> &'static str {
 }
 
 fn current_timestamp_string() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .to_string()
+    rume_foundation::time::now().timestamp().max(0).to_string()
 }
 
 #[cfg(all(test, feature = "sqlite"))]

@@ -236,6 +236,69 @@ async fn inspect_mode_sets_booted_live_then_returns() {
     assert!(availability.state() == AvailabilityState::Live);
 }
 
+#[derive(Debug, Clone)]
+struct RecordingRuntime {
+    name: &'static str,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl rume_foundation::runtime::RuntimeService for RecordingRuntime {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        let name = self.name;
+        let log = std::sync::Arc::clone(&self.log);
+        Box::pin(async move {
+            log.lock().unwrap().push(format!("start:{name}"));
+            Ok(rume_foundation::runtime::RuntimeHandle::new(
+                name,
+                move |_timeout| {
+                    Box::pin(async move {
+                        log.lock().unwrap().push(format!("drain:{name}"));
+                        true
+                    })
+                },
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn runtime_services_start_in_order_and_drain_in_reverse() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .service(RecordingRuntime {
+            name: "a",
+            log: std::sync::Arc::clone(&log),
+        })
+        .service(RecordingRuntime {
+            name: "b",
+            log: std::sync::Arc::clone(&log),
+        })
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("application runs");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "start:a".to_string(),
+            "start:b".to_string(),
+            "drain:b".to_string(),
+            "drain:a".to_string()
+        ]
+    );
+}
+
 #[tokio::test]
 async fn preflight_failure_aborts_before_startup_hooks_run() {
     // Preflight validation must fail closed BEFORE any startup hooks run.

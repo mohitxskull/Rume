@@ -1,20 +1,15 @@
 //! Secure session management and storage contract.
 
+use crate::auth::error::AuthError;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use crate::auth::error::AuthError;
 
 /// Pinned boxed future type alias for async session store operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn current_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// An active authenticated user session.

@@ -11,10 +11,7 @@ use crate::saga::error::SagaError;
 use crate::saga::step::{FunctionalStep, Step};
 
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Builds a deterministic forward-execution idempotency key for a `(saga_id, step_name)` pair.

@@ -1,6 +1,6 @@
 //! Pure-Rust SigV4 S3-compatible object store backend.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
@@ -360,7 +360,7 @@ impl S3ObjectStore {
         content_type: Option<&str>,
     ) -> Result<reqwest::Response, ObjectStoreError> {
         let (host, canonical_uri, base_url) = self.host_and_path(key);
-        let now = DateTime::<Utc>::from(SystemTime::now());
+        let now = rume_foundation::time::now();
         let headers = self.build_signed_headers(&SigningRequest {
             method: method.as_str(),
             host: &host,
@@ -603,7 +603,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = DateTime::<Utc>::from(SystemTime::now());
+            let now = rume_foundation::time::now();
             self.presign_at("GET", &key, expires_in_secs, now)
         })
     }
@@ -616,7 +616,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = DateTime::<Utc>::from(SystemTime::now());
+            let now = rume_foundation::time::now();
             self.presign_at_with_content_type(
                 "PUT",
                 &key,

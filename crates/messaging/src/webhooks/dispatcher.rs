@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use rume_foundation::ssrf::{is_forbidden_ip, validate_host};
 use serde::{Deserialize, Serialize};
@@ -329,7 +328,7 @@ impl WebhookDispatcher {
                     let event_type = event_type.clone();
                     let payload_str = payload_str.clone();
                     async move {
-                        let now = Utc::now();
+                        let now = rume_foundation::time::now();
                         let lease_until = now
                             + chrono::Duration::from_std(DEFAULT_WEBHOOK_CLAIM_LEASE)
                                 .unwrap_or_default();
@@ -366,7 +365,11 @@ impl WebhookDispatcher {
     pub async fn process_due_deliveries(&self, limit: usize) -> Result<usize, WebhookError> {
         let due = self
             .store
-            .claim_due(Utc::now(), limit, DEFAULT_WEBHOOK_CLAIM_LEASE)
+            .claim_due(
+                rume_foundation::time::now(),
+                limit,
+                DEFAULT_WEBHOOK_CLAIM_LEASE,
+            )
             .await?;
         let mut attempted = 0;
 
@@ -376,7 +379,7 @@ impl WebhookDispatcher {
                 record.status = WebhookDeliveryStatus::Failed;
                 record.next_attempt_at = None;
                 record.last_response = Some("endpoint not registered".to_string());
-                record.updated_at = Utc::now();
+                record.updated_at = rume_foundation::time::now();
                 let _ = self.store.complete_delivery(record, expected_lease).await?;
                 continue;
             };
@@ -396,7 +399,7 @@ impl WebhookDispatcher {
         // so `complete_delivery` fences updates on BOTH `status == InFlight` AND this worker's
         // exact lease timestamp (`RC-02`).
         let expected_lease = record.next_attempt_at;
-        let now = Utc::now();
+        let now = rume_foundation::time::now();
         let ts = u64::try_from(now.timestamp().max(0)).unwrap_or(0);
         let body = record.payload.as_bytes().to_vec();
         let sig = sign_webhook_payload(&endpoint.secret, ts, &body);
@@ -407,7 +410,7 @@ impl WebhookDispatcher {
             .await;
 
         record.attempt = record.attempt.saturating_add(1);
-        record.updated_at = Utc::now();
+        record.updated_at = rume_foundation::time::now();
 
         match send_res {
             Ok(resp) if (200..300).contains(&resp.status) => {
@@ -445,7 +448,7 @@ impl WebhookDispatcher {
         if let Some(delay) = self.retry_policy.next_backoff(record.attempt) {
             let delta = chrono::Duration::from_std(delay).unwrap_or_default();
             record.status = WebhookDeliveryStatus::Pending;
-            record.next_attempt_at = Some(Utc::now() + delta);
+            record.next_attempt_at = Some(rume_foundation::time::now() + delta);
         } else {
             record.status = WebhookDeliveryStatus::Failed;
             record.next_attempt_at = None;
@@ -756,7 +759,7 @@ mod tests {
             SecretString::from("secret".to_string()),
         ));
 
-        let now = Utc::now();
+        let now = rume_foundation::time::now();
         for i in 0..6 {
             store
                 .upsert(WebhookDeliveryRecord {
@@ -810,7 +813,7 @@ mod tests {
     async fn assert_stale_worker_fenced_while_reclaimer_in_flight(
         store: &dyn WebhookDeliveryStore,
     ) {
-        let now = Utc::now();
+        let now = rume_foundation::time::now();
         let lease_a = Some(now - chrono::Duration::seconds(10));
 
         // Seed a record already claimed as InFlight by Worker A with an expired lease.

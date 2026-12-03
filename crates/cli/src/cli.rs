@@ -66,6 +66,18 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect the application manifest or one of its sections.
+    Inspect {
+        /// Manifest section to print (project, modules, routes, config, tasks, ...).
+        #[arg(long)]
+        section: Option<String>,
+        /// Name of the binary to run if the project has multiple binaries.
+        #[arg(long)]
+        bin: Option<String>,
+        /// Print compact JSON instead of pretty JSON.
+        #[arg(long)]
+        compact: bool,
+    },
     /// Generate shell completions.
     Completions {
         #[arg(value_enum)]

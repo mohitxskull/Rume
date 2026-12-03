@@ -550,11 +550,8 @@ impl Migrator {
                         })?;
                 }
                 // Why: `postgres`, `mysql`, and `sqlite` all return early above; this fallback
-                // serves custom `DatabaseBackend` dialects, which record system wall-clock time.
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
+                // serves custom `DatabaseBackend` dialects, which record injectable wall-clock time.
+                let now = rume_foundation::time::now().timestamp();
                 let next_order = next_applied_order_tx(&tx).await?;
                 let params = [
                     DbValue::from(migration.id.as_str()),

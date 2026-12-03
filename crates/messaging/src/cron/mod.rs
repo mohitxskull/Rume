@@ -582,7 +582,7 @@ mod tests {
             "standby must not enqueue jobs before becoming leader"
         );
 
-        let takeover_unix_ts = Utc::now().timestamp();
+        let takeover_unix_ts = rume_foundation::time::now().timestamp();
         let first_tick = queue.enqueued.notified();
         elector.allow_leader.store(true, Ordering::SeqCst);
 

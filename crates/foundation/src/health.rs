@@ -458,10 +458,7 @@ impl Default for HealthChecks {
 }
 
 fn current_timestamp() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_default()
+    crate::time::now().timestamp().max(0).to_string()
 }
 
 fn debug_info() -> BTreeMap<String, serde_json::Value> {

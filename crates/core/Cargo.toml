@@ -23,6 +23,8 @@ rume-http.workspace = true
 rume-enterprise.workspace = true
 # Application builder, lifecycle, and module composition.
 rume-app.workspace = true
+# Versioned, redacted application manifest for introspection and tooling.
+rume-manifest.workspace = true
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
 rume-testing = { workspace = true, optional = true }
 # Optional gRPC server integration.

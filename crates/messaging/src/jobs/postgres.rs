@@ -14,10 +14,7 @@ use crate::jobs::retry::RetryPolicy;
 use rume_data::persistence::postgres::PostgresBackend;
 
 fn current_epoch_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    rume_foundation::time::now().timestamp_millis()
 }
 
 const JOBS_SCHEMA: &str = rume_data::sql::PG_JOBS_SCHEMA;

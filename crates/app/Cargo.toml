@@ -10,6 +10,7 @@ description = "Application builder, lifecycle management, and modular compositio
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-http.workspace = true
+rume-manifest.workspace = true
 axum.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["catch-panic"] }

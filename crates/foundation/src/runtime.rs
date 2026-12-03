@@ -1,0 +1,442 @@
+//! Supervised runtime services.
+//!
+//! A Rume application has a request-serving lifecycle ([`crate::state::Lifecycle`])
+//! and, optionally, long-lived background services: job workers, outbox relays,
+//! cron schedulers, sweeper loops. They must start in a defined order, report
+//! their status, and drain in reverse order during graceful shutdown.
+//!
+//! [`RuntimeService`] is the contract, [`RuntimeSupervisor`] owns a set of
+//! services, and [`RuntimeHandles`] drains them with a bounded total budget.
+//! The trait lives in this leaf crate so `rume-messaging`, `rume-http`, and
+//! `rume-app` can all participate without a dependency cycle.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//!
+//! use rume_foundation::runtime::{
+//!     BoxFuture, RuntimeHandle, RuntimeService, RuntimeSupervisor,
+//! };
+//!
+//! #[derive(Debug)]
+//! struct Counter;
+//!
+//! impl RuntimeService for Counter {
+//!     fn name(&self) -> &'static str { "counter" }
+//!
+//!     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, rume_foundation::runtime::RuntimeError>> {
+//!         Box::pin(async {
+//!             Ok(RuntimeHandle::new("counter", |_timeout| {
+//!                 Box::pin(async { true })
+//!             }))
+//!         })
+//!     }
+//! }
+//!
+//! # async fn example() {
+//! let handles = RuntimeSupervisor::new()
+//!     .add(Counter)
+//!     .start()
+//!     .await
+//!     .expect("starts");
+//!
+//! let report = handles.shutdown(Duration::from_secs(5)).await;
+//! assert!(report.all_drained());
+//! # }
+//! ```
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+/// Pinned boxed future used by runtime service contracts.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Default budget used to drain already-started services when a later start fails.
+pub const START_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Observable state of a runtime service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeStatus {
+    /// The service is being constructed.
+    Starting,
+    /// The service is running.
+    Running,
+    /// The service is draining.
+    Draining,
+    /// The service has stopped.
+    Stopped,
+    /// The service failed with a diagnostic.
+    Failed(String),
+}
+
+/// Errors returned while starting a runtime service.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RuntimeError {
+    /// A service failed to start.
+    #[error("runtime service '{service}' failed to start: {message}")]
+    Start {
+        /// Service name.
+        service: &'static str,
+        /// Redacted diagnostic.
+        message: String,
+    },
+}
+
+/// Handle to one started runtime service.
+///
+/// Shutdown is a one-shot boxed future so the handle stays object-safe and
+/// `Send`. The service owns whatever join handles it needs.
+pub struct RuntimeHandle {
+    service: &'static str,
+    shutdown: Box<dyn FnOnce(Duration) -> BoxFuture<'static, bool> + Send>,
+}
+
+impl fmt::Debug for RuntimeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeHandle")
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeHandle {
+    /// Creates a handle from a one-shot shutdown closure.
+    ///
+    /// The closure receives the remaining drain budget and returns `true`
+    /// when the service drained cleanly.
+    pub fn new<F>(service: &'static str, shutdown: F) -> Self
+    where
+        F: FnOnce(Duration) -> BoxFuture<'static, bool> + Send + 'static,
+    {
+        Self {
+            service,
+            shutdown: Box::new(shutdown),
+        }
+    }
+
+    /// Name of the service this handle controls.
+    pub fn service(&self) -> &'static str {
+        self.service
+    }
+
+    /// Drains the service within `timeout`, returning whether it drained cleanly.
+    pub async fn shutdown(self, timeout: Duration) -> bool {
+        (self.shutdown)(timeout).await
+    }
+}
+
+/// A long-lived service owned by the application runtime.
+pub trait RuntimeService: fmt::Debug + Send + Sync + 'static {
+    /// Stable service name used in logs, manifests, and ops endpoints.
+    fn name(&self) -> &'static str;
+
+    /// Starts the service and returns its drain handle.
+    fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>>;
+
+    /// Current status. Defaults to [`RuntimeStatus::Running`].
+    fn status(&self) -> RuntimeStatus {
+        RuntimeStatus::Running
+    }
+}
+
+/// Owns a set of runtime services and starts them in registration order.
+#[derive(Default, Clone)]
+pub struct RuntimeSupervisor {
+    services: Vec<Arc<dyn RuntimeService>>,
+}
+
+impl fmt::Debug for RuntimeSupervisor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeSupervisor")
+            .field(
+                "services",
+                &self.services.iter().map(|s| s.name()).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl RuntimeSupervisor {
+    /// Creates an empty supervisor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a service. Start order is registration order; drain reverses it.
+    pub fn add<S: RuntimeService>(mut self, service: S) -> Self {
+        self.services.push(Arc::new(service));
+        self
+    }
+
+    /// Appends an already-shared service.
+    pub fn add_shared(mut self, service: Arc<dyn RuntimeService>) -> Self {
+        self.services.push(service);
+        self
+    }
+
+    /// Registered services in start order.
+    pub fn services(&self) -> &[Arc<dyn RuntimeService>] {
+        &self.services
+    }
+
+    /// Snapshot of each service's status in start order.
+    pub fn statuses(&self) -> Vec<(&'static str, RuntimeStatus)> {
+        self.services
+            .iter()
+            .map(|service| (service.name(), service.status()))
+            .collect()
+    }
+
+    /// Starts every service in order.
+    ///
+    /// If one fails, services already started are drained in reverse order
+    /// with [`START_FAILURE_DRAIN_TIMEOUT`] before the error is returned.
+    pub async fn start(&self) -> Result<RuntimeHandles, RuntimeError> {
+        let mut handles = Vec::with_capacity(self.services.len());
+
+        for service in &self.services {
+            match service.start().await {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    let report = RuntimeHandles { handles }
+                        .shutdown(START_FAILURE_DRAIN_TIMEOUT)
+                        .await;
+                    if !report.all_drained() {
+                        tracing::warn!(
+                            failed = ?report.failed().collect::<Vec<_>>(),
+                            "runtime services did not all drain after a start failure"
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(RuntimeHandles { handles })
+    }
+}
+
+/// Handles for a started supervisor. Drains in reverse start order.
+#[derive(Debug)]
+pub struct RuntimeHandles {
+    handles: Vec<RuntimeHandle>,
+}
+
+impl RuntimeHandles {
+    /// Number of running services.
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Whether there are no running services.
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Drains every service in reverse start order within a shared budget.
+    ///
+    /// Each service gets the time remaining before the deadline, so the whole
+    /// drain is bounded by `timeout` rather than `timeout × services`.
+    pub async fn shutdown(mut self, timeout: Duration) -> RuntimeShutdownReport {
+        let deadline = Instant::now() + timeout;
+        let mut outcomes = Vec::with_capacity(self.handles.len());
+
+        while let Some(handle) = self.handles.pop() {
+            let service = handle.service();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            let drained = if remaining.is_zero() {
+                false
+            } else {
+                match tokio::time::timeout(remaining, handle.shutdown(remaining)).await {
+                    Ok(drained) => drained,
+                    Err(_) => false,
+                }
+            };
+
+            outcomes.push(RuntimeDrainOutcome { service, drained });
+        }
+
+        RuntimeShutdownReport { outcomes }
+    }
+}
+
+/// Outcome for one service during shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeDrainOutcome {
+    /// Service name.
+    pub service: &'static str,
+    /// Whether it drained within its share of the budget.
+    pub drained: bool,
+}
+
+/// Ordered drain results, in shutdown (reverse start) order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeShutdownReport {
+    /// One outcome per service.
+    pub outcomes: Vec<RuntimeDrainOutcome>,
+}
+
+impl RuntimeShutdownReport {
+    /// Whether every service drained cleanly.
+    pub fn all_drained(&self) -> bool {
+        self.outcomes.iter().all(|outcome| outcome.drained)
+    }
+
+    /// Services that failed to drain.
+    pub fn failed(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.outcomes
+            .iter()
+            .filter(|outcome| !outcome.drained)
+            .map(|outcome| outcome.service)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    struct RecordingService {
+        name: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+        hang: bool,
+    }
+
+    impl RecordingService {
+        fn new(name: &'static str, log: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                name,
+                log,
+                hang: false,
+            }
+        }
+
+        fn hanging(name: &'static str, log: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                name,
+                log,
+                hang: true,
+            }
+        }
+    }
+
+    impl RuntimeService for RecordingService {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let name = self.name;
+            let log = Arc::clone(&self.log);
+            let hang = self.hang;
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("start:{name}"));
+                Ok(RuntimeHandle::new(name, move |_timeout| {
+                    Box::pin(async move {
+                        log.lock().unwrap().push(format!("drain:{name}"));
+                        if hang {
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                        }
+                        true
+                    })
+                }))
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingService;
+
+    impl RuntimeService for FailingService {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                Err(RuntimeError::Start {
+                    service: "failing",
+                    message: "boom".to_string(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_in_order_and_drains_in_reverse() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = RuntimeSupervisor::new()
+            .add(RecordingService::new("a", Arc::clone(&log)))
+            .add(RecordingService::new("b", Arc::clone(&log)));
+
+        let handles = supervisor.start().await.expect("starts");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["start:a".to_string(), "start:b".to_string()]
+        );
+
+        let report = handles.shutdown(Duration::from_secs(5)).await;
+        assert!(report.all_drained());
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .map(|o| o.service)
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "start:a".to_string(),
+                "start:b".to_string(),
+                "drain:b".to_string(),
+                "drain:a".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_start_drains_already_started_services() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = RuntimeSupervisor::new()
+            .add(RecordingService::new("a", Arc::clone(&log)))
+            .add(FailingService);
+
+        let err = supervisor.start().await.expect_err("must fail");
+        assert!(matches!(
+            err,
+            RuntimeError::Start {
+                service: "failing",
+                ..
+            }
+        ));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["start:a".to_string(), "drain:a".to_string()]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_budget_is_shared_and_hanging_service_is_reported() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor =
+            RuntimeSupervisor::new().add(RecordingService::hanging("slow", Arc::clone(&log)));
+
+        let handles = supervisor.start().await.expect("starts");
+        let report = handles.shutdown(Duration::from_secs(60)).await;
+
+        assert!(!report.all_drained());
+        assert_eq!(report.failed().collect::<Vec<_>>(), ["slow"]);
+    }
+}

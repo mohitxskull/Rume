@@ -346,7 +346,7 @@ async fn run_job_loop(
     leader_rx: &mut watch::Receiver<Option<Instant>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut next_scheduled = match job.spec.next_tick(Utc::now()) {
+    let mut next_scheduled = match job.spec.next_tick(rume_foundation::time::now()) {
         Ok(next) => next,
         Err(err) => {
             error!(job = %job.spec.name, error = %err, "failed to compute initial cron tick");
@@ -381,7 +381,7 @@ async fn run_job_loop(
         // so a long-running standby never fires stale missed ticks from before it became
         // leader (which the previous leader already executed).
         if !was_leader {
-            match job.spec.next_tick(Utc::now()) {
+            match job.spec.next_tick(rume_foundation::time::now()) {
                 Ok(next) => next_scheduled = next,
                 Err(err) => {
                     error!(job = %job.spec.name, error = %err, "failed to recompute cron tick on leadership acquisition");
@@ -391,7 +391,7 @@ async fn run_job_loop(
             was_leader = true;
         }
 
-        let now = Utc::now();
+        let now = rume_foundation::time::now();
         if now < next_scheduled {
             let wait = (next_scheduled - now).to_std().unwrap_or(Duration::ZERO);
             let remaining_lease = leader_rx
@@ -426,7 +426,7 @@ async fn run_job_loop(
             continue;
         }
 
-        let eval_now = Utc::now();
+        let eval_now = rume_foundation::time::now();
         if eval_now < next_scheduled {
             continue;
         }

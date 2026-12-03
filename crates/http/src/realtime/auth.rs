@@ -1,23 +1,18 @@
 //! Ticket and session authentication/tenancy extractors for real-time endpoints.
 
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use rume_security::auth::{AuthUser, Session, SignedTokenClaims, TokenSigner};
 use rume_security::tenant::Tenant;
+use std::collections::BTreeMap;
 
 use crate::realtime::hub::{RealtimeError, RealtimeHub};
 
 const REALTIME_TICKET_PURPOSE: &str = "realtime";
 
 fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Verified claims extracted from a real-time ticket.

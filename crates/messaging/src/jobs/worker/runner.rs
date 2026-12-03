@@ -1304,3 +1304,32 @@ impl<Q: JobQueue> JobWorker<Q> {
         self.in_flight_count.load(Ordering::Relaxed)
     }
 }
+
+impl<Q: JobQueue> rume_foundation::runtime::RuntimeService for JobWorker<Q> {
+    fn name(&self) -> &'static str {
+        "job-worker"
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        Box::pin(async move {
+            let handle = JobWorker::start(self);
+            Ok(rume_foundation::runtime::RuntimeHandle::new(
+                "job-worker",
+                move |timeout| Box::pin(async move { handle.shutdown(timeout).await }),
+            ))
+        })
+    }
+
+    fn status(&self) -> rume_foundation::runtime::RuntimeStatus {
+        if JobWorker::status(self).is_stopping {
+            rume_foundation::runtime::RuntimeStatus::Draining
+        } else {
+            rume_foundation::runtime::RuntimeStatus::Running
+        }
+    }
+}

@@ -29,6 +29,9 @@ pub use rume_enterprise::saga;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
 pub use rume_foundation::error;
+#[cfg(feature = "testing")]
+pub use rume_foundation::time::TestClock;
+pub use rume_foundation::time::{Clock, SystemClock, now};
 pub use rume_foundation::util;
 #[cfg(feature = "graphql")]
 pub use rume_graphql as graphql;
@@ -47,6 +50,7 @@ pub use rume_http::tls;
 pub use rume_http::transport;
 pub use rume_http::upload;
 pub use rume_http::validation;
+pub use rume_manifest as manifest;
 pub use rume_messaging::broker;
 pub use rume_messaging::cron;
 pub use rume_messaging::events;

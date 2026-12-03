@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -72,10 +71,7 @@ pub trait UsageMeter: Send + Sync + 'static {
 }
 
 pub(crate) fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Thread-safe in-memory [`UsageMeter`].

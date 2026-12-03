@@ -5,6 +5,7 @@ mod dev;
 mod doctor;
 mod env;
 mod generate;
+mod inspect;
 mod list_routes;
 mod new;
 mod openapi;
@@ -59,6 +60,14 @@ pub async fn run(cli: Cli) {
             require_rume_project();
             let is_json = json || format == "json";
             list_routes::run(bin.as_deref(), is_json);
+        }
+        Some(Commands::Inspect {
+            section,
+            bin,
+            compact,
+        }) => {
+            require_rume_project();
+            inspect::run(bin.as_deref(), section.as_deref(), compact);
         }
         Some(Commands::Codegen { dry_run }) => {
             require_rume_project();

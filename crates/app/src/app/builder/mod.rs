@@ -6,6 +6,7 @@
 //! Submodules: `middleware` (named middleware and groups), `router` (route
 //! mounting and router construction).
 
+mod inspect;
 mod middleware;
 mod router;
 
@@ -40,6 +41,8 @@ pub enum BuildError {
     Startup(String),
     /// Duplicate route collision across modules or application routes.
     DuplicateRoute { method: String, path: String },
+    /// Manifest assembly error.
+    Manifest(String),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -54,6 +57,7 @@ impl std::fmt::Display for BuildError {
             Self::DuplicateRoute { method, path } => {
                 write!(f, "duplicate route collision for {method} {path}")
             }
+            Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -257,6 +261,9 @@ where
     route_registry: Arc<std::sync::RwLock<RouteRegistry>>,
     /// Registered first-class application modules.
     modules: Vec<Arc<dyn crate::module::Module>>,
+    /// Supervised long-lived services (workers, relays, schedulers) started
+    /// after modules and drained in reverse order during shutdown.
+    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
     bind: String,
     mode: ApplicationMode,
     on_ready: Vec<ReadyHook<E, C, S>>,
@@ -334,6 +341,7 @@ where
             router: Router::new(),
             route_registry,
             modules: Vec::new(),
+            runtime_services: Vec::new(),
             bind: "127.0.0.1:3000".to_string(),
             mode: ApplicationMode::Run,
             on_ready: Vec::new(),
@@ -377,6 +385,20 @@ where
         self.module(module)
     }
 
+    /// Registers a supervised long-lived runtime service.
+    ///
+    /// Services start in registration order after module startup hooks and
+    /// drain in reverse order during graceful shutdown. Register a worker
+    /// before the relay that feeds it so the relay stops before the worker
+    /// drains.
+    pub fn service<R>(mut self, service: R) -> Self
+    where
+        R: rume_foundation::runtime::RuntimeService,
+    {
+        self.runtime_services.push(Arc::new(service));
+        self
+    }
+
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
         let modules = self.modules.clone();
         let resolved_modules = crate::app::lifecycle::resolve_modules(&modules)?;
@@ -398,6 +420,24 @@ where
             on_shutdown,
             shutdown_timeout,
         })
+    }
+
+    /// Builds the application manifest without serving traffic, running
+    /// lifecycle hooks, or connecting to a database.
+    ///
+    /// This is the programmatic form of `rume inspect --json`, useful for
+    /// tooling and golden tests.
+    pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
+        let paths = self.ctx.paths.clone();
+        let modules = inspect::module_entries(&self.modules);
+        let tasks = inspect::task_entries(&self.tasks.list());
+
+        let registry = self
+            .inspect_routes_preflight()
+            .map_err(|err| BuildError::Manifest(err.to_string()))?;
+
+        inspect::assemble(&paths, &modules, &tasks, registry.routes())
+            .map_err(|err| BuildError::Manifest(err.to_string()))
     }
 
     pub fn router(
@@ -653,15 +693,33 @@ where
     }
 
     pub(crate) fn run_inspect_mode(self) -> Result<(), std::io::Error> {
+        let target = inspect::inspect_target();
+        // Why: capture metadata before `inspect_routes_preflight` consumes the
+        // builder to resolve modules and build the final route registry.
+        let paths = self.ctx.paths.clone();
+        let modules = inspect::module_entries(&self.modules);
+        let tasks = inspect::task_entries(&self.tasks.list());
+
         let registry = self.inspect_routes_preflight()?;
 
-        if std::env::var_os("RUME_INSPECT").as_deref() == Some(std::ffi::OsStr::new("routes"))
-            || std::env::args_os()
-                .any(|a| a.as_os_str() == std::ffi::OsStr::new("--rume-inspect-routes"))
-        {
-            let json =
-                serde_json::to_string(registry.routes()).unwrap_or_else(|_| "[]".to_string());
-            println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
+        match target {
+            Some(inspect::InspectTarget::Routes) => {
+                let json =
+                    serde_json::to_string(registry.routes()).unwrap_or_else(|_| "[]".to_string());
+                println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
+            }
+            Some(inspect::InspectTarget::Manifest) | None => {
+                let manifest = inspect::assemble(&paths, &modules, &tasks, registry.routes())
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                let json = manifest
+                    .to_json_pretty()
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                println!(
+                    "{}\n{json}\n{}",
+                    inspect::MANIFEST_START_TAG,
+                    inspect::MANIFEST_END_TAG
+                );
+            }
         }
 
         Ok(())
@@ -777,6 +835,7 @@ where
         let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
         let on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
+        let runtime_services = std::mem::take(&mut self.runtime_services);
         let shutdown_timeout = self.shutdown_timeout;
         #[cfg(feature = "tls")]
         let tls = self.tls.take();
@@ -793,6 +852,7 @@ where
             on_ready,
             on_shutdown,
             shutdown_timeout,
+            runtime_services,
             #[cfg(feature = "tls")]
             tls,
             realtime,
@@ -864,6 +924,7 @@ where
             on_ready,
             mut on_shutdown,
             shutdown_timeout,
+            runtime_services,
             #[cfg(feature = "tls")]
             tls,
             realtime,
@@ -903,6 +964,30 @@ where
             Some(shutdown_rx.clone()),
         )
         .await?;
+
+        // --- Step 6b: Start supervised runtime services (workers, relays, schedulers) ---
+        let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
+        for service in runtime_services {
+            supervisor = supervisor.add_shared(service);
+        }
+        let runtime_handles = match supervisor.start().await {
+            Ok(handles) => handles,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start runtime services; shutting down");
+                serve_ctx
+                    .availability
+                    .set(AvailabilityState::RefusingTraffic);
+                crate::app::lifecycle::run_shutdown(
+                    &serve_ctx,
+                    on_shutdown,
+                    shutdown_modules,
+                    shutdown_timeout,
+                )
+                .await;
+                crate::app::observability::shutdown_global_observability_async().await;
+                return Err(std::io::Error::other(err));
+            }
+        };
 
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();
@@ -961,6 +1046,15 @@ where
             }
         };
 
+        // --- Step 7b: Drain runtime services in reverse start order before modules ---
+        let runtime_report = runtime_handles.shutdown(shutdown_timeout).await;
+        if !runtime_report.all_drained() {
+            tracing::error!(
+                failed = ?runtime_report.failed().collect::<Vec<_>>(),
+                "runtime services failed to drain within the shutdown timeout"
+            );
+        }
+
         if let Some(hub) = realtime {
             if *drain_check_rx.borrow() {
                 hub.wait_drained().await;
@@ -1000,6 +1094,7 @@ where
     on_ready: Vec<ReadyHook<E, C, S>>,
     on_shutdown: Vec<ShutdownHook<E, C, S>>,
     shutdown_timeout: Duration,
+    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
     realtime: Option<rume_http::realtime::RealtimeHub>,

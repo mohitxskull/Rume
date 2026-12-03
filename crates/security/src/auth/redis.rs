@@ -8,10 +8,7 @@ use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore};
 
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 // Why: mutate the session JSON structurally via `cjson` instead of pattern-matching raw JSON

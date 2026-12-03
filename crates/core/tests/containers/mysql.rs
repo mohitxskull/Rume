@@ -210,10 +210,7 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
 
     let backend = Arc::new(backend);
 
-    let base_time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let base_time = rume::now().timestamp().max(0) as u64;
     for i in 1..=10 {
         let mut msg = OutboxMessage::new(
             format!("msg_{i}"),

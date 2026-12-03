@@ -1,7 +1,5 @@
 //! Outbox message model and state representation.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,10 +7,7 @@ use crate::events::Event;
 use crate::outbox::error::OutboxError;
 
 pub(crate) fn current_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Lifecycle status of an outbox message.

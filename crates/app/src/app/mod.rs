@@ -6,6 +6,7 @@ pub mod lifecycle;
 pub mod observability;
 pub use rume_foundation::paths;
 pub mod shutdown;
+pub use rume_foundation::runtime;
 pub use rume_foundation::state;
 pub mod task;
 

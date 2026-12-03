@@ -306,7 +306,7 @@ fn s3_rejects_malformed_xml_invalid_bucket_and_invalid_presign_params() {
     })
     .unwrap();
     let key = ObjectKey::new("a.txt").unwrap();
-    let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+    let now = rume_foundation::time::now();
 
     assert!(matches!(
         store.presign_at("GET", &key, 0, now),
