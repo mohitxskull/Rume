@@ -373,6 +373,7 @@ where
         mut ctx: AppContext<E, C, S>,
         startup_modules: &[Arc<dyn crate::module::Module>],
     ) -> Result<BuiltRouterWithCtx<E, C, S>, BuildError> {
+        let effective_role = self.effective_role();
         let RumeBuilder {
             router,
             middleware,
@@ -390,6 +391,7 @@ where
             redaction,
             realtime,
             ops,
+            dev,
             ..
         } = self;
 
@@ -513,26 +515,24 @@ where
             }
         }
 
-        // 2b. Mount the protected ops surface outside user middleware but inside the
-        // framework transport layers. Ops has its own authentication and must not be
-        // gated by tenant/auth middleware.
+        // 2b. Mount protected ops and dev instrumentation outside user middleware but
+        // inside the framework transport layers. Both have their own authentication and
+        // must not be gated by tenant/auth middleware.
+        let inspection_manifest = if ops.is_some() || dev.is_some() {
+            let modules = super::inspect::module_entries(startup_modules);
+            Some(
+                super::inspect::assemble(&ctx.paths, &modules, &[], ctx.route_registry.routes())
+                    .map_err(|err| BuildError::Ops(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+
         if let Some(ops) = ops {
             let base = ops.path().to_string();
-            if ctx
-                .route_registry
-                .routes()
-                .iter()
-                .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
-            {
-                return Err(BuildError::Ops(format!(
-                    "ops path '{base}' collides with a registered route"
-                )));
-            }
+            ensure_reserved_path_free(&ctx, &base, "ops")?;
 
-            let modules = super::inspect::module_entries(startup_modules);
-            let manifest =
-                super::inspect::assemble(&ctx.paths, &modules, &[], ctx.route_registry.routes())
-                    .map_err(|err| BuildError::Ops(err.to_string()))?;
+            let manifest = inspection_manifest.clone().expect("built for ops");
             let state = crate::app::ops::OpsState::new(
                 manifest,
                 ctx.availability.clone(),
@@ -542,6 +542,29 @@ where
             let ops_router = crate::app::ops::router(ops, state)
                 .map_err(|err| BuildError::Ops(err.to_string()))?;
             router = router.merge(ops_router);
+        }
+
+        if let Some(dev) = dev {
+            let base = dev.path().to_string();
+            ensure_reserved_path_free(&ctx, &base, "dev")?;
+
+            let manifest = inspection_manifest.expect("built for dev");
+            let state = crate::app::dev::DevState::new(
+                manifest,
+                ctx.availability.clone(),
+                ctx.lifecycle.clone(),
+                ctx.health_checks.clone(),
+                effective_role,
+                base,
+                dev.capacity(),
+            );
+            let dev_router = crate::app::dev::router(dev, state.clone())
+                .map_err(|err| BuildError::Dev(err.to_string()))?;
+            router = router.merge(dev_router);
+            router = router.layer(axum::middleware::from_fn_with_state(
+                state,
+                crate::app::dev::record_request,
+            ));
         }
 
         // 3. Apply the 4-layer framework transport & observability onion.
@@ -605,6 +628,30 @@ where
 }
 
 type BuiltRouterWithCtx<E, C, S> = (Router<AppContext<E, C, S>>, AppContext<E, C, S>);
+
+/// Rejects mounting a reserved surface under a path already owned by a route.
+fn ensure_reserved_path_free<E, C, S>(
+    ctx: &AppContext<E, C, S>,
+    base: &str,
+    surface: &str,
+) -> Result<(), BuildError>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    if ctx
+        .route_registry
+        .routes()
+        .iter()
+        .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
+    {
+        return Err(BuildError::Ops(format!(
+            "{surface} path '{base}' collides with a registered route"
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) fn collect_and_validate_routes(
     startup_modules: &[Arc<dyn crate::module::Module>],

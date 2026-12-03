@@ -1825,3 +1825,72 @@ async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
         .expect_err("ops path collision must fail");
     assert!(matches!(err, BuildError::Ops(_)));
 }
+
+#[tokio::test]
+async fn dev_surface_mounts_with_token_and_records_request_traces() {
+    use crate::app::dev::DevConfig;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let err = RumeBuilder::new(test_ctx())
+        .dev(DevConfig::at("/_rume/dev"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("missing dev token must fail closed");
+    assert!(matches!(err, BuildError::Dev(_)));
+
+    let parts = RumeBuilder::new(test_ctx())
+        .get("/hello", || async { "hi" })
+        .dev(
+            DevConfig::at("/_rume/dev")
+                .token("dev-token")
+                .trace_capacity(8),
+        )
+        .into_test_parts()
+        .expect("dev surface builds");
+
+    let response = parts
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_rume/dev/info")
+                .header("authorization", "Bearer dev-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    parts
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/hello")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let traces = parts
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/_rume/dev/traces")
+                .header("authorization", "Bearer dev-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traces.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(traces.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("\"/hello\""), "trace missing: {body}");
+}

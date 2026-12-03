@@ -2,6 +2,7 @@
 
 pub mod builder;
 pub mod context;
+pub mod dev;
 pub mod lifecycle;
 pub mod observability;
 pub mod ops;
@@ -14,6 +15,7 @@ pub mod task;
 // Re-export the public app surface at the module root for convenience.
 pub use builder::{BuildError, IntoBindAddr, MiddlewareConfigError, Rume, RumeBuilder};
 pub use context::{AppContext, AppContextBuilder};
+pub use dev::{DevConfig, DevConfigError, DevState, RequestTrace};
 pub use observability::{
     ObservabilityLayer, RequestId, TRACEPARENT, TRACESTATE, TraceContext, X_REQUEST_ID,
     init_tracing, shutdown_global_observability, shutdown_global_observability_async,

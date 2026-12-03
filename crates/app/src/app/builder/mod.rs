@@ -45,6 +45,8 @@ pub enum BuildError {
     Manifest(String),
     /// Ops surface configuration or mounting error.
     Ops(String),
+    /// Dev instrumentation configuration or mounting error.
+    Dev(String),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -61,6 +63,7 @@ impl std::fmt::Display for BuildError {
             }
             Self::Manifest(msg) => write!(f, "manifest error: {msg}"),
             Self::Ops(msg) => write!(f, "ops surface error: {msg}"),
+            Self::Dev(msg) => write!(f, "dev instrumentation error: {msg}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -325,6 +328,8 @@ where
     realtime: Option<rume_http::realtime::RealtimeHub>,
     /// Optional protected operational surface.
     ops: Option<crate::app::ops::OpsConfig>,
+    /// Optional development instrumentation surface.
+    dev: Option<crate::app::dev::DevConfig>,
     /// Registered one-off application tasks.
     tasks: crate::app::task::TaskRegistry<E, C, S>,
     /// Deferred duplicate-task registration error surfaced during task execution.
@@ -371,6 +376,7 @@ where
             tls: None,
             realtime: None,
             ops: None,
+            dev: None,
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
             task_name: None,
@@ -607,6 +613,15 @@ where
     /// configure authentication; otherwise the application fails to build.
     pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
         self.ops = Some(config);
+        self
+    }
+
+    /// Mounts the development instrumentation surface (`/_rume/dev`).
+    ///
+    /// Requires a bearer token and refuses to mount in production. It records
+    /// a bounded ring of request traces for the `rume dev` dashboard.
+    pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
+        self.dev = Some(config);
         self
     }
 
