@@ -1,5 +1,7 @@
 //! Subscription authorization endpoint for private and presence channels.
 
+use std::sync::Arc;
+
 use axum::extract::Extension;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -7,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::error::BroadcastError;
+use crate::broadcast::presence::{PresenceError, PresenceStore};
 use crate::broadcast::registry::{ChannelAuthorization, ChannelRegistry, Member};
 use crate::realtime::auth::RealtimeAuth;
 
@@ -32,11 +35,14 @@ pub struct BroadcastAuthResponse {
 
 /// Authorizes a channel subscription and returns the presence member when applicable.
 ///
-/// Guests are rejected by [`RealtimeAuth`] with `401 Unauthorized`. Invalid
-/// channel names produce `400 Bad Request`; denied or unregistered private and
-/// presence channels produce `403 Forbidden`.
+/// When a [`PresenceStore`] is attached as an axum `Extension`, an authorized
+/// presence member is joined before the response is returned. Guests are
+/// rejected by [`RealtimeAuth`] with `401 Unauthorized`. Invalid channel names
+/// produce `400 Bad Request`; denied or unregistered private and presence
+/// channels produce `403 Forbidden`.
 pub async fn broadcasting_auth_handler<Ctx>(
     Extension(registry): Extension<ChannelRegistry<Ctx>>,
+    presence: Option<Extension<Arc<dyn PresenceStore>>>,
     auth: RealtimeAuth,
     Json(request): Json<BroadcastAuthRequest>,
 ) -> Result<Json<BroadcastAuthResponse>, BroadcastError>
@@ -44,10 +50,20 @@ where
     Ctx: From<RealtimeAuth> + Send + 'static,
 {
     let channel = Channel::parse_wire_name(&request.channel_name)?;
+    let tenant_id = auth.tenant_id.clone();
     let authorization = registry.authorize(&channel, Ctx::from(auth)).await?;
 
     let member = match (channel.kind(), authorization) {
-        (ChannelKind::Presence, ChannelAuthorization::Presence(member)) => Some(member),
+        (ChannelKind::Presence, ChannelAuthorization::Presence(member)) => {
+            if let Some(Extension(store)) = presence {
+                let wire_name = channel.wire_name();
+                store
+                    .join(&tenant_id, &wire_name, member.clone())
+                    .await
+                    .map_err(|err| presence_auth_error(err, &channel))?;
+            }
+            Some(member)
+        }
         (ChannelKind::Presence, ChannelAuthorization::Allowed) => {
             // Why: a presence subscription without an explicit member cannot be
             // tracked or safely broadcast; fail closed.
@@ -67,11 +83,49 @@ where
     }))
 }
 
+fn presence_auth_error(err: PresenceError, channel: &Channel) -> BroadcastError {
+    tracing::error!(
+        error = %err,
+        channel_kind = %channel.kind(),
+        "presence authorization join failed"
+    );
+    match err {
+        PresenceError::InvalidTenant => BroadcastError::InvalidTenant,
+        PresenceError::InvalidChannel => BroadcastError::Denied,
+        PresenceError::NotJoined | PresenceError::Unavailable => BroadcastError::Unavailable,
+        PresenceError::Backend => BroadcastError::Delivery,
+    }
+}
+
+/// Removes `member_id` from a presence channel after a client disconnects.
+///
+/// The authorization endpoint has no per-socket disconnect hook, so this helper
+/// is optional: a member that is never explicitly removed still disappears when
+/// its heartbeat TTL expires. The channel name is parsed and validated exactly
+/// like a [`BroadcastAuthRequest`].
+pub async fn leave_presence(
+    store: &dyn PresenceStore,
+    tenant_id: &str,
+    channel_name: &str,
+    member_id: &str,
+) -> Result<(), PresenceError> {
+    let channel =
+        Channel::parse_wire_name(channel_name).map_err(|_| PresenceError::InvalidChannel)?;
+    if channel.kind() != ChannelKind::Presence {
+        return Err(PresenceError::InvalidChannel);
+    }
+    store
+        .leave(tenant_id, &channel.wire_name(), member_id)
+        .await
+}
+
 /// Builds a router mounting [`broadcasting_auth_handler`] at `path`.
 ///
 /// The registry is attached as an axum [`Extension`]; authentication is read
 /// from the request by [`RealtimeAuth`] (ticket, [`AuthUser`](rume_security::auth::AuthUser),
-/// or session).
+/// or session). Attach an `Arc<dyn PresenceStore>` extension to track presence
+/// joins, and call [`leave_presence`] on disconnect when the transport can
+/// observe it (heartbeat expiry covers the rest).
 pub fn broadcasting_auth_route<Ctx>(path: impl AsRef<str>, registry: ChannelRegistry<Ctx>) -> Router
 where
     Ctx: From<RealtimeAuth> + Send + Sync + 'static,
@@ -100,6 +154,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::broadcast::presence::InMemoryPresenceStore;
     use crate::broadcast::registry::BroadcastAuthContext;
 
     fn registry() -> ChannelRegistry<BroadcastAuthContext> {
@@ -133,6 +188,10 @@ mod tests {
         broadcasting_auth_router(registry()).layer(Extension(
             AuthUser::new("user-1").with_tenant_id("tenant-a"),
         ))
+    }
+
+    fn router_with_presence(store: Arc<dyn PresenceStore>) -> Router {
+        router_with_user().layer(Extension(store))
     }
 
     async fn post_json(router: Router, uri: &str, body: &str) -> Response {
@@ -183,6 +242,137 @@ mod tests {
         assert_eq!(body["channel_name"], "presence-teams.7");
         assert_eq!(body["member"]["id"], "user-1");
         assert_eq!(body["member"]["info"]["team"], 7);
+    }
+
+    #[tokio::test]
+    async fn authorized_presence_joins_the_member_in_the_store() {
+        let store = Arc::new(InMemoryPresenceStore::default());
+        let response = post_json(
+            router_with_presence(store.clone()),
+            DEFAULT_BROADCASTING_AUTH_PATH,
+            r#"{"channel_name":"presence-teams.7"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            store
+                .members("tenant-a", "presence-teams.7")
+                .await
+                .expect("members"),
+            vec![Member::new("user-1", json!({ "team": 7 }))]
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_presence_is_not_joined() {
+        let store = Arc::new(InMemoryPresenceStore::default());
+        let response = post_json(
+            router_with_presence(store.clone()),
+            DEFAULT_BROADCASTING_AUTH_PATH,
+            r#"{"channel_name":"presence-teams.9"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            store
+                .members("tenant-a", "presence-teams.9")
+                .await
+                .expect("members")
+                .is_empty(),
+            "a denied presence subscription must never be tracked"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_channels_are_not_joined_as_presence() {
+        let store = Arc::new(InMemoryPresenceStore::default());
+        let response = post_json(
+            router_with_presence(store.clone()),
+            DEFAULT_BROADCASTING_AUTH_PATH,
+            r#"{"channel_name":"private-orders.42"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            store
+                .members("tenant-a", "presence-orders.42")
+                .await
+                .expect("members")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_members_are_scoped_by_tenant() {
+        let store = Arc::new(InMemoryPresenceStore::default());
+        let registry = registry();
+        let tenant_a = broadcasting_auth_router(registry.clone())
+            .layer(Extension(
+                AuthUser::new("user-1").with_tenant_id("tenant-a"),
+            ))
+            .layer(Extension(store.clone() as Arc<dyn PresenceStore>));
+        let tenant_b = broadcasting_auth_router(registry)
+            .layer(Extension(
+                AuthUser::new("user-2").with_tenant_id("tenant-b"),
+            ))
+            .layer(Extension(store.clone() as Arc<dyn PresenceStore>));
+
+        for router in [tenant_a, tenant_b] {
+            let response = post_json(
+                router,
+                DEFAULT_BROADCASTING_AUTH_PATH,
+                r#"{"channel_name":"presence-teams.7"}"#,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        assert_eq!(
+            store
+                .members("tenant-a", "presence-teams.7")
+                .await
+                .expect("tenant a"),
+            vec![Member::new("user-1", json!({ "team": 7 }))]
+        );
+        assert_eq!(
+            store
+                .members("tenant-b", "presence-teams.7")
+                .await
+                .expect("tenant b"),
+            vec![Member::new("user-2", json!({ "team": 7 }))]
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_presence_removes_members_and_validates_the_channel() {
+        let store = InMemoryPresenceStore::default();
+        store
+            .join(
+                "tenant-a",
+                "presence-teams.7",
+                Member::new("user-1", json!({})),
+            )
+            .await
+            .expect("join");
+
+        leave_presence(&store, "tenant-a", "presence-teams.7", "user-1")
+            .await
+            .expect("leave");
+        assert!(
+            store
+                .members("tenant-a", "presence-teams.7")
+                .await
+                .expect("members")
+                .is_empty()
+        );
+        assert_eq!(
+            leave_presence(&store, "tenant-a", "private-teams.7", "user-1").await,
+            Err(PresenceError::InvalidChannel)
+        );
+        assert_eq!(
+            leave_presence(&store, "tenant-a", "bad:name", "user-1").await,
+            Err(PresenceError::InvalidChannel)
+        );
     }
 
     #[tokio::test]

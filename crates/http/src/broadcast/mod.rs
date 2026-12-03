@@ -25,7 +25,7 @@ pub mod registry;
 
 pub use auth::{
     BroadcastAuthRequest, BroadcastAuthResponse, DEFAULT_BROADCASTING_AUTH_PATH,
-    broadcasting_auth_handler, broadcasting_auth_route, broadcasting_auth_router,
+    broadcasting_auth_handler, broadcasting_auth_route, broadcasting_auth_router, leave_presence,
 };
 pub use channel::{Channel, ChannelKind, ChannelNameError, MAX_CHANNEL_WIRE_NAME_LEN};
 pub use dispatcher::{
@@ -36,6 +36,8 @@ pub use error::BroadcastError;
 pub use event::Broadcast;
 pub use job::{BroadcastJob, BroadcastJobHandler, DEFAULT_BROADCAST_QUEUE};
 pub use presence::{DEFAULT_PRESENCE_TTL, InMemoryPresenceStore, PresenceError, PresenceStore};
+#[cfg(feature = "redis")]
+pub use presence::{REDIS_PRESENCE_KEY_PREFIX, RedisPresenceStore};
 pub use registry::{
     BroadcastAuthContext, ChannelAuthorization, ChannelParams, ChannelRegistry, Member,
 };

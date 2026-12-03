@@ -23,6 +23,12 @@ use rume_foundation::error::AppError;
 use rume_messaging::events::BoxFuture;
 use thiserror::Error;
 
+#[cfg(feature = "redis")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "redis")]
+use deadpool_redis::Pool;
+
 use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::registry::Member;
 use crate::realtime::hub::RealtimeHub;
@@ -273,6 +279,334 @@ impl PresenceStore for InMemoryPresenceStore {
     }
 }
 
+/// Default key prefix for [`RedisPresenceStore`].
+#[cfg(feature = "redis")]
+pub const REDIS_PRESENCE_KEY_PREFIX: &str = "rume:presence:";
+
+/// Multi-instance [`PresenceStore`] backed by Redis sorted sets.
+///
+/// Each `(tenant, channel)` pair owns one sorted set: the member is the
+/// JSON-encoded [`Member`] and the score is its expiry in milliseconds since the
+/// Unix epoch. Expired entries are pruned on every read, and the key TTL tracks
+/// the newest member expiry so idle channels disappear without a sweeper.
+///
+/// Every command for a channel targets the same key, so no Redis Cluster hash
+/// tag is required. Key TTL maintenance uses the Redis 7 `PEXPIREAT NX/GT`
+/// options.
+#[cfg(feature = "redis")]
+#[derive(Clone)]
+pub struct RedisPresenceStore {
+    pool: Pool,
+    prefix: String,
+    default_ttl: Duration,
+}
+
+#[cfg(feature = "redis")]
+impl std::fmt::Debug for RedisPresenceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisPresenceStore")
+            .field("prefix", &self.prefix)
+            .field("default_ttl", &self.default_ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "redis")]
+impl RedisPresenceStore {
+    /// Creates a store from a `deadpool_redis::Pool`.
+    pub fn new(pool: Pool) -> Self {
+        Self {
+            pool,
+            prefix: REDIS_PRESENCE_KEY_PREFIX.to_string(),
+            default_ttl: DEFAULT_PRESENCE_TTL,
+        }
+    }
+
+    /// Sets the TTL applied by [`PresenceStore::join`].
+    pub fn with_default_ttl(mut self, ttl: Duration) -> Self {
+        self.default_ttl = ttl;
+        self
+    }
+
+    /// Configures a custom key prefix (a trailing `:` is added when missing).
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = normalize_presence_prefix(prefix);
+        self
+    }
+
+    /// Returns the TTL applied by [`PresenceStore::join`].
+    pub fn default_ttl(&self) -> Duration {
+        self.default_ttl
+    }
+
+    /// Returns the key prefix used by this store.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn key(&self, tenant_id: &str, channel: &str) -> Result<String, PresenceError> {
+        redis_presence_key(&self.prefix, tenant_id, channel)
+    }
+
+    async fn connection(&self) -> Result<deadpool_redis::Connection, PresenceError> {
+        self.pool.get().await.map_err(|err| {
+            tracing::error!(error = %err, "failed to acquire redis presence connection");
+            PresenceError::Unavailable
+        })
+    }
+
+    /// Prunes expired entries and returns the remaining `(member JSON, score)` pairs.
+    async fn live_entries(&self, key: &str, now: i64) -> Result<Vec<(String, f64)>, PresenceError> {
+        let mut conn = self.connection().await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("ZREMRANGEBYSCORE")
+            .arg(key)
+            .arg("-inf")
+            .arg(now)
+            .cmd("ZRANGE")
+            .arg(key)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES");
+        let (_pruned, entries): (i64, Vec<(String, f64)>) = pipe
+            .query_async(&mut *conn)
+            .await
+            .map_err(|err| redis_presence_error("read", err))?;
+        Ok(entries)
+    }
+}
+
+#[cfg(feature = "redis")]
+impl PresenceStore for RedisPresenceStore {
+    fn join<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        channel: &'a str,
+        member: Member,
+    ) -> BoxFuture<'a, Result<(), PresenceError>> {
+        Box::pin(async move {
+            let key = self.key(tenant_id, channel)?;
+            let now = now_ms();
+            let expiry = expiry_at_ms(now, self.default_ttl);
+            let payload = encode_member(&member)?;
+            let mut conn = self.connection().await?;
+            // Why: prune first so an expired member with the same ID cannot
+            // survive next to the fresh join, then keep the key TTL at the
+            // maximum member expiry (`NX` seeds it, `GT` only extends it).
+            let mut pipe = redis::pipe();
+            pipe.atomic()
+                .cmd("ZREMRANGEBYSCORE")
+                .arg(&key)
+                .arg("-inf")
+                .arg(now)
+                .cmd("ZADD")
+                .arg(&key)
+                .arg(expiry)
+                .arg(&payload)
+                .cmd("PEXPIREAT")
+                .arg(&key)
+                .arg(expiry)
+                .arg("NX")
+                .cmd("PEXPIREAT")
+                .arg(&key)
+                .arg(expiry)
+                .arg("GT");
+            let _: (i64, i64, i64, i64) = pipe
+                .query_async(&mut *conn)
+                .await
+                .map_err(|err| redis_presence_error("join", err))?;
+            Ok(())
+        })
+    }
+
+    fn leave<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        channel: &'a str,
+        member_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), PresenceError>> {
+        Box::pin(async move {
+            let key = self.key(tenant_id, channel)?;
+            let entries = self.live_entries(&key, now_ms()).await?;
+            let payloads = payloads_for_member(&entries, member_id);
+            if payloads.is_empty() {
+                return Ok(());
+            }
+            let mut conn = self.connection().await?;
+            let mut pipe = redis::pipe();
+            pipe.atomic().cmd("ZREM").arg(&key).arg(payloads.as_slice());
+            let _: (i64,) = pipe
+                .query_async(&mut *conn)
+                .await
+                .map_err(|err| redis_presence_error("leave", err))?;
+            Ok(())
+        })
+    }
+
+    fn members<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        channel: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Member>, PresenceError>> {
+        Box::pin(async move {
+            let key = self.key(tenant_id, channel)?;
+            let now = now_ms();
+            let entries = self.live_entries(&key, now).await?;
+            Ok(members_from_scores(entries, now))
+        })
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        channel: &'a str,
+        member_id: &'a str,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), PresenceError>> {
+        Box::pin(async move {
+            let key = self.key(tenant_id, channel)?;
+            let now = now_ms();
+            let expiry = expiry_at_ms(now, ttl);
+            let entries = self.live_entries(&key, now).await?;
+            let Some(payload) = find_member_payload(&entries, member_id).map(str::to_string) else {
+                return Err(PresenceError::NotJoined);
+            };
+            let mut conn = self.connection().await?;
+            // Why: `XX` makes the update a no-op if the member left between the
+            // read and this pipeline; `ZSCORE` then reports `NotJoined` instead
+            // of resurrecting it.
+            let mut pipe = redis::pipe();
+            pipe.atomic()
+                .cmd("ZADD")
+                .arg(&key)
+                .arg("XX")
+                .arg(expiry)
+                .arg(&payload)
+                .cmd("ZSCORE")
+                .arg(&key)
+                .arg(&payload)
+                .cmd("PEXPIREAT")
+                .arg(&key)
+                .arg(expiry)
+                .arg("NX")
+                .cmd("PEXPIREAT")
+                .arg(&key)
+                .arg(expiry)
+                .arg("GT");
+            let (_added, score, _nx, _gt): (i64, Option<f64>, i64, i64) = pipe
+                .query_async(&mut *conn)
+                .await
+                .map_err(|err| redis_presence_error("heartbeat", err))?;
+            if score.is_some() {
+                Ok(())
+            } else {
+                Err(PresenceError::NotJoined)
+            }
+        })
+    }
+}
+
+#[cfg(feature = "redis")]
+fn normalize_presence_prefix(prefix: impl Into<String>) -> String {
+    let prefix = prefix.into();
+    if prefix.is_empty() {
+        REDIS_PRESENCE_KEY_PREFIX.to_string()
+    } else if prefix.ends_with(':') {
+        prefix
+    } else {
+        format!("{prefix}:")
+    }
+}
+
+#[cfg(feature = "redis")]
+fn redis_presence_key(
+    prefix: &str,
+    tenant_id: &str,
+    channel: &str,
+) -> Result<String, PresenceError> {
+    let (tenant, channel) = presence_key(tenant_id, channel)?;
+    Ok(format!("{prefix}{tenant}:{channel}"))
+}
+
+#[cfg(feature = "redis")]
+fn redis_ttl_ms(ttl: Duration) -> i64 {
+    // Why: `PEXPIREAT key <now>` deletes the key, so sub-millisecond TTLs are
+    // clamped to one millisecond instead of expiring the whole channel.
+    i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX)
+}
+
+#[cfg(feature = "redis")]
+fn expiry_at_ms(now: i64, ttl: Duration) -> i64 {
+    now.saturating_add(redis_ttl_ms(ttl))
+}
+
+#[cfg(feature = "redis")]
+fn score_to_expiry_ms(score: f64) -> Option<i64> {
+    // Why: Redis scores are f64; reject non-finite values instead of casting
+    // them into a meaningless (and potentially immortal) expiry.
+    score.is_finite().then_some(score as i64)
+}
+
+#[cfg(feature = "redis")]
+fn encode_member(member: &Member) -> Result<String, PresenceError> {
+    serde_json::to_string(member).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize presence member");
+        PresenceError::Backend
+    })
+}
+
+#[cfg(feature = "redis")]
+fn decode_member(raw: &str) -> Option<Member> {
+    serde_json::from_str(raw).ok()
+}
+
+#[cfg(feature = "redis")]
+fn members_from_scores(entries: Vec<(String, f64)>, now: i64) -> Vec<Member> {
+    // Why: a BTreeMap keyed by ID both deduplicates re-joins (the highest score
+    // wins because entries arrive in score order) and yields deterministic
+    // ID-ordered snapshots.
+    let mut members = BTreeMap::new();
+    for (raw, score) in entries {
+        let Some(expiry) = score_to_expiry_ms(score) else {
+            continue;
+        };
+        if expiry <= now {
+            continue;
+        }
+        if let Some(member) = decode_member(&raw) {
+            members.insert(member.id.clone(), member);
+        }
+    }
+    members.into_values().collect()
+}
+
+#[cfg(feature = "redis")]
+fn find_member_payload<'a>(entries: &'a [(String, f64)], member_id: &str) -> Option<&'a str> {
+    entries.iter().find_map(|(raw, _)| {
+        decode_member(raw)
+            .filter(|member| member.id == member_id)
+            .map(|_| raw.as_str())
+    })
+}
+
+#[cfg(feature = "redis")]
+fn payloads_for_member(entries: &[(String, f64)], member_id: &str) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(raw, _)| decode_member(raw).is_some_and(|member| member.id == member_id))
+        .map(|(raw, _)| raw.clone())
+        .collect()
+}
+
+#[cfg(feature = "redis")]
+fn redis_presence_error(operation: &'static str, err: redis::RedisError) -> PresenceError {
+    // Why: Redis errors can embed connection details or credentials; log them
+    // server-side and return the opaque typed error.
+    tracing::error!(error = %err, operation, "redis presence operation failed");
+    PresenceError::Backend
+}
+
 fn now_ms() -> i64 {
     rume_foundation::time::now().timestamp_millis()
 }
@@ -504,5 +838,123 @@ mod tests {
             store.join("acme", "teams.7", member).await,
             Err(PresenceError::InvalidChannel)
         );
+    }
+}
+
+#[cfg(all(test, feature = "redis"))]
+mod redis_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn keys_are_scoped_by_tenant_and_channel() {
+        let key = redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "presence-teams.7")
+            .expect("valid key");
+        assert_eq!(key, "rume:presence:acme:presence-teams.7");
+        assert_ne!(
+            key,
+            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "other", "presence-teams.7")
+                .expect("other tenant")
+        );
+        assert_ne!(
+            key,
+            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "presence-teams.8")
+                .expect("other channel")
+        );
+    }
+
+    #[test]
+    fn keys_reject_invalid_tenants_and_non_presence_channels() {
+        assert_eq!(
+            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "bad:tenant", "presence-teams.7"),
+            Err(PresenceError::InvalidTenant)
+        );
+        assert_eq!(
+            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "private-teams.7"),
+            Err(PresenceError::InvalidChannel)
+        );
+    }
+
+    #[test]
+    fn prefixes_are_normalized_to_a_single_separator() {
+        assert_eq!(normalize_presence_prefix(""), REDIS_PRESENCE_KEY_PREFIX);
+        assert_eq!(
+            normalize_presence_prefix("custom:presence"),
+            "custom:presence:"
+        );
+        assert_eq!(
+            normalize_presence_prefix("custom:presence:"),
+            "custom:presence:"
+        );
+    }
+
+    #[test]
+    fn member_payloads_round_trip_and_reject_malformed_json() {
+        let member = Member::new("user-1", json!({ "name": "A" }));
+        let raw = encode_member(&member).expect("encode");
+        assert_eq!(decode_member(&raw), Some(member));
+        assert_eq!(decode_member("not-json"), None);
+        assert_eq!(
+            decode_member(r#"{"info":{}}"#),
+            None,
+            "a member payload without an id must be ignored"
+        );
+    }
+
+    #[test]
+    fn scores_parse_to_millisecond_expiries() {
+        assert_eq!(
+            score_to_expiry_ms(1_700_000_000_000.0),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(score_to_expiry_ms(f64::NAN), None);
+        assert_eq!(score_to_expiry_ms(f64::INFINITY), None);
+        assert_eq!(score_to_expiry_ms(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn ttl_is_clamped_to_at_least_one_millisecond() {
+        assert_eq!(redis_ttl_ms(Duration::ZERO), 1);
+        assert_eq!(redis_ttl_ms(Duration::from_micros(500)), 1);
+        assert_eq!(redis_ttl_ms(Duration::from_millis(250)), 250);
+        assert_eq!(expiry_at_ms(1_000, Duration::from_millis(500)), 1_500);
+        assert_eq!(expiry_at_ms(i64::MAX, Duration::from_secs(1)), i64::MAX);
+    }
+
+    #[test]
+    fn member_snapshots_prune_expired_dedupe_and_sort_by_id() {
+        let now = 1_000;
+        let live_b = encode_member(&Member::new("b", json!({ "v": 2 }))).expect("b");
+        let live_a = encode_member(&Member::new("a", json!({ "v": 1 }))).expect("a");
+        let newer_a = encode_member(&Member::new("a", json!({ "v": 3 }))).expect("newer a");
+        let expired = encode_member(&Member::new("c", json!({}))).expect("expired");
+        let entries = vec![
+            (live_b, 1_500.0),
+            (expired, 999.0),
+            (live_a, 1_100.0),
+            (newer_a, 2_000.0),
+            ("not-json".to_string(), 2_000.0),
+        ];
+
+        assert_eq!(
+            members_from_scores(entries, now),
+            vec![
+                Member::new("a", json!({ "v": 3 })),
+                Member::new("b", json!({ "v": 2 })),
+            ]
+        );
+    }
+
+    #[test]
+    fn member_lookup_decodes_the_id_from_the_payload() {
+        let one = encode_member(&Member::new("user-1", json!({}))).expect("one");
+        let two = encode_member(&Member::new("user-2", json!({}))).expect("two");
+        let entries = vec![(one.clone(), 10.0), (two.clone(), 20.0)];
+
+        assert_eq!(find_member_payload(&entries, "user-2"), Some(two.as_str()));
+        assert_eq!(find_member_payload(&entries, "missing"), None);
+        assert_eq!(payloads_for_member(&entries, "user-1"), vec![one]);
+        assert!(payloads_for_member(&entries, "missing").is_empty());
     }
 }
