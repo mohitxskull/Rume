@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::commands::dev_logs::LogBuffer;
+
 /// A process role in the development stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DevRole {
@@ -459,6 +461,8 @@ impl<S: RoleSpawner> Supervisor<S> {
 pub struct ProcessSpawner {
     program: std::ffi::OsString,
     base_args: Vec<String>,
+    log_buffer: Option<LogBuffer>,
+    dev_token: Option<String>,
 }
 
 impl ProcessSpawner {
@@ -467,7 +471,21 @@ impl ProcessSpawner {
         Self {
             program: program.into(),
             base_args,
+            log_buffer: None,
+            dev_token: None,
         }
+    }
+
+    /// Captures child output into `buffer` in addition to printing it.
+    pub fn with_log_buffer(mut self, buffer: LogBuffer) -> Self {
+        self.log_buffer = Some(buffer);
+        self
+    }
+
+    /// Passes the dashboard token to children as `RUME_DEV_TOKEN`.
+    pub fn with_dev_token(mut self, token: impl Into<String>) -> Self {
+        self.dev_token = Some(token.into());
+        self
     }
 }
 
@@ -484,22 +502,26 @@ impl RoleSpawner for ProcessSpawner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        if let Some(token) = &self.dev_token {
+            command.env("RUME_DEV_TOKEN", token);
+        }
+
         let mut child = command
             .spawn()
             .map_err(|err| format!("failed to spawn {}: {err}", role.as_str()))?;
 
         if let Some(stdout) = child.stdout.take() {
-            pipe_logs(role, stdout);
+            pipe_logs(role, stdout, self.log_buffer.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            pipe_logs(role, stderr);
+            pipe_logs(role, stderr, self.log_buffer.clone());
         }
 
         Ok(ProcessChild { child })
     }
 }
 
-fn pipe_logs<R>(role: DevRole, reader: R)
+fn pipe_logs<R>(role: DevRole, reader: R, buffer: Option<LogBuffer>)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -513,6 +535,9 @@ where
                 DevRole::Relay => console::style("[relay]").yellow(),
             };
             println!("{label} {line}");
+            if let Some(buffer) = &buffer {
+                buffer.push(role.as_str(), &line);
+            }
         }
     });
 }
@@ -746,5 +771,34 @@ mod tests {
             assert_eq!(DevRole::parse(role.as_str()), Some(*role));
         }
         assert_eq!(DevRole::parse("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn log_pump_captures_child_lines_in_the_ring() {
+        use tokio::io::AsyncWriteExt;
+
+        let buffer = LogBuffer::new(8);
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        pipe_logs(DevRole::Server, reader, Some(buffer.clone()));
+
+        writer.write_all(b"hello\nerror: boom\n").await.unwrap();
+        drop(writer);
+
+        for _ in 0..100 {
+            if buffer.len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let lines = buffer.snapshot(8);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.line.as_str())
+                .collect::<Vec<_>>(),
+            ["hello", "error: boom"]
+        );
+        assert!(lines.iter().all(|line| line.role == "server"));
     }
 }

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rume = { version = "=0.1.0", path = "../../crates/core", features = ["postgres", "sqlite", "mysql"] }
+axum.workspace = true
 clap.workspace = true
 clap_complete = "4.6.12"
 tokio.workspace = true
@@ -28,6 +29,7 @@ chrono = { workspace = true, features = ["clock"] }
 redis.workspace = true
 syn.workspace = true
 walkdir.workspace = true
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
 cargo_metadata = "0.23.1"

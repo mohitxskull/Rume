@@ -376,7 +376,10 @@ where
             tls: None,
             realtime: None,
             ops: None,
-            dev: None,
+            // Why: `rume dev` passes RUME_DEV_TOKEN to its children so the
+            // dashboard works without app boilerplate. The dev router still
+            // refuses to mount in production and still requires the token.
+            dev: crate::app::dev::DevConfig::from_env(),
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
             task_name: None,

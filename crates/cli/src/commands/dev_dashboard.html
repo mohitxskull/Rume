@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rume Dev</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d10;
+    --panel: #12161c;
+    --panel-2: #171c24;
+    --border: #262d38;
+    --text: #e6e9ef;
+    --muted: #8b95a7;
+    --accent: #7ee787;
+    --accent-2: #79c0ff;
+    --warn: #f2cc60;
+    --bad: #ff7b72;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  .skip { position: absolute; left: -999px; }
+  .skip:focus { left: 1rem; top: 1rem; background: var(--panel); padding: .5rem .75rem; z-index: 10; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    padding: .9rem 1.25rem; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 92%, transparent);
+    backdrop-filter: blur(8px); z-index: 5;
+  }
+  .brand { font-weight: 700; letter-spacing: .02em; display: flex; align-items: center; gap: .5rem; }
+  .dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .muted { color: var(--muted); font-weight: 500; }
+  .status { color: var(--muted); font: 12px/1.4 var(--mono); text-align: right; }
+  .status.bad { color: var(--bad); }
+  nav {
+    display: flex; gap: .25rem; padding: .6rem 1rem; overflow-x: auto;
+    border-bottom: 1px solid var(--border); position: sticky; top: 56px;
+    background: var(--bg); z-index: 4;
+  }
+  nav button {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: .4rem .7rem; border-radius: .45rem; font: inherit; cursor: pointer; white-space: nowrap;
+  }
+  nav button:hover { color: var(--text); background: var(--panel); }
+  nav button[aria-selected="true"] { color: var(--text); background: var(--panel-2); border-color: var(--border); }
+  main { max-width: 1100px; margin: 0 auto; padding: 1.25rem; }
+  section[data-panel] { display: none; }
+  section[data-panel].active { display: block; }
+  h1, h2 { font-size: 1.05rem; margin: 0 0 .75rem; font-weight: 650; }
+  h2 { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; }
+  .grid { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; padding: .8rem .9rem; }
+  .card .k { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; }
+  .card .v { font: 600 1rem/1.35 var(--mono); margin-top: .2rem; overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { text-align: left; padding: .45rem .55rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; }
+  td.mono, .mono { font-family: var(--mono); }
+  .pill { display: inline-block; padding: .05rem .4rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); font: 11px/1.6 var(--mono); }
+  .pill.secret { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+  .ok { color: var(--accent); }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+  pre { background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; padding: .8rem; overflow: auto; font: 12px/1.5 var(--mono); }
+  .logs { background: var(--panel); border: 1px solid var(--border); border-radius: .6rem; padding: .6rem; height: 55vh; overflow: auto; font: 12px/1.6 var(--mono); }
+  .logs div { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .logs .role { color: var(--accent-2); }
+  .empty { color: var(--muted); font-style: italic; }
+  .deps { display: flex; gap: .3rem; flex-wrap: wrap; margin-top: .35rem; }
+  .banner { margin-bottom: 1rem; padding: .6rem .8rem; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border)); border-radius: .5rem; color: var(--bad); font: 12px/1.5 var(--mono); }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="brand"><span class="dot"></span> Rume <span class="muted">dev</span></div>
+  <div id="status" class="status">connecting…</div>
+</header>
+<nav id="tabs" role="tablist" aria-label="Dashboard sections">
+  <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+  <button role="tab" data-tab="architecture" aria-selected="false">Architecture</button>
+  <button role="tab" data-tab="routes" aria-selected="false">Routes</button>
+  <button role="tab" data-tab="config" aria-selected="false">Config</button>
+  <button role="tab" data-tab="traces" aria-selected="false">Traces</button>
+  <button role="tab" data-tab="health" aria-selected="false">Health</button>
+  <button role="tab" data-tab="logs" aria-selected="false">Logs</button>
+</nav>
+<main id="main">
+  <div id="error"></div>
+  <section data-panel="overview" class="active">
+    <h1>Overview</h1>
+    <div id="overview" class="grid"></div>
+  </section>
+  <section data-panel="architecture">
+    <h1>Architecture</h1>
+    <div id="architecture" class="grid"></div>
+  </section>
+  <section data-panel="routes">
+    <h1>Routes</h1>
+    <div id="routes"></div>
+  </section>
+  <section data-panel="config">
+    <h1>Configuration</h1>
+    <div id="config"></div>
+  </section>
+  <section data-panel="traces">
+    <h1>Recent requests</h1>
+    <div id="traces"></div>
+  </section>
+  <section data-panel="health">
+    <h1>Health</h1>
+    <div id="health"></div>
+  </section>
+  <section data-panel="logs">
+    <h1>Process logs</h1>
+    <div id="logs" class="logs" aria-live="polite"></div>
+  </section>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const REFRESH_MS = 2000;
+  const state = { manifest: null, info: null, health: null, traces: [], logs: [], error: null };
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[char]));
+
+  async function get(path) {
+    const response = await fetch(`/api/${path}`, { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+    return response.json();
+  }
+
+  function card(key, value) {
+    return `<div class="card"><div class="k">${esc(key)}</div><div class="v">${esc(value)}</div></div>`;
+  }
+
+  function table(columns, rows, render) {
+    if (!rows.length) return `<p class="empty">Nothing registered.</p>`;
+    return `<table><thead><tr>${columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((row) => `<tr>${render(row)}</tr>`).join("")}</tbody></table>`;
+  }
+
+  function renderOverview() {
+    const info = state.info ?? {};
+    const manifest = state.manifest ?? {};
+    const project = manifest.project ?? {};
+    $("#overview").innerHTML = [
+      card("service", project.name ?? info.service ?? "unknown"),
+      card("rume", info.rume_version ?? manifest.rume_version ?? "unknown"),
+      card("role", info.role ?? "unknown"),
+      card("environment", info.environment ?? "unknown"),
+      card("build", info.build ?? "unknown"),
+      card("uptime", `${info.uptime_secs ?? 0}s`),
+      card("availability", info.availability ?? "unknown"),
+      card("lifecycle", info.lifecycle ?? "unknown"),
+      card("modules", (manifest.modules ?? []).length),
+      card("routes", (manifest.routes ?? []).length),
+      card("tasks", (manifest.tasks ?? []).length),
+      card("traces", state.traces.length),
+    ].join("");
+  }
+
+  function renderArchitecture() {
+    const modules = state.manifest?.modules ?? [];
+    if (!modules.length) {
+      $("#architecture").innerHTML = `<p class="empty">No modules registered.</p>`;
+      return;
+    }
+    $("#architecture").innerHTML = modules.map((module) => {
+      const deps = module.dependencies ?? [];
+      const routes = module.routes ?? [];
+      return `<div class="card">
+        <div class="k">module</div>
+        <div class="v">${esc(module.name)}</div>
+        ${deps.length ? `<div class="deps">${deps.map((d) => `<span class="pill">${esc(d)}</span>`).join("")}</div>` : ""}
+        ${routes.length ? `<div class="deps">${routes.map((r) => `<span class="pill">${esc(r)}</span>`).join("")}</div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  function renderRoutes() {
+    const routes = state.manifest?.routes ?? [];
+    $("#routes").innerHTML = table(
+      ["Method", "Path", "Name", "Params"],
+      routes,
+      (route) => `<td class="mono">${esc(route.method)}</td>
+        <td class="mono">${esc(route.path)}</td>
+        <td>${esc(route.name ?? "-")}</td>
+        <td class="mono">${esc((route.params ?? []).map((p) => p.name).join(", ") || "-")}</td>`
+    );
+  }
+
+  function renderConfig() {
+    const entries = state.manifest?.config ?? [];
+    $("#config").innerHTML = table(
+      ["Key", "Source", "Flags"],
+      entries,
+      (entry) => `<td class="mono">${esc(entry.key)}</td>
+        <td class="mono">${esc(entry.source)}</td>
+        <td>${entry.secret ? `<span class="pill secret">secret</span>` : ""}${entry.required ? ` <span class="pill">required</span>` : ""}</td>`
+    );
+  }
+
+  function renderTraces() {
+    const traces = state.traces ?? [];
+    $("#traces").innerHTML = table(
+      ["Method", "Path", "Status", "Duration", "Request", "Trace"],
+      traces,
+      (trace) => {
+        const statusClass = trace.status >= 500 ? "bad" : trace.status >= 400 ? "warn" : "ok";
+        return `<td class="mono">${esc(trace.method)}</td>
+          <td class="mono">${esc(trace.path)}</td>
+          <td class="mono ${statusClass}">${esc(trace.status)}</td>
+          <td class="mono">${esc(trace.duration_ms)}ms</td>
+          <td class="mono">${esc(trace.request_id ?? "-")}</td>
+          <td class="mono">${esc((trace.trace_id ?? "-").slice(0, 16))}</td>`;
+      }
+    );
+  }
+
+  function renderHealth() {
+    $("#health").innerHTML = state.health
+      ? `<pre>${esc(JSON.stringify(state.health, null, 2))}</pre>`
+      : `<p class="empty">No health data.</p>`;
+  }
+
+  function renderLogs() {
+    const logs = state.logs ?? [];
+    const node = $("#logs");
+    const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 24;
+    node.innerHTML = logs.length
+      ? logs.map((line) => `<div><span class="role">[${esc(line.role)}]</span> ${esc(line.line)}</div>`).join("")
+      : `<div class="empty">No process output yet.</div>`;
+    if (atBottom) node.scrollTop = node.scrollHeight;
+  }
+
+  function renderStatus() {
+    const node = $("#status");
+    if (state.error) {
+      node.className = "status bad";
+      node.textContent = state.error;
+    } else {
+      const info = state.info ?? {};
+      node.className = "status";
+      node.textContent = `${info.role ?? "?"} · ${info.availability ?? "?"} · ${info.uptime_secs ?? 0}s`;
+    }
+    $("#error").innerHTML = state.error ? `<div class="banner">${esc(state.error)}</div>` : "";
+  }
+
+  function render() {
+    renderStatus();
+    renderOverview();
+    renderArchitecture();
+    renderRoutes();
+    renderConfig();
+    renderTraces();
+    renderHealth();
+    renderLogs();
+  }
+
+  async function refresh() {
+    const results = await Promise.allSettled([
+      get("manifest"), get("info"), get("health"), get("traces?limit=100"), get("logs"),
+    ]);
+    const [manifest, info, health, traces, logs] = results;
+    if (manifest.status === "fulfilled") state.manifest = manifest.value;
+    if (info.status === "fulfilled") state.info = info.value;
+    if (health.status === "fulfilled") state.health = health.value;
+    if (traces.status === "fulfilled") state.traces = traces.value;
+    if (logs.status === "fulfilled") state.logs = logs.value.lines ?? [];
+    state.error = results
+      .filter((result) => result.status === "rejected")
+      .map((result) => String(result.reason))
+      .join(" · ") || null;
+    render();
+  }
+
+  $("#tabs").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-tab]");
+    if (!button) return;
+    for (const tab of document.querySelectorAll("#tabs button")) {
+      tab.setAttribute("aria-selected", String(tab === button));
+    }
+    for (const panel of document.querySelectorAll("section[data-panel]")) {
+      panel.classList.toggle("active", panel.dataset.panel === button.dataset.tab);
+    }
+  });
+
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+})();
+</script>
+</body>
+</html>

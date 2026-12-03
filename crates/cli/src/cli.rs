@@ -179,6 +179,15 @@ pub enum Commands {
         /// Roles to supervise (repeatable or comma-separated): server, worker, scheduler, relay.
         #[arg(long, value_delimiter = ',')]
         role: Vec<String>,
+        /// Do not start the dashboard UI.
+        #[arg(long)]
+        no_ui: bool,
+        /// Dashboard bind address.
+        #[arg(long, default_value = "127.0.0.1:9400")]
+        ui_addr: std::net::SocketAddr,
+        /// Address of the running application HTTP server for the dashboard.
+        #[arg(long, default_value = "127.0.0.1:3000")]
+        app_addr: std::net::SocketAddr,
     },
 }
 

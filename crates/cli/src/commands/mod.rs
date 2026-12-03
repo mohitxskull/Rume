@@ -2,6 +2,8 @@ mod codegen;
 mod config;
 mod db;
 mod dev;
+mod dev_dashboard;
+mod dev_logs;
 mod dev_supervisor;
 mod doctor;
 mod env;
@@ -145,9 +147,22 @@ pub async fn run(cli: Cli) {
             no_migrate,
             debounce_ms,
             role,
+            no_ui,
+            ui_addr,
+            app_addr,
         }) => {
             require_rume_project();
-            dev::run(bin, watch, no_migrate, debounce_ms, role).await;
+            dev::run(
+                bin,
+                watch,
+                no_migrate,
+                debounce_ms,
+                role,
+                no_ui,
+                ui_addr,
+                app_addr,
+            )
+            .await;
         }
         Some(Commands::Completions { shell }) => {
             use clap::CommandFactory;

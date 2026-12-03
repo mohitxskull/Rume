@@ -5,6 +5,7 @@
 //! WSL, containers, and network filesystems with zero extra dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 use console::style;
 use tokio::sync::mpsc;
 
+use crate::commands::dev_dashboard::{DashboardConfig, DashboardHandle, start as start_dashboard};
+use crate::commands::dev_logs::LogBuffer;
 use crate::commands::dev_supervisor::{
     DevRole, ProcessSpawner, Supervisor, SupervisorCommand, SupervisorConfig, SupervisorReport,
 };
@@ -19,12 +22,16 @@ use crate::commands::dev_supervisor::{
 const DEFAULT_WATCH_PATHS: &[&str] = &["src", "config", "migrations", "sql", "Cargo.toml"];
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".hg", ".svn"];
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     bin: Option<String>,
     watch: Vec<PathBuf>,
     no_migrate: bool,
     debounce_ms: u64,
     roles: Vec<String>,
+    no_ui: bool,
+    ui_addr: SocketAddr,
+    app_addr: SocketAddr,
 ) {
     if !no_migrate && Path::new("migrations").is_dir() {
         println!("{}", style("Running pending database migrations...").cyan());
@@ -43,11 +50,45 @@ pub async fn run(
         println!(
             "{}",
             style(
-                "note: non-server roles are launched with --rume-role; your app must dispatch on it or they will all bind the same port."
+                "note: non-server roles run without binding HTTP; --role controls the supervised stack."
             )
             .yellow()
         );
     }
+
+    let log_buffer = LogBuffer::new(2000);
+    let dev_token = uuid::Uuid::new_v4().to_string();
+    let mut dashboard = if no_ui {
+        None
+    } else {
+        match start_dashboard(
+            ui_addr,
+            DashboardConfig {
+                app_addr,
+                token: dev_token.clone(),
+                logs: log_buffer.clone(),
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                println!(
+                    "{}",
+                    style(format!("Dev dashboard: http://{}/", handle.addr))
+                        .cyan()
+                        .bold()
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    style(format!("warning: {err}; continuing without dashboard")).yellow()
+                );
+                None
+            }
+        }
+    };
 
     let explicit_watch = !watch.is_empty();
     let mut watch_paths = resolve_watch_paths(watch);
@@ -87,6 +128,7 @@ pub async fn run(
                         .await,
                         WaitOutcome::Interrupted
                     ) {
+                        stop_dashboard(&mut dashboard).await;
                         return;
                     }
                     continue;
@@ -108,7 +150,9 @@ pub async fn run(
             .bold()
         );
 
-        let spawner = ProcessSpawner::new(spec.program, spec.args);
+        let spawner = ProcessSpawner::new(spec.program, spec.args)
+            .with_log_buffer(log_buffer.clone())
+            .with_dev_token(dev_token.clone());
         let supervisor = Supervisor::new(
             spawner,
             SupervisorConfig {
@@ -127,6 +171,7 @@ pub async fn run(
                     let _ = commands_tx.send(SupervisorCommand::Shutdown).await;
                     let report = supervisor_task.await.unwrap_or_default();
                     print_supervisor_report(&report);
+                    stop_dashboard(&mut dashboard).await;
                     return;
                 }
                 result = &mut supervisor_task => {
@@ -229,6 +274,12 @@ async fn wait_for_change(
                 }
             }
         }
+    }
+}
+
+async fn stop_dashboard(dashboard: &mut Option<DashboardHandle>) {
+    if let Some(handle) = dashboard.take() {
+        handle.shutdown().await;
     }
 }
 
