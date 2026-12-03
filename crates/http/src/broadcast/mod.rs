@@ -35,7 +35,10 @@ pub use dispatcher::{
 pub use error::BroadcastError;
 pub use event::Broadcast;
 pub use job::{BroadcastJob, BroadcastJobHandler, DEFAULT_BROADCAST_QUEUE};
-pub use presence::{DEFAULT_PRESENCE_TTL, InMemoryPresenceStore, PresenceError, PresenceStore};
+pub use presence::{
+    DEFAULT_PRESENCE_TTL, InMemoryPresenceStore, PresenceError, PresenceStore,
+    RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, presence_migration,
+};
 #[cfg(feature = "redis")]
 pub use presence::{REDIS_PRESENCE_KEY_PREFIX, RedisPresenceStore};
 pub use registry::{

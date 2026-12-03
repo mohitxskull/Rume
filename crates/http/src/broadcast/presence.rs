@@ -33,6 +33,10 @@ use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::registry::Member;
 use crate::realtime::hub::RealtimeHub;
 
+mod sql;
+
+pub use sql::{RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, presence_migration};
+
 /// Default presence time-to-live used by [`InMemoryPresenceStore::default`].
 pub const DEFAULT_PRESENCE_TTL: Duration = Duration::from_secs(60);
 
@@ -548,7 +552,6 @@ fn score_to_expiry_ms(score: f64) -> Option<i64> {
     score.is_finite().then_some(score as i64)
 }
 
-#[cfg(feature = "redis")]
 fn encode_member(member: &Member) -> Result<String, PresenceError> {
     serde_json::to_string(member).map_err(|err| {
         tracing::error!(error = %err, "failed to serialize presence member");
@@ -556,7 +559,6 @@ fn encode_member(member: &Member) -> Result<String, PresenceError> {
     })
 }
 
-#[cfg(feature = "redis")]
 fn decode_member(raw: &str) -> Option<Member> {
     serde_json::from_str(raw).ok()
 }
