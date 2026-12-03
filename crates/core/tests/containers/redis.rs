@@ -645,7 +645,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     {
         let mut conn = pool.get().await.expect("redis conn");
         let pttl: i64 = deadpool_redis::redis::cmd("PTTL")
-            .arg("rume:session:session_temp")
+            .arg("{rume:session}:session_temp")
             .query_async(&mut *conn)
             .await
             .expect("PTTL");
@@ -654,7 +654,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
             "expected positive session TTL <= 60_000ms, got {pttl}"
         );
         let expired: i64 = deadpool_redis::redis::cmd("PEXPIREAT")
-            .arg("rume:session:session_temp")
+            .arg("{rume:session}:session_temp")
             .arg(1_i64)
             .query_async(&mut *conn)
             .await
@@ -757,7 +757,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         ),
     ] {
         let _: () = redis::cmd("SET")
-            .arg(format!("rume:session:{bad_id}"))
+            .arg(format!("{{rume:session}}:{bad_id}"))
             .arg(bad_payload)
             .arg("EX")
             .arg(60)
