@@ -1,0 +1,36 @@
+# Rume
+
+> Rume is an explicit, typed, production-ready application shell for Axum, written in Rust.
+
+Rume is pre-1.0 (0.1.x, Rust Edition 2024, MSRV 1.96). Public APIs and these
+documents may change. Paths below are relative to the docs/ directory.
+
+## Getting started
+
+- [Installation](getting-started/installation.md): Toolchain requirements, the rume crate, feature flags, and installing the CLI.
+- [Quick start](getting-started/quick-start.md): The smallest Rume app and a scaffolded project.
+- [Project structure](getting-started/project-structure.md): Scaffolded project layout and the Rume workspace crate map.
+
+## Concepts
+
+- [Modules](concepts/modules.md): The Module trait, explicit dependencies, and encapsulated domain state.
+- [Lifecycle](concepts/lifecycle.md): Startup ordering, readiness, graceful shutdown, and hook composition.
+- [Configuration](concepts/configuration.md): Layered TOML files, environment resolution, typed loading, and secret redaction.
+- [Errors](concepts/errors.md): AppError variants, status mapping, and RFC 9457 Problem Details.
+
+## Guides
+
+- [Routing](guides/routing.md): Handlers, RouteSpec, parameter matchers, router composition, and route inspection.
+- [Middleware](guides/middleware.md): Named Tower middleware, groups, ordering, and fail-closed validation.
+- [Persistence](guides/persistence.md): Database pools, transactions, embedded migrations, SQL assets, and SQL validation.
+- [Testing](guides/testing.md): TestApp, TestServer, lifecycle-aware tests, and deterministic test practices.
+- [Observability](guides/observability.md): Tracing, OpenTelemetry export, Prometheus metrics, and health probes.
+
+## Reference
+
+- [CLI](reference/cli.md): Every rume command and flag, from scaffolding to migrations and OpenAPI export.
+
+## Meta
+
+- [Documentation index](index.md): Landing page grouping the docs by capability.
+- [Docs README](README.md): Tree layout, frontmatter contract, and how the index and docs MCP consume pages.
