@@ -1,11 +1,11 @@
 ---
 title: CLI reference
 description: Commands, subcommands, and flags of the rume command-line tool.
-tags: [cli, commands, scaffolding, migrations, openapi, codegen]
+tags: [cli, commands, scaffolding, migrations, openapi, codegen, workflow, packages, mcp]
 crate: tooling
 capability: cli
 version: 0.1
-summary: The rume binary (crate rume-cli) scaffolds projects, inspects env and config, runs diagnostics, lists routes, generates code and migrations, manages the database, validates SQL, runs app tasks, exports OpenAPI or TypeScript clients, and runs a live-reload dev server. Most inspection commands support JSON output.
+summary: The rume binary (crate rume-cli) scaffolds projects and packages, inspects env and config, runs diagnostics, lists routes, generates code and migrations, manages the database, validates SQL, runs app tasks, administers workflow runs, exports OpenAPI or TypeScript clients, serves MCP endpoints, and runs a live-reload dev server. Most inspection commands support JSON output.
 ---
 
 # CLI reference
@@ -29,6 +29,18 @@ rume new --path ../rume --version 0.1.0
 - `--path <dir>` depend on a local Rume crate.
 - `--version <ver>` choose the Rume version (defaults to the CLI version).
 - `--dialect <dialect>` SQL placeholder style for generated queries.
+
+## `package`
+
+```bash
+rume package new <name> [--path <dir>] [--rume-version <ver>]
+```
+
+Scaffolds a Rume package library crate (`Cargo.toml`, `src/lib.rs`,
+`README.md`, `.gitignore`). The generated dependency uses
+`default-features = false`. `--path` depends on a local Rume crate;
+`--rume-version` selects a released version (defaults to the CLI version).
+Invalid names are rejected and an existing directory is never overwritten.
 
 ## `env`
 
@@ -139,8 +151,12 @@ delimiters, and placeholders.
 - `--migrations` shorthand for `--path migrations` (conflicts with `--path`).
 - `--db` verifies against the live database via `EXPLAIN`; requires
   `DATABASE_URL` or `database.url` and fails closed if unreachable.
-- `--production` enables production-safety lint rules for locking or rewriting
-  DDL.
+- `--production` enables the dialect-aware migration-safety lints. Examples:
+  PostgreSQL `CREATE INDEX` without `CONCURRENTLY`, adding `NOT NULL` without a
+  default, column type changes, `SET NOT NULL`, non-`NOT VALID` foreign keys and
+  checks, and `VACUUM FULL`; MySQL `ALTER TABLE` without an online algorithm and
+  column type changes; SQLite `NOT NULL` columns without a default,
+  non-constant defaults, `DROP COLUMN`, and `ADD CONSTRAINT`.
 - `--strict` exits non-zero on warnings as well as errors.
 
 ## `task`
@@ -151,6 +167,24 @@ rume task run <name> [--bin <name>]
 ```
 
 Lists or executes tasks registered by the application.
+
+## `workflow`
+
+```bash
+rume workflow list [--status <status>] [--name <workflow>] [--limit 50] [--json]
+rume workflow show <id> [--json]
+rume workflow cancel <id> [--reason <text>]
+rume workflow retry <id>
+rume workflow prune [--hours 24]
+rume workflow recover [--json]
+```
+
+Connects to `DATABASE_URL` (or `database.url`), ensures the workflow schema, and
+administers durable runs. `list` filters by status or workflow name; `show`
+prints metadata plus the journal; `cancel` records an optional reason; `retry`
+resets a failed run to pending; `prune` deletes terminal runs last updated before
+the cutoff; `recover` lists overdue sleeping runs (runtime recovery requeues
+them). Run payloads are never printed, only metadata and byte counts.
 
 ## `openapi`
 
@@ -163,18 +197,42 @@ rume openapi ts [--bin <name>] [--input openapi.json] [--out client.ts]
 and a fetch client, reading the spec from a file with `--input` or from the
 project binary.
 
+## `mcp`
+
+```bash
+rume mcp [--bin <name>] [--no-openapi] [--json]
+```
+
+Runs the local, read-only project MCP server over stdio. `--json` prints the
+tool/resource catalog and exits; `--no-openapi` skips loading the OpenAPI spec
+(avoiding a second application boot).
+
+## `docs:mcp`
+
+```bash
+rume docs:mcp [--source <repo-root>] [--version <ver>] [--sha <sha>]
+```
+
+Alias: `docs-mcp`. Runs the read-only docs/source MCP server over stdio,
+indexing the docs tree and allowlisted source from `--source` (defaults to the
+current directory). `--version` defaults to `RUME_DOCS_VERSION` or the CLI
+version; `--sha` defaults to `RUME_DOCS_SHA` or `unknown`.
+
 ## `dev`
 
 ```bash
 rume dev [--bin <name>] [--watch <path>]... [--no-migrate] \
   [--debounce-ms 300] [--role server,worker,scheduler,relay] \
+  [--infra auto|docker|none] [--keep] [--fresh] [--stale-after 7d] \
   [--no-ui] [--ui-addr 127.0.0.1:9400] [--app-addr 127.0.0.1:3000]
 ```
 
 Live-reload development server. Watches `src`, `config`, `migrations`, `sql`,
 and `Cargo.toml` by default, runs migrations before first boot unless
-`--no-migrate`, supervises the listed roles, and serves a dashboard unless
-`--no-ui`.
+`--no-migrate`, supervises the listed roles, provisions local infrastructure
+according to `--infra`, and serves a dashboard unless `--no-ui`. `--fresh`
+reprovisions this namespace from scratch; `--keep` leaves containers running on
+exit; `--stale-after` sweeps inactive namespaces (default `7d`).
 
 ## Related
 

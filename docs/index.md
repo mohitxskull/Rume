@@ -56,7 +56,16 @@ async fn main() -> Result<(), std::io::Error> {
 | [Routing](guides/routing.md) | Handlers, `RouteSpec`, parameter matchers. |
 | [Middleware](guides/middleware.md) | Named middleware, groups, Tower layers. |
 | [Persistence](guides/persistence.md) | Pools, transactions, migrations, SQL assets. |
-| [Testing](guides/testing.md) | `TestApp`, `TestServer`, harnesses. |
+| [Data models](guides/data-models.md) | Optional `Model` derive, typed columns, `ModelQuery`. |
+| [Workflows](guides/workflows.md) | Durable runs, steps and sleeps, SQL journal, leases, recovery. |
+| [Broadcasting](guides/broadcasting.md) | Channels, broadcast events, presence, queued delivery, realtime transport. |
+| [Views](guides/views.md) | `Html`, `html!`, head metadata, streaming, suspense, live fragments. |
+| [Packages](guides/packages.md) | `RumePackage`, registrar contributions, migrations, assets, version requirements. |
+| [Runtime and services](guides/runtime-and-services.md) | `RuntimeService`, roles, service bindings, HTTP transport. |
+| [Ops surface](guides/ops.md) | Protected `/_ops` inspection, capabilities, fail-closed auth. |
+| [Dev dashboard](guides/dev-dashboard.md) | `rume dev` supervisor, dashboard endpoints, infrastructure provisioning. |
+| [MCP servers](guides/mcp.md) | `rume mcp`, `rume docs:mcp`, and the installable skill. |
+| [Testing](guides/testing.md) | `TestApp`, `TestServer`, fluent `TestClient`, assertion suite. |
 | [Observability](guides/observability.md) | Tracing, metrics, health probes. |
 
 ## Reference

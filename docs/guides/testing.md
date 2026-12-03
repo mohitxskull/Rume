@@ -34,6 +34,54 @@ async fn health_ok() {
 `TestApp::get` returns an Axum `Response`; fluent helpers such as `get_res`
 return a `TestResponse` with status and body assertions.
 
+## Fluent requests with TestClient
+
+`app.client()` returns a reusable `TestClient` with `get`, `post`, `put`,
+`patch`, `delete`, `head`, `options`, and `request(method, uri)`. Each returns a
+`TestRequest` that implements `IntoFuture`, so a request reads top to bottom:
+
+```rust
+use rume::testing::TestApp;
+
+let app = TestApp::new(router);
+app.client()
+    .post("/users")
+    .json(&serde_json::json!({ "name": "Taylor" }))
+    .token("test-token")
+    .cookie("session", "abc")
+    .await
+    .assert_created()
+    .assert_json(serde_json::json!({ "name": "Taylor" }));
+```
+
+`TestRequest` also supports `header`, `headers`, `form`, `body`, `from`
+(referer), `with_ip` / `with_peer_addr` (simulated `ConnectInfo`), and
+`follow_redirects` (up to five, switching to `GET` for 301/302/303). `send()`
+returns the `TestResponse` when you do not want to await the builder directly.
+
+## Assertion suite
+
+Assertions consume and return the response, so they chain:
+
+- Status: `assert_ok`, `assert_created`, `assert_accepted`,
+  `assert_no_content`, `assert_successful`, `assert_client_error`,
+  `assert_server_error`, `assert_redirect`, `assert_bad_request`,
+  `assert_unauthorized`, `assert_forbidden`, `assert_not_found`,
+  `assert_unprocessable`, `assert_too_many_requests`.
+- Headers and redirects: `assert_header`, `assert_header_contains`,
+  `assert_header_present`, `assert_header_missing`, `assert_redirect_to`,
+  `assert_redirect_contains`.
+- Body: `assert_text_equals`, `assert_see`, `assert_dont_see`,
+  `assert_see_in_order`.
+- JSON: `assert_json` (partial match), `assert_exact_json`,
+  `assert_json_fragment` (anywhere in the tree), `assert_json_missing`,
+  `assert_json_path`.
+- Problem Details: `assert_problem_details` (checks the media type and the
+  `type`, `title`, `status`, `detail`, and `code` fields), `assert_problem_status`,
+  `assert_problem_title`, `assert_problem_code`.
+- Leak checks: `assert_no_internal_leak` rejects panic, backtrace, SQL, and
+  connection-string markers in the body.
+
 ## Full lifecycle with TestServer
 
 `TestServer` binds `127.0.0.1:0` and serves over real sockets, exercising

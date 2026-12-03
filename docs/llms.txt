@@ -23,12 +23,21 @@ documents may change. Paths below are relative to the docs/ directory.
 - [Routing](guides/routing.md): Handlers, RouteSpec, parameter matchers, router composition, and route inspection.
 - [Middleware](guides/middleware.md): Named Tower middleware, groups, ordering, and fail-closed validation.
 - [Persistence](guides/persistence.md): Database pools, transactions, embedded migrations, SQL assets, and SQL validation.
-- [Testing](guides/testing.md): TestApp, TestServer, lifecycle-aware tests, and deterministic test practices.
+- [Data models](guides/data-models.md): The optional Model derive, typed columns, composable conditions, and ModelQuery limits.
+- [Workflows](guides/workflows.md): Durable workflows, recorded steps and sleeps, replay, SQL store, worker, leases, recovery, and CLI.
+- [Broadcasting](guides/broadcasting.md): Channel kinds and validation, broadcast events, dispatchers, presence stores, queued delivery, authorization, and the realtime hub.
+- [Views](guides/views.md): Escaped HTML, the html! macro, head metadata, layouts, streaming, suspense, and live fragments.
+- [Packages](guides/packages.md): RumePackage, PackageRegistrar contributions, version requirements, migrations, assets, and scaffolding.
+- [Runtime and services](guides/runtime-and-services.md): RuntimeService, RuntimeSupervisor, process roles, service bindings, and the HTTP service client.
+- [Ops surface](guides/ops.md): The protected read-only /_ops endpoints, capabilities, and fail-closed authentication.
+- [Dev dashboard](guides/dev-dashboard.md): The rume dev supervisor, dashboard and dev endpoints, infrastructure provisioning, --fresh, and stale namespace GC.
+- [MCP servers](guides/mcp.md): The project MCP (rume mcp), docs/source MCP (rume docs:mcp), installable skill, and shipped vs planned tools.
+- [Testing](guides/testing.md): TestApp, TestServer, fluent TestClient, assertion suite, lifecycle-aware tests, and deterministic practices.
 - [Observability](guides/observability.md): Tracing, OpenTelemetry export, Prometheus metrics, and health probes.
 
 ## Reference
 
-- [CLI](reference/cli.md): Every rume command and flag, from scaffolding to migrations and OpenAPI export.
+- [CLI](reference/cli.md): Every rume command and flag, from scaffolding and packages to migrations, workflows, MCP, and OpenAPI export.
 
 ## Meta
 
