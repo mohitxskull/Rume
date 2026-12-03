@@ -162,6 +162,13 @@ pub async fn run(format: &str) {
         ok: dag_ok,
     });
 
+    // 10. Migration safety lint (dialect-aware locking/rewrite rules)
+    let migration_check = check_migration_safety();
+    if !migration_check.ok {
+        ok = false;
+    }
+    checks.push(migration_check);
+
     let output = DoctorOutput {
         all_passed: ok,
         checks,
@@ -194,6 +201,60 @@ pub async fn run(format: &str) {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn check_migration_safety() -> DoctorCheck {
+    use crate::commands::sql_lint::{LintDialect, LintSeverity};
+
+    let path = Path::new("migrations");
+    if !path.is_dir() {
+        return DoctorCheck {
+            label: "migration safety".to_string(),
+            status: "no migrations directory".to_string(),
+            ok: true,
+        };
+    }
+
+    let dialect = crate::commands::db::resolve_db_url()
+        .ok()
+        .flatten()
+        .map(|url| LintDialect::from_url(&url))
+        .unwrap_or(LintDialect::Generic);
+
+    match crate::commands::sql_check::lint_path(path, dialect) {
+        Ok(findings) => {
+            let errors = findings
+                .iter()
+                .filter(|(_, lint)| lint.severity == LintSeverity::Error)
+                .count();
+            let warnings = findings.len() - errors;
+            let files = findings
+                .iter()
+                .map(|(path, _)| path)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+
+            let status = if findings.is_empty() {
+                format!("clean ({dialect_name})", dialect_name = dialect.as_str())
+            } else {
+                format!(
+                    "{errors} error(s), {warnings} warning(s) across {files} file(s) ({dialect_name})",
+                    dialect_name = dialect.as_str()
+                )
+            };
+
+            DoctorCheck {
+                label: "migration safety".to_string(),
+                status,
+                ok: errors == 0,
+            }
+        }
+        Err(err) => DoctorCheck {
+            label: "migration safety".to_string(),
+            status: format!("error: {err}"),
+            ok: false,
+        },
     }
 }
 

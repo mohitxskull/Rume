@@ -128,14 +128,23 @@ pub enum Commands {
     #[command(name = "sql:check", alias = "sql-check")]
     SqlCheck {
         /// Path to directory containing SQL files (defaults to `sql`).
-        #[arg(long, default_value = "sql")]
-        path: String,
+        #[arg(long)]
+        path: Option<String>,
+        /// Shorthand for `--path migrations`.
+        #[arg(long, conflicts_with = "path")]
+        migrations: bool,
         /// Target dialect to validate against (postgres, sqlite, mysql).
         #[arg(long)]
         dialect: Option<String>,
         /// Verify SQL statements against the live database via EXPLAIN.
         #[arg(long)]
         db: bool,
+        /// Enable production-safety lint rules for locking or rewriting DDL.
+        #[arg(long)]
+        production: bool,
+        /// Exit non-zero on lint warnings as well as errors.
+        #[arg(long)]
+        strict: bool,
         /// Output format: human (default) or json.
         #[arg(long, default_value = "human")]
         format: String,

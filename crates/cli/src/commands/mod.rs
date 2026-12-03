@@ -10,6 +10,7 @@ mod list_routes;
 mod new;
 mod openapi;
 mod sql_check;
+mod sql_lint;
 mod task;
 
 use crate::cli::{Cli, Commands};
@@ -103,13 +104,32 @@ pub async fn run(cli: Cli) {
         }
         Some(Commands::SqlCheck {
             path,
+            migrations,
             dialect,
             db,
+            production,
+            strict,
             format,
             json,
         }) => {
             require_rume_project();
-            sql_check::run(&path, &format, json, dialect.as_deref(), db).await;
+            let path = path.unwrap_or_else(|| {
+                if migrations {
+                    "migrations".to_string()
+                } else {
+                    "sql".to_string()
+                }
+            });
+            sql_check::run(
+                &path,
+                &format,
+                json,
+                dialect.as_deref(),
+                db,
+                production,
+                strict,
+            )
+            .await;
         }
         Some(Commands::Task { command }) => {
             require_rume_project();
