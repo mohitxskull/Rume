@@ -69,6 +69,9 @@ pub async fn run(cli: Cli) {
                 }
                 package::run(&name, path.as_deref(), rume_version.as_deref());
             }
+            crate::cli::PackageCommands::Test { path, bin, no_run } => {
+                package::run_test(path.as_deref(), bin.as_deref(), no_run);
+            }
         },
         Some(Commands::Env { command }) => {
             require_rume_project();

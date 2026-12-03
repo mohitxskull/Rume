@@ -346,6 +346,18 @@ pub enum PackageCommands {
         #[arg(long)]
         rume_version: Option<String>,
     },
+    /// Run a package's test suite and validate its Rume dependency.
+    Test {
+        /// Package crate root (defaults to the current directory).
+        #[arg(long)]
+        path: Option<String>,
+        /// Test only the named binary target.
+        #[arg(long)]
+        bin: Option<String>,
+        /// Build the tests without running them.
+        #[arg(long)]
+        no_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -572,6 +584,47 @@ mod tests {
                 assert!(rume_version.is_none());
             }
             _ => panic!("expected the package new command"),
+        }
+    }
+
+    #[test]
+    fn parses_package_test_flags() {
+        let cli = Cli::try_parse_from([
+            "rume",
+            "package",
+            "test",
+            "--path",
+            "rume-billing",
+            "--bin",
+            "rume-billing",
+            "--no-run",
+        ])
+        .expect("package test command parses");
+        match cli.command {
+            Some(Commands::Package {
+                command: PackageCommands::Test { path, bin, no_run },
+            }) => {
+                assert_eq!(path.as_deref(), Some("rume-billing"));
+                assert_eq!(bin.as_deref(), Some("rume-billing"));
+                assert!(no_run);
+            }
+            _ => panic!("expected the package test command"),
+        }
+    }
+
+    #[test]
+    fn package_test_defaults_to_current_directory_and_run() {
+        let cli =
+            Cli::try_parse_from(["rume", "package", "test"]).expect("package test command parses");
+        match cli.command {
+            Some(Commands::Package {
+                command: PackageCommands::Test { path, bin, no_run },
+            }) => {
+                assert!(path.is_none());
+                assert!(bin.is_none());
+                assert!(!no_run);
+            }
+            _ => panic!("expected the package test command"),
         }
     }
 
