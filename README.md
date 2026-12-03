@@ -93,8 +93,6 @@ Default features: `sqlite`.
 | `workbench/simple-api/` | Simple API reference app |
 | `workbench/modular-monolith/` | Modular monolith reference app |
 | `workbench/multi-instance/` | Multi-instance reference app + Docker Compose qualification suite |
-| `docs/specs/vision/README.md` | Product vision & architectural principles |
-| `docs/specs/vision/ROADMAP.md` | Phased engineering roadmap |
 
 ## Verification & testing
 
