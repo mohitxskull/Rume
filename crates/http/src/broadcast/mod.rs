@@ -1,0 +1,32 @@
+//! Realtime broadcasting: typed events, channel authorization, and test doubles.
+//!
+//! This module bridges [`rume_messaging::events::Event`] with
+//! [`RealtimeHub`](crate::realtime::RealtimeHub):
+//!
+//! - [`Broadcast`] declares the channels and payload of a broadcastable event.
+//! - [`BroadcastDispatcher`] delivers an event to each channel's tenant-scoped room.
+//! - [`ChannelRegistry`] authorizes private/presence subscriptions by pattern.
+//! - [`broadcasting_auth_router`] serves `POST /broadcasting/auth`.
+//! - [`BroadcastFake`] records deliveries for instance-scoped test assertions.
+//!
+//! Channel names never carry a tenant: the hub scopes every room by
+//! `(tenant_id, room)`, and callers always pass the tenant explicitly.
+
+pub mod auth;
+pub mod channel;
+pub mod dispatcher;
+pub mod error;
+pub mod event;
+pub mod registry;
+
+pub use auth::{
+    BroadcastAuthRequest, BroadcastAuthResponse, DEFAULT_BROADCASTING_AUTH_PATH,
+    broadcasting_auth_handler, broadcasting_auth_route, broadcasting_auth_router,
+};
+pub use channel::{Channel, ChannelKind, ChannelNameError, MAX_CHANNEL_WIRE_NAME_LEN};
+pub use dispatcher::{BroadcastDelivery, BroadcastDispatcher, BroadcastFake, RecordedBroadcast};
+pub use error::BroadcastError;
+pub use event::Broadcast;
+pub use registry::{
+    BroadcastAuthContext, ChannelAuthorization, ChannelParams, ChannelRegistry, Member,
+};

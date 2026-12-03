@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod broadcast;
 pub mod client;
 pub mod http_cache;
 pub mod openapi;
