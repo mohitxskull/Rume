@@ -17,6 +17,23 @@ use super::condition::{Condition, quote_ident};
 /// model's typed columns or table constant. Build with [`ModelQuery::build`] for
 /// inspection/snapshots, or execute with [`ModelQuery::get`],
 /// [`ModelQuery::first`], and [`ModelQuery::count`].
+///
+/// ```
+/// use rume_macros::Model;
+///
+/// #[derive(Model)]
+/// #[model(table = "posts", crate = "rume_data::model")]
+/// struct Post {
+///     #[key]
+///     id: i64,
+///     title: String,
+/// }
+///
+/// let _query = Post::query()
+///     .filter(Post::id.gt(10))
+///     .order_by(Post::title.asc())
+///     .limit(5);
+/// ```
 pub struct ModelQuery<M: Model> {
     filters: Vec<Condition>,
     orders: Vec<Order>,

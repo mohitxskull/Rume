@@ -162,6 +162,31 @@ impl ServiceRegistry {
 
     /// Binds `service` for the API trait `A`.
     ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use rume_app::service::ServiceRegistry;
+    ///
+    /// trait Clock: Send + Sync {
+    ///     fn now(&self) -> u64;
+    /// }
+    ///
+    /// struct FixedClock;
+    ///
+    /// impl Clock for FixedClock {
+    ///     fn now(&self) -> u64 {
+    ///         42
+    ///     }
+    /// }
+    ///
+    /// let mut registry = ServiceRegistry::new();
+    /// registry
+    ///     .register::<dyn Clock>(Arc::new(FixedClock))
+    ///     .expect("registered");
+    /// let clock = registry.get::<dyn Clock>().expect("clock");
+    /// assert_eq!(clock.now(), 42);
+    /// ```
+    ///
     /// # Errors
     /// Returns [`ServiceError::Duplicate`] when `A` is already bound. Rebinding
     /// is rejected so composition cannot silently replace an explicit choice.
