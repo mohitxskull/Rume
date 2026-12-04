@@ -125,6 +125,23 @@ pub struct InMemoryCacheBackend {
 
 impl InMemoryCacheBackend {
     /// Creates a new in-memory cache backend.
+    ///
+    /// ```
+    /// use rume_data::cache::backend::{CacheBackend, InMemoryCacheBackend};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// let backend = InMemoryCacheBackend::new();
+    /// backend
+    ///     .set("greeting", b"hello".to_vec(), None)
+    ///     .await
+    ///     .expect("set");
+    /// assert_eq!(
+    ///     backend.get("greeting").await.expect("get"),
+    ///     Some(b"hello".to_vec())
+    /// );
+    /// # }
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }

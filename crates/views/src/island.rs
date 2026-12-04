@@ -89,6 +89,15 @@ pub struct Island {
 
 impl Island {
     /// Serializes `props` and creates a mount point for `name`.
+    /// Creates an island mount point with serialized props.
+    ///
+    /// ```
+    /// use rume_views::Island;
+    ///
+    /// let island = Island::new("Counter", serde_json::json!({ "start": 0 }))
+    ///     .expect("valid island");
+    /// assert_eq!(island.name(), "Counter");
+    /// ```
     pub fn new<P: Serialize>(name: impl Into<String>, props: P) -> Result<Self, IslandError> {
         let name = name.into();
         validate_name(&name)?;
