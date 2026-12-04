@@ -197,18 +197,19 @@ pub fn router(site: DocsSite) -> Router {
 }
 
 async fn landing(Extension(site): Extension<DocsSite>) -> Html<String> {
-    let body = format!(
-        "<section class=\"hero\"><h1>Rume documentation</h1>\
-         <p class=\"lede\">Guides, concepts, and reference for the Rume Rust web framework.</p>\
-         {}</section>{}",
-        search_form(None),
-        render_groups(&site, None, true),
-    );
+    let body = html! {
+        <section class="hero">
+            <h1>"Rume documentation"</h1>
+            <p class="lede">"Guides, concepts, and reference for the Rume Rust web framework."</p>
+            { search_form(None) }
+        </section>
+        { render_groups(&site, None, true) }
+    };
     Html(layout(
         &site,
         "Rume documentation",
         Some("Guides, concepts, and reference for the Rume Rust web framework."),
-        &body,
+        body.as_str(),
         &site.default_version,
         "",
     ))
@@ -219,20 +220,20 @@ async fn docs_index_page(Extension(site): Extension<DocsSite>) -> Html<String> {
 }
 
 fn docs_index_html(site: &DocsSite, current: &str, link_version: Option<&str>) -> String {
-    let body = format!(
-        "<h1>Documentation</h1>\
-         <p class=\"lede\">{} indexed pages, grouped by topic.</p>\
-         <p class=\"version-note\">Serving version <strong>{}</strong>. \
-         Every version prefix currently maps to the same <code>docs/</code> tree in this checkout.</p>{}",
-        site.index.docs.len(),
-        escape_html(current),
-        render_groups(site, link_version, true),
-    );
+    let body = html! {
+        <h1>"Documentation"</h1>
+        <p class="lede">{ site.index.docs.len() }" indexed pages, grouped by topic."</p>
+        <p class="version-note">
+            "Serving version "<strong>{ current }</strong>". Every version prefix currently maps to the same "
+            <code>"docs/"</code>" tree in this checkout."
+        </p>
+        { render_groups(site, link_version, true) }
+    };
     layout(
         site,
         "Documentation",
         Some("Every Rume documentation page, grouped by topic."),
-        &body,
+        body.as_str(),
         current,
         "",
     )
@@ -295,21 +296,21 @@ fn html_page(site: &DocsSite, page: &DocPage, version: &str, headers: &HeaderMap
     let title = page.frontmatter.title.as_deref().unwrap_or(&page.title);
     let description = page.frontmatter.description.as_deref();
 
-    let mut body = String::from("<article class=\"doc\">");
     let toc = render_toc(page);
-    if !toc.is_empty() {
-        body.push_str("<nav class=\"toc\" aria-label=\"On this page\">");
-        body.push_str(&toc);
-        body.push_str("</nav>");
-    }
-    body.push_str("<div class=\"doc-body\">");
-    body.push_str(&render_markdown(&markdown));
-    body.push_str("</div></article>");
+    let toc = (!toc.is_empty())
+        .then(|| html! { <nav class="toc" aria-label="On this page">{ ViewHtml::raw(toc) }</nav> })
+        .unwrap_or_default();
+    let body = html! {
+        <article class="doc">
+            { toc }
+            <div class="doc-body">{ ViewHtml::raw(render_markdown(&markdown)) }</div>
+        </article>
+    };
 
     cached_text_response(
         headers,
         "text/html; charset=utf-8",
-        layout(site, title, description, &body, version, &page.slug),
+        layout(site, title, description, body.as_str(), version, &page.slug),
         HTML_CACHE_CONTROL,
         true,
     )
@@ -437,29 +438,32 @@ async fn search(
     let query = params.q.unwrap_or_default();
     let query = query.trim();
 
-    let mut body = String::from("<h1>Search</h1>");
-    body.push_str(&search_form((!query.is_empty()).then_some(query)));
+    let mut body = ViewHtml::empty();
+    body.push(html! { <h1>"Search"</h1> });
+    body.push(ViewHtml::raw(search_form(
+        (!query.is_empty()).then_some(query),
+    )));
 
     if query.is_empty() {
-        body.push_str(
-            "<p class=\"lede\">Enter a term to search titles, headings, and page text.</p>",
-        );
+        body.push(html! {
+            <p class="lede">"Enter a term to search titles, headings, and page text."</p>
+        });
     } else {
         let hits = site.index.search_docs(query, 20);
-        body.push_str(&format!(
-            "<p class=\"lede\">{} result{} for \u{201c}{}\u{201d}</p>",
-            hits.len(),
-            if hits.len() == 1 { "" } else { "s" },
-            escape_html(query),
-        ));
+        let plural = if hits.len() == 1 { "" } else { "s" };
+        body.push(html! {
+            <p class="lede">{ hits.len() }" result"{ plural }" for “"{ query }"”"</p>
+        });
 
         if hits.is_empty() {
-            body.push_str(
-                "<p>No pages matched. Try a shorter or different term, or browse the \
-                 <a href=\"/docs\">documentation index</a>.</p>",
-            );
+            body.push(html! {
+                <p>
+                    "No pages matched. Try a shorter or different term, or browse the "
+                    <a href="/docs">"documentation index"</a>"."
+                </p>
+            });
         } else {
-            body.push_str("<ol class=\"results\">");
+            let mut results = ViewHtml::empty();
             for hit in &hits {
                 let path = hit["path"].as_str().unwrap_or_default();
                 let slug = doc_slug(path);
@@ -467,30 +471,25 @@ async fn search(
                 let title = hit["title"].as_str().unwrap_or_default();
                 let heading = hit["heading"].as_str().unwrap_or_default();
                 let snippet = hit["snippet"].as_str().unwrap_or_default();
-
-                body.push_str("<li><a href=\"/docs/");
-                body.push_str(&escape_html(&slug));
-                if !anchor.is_empty() {
-                    body.push('#');
-                    body.push_str(&escape_html(anchor));
-                }
-                body.push_str("\"><strong>");
-                body.push_str(&escape_html(title));
-                body.push_str("</strong>");
-                if !heading.is_empty() && heading != title {
-                    body.push_str(" <span class=\"heading\">");
-                    body.push_str(&escape_html(heading));
-                    body.push_str("</span>");
-                }
-                body.push_str("</a>");
-                if !snippet.is_empty() {
-                    body.push_str("<p class=\"snippet\">");
-                    body.push_str(&escape_html(snippet));
-                    body.push_str("</p>");
-                }
-                body.push_str("</li>");
+                let href = if anchor.is_empty() {
+                    format!("/docs/{slug}")
+                } else {
+                    format!("/docs/{slug}#{anchor}")
+                };
+                let heading = (!heading.is_empty() && heading != title)
+                    .then(|| html! { <span class="heading">{ heading }</span> })
+                    .unwrap_or_default();
+                let snippet = (!snippet.is_empty())
+                    .then(|| html! { <p class="snippet">{ snippet }</p> })
+                    .unwrap_or_default();
+                results.push(html! {
+                    <li>
+                        <a href=(&href)><strong>{ title }</strong>{ heading }</a>
+                        { snippet }
+                    </li>
+                });
             }
-            body.push_str("</ol>");
+            body.push(html! { <ol class="results">{ results }</ol> });
         }
     }
 
@@ -498,13 +497,13 @@ async fn search(
         &site,
         "Search",
         Some("Search the Rume documentation."),
-        &body,
+        body.as_str(),
         &site.default_version,
         "",
     ))
 }
 
-fn search_form(value: Option<&str>) -> String {
+fn search_form(value: Option<&str>) -> ViewHtml {
     html! {
         <form class="search" action="/search" method="get" role="search">
             <label for="q">"Search the docs"</label>
@@ -519,10 +518,9 @@ fn search_form(value: Option<&str>) -> String {
             <button type="submit">"Search"</button>
         </form>
     }
-    .into_string()
 }
 
-fn render_groups(site: &DocsSite, link_version: Option<&str>, with_descriptions: bool) -> String {
+fn render_groups(site: &DocsSite, link_version: Option<&str>, with_descriptions: bool) -> ViewHtml {
     let mut groups: BTreeMap<&str, Vec<&DocPage>> = BTreeMap::new();
     for page in &site.index.docs {
         let group = page
@@ -565,7 +563,7 @@ fn render_groups(site: &DocsSite, link_version: Option<&str>, with_descriptions:
             </section>
         });
     }
-    out.into_string()
+    out
 }
 
 fn group_label(group: &str) -> &str {
@@ -589,18 +587,20 @@ fn render_toc(page: &DocPage) -> String {
         return String::new();
     }
 
-    let mut out = String::from("<h2>On this page</h2><ul>");
+    let mut items = ViewHtml::empty();
     for section in sections {
-        out.push_str("<li class=\"level-");
-        out.push_str(&section.level.to_string());
-        out.push_str("\"><a href=\"#");
-        out.push_str(&escape_html(&section.anchor));
-        out.push_str("\">");
-        out.push_str(&escape_html(&section.heading));
-        out.push_str("</a></li>");
+        let level = format!("level-{}", section.level);
+        items.push(html! {
+            <li class=(&level)>
+                <a href=(format!("#{}", section.anchor))>{ &section.heading }</a>
+            </li>
+        });
     }
-    out.push_str("</ul>");
-    out
+    html! {
+        <h2>"On this page"</h2>
+        <ul>{ items }</ul>
+    }
+    .into_string()
 }
 
 /// Normalizes a wildcard docs path to an index slug.
@@ -873,29 +873,26 @@ fn redirect(location: &str) -> Response {
 }
 
 fn unknown_version_page(site: &DocsSite, requested: &str) -> Response {
-    let mut list = String::from("<ul class=\"versions-list\">");
+    let mut versions = ViewHtml::empty();
     for version in site.versions.iter() {
-        list.push_str("<li><a href=\"/docs/");
-        list.push_str(&escape_html(version));
-        list.push_str("\">");
-        list.push_str(&escape_html(version));
-        list.push_str("</a></li>");
+        versions.push(html! {
+            <li><a href=(format!("/docs/{version}"))>{ version }</a></li>
+        });
     }
-    list.push_str("</ul>");
-    let body = format!(
-        "<h1>Unknown documentation version</h1>\
-         <p class=\"lede\">Version <code>{}</code> is not served by this docs site.</p>\
-         <p>Supported versions:</p>{list}\
-         <p><a href=\"/docs\">Browse the default documentation</a></p>",
-        escape_html(requested),
-    );
+    let body = html! {
+        <h1>"Unknown documentation version"</h1>
+        <p class="lede">"Version "<code>{ requested }</code>" is not served by this docs site."</p>
+        <p>"Supported versions:"</p>
+        <ul class="versions-list">{ versions }</ul>
+        <p><a href="/docs">"Browse the default documentation"</a></p>
+    };
     (
         StatusCode::NOT_FOUND,
         Html(layout(
             site,
             "Unknown documentation version",
             None,
-            &body,
+            body.as_str(),
             &site.default_version,
             "",
         )),
@@ -904,18 +901,18 @@ fn unknown_version_page(site: &DocsSite, requested: &str) -> Response {
 }
 
 fn not_found(site: &DocsSite, status: StatusCode, heading: &str, message: &str) -> Response {
-    let body = format!(
-        "<h1>{}</h1><p class=\"lede\">{}</p><p><a href=\"/docs\">Browse the documentation</a></p>",
-        escape_html(heading),
-        escape_html(message),
-    );
+    let body = html! {
+        <h1>{ heading }</h1>
+        <p class="lede">{ message }</p>
+        <p><a href="/docs">"Browse the documentation"</a></p>
+    };
     (
         status,
         Html(layout(
             site,
             heading,
             None,
-            &body,
+            body.as_str(),
             &site.default_version,
             "",
         )),
@@ -923,7 +920,7 @@ fn not_found(site: &DocsSite, status: StatusCode, heading: &str, message: &str) 
         .into_response()
 }
 
-fn version_selector(site: &DocsSite, current: &str, slug: &str) -> String {
+fn version_selector(site: &DocsSite, current: &str, slug: &str) -> ViewHtml {
     let mut links = ViewHtml::empty();
     for version in site.versions.iter() {
         let href = if slug.is_empty() {
@@ -949,7 +946,6 @@ fn version_selector(site: &DocsSite, current: &str, slug: &str) -> String {
             <ul>{ links }</ul>
         </nav>
     }
-    .into_string()
 }
 
 fn layout(
@@ -966,7 +962,7 @@ fn layout(
         format!("{title} \u{b7} Rume")
     };
     let description = description.unwrap_or("Documentation for the Rume Rust web framework.");
-    let versions = ViewHtml::raw(version_selector(site, current_version, slug));
+    let versions = version_selector(site, current_version, slug);
     let body = ViewHtml::raw(body);
 
     let document = html! {
