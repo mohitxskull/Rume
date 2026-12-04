@@ -31,6 +31,11 @@ fn manifest_matches_golden() {
     // test binary happened to run from. Normalize invocation-dependent fields.
     manifest.project.name = "modular-monolith".to_string();
     manifest.project.root = ".".to_string();
+    // Why: dialect and env-sourced config entries depend on the runner's
+    // environment (CI exports DATABASE_URL/REDIS_URL). The golden pins
+    // application structure, not the environment.
+    manifest.project.dialect = None;
+    manifest.config.clear();
 
     let actual = manifest.to_json_pretty().expect("manifest serializes");
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

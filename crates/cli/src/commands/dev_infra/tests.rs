@@ -27,6 +27,13 @@ fn dead_endpoint() -> Endpoint {
     }
 }
 
+/// A Redis URL nothing is listening on, so provisioning cannot "reuse" a real
+/// server that happens to run on the default port (CI runs one).
+fn dead_redis_url() -> String {
+    let endpoint = dead_endpoint();
+    format!("redis://{}:{}", endpoint.host, endpoint.port)
+}
+
 #[derive(Clone)]
 struct FakeRuntime {
     available: bool,
@@ -338,7 +345,8 @@ async fn docker_mode_with_only_sqlite_does_not_require_docker() {
 
 #[tokio::test]
 async fn fake_runtime_provision_then_shutdown_ordering() {
-    let plan = plan_from(&[("REDIS_URL", "redis://127.0.0.1:6379")]);
+    let redis_url = dead_redis_url();
+    let plan = plan_from(&[("REDIS_URL", redis_url.as_str())]);
     let endpoint = dead_endpoint();
     let runtime = FakeRuntime::new(true, endpoint);
     let dir = TempDir::new().expect("temp dir");
@@ -698,7 +706,8 @@ async fn fresh_tears_down_previous_namespace_then_provisions() {
     let sqlite = dir.path().join("fallback.sqlite");
     fs::write(&sqlite, b"old db").expect("old sqlite");
 
-    let plan = plan_from(&[("REDIS_URL", "redis://127.0.0.1:6379")]);
+    let redis_url = dead_redis_url();
+    let plan = plan_from(&[("REDIS_URL", redis_url.as_str())]);
     let runtime = FakeRuntime::new(true, dead_endpoint());
     let mut infra =
         make_infra(plan, InfraMode::Docker, runtime.clone(), false, &dir).with_fresh(true);
