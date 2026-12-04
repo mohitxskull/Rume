@@ -13,15 +13,30 @@ pub enum SamlError {
 
     /// Assertion timestamp has expired.
     #[error("assertion expired at {not_on_or_after}, current timestamp is {current}")]
-    Expired { not_on_or_after: u64, current: u64 },
+    Expired {
+        /// Expiry timestamp.
+        not_on_or_after: u64,
+        /// Current timestamp.
+        current: u64,
+    },
 
     /// Assertion is not yet valid.
     #[error("assertion not valid before {not_before}, current timestamp is {current}")]
-    NotYetValid { not_before: u64, current: u64 },
+    NotYetValid {
+        /// Start timestamp.
+        not_before: u64,
+        /// Current timestamp.
+        current: u64,
+    },
 
     /// The recipient audience did not match this service provider.
     #[error("audience mismatch: expected '{expected}', received '{received}'")]
-    AudienceMismatch { expected: String, received: String },
+    AudienceMismatch {
+        /// Expected audience.
+        expected: String,
+        /// Received audience.
+        received: String,
+    },
 
     /// Digital signature verification failed.
     #[error("signature verification failed: {0}")]
@@ -33,11 +48,21 @@ pub enum SamlError {
 
     /// Identity provider issuer mismatch.
     #[error("issuer mismatch: expected '{expected}', received '{received}'")]
-    IssuerMismatch { expected: String, received: String },
+    IssuerMismatch {
+        /// Expected issuer.
+        expected: String,
+        /// Received issuer.
+        received: String,
+    },
 
     /// SAML destination endpoint mismatch.
     #[error("destination mismatch: expected '{expected}', received '{received}'")]
-    DestinationMismatch { expected: String, received: String },
+    DestinationMismatch {
+        /// Expected destination.
+        expected: String,
+        /// Received destination.
+        received: String,
+    },
 
     /// Possible XML signature wrapping attack detected.
     #[error("signature wrapping attack detected: {0}")]
@@ -49,11 +74,21 @@ pub enum SamlError {
 
     /// SubjectConfirmationData Recipient mismatch.
     #[error("recipient mismatch: expected '{expected}', received '{received}'")]
-    RecipientMismatch { expected: String, received: String },
+    RecipientMismatch {
+        /// Expected recipient.
+        expected: String,
+        /// Received recipient.
+        received: String,
+    },
 
     /// InResponseTo correlation ID mismatch.
     #[error("InResponseTo mismatch: expected '{expected}', received '{received}'")]
-    InResponseToMismatch { expected: String, received: String },
+    InResponseToMismatch {
+        /// Expected correlation ID.
+        expected: String,
+        /// Received correlation ID.
+        received: String,
+    },
 
     /// Assertion ID was already consumed (replay detected).
     #[error("SAML assertion replay detected for ID '{0}'")]

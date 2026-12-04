@@ -1,0 +1,5 @@
+error: unexpected closing tag
+ --> tests/ui/html_unexpected_closing_tag.rs:2:34
+  |
+2 |     let _ = rume_macros::html! { </div> };
+  |                                  ^

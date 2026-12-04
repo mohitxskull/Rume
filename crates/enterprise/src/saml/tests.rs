@@ -1242,10 +1242,9 @@ mod xmldsig_and_async_replay_tests {
 
     impl TempKeyDir {
         fn new(label: &str) -> Self {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos();
+            let nonce = rume_foundation::time::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default();
             let path = std::env::temp_dir().join(format!(
                 "rume-saml-test-{label}-{}-{nonce}",
                 std::process::id()

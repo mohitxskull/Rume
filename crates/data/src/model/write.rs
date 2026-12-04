@@ -1,0 +1,300 @@
+//! Typed write builders for [`Model`] rows.
+//!
+//! [`ModelCreate`] and [`ModelUpdate`] collect column values by name, validate
+//! that every value names a real model column, enforce required columns before
+//! executing, and hydrate the resulting row back into the model.
+//!
+//! They are normally driven by the `PostCreate`/`PostUpdate` wrappers that
+//! `#[derive(Model)]` generates, which expose one typed setter per field.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
+
+use crate::persistence::backend::{DatabaseBackend, DbValue};
+use crate::persistence::builder::{BuiltQuery, SqlDialect};
+use crate::persistence::error::PersistenceError;
+
+use super::Model;
+use super::condition::quote_ident;
+
+/// MySQL query returning the auto-increment key of the last inserted row.
+const MYSQL_LAST_INSERT_ID: &str = include_str!("../../sql/mysql/last_insert_id.sql");
+
+fn push_placeholder(sql: &mut String, dialect: SqlDialect, bound: usize) {
+    match dialect {
+        SqlDialect::Postgres => {
+            use core::fmt::Write as _;
+            let _ = write!(sql, "${}", bound + 1);
+        }
+        SqlDialect::Sqlite | SqlDialect::MySql => sql.push('?'),
+    }
+}
+
+fn validate_columns<M: Model>(
+    columns: impl Iterator<Item = &'static str>,
+) -> Result<(), PersistenceError> {
+    for column in columns {
+        if !M::COLUMNS.contains(&column) {
+            return Err(PersistenceError::QueryFailed(format!(
+                "column '{column}' is not part of model '{}'",
+                M::TABLE
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Builder for inserting one model row.
+pub struct ModelCreate<M: Model> {
+    values: BTreeMap<&'static str, DbValue>,
+    required: BTreeSet<&'static str>,
+    marker: PhantomData<fn() -> M>,
+}
+
+impl<M: Model> ModelCreate<M> {
+    /// Creates a builder that requires `required` columns before executing.
+    pub fn new(required: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            values: BTreeMap::new(),
+            required: required.into_iter().collect(),
+            marker: PhantomData,
+        }
+    }
+
+    /// Sets a column value.
+    pub fn set(mut self, column: &'static str, value: impl Into<DbValue>) -> Self {
+        self.values.insert(column, value.into());
+        self
+    }
+
+    /// Returns a column value, if set.
+    pub fn value(&self, column: &str) -> Option<&DbValue> {
+        self.values.get(column)
+    }
+
+    /// Returns the required columns still missing.
+    pub fn missing(&self) -> Vec<&'static str> {
+        self.required
+            .iter()
+            .filter(|column| !self.values.contains_key(**column))
+            .copied()
+            .collect()
+    }
+
+    /// Compiles the `INSERT` statement without executing it.
+    pub fn build_insert(&self, dialect: SqlDialect) -> Result<BuiltQuery, PersistenceError> {
+        validate_columns::<M>(self.values.keys().copied())?;
+        if self.values.is_empty() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "no columns to insert for model '{}'",
+                M::TABLE
+            )));
+        }
+
+        let mut sql = String::from("INSERT INTO ");
+        sql.push_str(&quote_ident(dialect, M::TABLE)?);
+        sql.push_str(" (");
+        for (index, column) in self.values.keys().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote_ident(dialect, column)?);
+        }
+        sql.push_str(") VALUES (");
+        for index in 0..self.values.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            push_placeholder(&mut sql, dialect, index);
+        }
+        sql.push(')');
+
+        Ok(BuiltQuery::new(
+            sql,
+            self.values.values().cloned().collect(),
+        ))
+    }
+
+    /// Executes the insert and hydrates the stored row.
+    pub async fn execute<B: DatabaseBackend + ?Sized>(
+        &self,
+        backend: &B,
+    ) -> Result<M, PersistenceError> {
+        let missing = self.missing();
+        if !missing.is_empty() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "missing required column(s) for model '{}': {}",
+                M::TABLE,
+                missing.join(", ")
+            )));
+        }
+
+        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let mut query = self.build_insert(dialect)?;
+
+        if dialect != SqlDialect::MySql {
+            query.sql.push_str(" RETURNING ");
+            for (index, column) in M::COLUMNS.iter().enumerate() {
+                if index > 0 {
+                    query.sql.push_str(", ");
+                }
+                query.sql.push_str(&quote_ident(dialect, column)?);
+            }
+            let row = backend
+                .fetch_optional(&query.sql, &query.params)
+                .await?
+                .ok_or_else(|| {
+                    PersistenceError::QueryFailed(
+                        "INSERT ... RETURNING produced no row".to_string(),
+                    )
+                })?;
+            return M::from_row(&row);
+        }
+
+        backend.execute_params(&query.sql, &query.params).await?;
+
+        let key = match self.values.get(M::PRIMARY_KEY) {
+            Some(value) => value.clone(),
+            None => {
+                let generated = backend
+                    .query_scalar(MYSQL_LAST_INSERT_ID)
+                    .await?
+                    .ok_or_else(|| {
+                        PersistenceError::QueryFailed(
+                            "MySQL did not return LAST_INSERT_ID()".to_string(),
+                        )
+                    })?;
+                DbValue::Text(generated)
+            }
+        };
+
+        fetch_by_key::<M, B>(backend, key)
+            .await?
+            .ok_or_else(|| PersistenceError::QueryFailed("inserted row not found".to_string()))
+    }
+}
+
+impl<M: Model> Default for ModelCreate<M> {
+    fn default() -> Self {
+        Self::new([])
+    }
+}
+
+impl<M: Model> core::fmt::Debug for ModelCreate<M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModelCreate")
+            .field("table", &M::TABLE)
+            .field("columns", &self.values.keys().collect::<Vec<_>>())
+            .field("missing", &self.missing())
+            .finish()
+    }
+}
+
+/// Builder for updating one model row by primary key.
+pub struct ModelUpdate<M: Model> {
+    key_column: &'static str,
+    key: DbValue,
+    values: BTreeMap<&'static str, DbValue>,
+    marker: PhantomData<fn() -> M>,
+}
+
+impl<M: Model> ModelUpdate<M> {
+    /// Creates an update targeting `key_column = key`.
+    pub fn new(key_column: &'static str, key: impl Into<DbValue>) -> Self {
+        Self {
+            key_column,
+            key: key.into(),
+            values: BTreeMap::new(),
+            marker: PhantomData,
+        }
+    }
+
+    /// Sets a column value.
+    pub fn set(mut self, column: &'static str, value: impl Into<DbValue>) -> Self {
+        self.values.insert(column, value.into());
+        self
+    }
+
+    /// Compiles the `UPDATE` statement without executing it.
+    pub fn build_update(&self, dialect: SqlDialect) -> Result<BuiltQuery, PersistenceError> {
+        validate_columns::<M>(self.values.keys().copied())?;
+        if self.values.is_empty() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "no columns to update for model '{}'",
+                M::TABLE
+            )));
+        }
+
+        let mut sql = String::from("UPDATE ");
+        sql.push_str(&quote_ident(dialect, M::TABLE)?);
+        sql.push_str(" SET ");
+        let mut params = Vec::with_capacity(self.values.len() + 1);
+        for (index, (column, value)) in self.values.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote_ident(dialect, column)?);
+            sql.push_str(" = ");
+            push_placeholder(&mut sql, dialect, index);
+            params.push(value.clone());
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&quote_ident(dialect, self.key_column)?);
+        sql.push_str(" = ");
+        push_placeholder(&mut sql, dialect, params.len());
+        params.push(self.key.clone());
+
+        Ok(BuiltQuery::new(sql, params))
+    }
+
+    /// Executes the update and reloads the row.
+    pub async fn execute<B: DatabaseBackend + ?Sized>(
+        &self,
+        backend: &B,
+    ) -> Result<M, PersistenceError> {
+        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let query = self.build_update(dialect)?;
+        backend.execute_params(&query.sql, &query.params).await?;
+
+        fetch_by_key::<M, B>(backend, self.key.clone())
+            .await?
+            .ok_or_else(|| PersistenceError::QueryFailed("updated row not found".to_string()))
+    }
+}
+
+impl<M: Model> core::fmt::Debug for ModelUpdate<M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModelUpdate")
+            .field("table", &M::TABLE)
+            .field("key_column", &self.key_column)
+            .field("columns", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Fetches a row by primary key.
+pub async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
+    backend: &B,
+    key: DbValue,
+) -> Result<Option<M>, PersistenceError> {
+    let dialect = SqlDialect::from_str_name(backend.dialect())?;
+
+    let mut sql = String::from("SELECT ");
+    for (index, column) in M::COLUMNS.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&quote_ident(dialect, column)?);
+    }
+    sql.push_str(" FROM ");
+    sql.push_str(&quote_ident(dialect, M::TABLE)?);
+    sql.push_str(" WHERE ");
+    sql.push_str(&quote_ident(dialect, M::PRIMARY_KEY)?);
+    sql.push_str(" = ");
+    push_placeholder(&mut sql, dialect, 0);
+
+    match backend.fetch_optional(&sql, &[key]).await? {
+        Some(row) => M::from_row(&row).map(Some),
+        None => Ok(None),
+    }
+}

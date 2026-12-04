@@ -51,6 +51,10 @@ pub mod lifecycle;
 #[path = "integration/metrics.rs"]
 pub mod metrics;
 
+#[path = "integration/model_binding.rs"]
+#[cfg(all(feature = "model", feature = "sqlite"))]
+pub mod model_binding;
+
 #[path = "integration/milestone_b_e2e.rs"]
 #[cfg(feature = "sqlite")]
 pub mod milestone_b_e2e;

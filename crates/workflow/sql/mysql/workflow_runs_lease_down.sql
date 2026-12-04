@@ -1,0 +1,1 @@
+ALTER TABLE rume_workflow_runs DROP COLUMN leased_until, DROP COLUMN lease_token;

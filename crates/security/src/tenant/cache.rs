@@ -133,7 +133,8 @@ impl<B: CacheBackend> TenantScopedCache<B> {
         self
     }
 
-    /// Configures a custom [`TenantQuotaStore`] (e.g. [`RedisTenantQuotaStore`] for distributed quotas).
+    /// Configures a custom [`TenantQuotaStore`] (e.g.
+    /// [`RedisTenantQuotaStore`](crate::tenant::RedisTenantQuotaStore) for distributed quotas).
     pub fn with_quota_store(mut self, quota_store: Arc<dyn TenantQuotaStore>) -> Self {
         self.quota_store = Some(quota_store);
         self

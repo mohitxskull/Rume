@@ -240,9 +240,13 @@ where
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum TenantTier {
+    /// Free tier.
     Free,
+    /// Pro tier.
     Pro,
+    /// Enterprise tier.
     Enterprise,
+    /// Custom tier.
     Custom,
 }
 

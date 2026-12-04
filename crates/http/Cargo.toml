@@ -47,10 +47,14 @@ futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
 tempfile.workspace = true
+# Why: the SQL presence store's SQLite round-trip tests need a real backend; the
+# feature is a dev-only addition and does not change the library's default build.
+rume-data = { workspace = true, features = ["sqlite"] }
 
 [features]
 default = []
 redis = ["rume-security/redis", "dep:deadpool-redis", "dep:redis"]
+postgres = ["rume-data/postgres"]
 dns-srv = ["dep:hickory-resolver"]
 tls = [
     "dep:tokio-rustls",

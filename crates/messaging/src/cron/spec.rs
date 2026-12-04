@@ -10,7 +10,12 @@ use thiserror::Error;
 pub enum CronError {
     /// Invalid cron expression syntax.
     #[error("invalid cron expression '{expression}': {message}")]
-    InvalidExpression { expression: String, message: String },
+    InvalidExpression {
+        /// The rejected expression.
+        expression: String,
+        /// Why it was rejected.
+        message: String,
+    },
     /// Scheduler execution or handler failure.
     #[error("cron execution error: {0}")]
     Execution(String),

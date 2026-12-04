@@ -28,8 +28,11 @@ pub const SCIM_PATCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Patch
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimName {
+    /// Full formatted name.
     pub formatted: Option<String>,
+    /// Family name.
     pub family_name: Option<String>,
+    /// Given name.
     pub given_name: Option<String>,
 }
 
@@ -37,9 +40,12 @@ pub struct ScimName {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimEmail {
+    /// Email address.
     pub value: String,
+    /// Whether this is the primary address.
     #[serde(default)]
     pub primary: bool,
+    /// Email type (e.g. `work`).
     #[serde(rename = "type", default)]
     pub email_type: Option<String>,
 }
@@ -48,12 +54,16 @@ pub struct ScimEmail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimRole {
+    /// Role value.
     #[serde(default)]
     pub value: Option<String>,
+    /// Human-readable display name.
     #[serde(default)]
     pub display: Option<String>,
+    /// Role type.
     #[serde(rename = "type", default)]
     pub role_type: Option<String>,
+    /// Whether this is the primary role.
     #[serde(default)]
     pub primary: bool,
 }
@@ -84,10 +94,15 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimMeta {
+    /// Resource type (`User` or `Group`).
     pub resource_type: String,
+    /// Creation timestamp.
     pub created: Option<String>,
+    /// Last modification timestamp.
     pub last_modified: Option<String>,
+    /// Resource location URL.
     pub location: Option<String>,
+    /// ETag version string.
     pub version: Option<String>,
 }
 
@@ -103,22 +118,32 @@ impl ScimMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimUser {
+    /// Schema URNs.
     pub schemas: Vec<String>,
+    /// Resource identifier.
     #[serde(default)]
     pub id: String,
+    /// External identifier.
     #[serde(default)]
     pub external_id: Option<String>,
+    /// Login name.
     pub user_name: String,
+    /// Structured name.
     #[serde(default)]
     pub name: Option<ScimName>,
+    /// Display name.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Whether the user is active.
     #[serde(default = "default_true")]
     pub active: bool,
+    /// Email addresses.
     #[serde(default)]
     pub emails: Vec<ScimEmail>,
+    /// Roles.
     #[serde(default)]
     pub roles: Vec<ScimRole>,
+    /// Resource metadata.
     #[serde(default)]
     pub meta: Option<ScimMeta>,
 }
@@ -158,9 +183,12 @@ impl ScimUser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimMember {
+    /// Member identifier.
     pub value: String,
+    /// Reference URL to the member resource.
     #[serde(rename = "$ref")]
     pub reference: Option<String>,
+    /// Display name.
     pub display: Option<String>,
 }
 
@@ -168,12 +196,17 @@ pub struct ScimMember {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimGroup {
+    /// Schema URNs.
     pub schemas: Vec<String>,
+    /// Resource identifier.
     #[serde(default)]
     pub id: String,
+    /// Group display name.
     pub display_name: String,
+    /// Group members.
     #[serde(default)]
     pub members: Vec<ScimMember>,
+    /// Resource metadata.
     #[serde(default)]
     pub meta: Option<ScimMeta>,
 }
@@ -198,10 +231,15 @@ impl ScimGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimListResponse<T> {
+    /// Schema URNs.
     pub schemas: Vec<String>,
+    /// Total matching resources.
     pub total_results: usize,
+    /// Resources returned in this page.
     pub items_per_page: usize,
+    /// 1-based index of the first resource.
     pub start_index: usize,
+    /// Page resources.
     #[serde(rename = "Resources")]
     pub resources: Vec<T>,
 }
@@ -224,9 +262,13 @@ impl<T> ScimListResponse<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimErrorResponse {
+    /// Schema URNs.
     pub schemas: Vec<String>,
+    /// HTTP status as a string.
     pub status: String,
+    /// SCIM error type.
     pub scim_type: Option<String>,
+    /// Human-readable detail.
     pub detail: Option<String>,
 }
 

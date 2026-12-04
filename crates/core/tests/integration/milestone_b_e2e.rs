@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -43,10 +43,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 
 fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after unix epoch")
-        .as_secs()
+    rume::now().timestamp().max(0) as u64
 }
 
 async fn setup_auth_sqlite() -> Arc<SqliteBackend> {

@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET entries = ?, status = ?, wake_at = ?, output = ?, error = ?, updated_at = ?, lease_token = NULL, leased_until = NULL WHERE id = ?

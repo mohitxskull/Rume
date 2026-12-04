@@ -16,11 +16,18 @@ fn default_connect_timeout_secs() -> u64 {
 }
 
 /// Configuration settings for database connection pools and migrations.
+///
+/// ```
+/// use rume_data::persistence::config::DatabaseConfig;
+///
+/// let config = DatabaseConfig::new("sqlite::memory:").with_max_connections(5);
+/// assert_eq!(config.url, "sqlite::memory:");
+/// assert_eq!(config.max_connections, 5);
+/// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     /// Connection URL or connection string.
     pub url: String,
-
     /// Minimum number of idle connections to maintain in the pool.
     #[serde(default = "default_min_connections")]
     pub min_connections: u32,

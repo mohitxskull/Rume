@@ -1,0 +1,417 @@
+//! Embedded `rume dev` dashboard server.
+//!
+//! Serves one static HTML page and a small JSON API:
+//!
+//! - `GET /` → the embedded dashboard
+//! - `GET /api/logs` → the CLI-side child-process log ring
+//! - `GET /api/*` → proxied to the application's `/_rume/dev/*` endpoints
+//!
+//! The proxy exists so the browser only ever talks to the dashboard origin:
+//! the dev bearer token stays in the CLI process and is never embedded in the
+//! page. Only `GET` is proxied.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use crate::commands::dev_logs::LogBuffer;
+
+const INDEX_HTML: &str = include_str!("dev_dashboard.html");
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_UPSTREAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Configuration for the dashboard server.
+#[derive(Clone)]
+pub struct DashboardConfig {
+    /// Address of the running application's HTTP server.
+    pub app_addr: SocketAddr,
+    /// Bearer token accepted by the app's dev endpoints.
+    pub token: String,
+    /// Child process log ring.
+    pub logs: LogBuffer,
+}
+
+impl std::fmt::Debug for DashboardConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardConfig")
+            .field("app_addr", &self.app_addr)
+            .field("token", &"<redacted>")
+            .field("logs", &self.logs)
+            .finish()
+    }
+}
+
+/// A running dashboard server.
+pub struct DashboardHandle {
+    /// Bound address.
+    pub addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DashboardHandle {
+    /// Stops the server and waits for its task.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+/// Binds and serves the dashboard on `bind`.
+pub async fn start(bind: SocketAddr, config: DashboardConfig) -> Result<DashboardHandle, String> {
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|err| format!("failed to bind dev dashboard on {bind}: {err}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("failed to read dev dashboard address: {err}"))?;
+
+    let app: Router = Router::new()
+        .route("/", get(index))
+        .route("/api/logs", get(logs))
+        .fallback(proxy)
+        .with_state(config);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok(DashboardHandle {
+        addr,
+        shutdown: Some(shutdown_tx),
+        task,
+    })
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn logs(State(config): State<DashboardConfig>) -> impl IntoResponse {
+    #[derive(serde::Serialize)]
+    struct LogsResponse {
+        count: usize,
+        lines: Vec<crate::commands::dev_logs::LogLine>,
+    }
+
+    axum::Json(LogsResponse {
+        count: config.logs.len(),
+        lines: config.logs.snapshot(500),
+    })
+}
+
+async fn proxy(State(config): State<DashboardConfig>, request: axum::extract::Request) -> Response {
+    if request.method() != axum::http::Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    let path = request.uri().path();
+    let Some(rest) = path.strip_prefix("/api") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if rest.contains("..") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let target = format!("/_rume/dev{rest}{query}");
+
+    match proxy_get(config.app_addr, &config.token, &target).await {
+        Ok((status, content_type, body)) => {
+            let mut response = Response::new(axum::body::Body::from(body));
+            *response.status_mut() = status;
+            if let Ok(value) = HeaderValue::from_str(&content_type) {
+                response.headers_mut().insert(header::CONTENT_TYPE, value);
+            }
+            response
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn proxy_get(
+    addr: SocketAddr,
+    token: &str,
+    target: &str,
+) -> Result<(StatusCode, String, Vec<u8>), String> {
+    let mut stream = tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connecting to dev server at {addr} timed out"))?
+        .map_err(|err| format!("failed to connect to dev server at {addr}: {err}"))?;
+
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|err| format!("failed to write dev server request: {err}"))?;
+
+    let mut response = Vec::new();
+    let mut limited = stream.take(MAX_UPSTREAM_BYTES as u64);
+    tokio::time::timeout(UPSTREAM_TIMEOUT, limited.read_to_end(&mut response))
+        .await
+        .map_err(|_| "dev server response timed out".to_string())?
+        .map_err(|err| format!("failed to read dev server response: {err}"))?;
+
+    parse_http_response(&response)
+}
+
+fn parse_http_response(bytes: &[u8]) -> Result<(StatusCode, String, Vec<u8>), String> {
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from dev server".to_string())?;
+    let head = std::str::from_utf8(&bytes[..split])
+        .map_err(|err| format!("dev server response head is not UTF-8: {err}"))?;
+    let body = &bytes[split + 4..];
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "dev server response has no status line".to_string())?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid dev server status line: {status_line}"))?;
+    let status = StatusCode::from_u16(code)
+        .map_err(|err| format!("invalid dev server status code {code}: {err}"))?;
+
+    let mut content_type = "application/json".to_string();
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-type" => content_type = value.trim().to_string(),
+            "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                chunked = true;
+            }
+            _ => {}
+        }
+    }
+
+    let body = if chunked {
+        decode_chunked(body)?
+    } else {
+        body.to_vec()
+    };
+
+    Ok((status, content_type, body))
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "malformed chunked body: missing size line".to_string())?;
+        let size_line = std::str::from_utf8(&body[..line_end])
+            .map_err(|err| format!("malformed chunk size: {err}"))?;
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|err| format!("invalid chunk size '{size_line}': {err}"))?;
+
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if body.len() < size + 2 {
+            return Err("truncated chunked body".to_string());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: &str, extra_headers: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\n{extra_headers}Connection: close\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn parses_content_length_and_chunked_responses() {
+        let (status, content_type, body) = parse_http_response(&response(
+            r#"{"ok":true}"#,
+            "Content-Type: application/json\r\n",
+        ))
+        .expect("plain response");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, br#"{"ok":true}"#);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n4\r\n\":1}\r\n0\r\n\r\n";
+        let (_, _, body) = parse_http_response(chunked).expect("chunked response");
+        assert_eq!(body, br#"{"ok":1}"#);
+    }
+
+    #[test]
+    fn rejects_malformed_responses() {
+        assert!(parse_http_response(b"not http").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 nope\r\n\r\n").is_err());
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+                .is_err()
+        );
+    }
+
+    async fn raw_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("write");
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.expect("read");
+        let (status, _content_type, body) = parse_http_response(&bytes).expect("response");
+        (status.as_u16(), String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn serves_the_embedded_ui_and_the_log_ring() {
+        let logs = LogBuffer::new(8);
+        logs.push("server", "listening on 127.0.0.1:3000");
+
+        let dashboard = start(
+            "127.0.0.1:0".parse().expect("addr"),
+            DashboardConfig {
+                app_addr: "127.0.0.1:1".parse().expect("addr"),
+                token: "dev-token".to_string(),
+                logs,
+            },
+        )
+        .await
+        .expect("dashboard starts");
+
+        let (status, html) = raw_get(dashboard.addr, "/").await;
+        assert_eq!(status, 200);
+        assert!(html.contains("Rume <span class=\"muted\">dev</span>"));
+        assert!(html.contains("data-tab=\"probes\""));
+        assert!(html.contains("data-panel=\"probes\""));
+        assert!(html.contains("get(\"probes\")"));
+        assert!(
+            !html.contains("dev-token"),
+            "token must never reach the page"
+        );
+
+        let (status, logs) = raw_get(dashboard.addr, "/api/logs").await;
+        assert_eq!(status, 200);
+        assert!(logs.contains("listening on 127.0.0.1:3000"));
+
+        dashboard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxies_get_requests_with_the_bearer_token() {
+        let upstream = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("addr");
+
+        let seen = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                )
+                .await
+                .expect("write");
+            request
+        });
+
+        let dashboard = start(
+            "127.0.0.1:0".parse().expect("addr"),
+            DashboardConfig {
+                app_addr: upstream_addr,
+                token: "dev-token".to_string(),
+                logs: LogBuffer::new(8),
+            },
+        )
+        .await
+        .expect("dashboard starts");
+
+        let (status, body) = raw_get(dashboard.addr, "/api/info").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        let request = seen.await.expect("upstream join");
+        assert!(request.starts_with("GET /_rume/dev/info HTTP/1.1\r\n"));
+        assert!(request.contains("Authorization: Bearer dev-token\r\n"));
+
+        dashboard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_traversal_and_non_get() {
+        let dashboard = start(
+            "127.0.0.1:0".parse().expect("addr"),
+            DashboardConfig {
+                app_addr: "127.0.0.1:1".parse().expect("addr"),
+                token: "dev-token".to_string(),
+                logs: LogBuffer::new(8),
+            },
+        )
+        .await
+        .expect("dashboard starts");
+
+        let (status, _) = raw_get(dashboard.addr, "/api/../secret").await;
+        assert_eq!(status, 400);
+
+        let mut stream = TcpStream::connect(dashboard.addr).await.expect("connect");
+        stream
+            .write_all(b"POST /api/info HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.expect("read");
+        let (status, _, _) = parse_http_response(&bytes).expect("response");
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        dashboard.shutdown().await;
+    }
+}

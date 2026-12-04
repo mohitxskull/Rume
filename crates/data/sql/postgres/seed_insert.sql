@@ -1,0 +1,1 @@
+INSERT INTO _rume_seeds (name, applied_at) VALUES ($1, $2)

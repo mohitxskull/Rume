@@ -11,12 +11,10 @@ use crate::jobs::error::JobError;
 use crate::jobs::job::{BoxFuture, Job, QueuedJob, RawJob};
 use crate::jobs::queue::JobQueue;
 use crate::jobs::retry::RetryPolicy;
+use crate::sql_row::optional_at;
 
 fn current_epoch_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    rume_foundation::time::now().timestamp_millis()
 }
 
 fn row_to_queued_job(
@@ -34,13 +32,13 @@ fn row_to_queued_job(
     let initial_backoff_ms: i64 = r.try_get(5).unwrap_or(1000);
     let max_backoff_ms: i64 = r.try_get(6).unwrap_or(60000);
     let backoff_factor: f64 = r.try_get(7).unwrap_or(2.0);
-    let timeout_ms: Option<i64> = r.try_get(8).ok();
-    let idempotency_key: Option<String> = r.try_get(9).ok();
-    let tenant_id: Option<String> = r.try_get(10).ok();
-    let assigned_worker: Option<String> = assigned_worker_override.or_else(|| r.try_get(11).ok());
+    let timeout_ms: Option<i64> = optional_at(r, 8);
+    let idempotency_key: Option<String> = optional_at(r, 9);
+    let tenant_id: Option<String> = optional_at(r, 10);
+    let assigned_worker: Option<String> = assigned_worker_override.or_else(|| optional_at(r, 11));
     let available_at_ms: i64 = r.try_get(12).unwrap_or(0);
-    let lease_token: Option<String> = lease_token_override.or_else(|| r.try_get(13).ok());
-    let trace_context: Option<String> = r.try_get(14).ok();
+    let lease_token: Option<String> = lease_token_override.or_else(|| optional_at(r, 13));
+    let trace_context: Option<String> = optional_at(r, 14);
     let queue: String = r.try_get(15).unwrap_or_else(|_| "default".to_string());
     let priority: i32 = r.try_get(16).unwrap_or(0);
 

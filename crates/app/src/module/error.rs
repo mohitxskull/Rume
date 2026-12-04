@@ -6,16 +6,32 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleError {
     /// A module with the same name was registered more than once.
-    DuplicateModule { name: String },
+    DuplicateModule {
+        /// Duplicated module name.
+        name: String,
+    },
 
     /// A module depends on another module that was not registered in the application.
-    MissingDependency { module: String, dependency: String },
+    MissingDependency {
+        /// Module declaring the dependency.
+        module: String,
+        /// Missing dependency.
+        dependency: String,
+    },
 
     /// A circular dependency was detected between modules.
-    CircularDependency { cycle: Vec<String> },
+    CircularDependency {
+        /// Modules forming the cycle.
+        cycle: Vec<String>,
+    },
 
     /// A module failed during its startup hook.
-    StartupFailed { module: String, message: String },
+    StartupFailed {
+        /// Module that failed.
+        module: String,
+        /// Failure message.
+        message: String,
+    },
 }
 
 impl fmt::Display for ModuleError {

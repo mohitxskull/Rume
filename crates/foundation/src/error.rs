@@ -44,7 +44,9 @@ fn problem_details_response(status: StatusCode, details: &ProblemDetails) -> Res
 /// A single validation error detail, with the field path and message.
 #[derive(Debug, Serialize)]
 pub struct ValidationErrorDetail {
+    /// Field path that failed validation.
     pub field: String,
+    /// Human-readable validation message.
     pub message: String,
 }
 
@@ -73,8 +75,11 @@ struct ProblemDetails {
 /// source is logged server-side via tracing with captured backtrace and active span.
 #[derive(Debug)]
 pub struct InternalSource {
+    /// Diagnostic message (never sent to clients).
     pub message: String,
+    /// Captured backtrace, when available.
     pub backtrace: Option<std::backtrace::Backtrace>,
+    /// Tracing span context captured at construction.
     pub span_context: Option<String>,
 }
 
@@ -127,39 +132,81 @@ impl std::fmt::Display for InternalSource {
 impl std::error::Error for InternalSource {}
 
 /// Errors that can be returned from a Rume handler.
+///
+/// ```
+/// use rume_foundation::error::AppError;
+///
+/// let missing = AppError::not_found("post missing");
+/// let conflict = AppError::conflict("already exists");
+/// let internal = AppError::internal("database unavailable");
+///
+/// assert_eq!(missing.status_code(), axum::http::StatusCode::NOT_FOUND);
+/// assert_eq!(conflict.status_code(), axum::http::StatusCode::CONFLICT);
+/// assert_eq!(internal.status_code(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+/// ```
 #[derive(Debug, Error)]
 pub enum AppError {
+    /// The requested resource does not exist.
     #[error("not found")]
     NotFound,
 
+    /// The requested resource does not exist, with a detail message.
     #[error("not found: {message}")]
-    NotFoundWithDetail { message: String },
+    NotFoundWithDetail {
+        /// Detail message.
+        message: String,
+    },
 
+    /// The request was malformed.
     #[error("bad request: {message}")]
-    BadRequest { code: &'static str, message: String },
+    BadRequest {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Detail message.
+        message: String,
+    },
 
+    /// The request is not authenticated.
     #[error("unauthorized")]
     Unauthorized,
 
+    /// The authenticated caller is not allowed to perform the request.
     #[error("forbidden")]
     Forbidden,
 
+    /// The request payload failed validation.
     #[error("validation failed")]
-    Validation { details: Vec<ValidationErrorDetail> },
+    Validation {
+        /// Per-field validation errors.
+        details: Vec<ValidationErrorDetail>,
+    },
 
+    /// The request conflicts with the current state.
     #[error("conflict: {message}")]
-    Conflict { code: &'static str, message: String },
+    Conflict {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Detail message.
+        message: String,
+    },
 
+    /// An internal error occurred; details are logged, never returned.
     #[error("internal server error")]
     Internal {
+        /// Diagnostic source, logged server-side.
         source: InternalSource,
+        /// Request identifier, when known.
         request_id: Option<String>,
     },
 
+    /// A public error with an explicit status and message.
     #[error("{message}")]
     Public {
+        /// HTTP status to return.
         status: StatusCode,
+        /// Stable machine-readable error code.
         code: &'static str,
+        /// Client-visible message.
         message: String,
     },
 }

@@ -83,6 +83,13 @@ pub struct RealtimeEvent {
     /// Optional event ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Optional socket ID this event must not be delivered to.
+    ///
+    /// This is delivery routing metadata only: it is never used for
+    /// authorization. WebSocket and SSE connections compare it with their own
+    /// socket ID and skip matching events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_id: Option<String>,
 }
 
 impl RealtimeEvent {
@@ -92,6 +99,7 @@ impl RealtimeEvent {
             event: event.into(),
             data,
             id: None,
+            socket_id: None,
         }
     }
 
@@ -100,6 +108,20 @@ impl RealtimeEvent {
         self.id = Some(id.into());
         self
     }
+
+    /// Excludes the connection identified by `socket_id` from delivery.
+    ///
+    /// Exclusion is best-effort delivery routing, never an authorization
+    /// shortcut: every other subscriber still receives the event.
+    pub fn except_socket(mut self, socket_id: impl Into<String>) -> Self {
+        self.socket_id = Some(socket_id.into());
+        self
+    }
+
+    /// Returns `true` when this event must be skipped by `socket_id`.
+    pub fn is_excluded_for(&self, socket_id: &str) -> bool {
+        self.socket_id.as_deref() == Some(socket_id)
+    }
 }
 
 /// Errors returned by [`RealtimeHub`], auth extractors, and handlers.
@@ -107,7 +129,12 @@ impl RealtimeEvent {
 pub enum RealtimeError {
     /// Invalid tenant or room identifier (e.g. empty or containing `:`).
     #[error("invalid {kind} identifier: {value:?}")]
-    InvalidIdentifier { kind: &'static str, value: String },
+    InvalidIdentifier {
+        /// Identifier kind (`tenant_id` or `room`).
+        kind: &'static str,
+        /// Rejected value.
+        value: String,
+    },
     /// Backplane pub/sub error.
     #[error("realtime pubsub error: {0}")]
     PubSub(String),
@@ -555,6 +582,30 @@ impl RealtimeHub {
 mod tests {
     use super::*;
     use rume_messaging::pubsub::InMemoryPubSub;
+
+    #[test]
+    fn realtime_event_excludes_only_the_matching_socket() {
+        let event = RealtimeEvent::new("e", serde_json::json!({})).except_socket("tab-a");
+        assert!(event.is_excluded_for("tab-a"));
+        assert!(!event.is_excluded_for("tab-b"));
+        assert!(!RealtimeEvent::new("e", serde_json::json!({})).is_excluded_for("tab-a"));
+    }
+
+    #[test]
+    fn realtime_event_routing_metadata_is_additive_on_the_wire() {
+        let plain = RealtimeEvent::new("e", serde_json::json!({ "x": 1 }));
+        let value = serde_json::to_value(&plain).expect("serialize");
+        assert!(
+            value.get("socket_id").is_none(),
+            "absent routing metadata must not change the legacy wire shape"
+        );
+
+        let excluded = plain.except_socket("tab-a");
+        let value = serde_json::to_value(&excluded).expect("serialize");
+        assert_eq!(value["socket_id"], "tab-a");
+        let decoded: RealtimeEvent = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(decoded, excluded);
+    }
 
     #[tokio::test]
     async fn realtime_hub_evicts_empty_rooms_and_pubsub_tasks_on_drop() {

@@ -1,0 +1,1 @@
+SELECT id, applied_order, applied_at FROM rume_migrations ORDER BY applied_order DESC, applied_at DESC

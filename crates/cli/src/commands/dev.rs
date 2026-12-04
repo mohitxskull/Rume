@@ -5,19 +5,59 @@
 //! WSL, containers, and network filesystems with zero extra dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use console::style;
+use tokio::sync::mpsc;
+
+use crate::commands::dev_dashboard::{DashboardConfig, DashboardHandle, start as start_dashboard};
+use crate::commands::dev_infra::{
+    DEFAULT_STALE_AFTER, DevInfra, DockerRuntime, GcReport, InfraMode, InfraOutcome, InfraPlan,
+    PlannedInfra, STATE_DIR, detect_branch, gc_stale_namespaces, namespace_for, should_gc,
+};
+use crate::commands::dev_logs::LogBuffer;
+use crate::commands::dev_supervisor::{
+    DevRole, ProcessSpawner, Supervisor, SupervisorCommand, SupervisorConfig, SupervisorReport,
+};
 
 const DEFAULT_WATCH_PATHS: &[&str] = &["src", "config", "migrations", "sql", "Cargo.toml"];
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".hg", ".svn"];
 
-pub async fn run(bin: Option<String>, watch: Vec<PathBuf>, no_migrate: bool, debounce_ms: u64) {
-    if !no_migrate && Path::new("migrations").is_dir() {
-        println!("{}", style("Running pending database migrations...").cyan());
-        crate::commands::db::migrate().await;
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    bin: Option<String>,
+    watch: Vec<PathBuf>,
+    no_migrate: bool,
+    debounce_ms: u64,
+    roles: Vec<String>,
+    infra_mode: InfraMode,
+    keep: bool,
+    fresh: bool,
+    stale_after: Option<Duration>,
+    no_ui: bool,
+    ui_addr: SocketAddr,
+    app_addr: SocketAddr,
+) {
+    let stale_after = stale_after.unwrap_or(DEFAULT_STALE_AFTER);
+    let roles = match parse_roles(&roles) {
+        Ok(roles) => roles,
+        Err(err) => {
+            eprintln!("{}", style(format!("error: {err}")).red());
+            std::process::exit(2);
+        }
+    };
+
+    if roles.iter().any(|role| *role != DevRole::Server) {
+        println!(
+            "{}",
+            style(
+                "note: non-server roles run without binding HTTP; --role controls the supervised stack."
+            )
+            .yellow()
+        );
     }
 
     let explicit_watch = !watch.is_empty();
@@ -33,23 +73,118 @@ pub async fn run(bin: Option<String>, watch: Vec<PathBuf>, no_migrate: bool, deb
         watch_paths.push(PathBuf::from("."));
     }
 
-    let build_args = build_cargo_build_args(bin.as_deref());
+    // Provision infrastructure before migrations: the migrator must target the
+    // same database the supervised children will use.
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let branch = detect_branch(&project_root);
+    let namespace = namespace_for(&project_root, branch.as_deref());
+    let plan = match rume::env::ResolvedEnv::load() {
+        Ok(env) => {
+            // `DATABASE_URL` may also come from `[database] url` in config/app*.toml;
+            // reuse the migrator's resolution so the plan matches what migrations see.
+            let config_database_url = crate::commands::db::resolve_db_url().ok().flatten();
+            InfraPlan::from_lookup(|key| {
+                let value = env.get(key).map(str::to_string);
+                if key == "DATABASE_URL" {
+                    value.or_else(|| config_database_url.clone())
+                } else {
+                    value
+                }
+            })
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                style(format!(
+                    "warning: failed to resolve environment for infrastructure planning: {err}"
+                ))
+                .yellow()
+            );
+            InfraPlan::from_lookup(|_| None)
+        }
+    };
     println!(
         "{}",
         style(format!(
-            "Starting dev server (`cargo {}`), watching {} path(s)...",
-            build_args.join(" "),
-            watch_paths.len()
+            "Provisioning local infrastructure (namespace {namespace}, mode {}).",
+            infra_mode.as_str()
         ))
-        .green()
-        .bold()
+        .cyan()
     );
-
-    let mut child = match build_and_spawn_server(bin.as_deref()).await {
-        Ok(c) => Some(c),
+    if should_gc(infra_mode, keep) {
+        // Why: `--keep` and `--infra none` both promise not to touch
+        // infrastructure, so the stale sweep only runs on managed runs. It
+        // never touches the active namespace.
+        let report = gc_stale_namespaces(
+            &project_root.join(STATE_DIR),
+            &namespace,
+            stale_after,
+            DockerRuntime::new(),
+            rume::now(),
+        )
+        .await;
+        print_gc_report(&report);
+    }
+    let mut infra =
+        PlannedInfra::docker(plan, infra_mode, &project_root, namespace, keep).with_fresh(fresh);
+    let infra_outcome = match infra.provision().await {
+        Ok(outcome) => outcome,
         Err(err) => {
             eprintln!("{}", style(format!("error: {err}")).red());
+            if let Err(err) = infra.shutdown().await {
+                eprintln!("{}", style(format!("error: {err}")).red().bold());
+            }
             std::process::exit(1);
+        }
+    };
+    print_infra_outcome(&infra_outcome);
+
+    if !no_migrate && Path::new("migrations").is_dir() {
+        println!("{}", style("Running pending database migrations...").cyan());
+        if let Err(err) = crate::commands::db::migrate_checked(
+            infra_outcome.env.get("DATABASE_URL").map(String::as_str),
+        )
+        .await
+        {
+            eprintln!("{}", style(err).red());
+            if let Err(err) = infra.shutdown().await {
+                eprintln!("{}", style(format!("error: {err}")).red().bold());
+            }
+            std::process::exit(1);
+        }
+    }
+
+    let log_buffer = LogBuffer::new(2000);
+    let dev_token = uuid::Uuid::new_v4().to_string();
+    let mut dashboard = if no_ui {
+        None
+    } else {
+        match start_dashboard(
+            ui_addr,
+            DashboardConfig {
+                app_addr,
+                token: dev_token.clone(),
+                logs: log_buffer.clone(),
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                println!(
+                    "{}",
+                    style(format!("Dev dashboard: http://{}/", handle.addr))
+                        .cyan()
+                        .bold()
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    style(format!("warning: {err}; continuing without dashboard")).yellow()
+                );
+                None
+            }
         }
     };
 
@@ -59,59 +194,239 @@ pub async fn run(bin: Option<String>, watch: Vec<PathBuf>, no_migrate: bool, deb
     let mut tick = tokio::time::interval(Duration::from_millis(poll_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n{}", style("Shutting down dev server...").yellow());
-                if let Some(ref mut c) = child {
-                    terminate_child(c).await;
+    let mut pending_spec: Option<CommandSpec> = None;
+
+    'run: loop {
+        let spec = match pending_spec.take() {
+            Some(spec) => spec,
+            None => match build_command_spec(bin.as_deref()).await {
+                Ok(spec) => spec,
+                Err(err) => {
+                    eprintln!("{}", style(format!("error: {err}")).red());
+                    if matches!(
+                        wait_for_change(
+                            &watch_paths,
+                            &mut prev_snapshot,
+                            &mut debouncer,
+                            &mut tick
+                        )
+                        .await,
+                        WaitOutcome::Interrupted
+                    ) {
+                        break 'run;
+                    }
+                    continue;
                 }
-                break;
-            }
-            res = wait_for_child(&mut child) => {
-                child = None;
-                match res {
-                    Ok(status) => {
+            },
+        };
+
+        println!(
+            "{}",
+            style(format!(
+                "Starting dev supervisor for role(s): {}.",
+                roles
+                    .iter()
+                    .map(|role| role.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .green()
+            .bold()
+        );
+
+        let spawner = ProcessSpawner::new(spec.program, spec.args)
+            .with_log_buffer(log_buffer.clone())
+            .with_dev_token(dev_token.clone())
+            .with_env(infra_outcome.env.clone());
+        let supervisor = Supervisor::new(
+            spawner,
+            SupervisorConfig {
+                roles: roles.clone(),
+                ..SupervisorConfig::default()
+            },
+        );
+        let (commands_tx, mut commands_rx) = mpsc::channel(4);
+        let mut supervisor_task =
+            tokio::spawn(async move { supervisor.run(&mut commands_rx).await });
+
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\n{}", style("Shutting down dev server...").yellow());
+                    let _ = commands_tx.send(SupervisorCommand::Shutdown).await;
+                    let report = supervisor_task.await.unwrap_or_default();
+                    print_supervisor_report(&report);
+                    break 'run;
+                }
+                result = &mut supervisor_task => {
+                    let report = result.unwrap_or_default();
+                    print_supervisor_report(&report);
+                    break 'run;
+                }
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    let next_snapshot = snapshot_tree(&watch_paths);
+                    let changed = diff_snapshots(&prev_snapshot, &next_snapshot);
+                    if !changed.is_empty() {
+                        prev_snapshot = next_snapshot;
+                        debouncer.record_event(now);
+                    }
+                    if debouncer.should_fire(now) {
                         println!(
                             "{}",
-                            style(format!("Server exited ({status}); waiting for file changes..."))
-                                .yellow()
+                            style("Change detected, rebuilding...").cyan().bold()
                         );
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "{}",
-                            style(format!("error: failed waiting on server process: {err}")).red()
-                        );
-                    }
-                }
-            }
-            _ = tick.tick() => {
-                let now = Instant::now();
-                let next_snapshot = snapshot_tree(&watch_paths);
-                let changed = diff_snapshots(&prev_snapshot, &next_snapshot);
-                if !changed.is_empty() {
-                    prev_snapshot = next_snapshot;
-                    debouncer.record_event(now);
-                }
-                if debouncer.should_fire(now) {
-                    println!(
-                        "{}",
-                        style("Change detected, restarting server...").cyan().bold()
-                    );
-                    if let Some(ref mut c) = child {
-                        terminate_child(c).await;
-                    }
-                    match build_and_spawn_server(bin.as_deref()).await {
-                        Ok(c) => child = Some(c),
-                        Err(err) => {
-                            eprintln!("{}", style(format!("error: {err}")).red());
-                            child = None;
+                        match build_command_spec(bin.as_deref()).await {
+                            Ok(new_spec) => {
+                                let _ = commands_tx.send(SupervisorCommand::Shutdown).await;
+                                let report = supervisor_task.await.unwrap_or_default();
+                                print_supervisor_report(&report);
+                                pending_spec = Some(new_spec);
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!("{}", style(format!("error: {err}")).red());
+                                println!(
+                                    "{}",
+                                    style("Keeping the running dev server; waiting for the next change...").yellow()
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    stop_dashboard(&mut dashboard).await;
+    // Why: the supervisor has already drained every child; infrastructure is
+    // the last thing to go so no server is ever left pointing at a dead service.
+    if let Err(err) = infra.shutdown().await {
+        eprintln!("{}", style(format!("error: {err}")).red().bold());
+        std::process::exit(1);
+    }
+}
+
+/// A resolved command that launches the application binary (or `cargo run` fallback).
+#[derive(Debug, Clone)]
+struct CommandSpec {
+    program: std::ffi::OsString,
+    args: Vec<String>,
+}
+
+fn parse_roles(raw: &[String]) -> Result<Vec<DevRole>, String> {
+    if raw.is_empty() {
+        return Ok(vec![DevRole::Server]);
+    }
+
+    let mut roles = BTreeSet::new();
+    for value in raw {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let role = DevRole::parse(part).ok_or_else(|| {
+                format!("unknown dev role '{part}' (expected server, worker, scheduler, or relay)")
+            })?;
+            roles.insert(role);
+        }
+    }
+
+    if roles.is_empty() {
+        Ok(vec![DevRole::Server])
+    } else {
+        Ok(roles.into_iter().collect())
+    }
+}
+
+enum WaitOutcome {
+    Changed,
+    Interrupted,
+}
+
+async fn wait_for_change(
+    watch_paths: &[PathBuf],
+    prev_snapshot: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+    debouncer: &mut Debouncer,
+    tick: &mut tokio::time::Interval,
+) -> WaitOutcome {
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return WaitOutcome::Interrupted,
+            _ = tick.tick() => {
+                let now = Instant::now();
+                let next_snapshot = snapshot_tree(watch_paths);
+                if !diff_snapshots(prev_snapshot, &next_snapshot).is_empty() {
+                    *prev_snapshot = next_snapshot;
+                    debouncer.record_event(now);
+                }
+                if debouncer.should_fire(now) {
+                    return WaitOutcome::Changed;
+                }
+            }
+        }
+    }
+}
+
+async fn stop_dashboard(dashboard: &mut Option<DashboardHandle>) {
+    if let Some(handle) = dashboard.take() {
+        handle.shutdown().await;
+    }
+}
+
+fn print_infra_outcome(outcome: &InfraOutcome) {
+    for warning in &outcome.warnings {
+        eprintln!("{}", style(format!("warning: {warning}")).yellow().bold());
+    }
+    for service in &outcome.services {
+        println!(
+            "  {:<10} {:<9} {}",
+            service.kind.as_str(),
+            service.source.as_str(),
+            service.endpoint.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+fn print_gc_report(report: &GcReport) {
+    for warning in &report.warnings {
+        eprintln!("{}", style(format!("warning: {warning}")).yellow());
+    }
+    for namespace in &report.removed {
+        println!(
+            "{}",
+            style(format!("Swept stale dev namespace {namespace}.")).cyan()
+        );
+    }
+}
+
+fn print_supervisor_report(report: &SupervisorReport) {
+    if let Some(role) = report.crash_loop {
+        eprintln!(
+            "{}",
+            style(format!(
+                "error: {} crashed repeatedly; dev server stopped",
+                role.as_str()
+            ))
+            .red()
+            .bold()
+        );
+    }
+    for drained in &report.drained {
+        if !drained.drained {
+            eprintln!(
+                "{}",
+                style(format!(
+                    "warning: {} did not drain within the timeout",
+                    drained.role.as_str()
+                ))
+                .yellow()
+            );
+        }
+    }
+    for err in &report.errors {
+        eprintln!("{}", style(format!("error: {err}")).red());
     }
 }
 
@@ -177,11 +492,12 @@ fn parse_cargo_executable_from_json(stdout: &str, bin: Option<&str>) -> Option<P
     fallback
 }
 
-/// Builds the server with `cargo build --message-format=json` and spawns the compiled
-/// executable directly so `child.kill()` terminates the actual server process instead of
-/// only killing a `cargo run` wrapper and orphaning the grandchild server under
-/// `#![forbid(unsafe_code)]`.
-async fn build_and_spawn_server(bin: Option<&str>) -> Result<tokio::process::Child, String> {
+/// Builds the application once and resolves what the supervisor should launch.
+///
+/// Prefers the compiled executable from `cargo build --message-format=json` so
+/// terminating a role kills the real server, not a `cargo run` wrapper. Falls
+/// back to `cargo run` only when Cargo emits no binary artifact.
+async fn build_command_spec(bin: Option<&str>) -> Result<CommandSpec, String> {
     let build_args = build_cargo_build_args(bin);
     let output = tokio::process::Command::new("cargo")
         .args(&build_args)
@@ -197,42 +513,19 @@ async fn build_and_spawn_server(bin: Option<&str>) -> Result<tokio::process::Chi
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Some(executable) = parse_cargo_executable_from_json(&stdout, bin) {
-        return tokio::process::Command::new(&executable)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| {
-                format!(
-                    "failed to spawn compiled server binary '{}': {err}",
-                    executable.display()
-                )
-            });
+        return Ok(CommandSpec {
+            program: executable.into_os_string(),
+            args: Vec::new(),
+        });
     }
 
-    // Why: fall back to `cargo run` only if `cargo build --message-format=json` emitted no
-    // executable artifact (e.g. custom cargo wrapper or workspace without a default bin).
-    let run_args = build_cargo_run_args(bin);
-    spawn_server(&run_args).map_err(|err| format!("failed to spawn cargo run: {err}"))
-}
-
-fn spawn_server(args: &[String]) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new("cargo")
-        .args(args)
-        .kill_on_drop(true)
-        .spawn()
-}
-
-async fn wait_for_child(
-    child: &mut Option<tokio::process::Child>,
-) -> std::io::Result<std::process::ExitStatus> {
-    match child.as_mut() {
-        Some(c) => c.wait().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn terminate_child(child: &mut tokio::process::Child) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    Ok(CommandSpec {
+        program: "cargo".into(),
+        args: build_cargo_run_args(bin)
+            .into_iter()
+            .chain(std::iter::once("--".to_string()))
+            .collect(),
+    })
 }
 
 /// Returns `true` for VCS/build directories and editor swap/backup files.
@@ -498,5 +791,15 @@ mod tests {
             parse_cargo_executable_from_json(stdout, Some("build-script-build")),
             None
         );
+    }
+
+    #[test]
+    fn role_parsing_defaults_to_server_and_rejects_unknown_roles() {
+        assert_eq!(parse_roles(&[]).expect("default"), vec![DevRole::Server]);
+        assert_eq!(
+            parse_roles(&["server,worker".to_string(), "relay".to_string()]).expect("known roles"),
+            vec![DevRole::Server, DevRole::Worker, DevRole::Relay]
+        );
+        assert!(parse_roles(&["nope".to_string()]).is_err());
     }
 }

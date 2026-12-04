@@ -8,7 +8,9 @@ pub enum EventError {
     /// A listener failed during event execution.
     #[error("listener error on event '{event_type}': {message}")]
     ListenerError {
+        /// The event type whose listener failed.
         event_type: &'static str,
+        /// The listener failure message.
         message: String,
     },
 

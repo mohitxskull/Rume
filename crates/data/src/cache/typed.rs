@@ -260,6 +260,8 @@ impl<B: CacheBackend> Cache<B> {
                     break guard;
                 }
                 FlightSlot::Follower(mut rx) => {
+                    // Why: `.ok()` maps a closed watch channel (leader task gone) to failure;
+                    // followers then simply re-contend instead of surfacing a stale error.
                     let succeeded = rx
                         .wait_for(|v| v.is_some())
                         .await

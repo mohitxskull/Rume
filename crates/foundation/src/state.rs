@@ -4,34 +4,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Runtime environment, normalized from `RUME_ENV`/`NODE_ENV`.
+///
+/// ```
+/// use rume_foundation::state::Environment;
+///
+/// let env = Environment::new("production");
+/// assert!(env.in_production());
+/// assert!(!env.in_development());
+/// ```
 #[derive(Debug, Clone)]
 pub struct Environment {
     name: String,
 }
 
 impl Environment {
+    /// Reads the environment name from `RUME_ENV`/`NODE_ENV`.
     pub fn from_env() -> Self {
         Self {
             name: crate::env::resolve_env_name(),
         }
     }
 
+    /// Creates an environment with an explicit name.
     pub fn new(name: impl Into<String>) -> Self {
         Self { name: name.into() }
     }
 
+    /// The environment name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Whether this is a development environment.
     pub fn in_development(&self) -> bool {
         matches!(self.name.as_str(), "development" | "dev" | "develop")
     }
 
+    /// Whether this is a production environment.
     pub fn in_production(&self) -> bool {
         matches!(self.name.as_str(), "production" | "prod")
     }
 
+    /// Whether this is a test environment.
     pub fn in_test(&self) -> bool {
         matches!(self.name.as_str(), "test" | "testing")
     }
@@ -54,20 +68,35 @@ pub enum ApplicationMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LifecycleState {
+    /// Created but not booted.
     Created = 0,
+    /// Booted, startup hooks still running.
     Booted = 1,
+    /// Ready to serve traffic.
     Ready = 2,
+    /// Shutting down.
     Terminating = 3,
+    /// Fully shut down.
     Terminated = 4,
 }
 
 /// A shared lifecycle handle.
+///
+/// ```
+/// use rume_foundation::state::{Lifecycle, LifecycleState};
+///
+/// let lifecycle = Lifecycle::new();
+/// assert_eq!(lifecycle.state(), LifecycleState::Created);
+/// lifecycle.set(LifecycleState::Ready);
+/// assert!(lifecycle.is_ready());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Lifecycle {
     inner: Arc<AtomicU8>,
 }
 
 impl Lifecycle {
+    /// Creates a lifecycle in the [`LifecycleState::Created`] state.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(AtomicU8::new(LifecycleState::Created as u8)),
@@ -85,6 +114,7 @@ impl Lifecycle {
     /// The highest valid on-disc value for `LifecycleState` (`Terminated = 4`).
     const MAX_DISCRIMINANT: u8 = LifecycleState::Terminated as u8;
 
+    /// The current lifecycle state.
     pub fn state(&self) -> LifecycleState {
         match self.inner.load(Ordering::SeqCst) {
             0 => LifecycleState::Created,
@@ -98,6 +128,7 @@ impl Lifecycle {
         }
     }
 
+    /// Sets the lifecycle state.
     pub fn set(&self, state: LifecycleState) {
         // The type system guarantees only valid variants reach here through
         // safe code, but guard the stored discriminant anyway so an out-of-range
@@ -108,10 +139,12 @@ impl Lifecycle {
         }
     }
 
+    /// Whether the application is ready to serve traffic.
     pub fn is_ready(&self) -> bool {
         self.state() == LifecycleState::Ready
     }
 
+    /// Whether the application has fully terminated.
     pub fn is_terminated(&self) -> bool {
         self.state() == LifecycleState::Terminated
     }
@@ -121,20 +154,39 @@ impl Lifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AvailabilityState {
+    /// Availability has not been determined yet.
     Unknown = 0,
+    /// The process is alive.
     Live = 1,
+    /// Ready to accept traffic.
     Ready = 2,
+    /// Draining: refusing new traffic.
     RefusingTraffic = 3,
+    /// Unhealthy.
     Broken = 4,
 }
 
 /// A shared availability handle.
+///
+/// ```
+/// use rume_foundation::state::{Availability, AvailabilityState};
+///
+/// let availability = Availability::new();
+/// availability.set(AvailabilityState::Ready);
+/// assert!(availability.is_ready());
+///
+/// // Drain is monotonic: once refusing traffic, Ready is rejected.
+/// availability.set(AvailabilityState::RefusingTraffic);
+/// availability.set(AvailabilityState::Ready);
+/// assert!(!availability.is_ready());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Availability {
     inner: Arc<AtomicU8>,
 }
 
 impl Availability {
+    /// Creates an availability handle in the [`AvailabilityState::Unknown`] state.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(AtomicU8::new(AvailabilityState::Unknown as u8)),
@@ -152,6 +204,7 @@ impl Availability {
     /// The highest valid on-disc value for `AvailabilityState` (`Broken = 4`).
     const MAX_DISCRIMINANT: u8 = AvailabilityState::Broken as u8;
 
+    /// The current availability state.
     pub fn state(&self) -> AvailabilityState {
         match self.inner.load(Ordering::SeqCst) {
             0 => AvailabilityState::Unknown,
@@ -164,6 +217,8 @@ impl Availability {
         }
     }
 
+    /// Sets the availability state, refusing transitions out of drain or
+    /// terminal states.
     pub fn set(&self, state: AvailabilityState) {
         let new_val = state as u8;
         if new_val > Self::MAX_DISCRIMINANT {
@@ -202,6 +257,7 @@ impl Availability {
         }
     }
 
+    /// Whether the application is ready to accept traffic.
     pub fn is_ready(&self) -> bool {
         self.state() == AvailabilityState::Ready
     }

@@ -1,6 +1,6 @@
 //! Pure-Rust SigV4 S3-compatible object store backend.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
@@ -31,12 +31,19 @@ const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
 /// Configuration for [`S3ObjectStore`].
 #[derive(Clone, Default)]
 pub struct S3Config {
+    /// S3-compatible endpoint URL.
     pub endpoint: String,
+    /// AWS region.
     pub region: String,
+    /// Bucket name.
     pub bucket: String,
+    /// Access key ID.
     pub access_key_id: String,
+    /// Secret access key.
     pub secret_access_key: SecretString,
+    /// Optional session token for temporary credentials.
     pub session_token: Option<SecretString>,
+    /// Whether to address the bucket path-style instead of virtual-hosted.
     pub path_style: bool,
     /// Optional TCP connect timeout (defaults to [`DEFAULT_S3_CONNECT_TIMEOUT`]).
     pub connect_timeout: Option<Duration>,
@@ -360,7 +367,7 @@ impl S3ObjectStore {
         content_type: Option<&str>,
     ) -> Result<reqwest::Response, ObjectStoreError> {
         let (host, canonical_uri, base_url) = self.host_and_path(key);
-        let now = DateTime::<Utc>::from(SystemTime::now());
+        let now = rume_foundation::time::now();
         let headers = self.build_signed_headers(&SigningRequest {
             method: method.as_str(),
             host: &host,
@@ -603,7 +610,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = DateTime::<Utc>::from(SystemTime::now());
+            let now = rume_foundation::time::now();
             self.presign_at("GET", &key, expires_in_secs, now)
         })
     }
@@ -616,7 +623,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = DateTime::<Utc>::from(SystemTime::now());
+            let now = rume_foundation::time::now();
             self.presign_at_with_content_type(
                 "PUT",
                 &key,

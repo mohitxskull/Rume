@@ -119,6 +119,7 @@ where
 
 /// Trait for extracting a policy resource from an HTTP request.
 pub trait PolicyResource: Sized + 'static {
+    /// Returns whether `user` may access this resource under `policy`.
     fn is_authorized<P: Policy<AuthUser, Self>>(
         policy: &P,
         user: &AuthUser,
@@ -152,7 +153,13 @@ impl PolicyResource for axum::http::request::Parts {
         if let Some(exts_mut) = dummy.extensions_mut() {
             *exts_mut = req.extensions().clone();
         }
-        let (parts, _) = dummy.body(()).expect("valid request parts").into_parts();
+        // Why: rebuilding the request can only fail on an invalid method/URI/version that
+        // already came from a live request; fail closed instead of panicking if it does.
+        let Ok(dummy) = dummy.body(()) else {
+            tracing::error!("failed to rebuild request parts for policy evaluation");
+            return false;
+        };
+        let (parts, _) = dummy.into_parts();
         policy.is_authorized(user, &parts)
     }
 }

@@ -1,8 +1,9 @@
 use axum::Router;
 use rume::app::init_tracing;
+use rume::app::runtime::RuntimeSupervisor;
 use rume::jobs::postgres::PostgresJobQueue;
 use rume::jobs::{JobQueue, JobRegistry, JobWorker};
-use rume::outbox::{OutboxMessage, OutboxRelay};
+use rume::outbox::{OutboxMessage, OutboxRelay, OutboxRelayService};
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::pool::DatabasePool;
 use rume::persistence::postgres::PostgresBackend;
@@ -108,12 +109,10 @@ where
     let mut registry = JobRegistry::new();
     registry.register(notification_handler.clone());
 
-    // 3. Start Background Job Worker
+    // 3. Supervised background runtime: job worker + outbox relay.
     let worker = JobWorker::new(Arc::clone(&job_queue), Arc::new(registry));
-    let worker_handle = worker.start();
 
-    // 4. Initialize & Start Outbox Relay
-    // Dispatches IssueCreated events to SendNotificationJob
+    // 4. Outbox relay dispatches IssueCreated events to SendNotificationJob.
     let queue_for_relay = Arc::clone(&job_queue);
     let relay = OutboxRelay::new(Arc::new(pool.clone()), move |msg: &OutboxMessage| {
         let queue = Arc::clone(&queue_for_relay);
@@ -142,7 +141,6 @@ where
             Ok(())
         }
     });
-    let relay_handle = relay.start(Duration::from_millis(250));
 
     // 5. Setup Multi-Tenant Resolver
     let tenant_resolver = HeaderTenantResolver::new()
@@ -159,34 +157,40 @@ where
     };
     let app = build_app(state, tenant_resolver);
 
-    // 7. Bind & Serve HTTP Server with Graceful Shutdown
+    // 7. Start supervised runtime. Registration order is start order; drain is
+    // reversed, so the relay stops producing before the worker drains.
+    let runtime = RuntimeSupervisor::new()
+        .with_service(worker.clone())
+        .with_service(OutboxRelayService::new(
+            relay.clone(),
+            Duration::from_millis(250),
+        ));
+    let runtime_handles = runtime.start().await?;
+
+    // 8. Bind & Serve HTTP Server with Graceful Shutdown
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
 
-    // 8. Supervised Graceful Shutdown Drain Sequence
+    // 9. Supervised Graceful Shutdown Drain Sequence
     tracing::info!("Shutting down Workbench background workers, relay, and connection pool...");
     let drain_timeout = Duration::from_secs(5);
 
-    let worker_ok = worker_handle.shutdown(drain_timeout).await;
-    let relay_drain_ok = relay.drain(drain_timeout).await;
-    let relay_join_ok = match tokio::time::timeout(drain_timeout, relay_handle).await {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            tracing::error!("Relay background task join error: {e}");
-            false
-        }
-        Err(_) => {
-            tracing::error!("Relay background task shutdown timed out");
-            false
-        }
-    };
+    let runtime_report = runtime_handles.shutdown(drain_timeout).await;
+    let runtime_ok = runtime_report.all_drained();
+    if !runtime_ok {
+        tracing::error!(
+            failed = ?runtime_report.failed().collect::<Vec<_>>(),
+            "Runtime services failed to drain"
+        );
+    }
     let pool_ok = pool.close_and_drain(drain_timeout).await;
 
-    if !worker_ok || !relay_drain_ok || !relay_join_ok || !pool_ok {
+    if !runtime_ok || !pool_ok {
         return Err(format!(
-            "Workbench graceful shutdown failure: worker_ok={worker_ok}, relay_drain_ok={relay_drain_ok}, relay_join_ok={relay_join_ok}, pool_ok={pool_ok}"
-        ).into());
+            "Workbench graceful shutdown failure: runtime_ok={runtime_ok}, pool_ok={pool_ok}"
+        )
+        .into());
     }
 
     tracing::info!("Workbench stopped cleanly.");

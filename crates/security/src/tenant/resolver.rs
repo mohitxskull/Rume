@@ -479,10 +479,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
         Box::pin(async move {
             let metadata_json = serde_json::to_string(&tenant.metadata)
                 .map_err(|e| TenantError::Internal(format!("failed to serialize metadata: {e}")))?;
-            let created_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let created_at = rume_foundation::time::now().timestamp().max(0);
 
             fn map_tenant_upsert_error(
                 err: rume_data::persistence::PersistenceError,

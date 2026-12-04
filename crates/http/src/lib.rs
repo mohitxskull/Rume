@@ -1,7 +1,9 @@
 //! HTTP routing, OpenAPI generation, request validation, and resilience middleware for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
+pub mod broadcast;
 pub mod client;
 pub mod http_cache;
 pub mod openapi;

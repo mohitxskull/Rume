@@ -11,10 +11,7 @@ use crate::saga::error::SagaError;
 use crate::saga::step::{FunctionalStep, Step};
 
 fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Builds a deterministic forward-execution idempotency key for a `(saga_id, step_name)` pair.
@@ -172,6 +169,17 @@ pub struct Saga<Ctx: Send + Sync + 'static> {
 
 impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
     /// Creates a new saga workflow with the given name.
+    ///
+    /// ```
+    /// use rume_enterprise::saga::{Saga, SagaError};
+    ///
+    /// let saga = Saga::<()>::new("checkout").step(
+    ///     "charge",
+    ///     |_ctx| async { Ok::<_, SagaError>(()) },
+    ///     |_ctx| async { Ok::<_, SagaError>(()) },
+    /// );
+    /// assert_eq!(saga.name(), "checkout");
+    /// ```
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

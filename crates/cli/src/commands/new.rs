@@ -12,12 +12,7 @@ pub enum NewError {
 impl std::fmt::Display for NewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidName(name) => {
-                write!(
-                    f,
-                    "project name must contain only letters, numbers, '-' or '_': {name}"
-                )
-            }
+            Self::InvalidName(reason) => write!(f, "invalid project name: {reason}"),
             Self::AlreadyExists(name) => write!(f, "directory '{name}' already exists"),
             Self::Io(err) => write!(f, "{err}"),
         }
@@ -185,7 +180,7 @@ fn run_inner(
     rume_dependency: &str,
     dialect: NewProjectDialect,
 ) -> Result<(), NewError> {
-    validate_name(name)?;
+    validate_name(name).map_err(NewError::InvalidName)?;
 
     let root = Path::new(name);
     let already_exists = root.exists();
@@ -228,24 +223,28 @@ fn run_inner(
     Ok(())
 }
 
-fn validate_name(name: &str) -> Result<(), NewError> {
+/// Validates a scaffolded crate name shared by `rume new` and
+/// `rume package new`.
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err(NewError::InvalidName(name.to_string()));
+        return Err("name must not be empty".to_string());
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap();
     if !first.is_ascii_alphabetic() && first != '_' {
-        return Err(NewError::InvalidName(format!(
-            "project name `{name}` must start with an ASCII letter or underscore"
-        )));
+        return Err(format!(
+            "`{name}` must start with an ASCII letter or underscore"
+        ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(NewError::InvalidName(name.to_string()));
+        return Err(format!(
+            "`{name}` must contain only letters, numbers, '-' or '_'"
+        ));
     }
     if !crate::commands::generate::is_valid_identifier(name) {
-        return Err(NewError::InvalidName(format!(
-            "project name `{name}` is a reserved Rust keyword or invalid identifier"
-        )));
+        return Err(format!(
+            "`{name}` is a reserved Rust keyword or invalid identifier"
+        ));
     }
     Ok(())
 }

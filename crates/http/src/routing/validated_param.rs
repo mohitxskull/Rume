@@ -34,7 +34,9 @@ use rume_foundation::error::AppError;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedParam {
+    /// Parameter name.
     pub name: String,
+    /// Validated parameter value.
     pub value: String,
 }
 

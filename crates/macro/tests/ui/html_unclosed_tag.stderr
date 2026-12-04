@@ -1,0 +1,5 @@
+error: unclosed tag `<div>`: missing `</div>`
+ --> tests/ui/html_unclosed_tag.rs:2:35
+  |
+2 |     let _ = rume_macros::html! { <div> };
+  |                                   ^^^

@@ -1,12 +1,10 @@
 //! Structured audit logging for compliance, security events, and actor activity tracking.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -52,10 +50,7 @@ impl AuditRecord {
         target_type: impl Into<String>,
         status: AuditStatus,
     ) -> Self {
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let timestamp_ms = rume_foundation::time::now().timestamp_millis().max(0) as u64;
 
         Self {
             id: Uuid::new_v4().to_string(),

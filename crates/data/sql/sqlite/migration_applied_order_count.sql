@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM pragma_table_info('rume_migrations') WHERE name = 'applied_order'

@@ -23,6 +23,14 @@ rume-http.workspace = true
 rume-enterprise.workspace = true
 # Application builder, lifecycle, and module composition.
 rume-app.workspace = true
+# Versioned, redacted application manifest for introspection and tooling.
+rume-manifest.workspace = true
+# Optional HTML view layer: trusted markup, layouts, and typed head metadata.
+rume-views = { workspace = true, optional = true }
+# Optional accessible, unstyled UI primitives built on the view layer.
+rume-ui = { workspace = true, optional = true }
+# Optional durable workflow engine.
+rume-workflow = { workspace = true, optional = true }
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
 rume-testing = { workspace = true, optional = true }
 # Optional gRPC server integration.
@@ -37,12 +45,14 @@ rume-macros = { path = "../../crates/macro", version = "=0.1.0" }
 
 [features]
 default = ["sqlite"]
+model = ["rume-data/model"]
 otel = ["rume-observability/otel"]
 testing = ["dep:rume-testing", "rume-testing/testing"]
 postgres = [
     "rume-data/postgres",
     "rume-messaging/postgres",
     "rume-security/postgres",
+    "rume-http/postgres",
     "rume-enterprise/postgres",
     "rume-testing?/postgres",
 ]
@@ -82,6 +92,9 @@ mailer = ["rume-messaging/mailer"]
 scim = ["rume-http/scim"]
 grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
+views = ["dep:rume-views"]
+ui = ["views", "dep:rume-ui"]
+workflow = ["dep:rume-workflow"]
 
 [dev-dependencies]
 # Why: `tokio`, `sqlx`, and `uuid` belong in `[dev-dependencies]` rather than runtime

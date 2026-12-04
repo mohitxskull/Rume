@@ -15,18 +15,4 @@
 .idea/
 .vscode/
 .DS_Store
-
-# Local-only tooling
-opencode.sh
-pack.sh
-
-# Local experiments and generated projects
-/lab/
-
-# pack.sh output
-pack.md
-
-# Review and plan scratch
-**/scratch/
-
 tmp/

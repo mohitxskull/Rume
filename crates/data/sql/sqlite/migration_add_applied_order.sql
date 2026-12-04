@@ -1,0 +1,1 @@
+ALTER TABLE rume_migrations ADD COLUMN applied_order INTEGER NOT NULL DEFAULT 0

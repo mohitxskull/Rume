@@ -1,0 +1,1 @@
+ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS leased_until; ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS lease_token;

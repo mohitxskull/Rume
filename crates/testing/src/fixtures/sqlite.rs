@@ -58,17 +58,17 @@ impl SqliteTestFixture {
         if let Some(pool) = self.pool.as_ref() {
             tokio::time::timeout(std::time::Duration::from_secs(5), pool.close_async())
                 .await
-                .map_err(|_| {
+                .map_err(|e| {
                     PersistenceError::ConnectionFailed(format!(
-                        "timed out draining sqlite pool for '{}' (is a transaction still open?)",
+                        "timed out draining sqlite pool for '{}' (is a transaction still open?): {e}",
                         self.path.display()
                     ))
                 })?;
         }
         // 2. Remove database and WAL/SHM sidecar files deterministically, propagating
         //    any error other than `NotFound`.
-        let remove_if_present = |file: &Path| -> Result<(), PersistenceError> {
-            match std::fs::remove_file(file) {
+        async fn remove_if_present(file: &Path) -> Result<(), PersistenceError> {
+            match tokio::fs::remove_file(file).await {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(PersistenceError::ConnectionFailed(format!(
@@ -76,13 +76,13 @@ impl SqliteTestFixture {
                     file.display()
                 ))),
             }
-        };
+        }
         let path = self.path.clone();
         let wal = PathBuf::from(format!("{}-wal", path.display()));
         let shm = PathBuf::from(format!("{}-shm", path.display()));
-        remove_if_present(&wal)?;
-        remove_if_present(&shm)?;
-        remove_if_present(&path)?;
+        remove_if_present(&wal).await?;
+        remove_if_present(&shm).await?;
+        remove_if_present(&path).await?;
         // Why: mark closed only after pool shutdown and file removal succeed so
         // cancelling `close()` mid-await still lets `Drop` clean up the temp files.
         self.closed = true;

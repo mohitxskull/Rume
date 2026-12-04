@@ -6,6 +6,7 @@
 //! can resolve target endpoints before building requests.
 
 pub mod discovery;
+pub mod service;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -5,6 +5,7 @@
 //! comments (`/* ... */`), line comments (`--`), `#` comments, and dialect-aware placeholders
 //! (`$N` for PostgreSQL, `?` for SQLite/MySQL).
 
+use crate::commands::sql_lint::{self, LintDialect, LintSeverity};
 use crate::ui::table::TableBuilder;
 use console::style;
 use serde::Serialize;
@@ -19,6 +20,9 @@ pub struct SqlCheckReport {
     pub all_passed: bool,
     pub total_files: usize,
     pub valid_files: usize,
+    pub total_lints: usize,
+    pub error_lints: usize,
+    pub warning_lints: usize,
     pub files: Vec<SqlFileStatus>,
 }
 
@@ -28,6 +32,8 @@ pub struct SqlFileStatus {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lints: Vec<sql_lint::Lint>,
 }
 
 pub async fn run(
@@ -36,6 +42,8 @@ pub async fn run(
     is_json: bool,
     target_dialect: Option<&str>,
     db_dry_run: bool,
+    production: bool,
+    strict: bool,
 ) {
     let target_path = Path::new(path_str);
     let files = match collect_target_sql_files(target_path) {
@@ -108,8 +116,15 @@ pub async fn run(
     for file_path in &files {
         let display_path = file_path.display().to_string();
         let val_res = validate_sql_file(file_path, effective_target_dialect);
+        let mut lints = Vec::new();
         let final_res = match val_res {
-            Ok((statements, _tokens, _effective_dialect)) => {
+            Ok((statements, _tokens, effective_dialect)) => {
+                if production {
+                    lints = sql_lint::lint_statements(
+                        &statements,
+                        LintDialect::from_name(effective_dialect),
+                    );
+                }
                 if let Some((handle, _db_dialect)) = &db_handle {
                     // Why: inspect the parsed `sqlparser` AST instead of raw string
                     // `first_word`. This both handles leading comments (`--` / `/* */`)
@@ -143,13 +158,31 @@ pub async fn run(
             Err(e) => Err(e),
         };
 
+        let lint_failed = lints
+            .iter()
+            .any(|lint| lint.severity == LintSeverity::Error)
+            || (strict
+                && lints
+                    .iter()
+                    .any(|lint| lint.severity == LintSeverity::Warning));
+
         match final_res {
-            Ok(()) => {
+            Ok(()) if !lint_failed => {
                 valid_count += 1;
                 statuses.push(SqlFileStatus {
                     path: display_path,
                     ok: true,
                     error: None,
+                    lints,
+                });
+            }
+            Ok(()) => {
+                all_ok = false;
+                statuses.push(SqlFileStatus {
+                    path: display_path,
+                    ok: false,
+                    error: None,
+                    lints,
                 });
             }
             Err(err) => {
@@ -158,15 +191,27 @@ pub async fn run(
                     path: display_path,
                     ok: false,
                     error: Some(err),
+                    lints,
                 });
             }
         }
     }
 
+    let total_lints = statuses.iter().map(|status| status.lints.len()).sum();
+    let error_lints = statuses
+        .iter()
+        .flat_map(|status| &status.lints)
+        .filter(|lint| lint.severity == LintSeverity::Error)
+        .count();
+    let warning_lints = total_lints - error_lints;
+
     let report = SqlCheckReport {
         all_passed: all_ok,
         total_files: files.len(),
         valid_files: valid_count,
+        total_lints,
+        error_lints,
+        warning_lints,
         files: statuses,
     };
 
@@ -200,23 +245,63 @@ pub async fn run(
                 ("syntax ok", None),
             ]);
         } else {
-            let err_msg = item.error.as_deref().unwrap_or("unknown error");
+            let (details, color) = match &item.error {
+                Some(err) => (err.clone(), comfy_table::Color::Red),
+                None => {
+                    let errors = item
+                        .lints
+                        .iter()
+                        .filter(|lint| lint.severity == LintSeverity::Error)
+                        .count();
+                    (
+                        format!("{} lint(s), {errors} error(s)", item.lints.len()),
+                        comfy_table::Color::Yellow,
+                    )
+                }
+            };
             table.row_colored(&[
                 (&item.path, None),
                 ("FAIL", Some(comfy_table::Color::Red)),
-                (err_msg, Some(comfy_table::Color::Red)),
+                (&details, Some(color)),
             ]);
         }
     }
 
     table.render();
+
+    if report.total_lints > 0 {
+        println!();
+        for item in &report.files {
+            for lint in &item.lints {
+                let colored = match lint.severity {
+                    LintSeverity::Error => style("ERROR").red().bold(),
+                    LintSeverity::Warning => style("WARN").yellow().bold(),
+                };
+                println!(
+                    "  {}:{} {} {}",
+                    style(&item.path).bold(),
+                    lint.line,
+                    colored,
+                    style(lint.rule).bold()
+                );
+                println!("    {}", lint.message);
+                println!("    help: {}", lint.help);
+            }
+        }
+    }
+
     println!();
     if all_ok {
         println!(
             "{}",
             style(format!(
-                "All {} SQL file(s) passed validation.",
-                files.len()
+                "All {} SQL file(s) passed validation{}.",
+                files.len(),
+                if report.total_lints == 0 {
+                    String::new()
+                } else {
+                    format!(" ({} warning(s) reported)", report.warning_lints)
+                }
             ))
             .green()
             .bold()
@@ -225,9 +310,11 @@ pub async fn run(
         println!(
             "{}",
             style(format!(
-                "{}/{} SQL file(s) failed validation.",
+                "{}/{} SQL file(s) failed validation ({} lint error(s), {} warning(s)).",
                 files.len() - valid_count,
-                files.len()
+                files.len(),
+                report.error_lints,
+                report.warning_lints
             ))
             .red()
             .bold()
@@ -273,6 +360,33 @@ fn collect_sql_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Lints every SQL file under `path` for `dialect`, returning file-associated findings.
+///
+/// Reuses the same file collection and `sqlparser` validation as `rume sql:check`.
+pub(crate) fn lint_path(
+    path: &Path,
+    dialect: LintDialect,
+) -> Result<Vec<(PathBuf, sql_lint::Lint)>, String> {
+    let files = collect_target_sql_files(path)?;
+    // Why: `Generic` means "unknown"; passing it as an explicit target would
+    // disable path-based dialect inference (e.g. `migrations/postgres/...`).
+    let target = match dialect {
+        LintDialect::Generic => None,
+        other => Some(other.as_str()),
+    };
+
+    let mut findings = Vec::new();
+    for file in files {
+        let (statements, _tokens, effective_dialect) =
+            validate_sql_file(&file, target).map_err(|err| format!("{}: {err}", file.display()))?;
+        let effective = LintDialect::from_name(effective_dialect);
+        for lint in sql_lint::lint_statements(&statements, effective) {
+            findings.push((file.clone(), lint));
+        }
+    }
+    Ok(findings)
 }
 
 /// Returns `true` only when `statements` contains exactly one zero-parameter
@@ -460,6 +574,18 @@ mod tests {
         let temp = tempfile::NamedTempFile::new().unwrap();
         fs::write(temp.path(), content).unwrap();
         temp
+    }
+
+    #[test]
+    fn production_lints_flag_locking_migration_ddl() {
+        let temp = write_temp("CREATE INDEX idx_users_email ON users (email);");
+        let (statements, _tokens, dialect) =
+            validate_sql_file(temp.path(), Some("postgres")).expect("valid SQL");
+        let lints = sql_lint::lint_statements(&statements, LintDialect::from_name(dialect));
+        assert_eq!(lints.len(), 1);
+        assert_eq!(lints[0].rule, "pg:create-index-lock");
+        assert_eq!(lints[0].severity, LintSeverity::Error);
+        assert_eq!(lints[0].line, 1);
     }
 
     #[test]

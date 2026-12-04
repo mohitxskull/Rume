@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
 use rume_data::sql;
@@ -24,10 +23,7 @@ fn select_sql(
 }
 
 fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 fn decode_session_row(row: &DbRow) -> Result<Session, AuthError> {
@@ -234,16 +230,11 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
     use rume_data::persistence::{Migrator, SqliteBackend};
 
     fn now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
+        rume_foundation::time::now().timestamp().max(0) as u64
     }
 
     async fn setup_sqlite() -> Arc<SqliteBackend> {

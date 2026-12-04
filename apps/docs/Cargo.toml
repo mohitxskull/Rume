@@ -1,0 +1,28 @@
+[package]
+name = "rume-docs-site"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Documentation site for Rume, served by Rume."
+
+[[bin]]
+name = "rume-docs"
+path = "src/main.rs"
+
+[dependencies]
+rume = { path = "../../crates/core", version = "=0.1.0", default-features = false, features = ["views", "ui"] }
+rume-ai.workspace = true
+rume-foundation.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

@@ -236,6 +236,145 @@ async fn inspect_mode_sets_booted_live_then_returns() {
     assert!(availability.state() == AvailabilityState::Live);
 }
 
+#[derive(Debug, Clone)]
+struct RecordingRuntime {
+    name: &'static str,
+    role: rume_foundation::runtime::RuntimeRole,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RecordingRuntime {
+    fn new(
+        name: &'static str,
+        role: rume_foundation::runtime::RuntimeRole,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Self {
+        Self { name, role, log }
+    }
+}
+
+impl rume_foundation::runtime::RuntimeService for RecordingRuntime {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        self.role
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        let name = self.name;
+        let log = std::sync::Arc::clone(&self.log);
+        Box::pin(async move {
+            log.lock().unwrap().push(format!("start:{name}"));
+            Ok(rume_foundation::runtime::RuntimeHandle::new(
+                name,
+                move |_timeout| {
+                    Box::pin(async move {
+                        log.lock().unwrap().push(format!("drain:{name}"));
+                        true
+                    })
+                },
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn runtime_services_start_in_order_and_drain_in_reverse() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .service(RecordingRuntime::new(
+            "a",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .service(RecordingRuntime::new(
+            "b",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("application runs");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "start:a".to_string(),
+            "start:b".to_string(),
+            "drain:b".to_string(),
+            "drain:a".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn worker_role_runs_only_matching_services_and_skips_http_binding() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    RumeBuilder::new(test_ctx())
+        .role(rume_foundation::runtime::RuntimeRole::Worker)
+        // An invalid bind address proves the worker role never touches the listener.
+        .bind("not-a-valid-address")
+        .service(RecordingRuntime::new(
+            "worker",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .service(RecordingRuntime::new(
+            "relay",
+            rume_foundation::runtime::RuntimeRole::Relay,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_signal(std::future::ready(()))
+        .await
+        .expect("worker role must not bind the HTTP listener");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["start:worker".to_string(), "drain:worker".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn server_role_does_not_start_background_services() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .role(rume_foundation::runtime::RuntimeRole::Server)
+        .service(RecordingRuntime::new(
+            "worker",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("server role runs");
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "server role must not start background runtime services"
+    );
+}
+
+#[test]
+fn explicit_role_wins_over_ambient_configuration() {
+    let builder = RumeBuilder::new(test_ctx()).role(rume_foundation::runtime::RuntimeRole::Relay);
+    assert_eq!(
+        builder.effective_role(),
+        rume_foundation::runtime::RuntimeRole::Relay
+    );
+}
+
 #[tokio::test]
 async fn preflight_failure_aborts_before_startup_hooks_run() {
     // Preflight validation must fail closed BEFORE any startup hooks run.
@@ -1645,4 +1784,140 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
         b"tenant=tenant-a,hit=1".as_slice()
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
+    use crate::app::ops::{OpsAuth, OpsConfig};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let err = RumeBuilder::new(test_ctx())
+        .ops(OpsConfig::at("/_ops"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("missing ops auth must fail closed");
+    assert!(matches!(err, BuildError::Ops(_)));
+
+    let parts = RumeBuilder::new(test_ctx())
+        .ops(OpsConfig::at("/_ops").auth(OpsAuth::bearer("token")))
+        .into_test_parts()
+        .expect("ops surface builds");
+    let response = parts
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/_ops/info")
+                .header("authorization", "Bearer token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let err = RumeBuilder::new(test_ctx())
+        .get("/_ops/info", || async { "shadow" })
+        .ops(OpsConfig::at("/_ops").auth(OpsAuth::bearer("token")))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("ops path collision must fail");
+    assert!(matches!(err, BuildError::Ops(_)));
+}
+
+#[derive(Debug)]
+struct NamedDevProbe(&'static str);
+
+impl rume_foundation::runtime::DevProbe for NamedDevProbe {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn snapshot(&self) -> rume_foundation::runtime::BoxFuture<'_, serde_json::Value> {
+        Box::pin(async { serde_json::json!({ "probe": self.0 }) })
+    }
+}
+
+#[tokio::test]
+async fn duplicate_dev_probes_fail_the_build() {
+    use crate::app::dev::DevConfig;
+
+    let err = RumeBuilder::new(test_ctx())
+        .dev(DevConfig::at("/_rume/dev").token("token"))
+        .dev_probe(NamedDevProbe("same"))
+        .dev_probe(NamedDevProbe("same"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("duplicate dev probe must fail");
+    assert!(matches!(err, BuildError::Dev(_)));
+}
+
+#[tokio::test]
+async fn dev_surface_mounts_with_token_and_records_request_traces() {
+    use crate::app::dev::DevConfig;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let err = RumeBuilder::new(test_ctx())
+        .dev(DevConfig::at("/_rume/dev"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("missing dev token must fail closed");
+    assert!(matches!(err, BuildError::Dev(_)));
+
+    let parts = RumeBuilder::new(test_ctx())
+        .get("/hello", || async { "hi" })
+        .dev(
+            DevConfig::at("/_rume/dev")
+                .token("dev-token")
+                .trace_capacity(8),
+        )
+        .into_test_parts()
+        .expect("dev surface builds");
+
+    let response = parts
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_rume/dev/info")
+                .header("authorization", "Bearer dev-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    parts
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/hello")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let traces = parts
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/_rume/dev/traces")
+                .header("authorization", "Bearer dev-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traces.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(traces.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("\"/hello\""), "trace missing: {body}");
 }

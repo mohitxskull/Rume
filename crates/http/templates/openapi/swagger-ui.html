@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{title}}</title>
+  <link rel="stylesheet" href="{{stylesheet_url}}"{{stylesheet_sri}} />
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="{{script_url}}"{{script_sri}}></script>
+  <script>
+    window.onload = function () {
+      SwaggerUIBundle({
+        url: {{spec_url_js}},
+        dom_id: "#swagger-ui",
+      });
+    };
+  </script>
+</body>
+</html>

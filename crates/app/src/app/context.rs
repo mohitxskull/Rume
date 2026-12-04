@@ -3,10 +3,11 @@
 //!
 //! Every Rume application is built with an [`AppContext`]. Handlers access env,
 //! config, paths, availability, health checks, and application state through
-//! [`State<AppContext<E, C, S>>`].
+//! [`State<AppContext<E, C, S>>`](axum::extract::State).
 
 use crate::app::paths::ProjectPaths;
 use crate::app::state::Availability;
+use crate::service::ServiceRegistry;
 use rume_http::routing::{HealthChecks, RouteRegistry};
 
 /// Application context holding env, config, paths, availability, lifecycle,
@@ -47,8 +48,21 @@ where
     pub health_checks: HealthChecks,
     /// Application-scoped route registry (for `rume list:routes`).
     pub route_registry: RouteRegistry,
+    /// Explicit typed service bindings (in-process or remote transports).
+    pub services: ServiceRegistry,
     /// Application state (db pool, redis, HTTP client, …). Defaults to `()`.
     pub state: S,
+}
+
+impl<E, C, S> axum::extract::FromRef<AppContext<E, C, S>> for ServiceRegistry
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    fn from_ref(ctx: &AppContext<E, C, S>) -> Self {
+        ctx.services.clone()
+    }
 }
 
 impl<E, C, S> axum::extract::FromRef<AppContext<E, C, S>> for Availability
@@ -96,6 +110,7 @@ where
             lifecycle: crate::app::state::Lifecycle::new(),
             health_checks,
             route_registry: RouteRegistry::new(),
+            services: ServiceRegistry::new(),
             state,
         }
     }
@@ -118,6 +133,7 @@ where
             availability: None,
             health_checks: None,
             route_registry: None,
+            services: None,
             state: (),
         }
     }
@@ -141,6 +157,7 @@ where
     availability: Option<crate::app::state::Availability>,
     health_checks: Option<HealthChecks>,
     route_registry: Option<RouteRegistry>,
+    services: Option<ServiceRegistry>,
     state: S,
 }
 
@@ -174,6 +191,12 @@ where
         self
     }
 
+    /// Set the typed service registry (default: empty).
+    pub fn services(mut self, services: ServiceRegistry) -> Self {
+        self.services = Some(services);
+        self
+    }
+
     /// Transition to custom application state (db pool, redis, HTTP client, …).
     ///
     /// Does NOT require `NewS: Default`.
@@ -188,6 +211,7 @@ where
             availability: self.availability,
             health_checks: self.health_checks,
             route_registry: self.route_registry,
+            services: self.services,
             state,
         }
     }
@@ -202,6 +226,7 @@ where
             lifecycle: crate::app::state::Lifecycle::new(),
             health_checks: self.health_checks.unwrap_or_default(),
             route_registry: self.route_registry.unwrap_or_default(),
+            services: self.services.unwrap_or_default(),
             state: self.state,
         }
     }

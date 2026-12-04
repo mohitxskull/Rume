@@ -9,7 +9,10 @@ use crate::jobs::job::{BoxFuture, Job, QueuedJob, RawJob};
 /// Interface implemented by persistent message brokers and queue backends.
 pub trait JobQueue: Debug + Send + Sync + 'static {
     /// Enqueues a typed job for immediate execution.
-    fn enqueue<J: Job>(&self, job: J) -> BoxFuture<'_, Result<String, JobError>> {
+    fn enqueue<J: Job>(&self, job: J) -> BoxFuture<'_, Result<String, JobError>>
+    where
+        Self: Sized,
+    {
         let trace = job
             .trace_context()
             .or_else(|| rume_observability::TraceContext::current().map(|tc| tc.to_string()));
@@ -21,7 +24,10 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
         &self,
         job: J,
         delay: Duration,
-    ) -> BoxFuture<'_, Result<String, JobError>> {
+    ) -> BoxFuture<'_, Result<String, JobError>>
+    where
+        Self: Sized,
+    {
         let trace = job
             .trace_context()
             .or_else(|| rume_observability::TraceContext::current().map(|tc| tc.to_string()));
@@ -33,19 +39,27 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
     /// This is the canonical enqueue primitive that backends must implement.
     /// [`JobQueue::enqueue`], [`JobQueue::enqueue_delayed`], and [`JobQueue::enqueue_with_trace`]
     /// delegate strictly one-way to this method, preventing circular delegation.
+    ///
+    /// The `Self: Sized` bound keeps [`JobQueue`] usable as `dyn JobQueue`; object-safe
+    /// callers enqueue through [`JobQueue::enqueue_raw`].
     fn enqueue_delayed_with_trace<J: Job>(
         &self,
         job: J,
         delay: Duration,
         trace_context: Option<String>,
-    ) -> BoxFuture<'_, Result<String, JobError>>;
+    ) -> BoxFuture<'_, Result<String, JobError>>
+    where
+        Self: Sized;
 
     /// Enqueues a typed job for immediate execution with explicit W3C trace context.
     fn enqueue_with_trace<J: Job>(
         &self,
         job: J,
         trace_context: Option<String>,
-    ) -> BoxFuture<'_, Result<String, JobError>> {
+    ) -> BoxFuture<'_, Result<String, JobError>>
+    where
+        Self: Sized,
+    {
         self.enqueue_delayed_with_trace(job, Duration::ZERO, trace_context)
     }
 

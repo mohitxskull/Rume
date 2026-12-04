@@ -29,7 +29,7 @@ async fn test_simple_api_lifecycle_validation_and_crud() {
         .await
         .expect("migrations apply");
 
-    let router = build_app(pool);
+    let router = build_app(pool).await.expect("app builds");
     let server = TestServer::start(router).await.expect("test server starts");
 
     // 1. Health check
@@ -112,4 +112,159 @@ async fn test_simple_api_lifecycle_validation_and_crud() {
     not_found.assert_status(StatusCode::NOT_FOUND);
 
     server.shutdown().await.expect("server shuts down cleanly");
+}
+
+#[tokio::test]
+async fn test_simple_api_renders_html_views_and_ui() {
+    let backend = SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite connects");
+    let pool = DatabasePool::new(backend, DatabaseConfig::new("memory://test"));
+    migrator()
+        .run_pending(pool.backend())
+        .await
+        .expect("migrations apply");
+
+    let server = TestServer::start(build_app(pool).await.expect("app builds"))
+        .await
+        .expect("test server starts");
+
+    let created = server
+        .post_json(
+            "/items",
+            json!({ "title": "Desk Lamp", "price_cents": 2599 }).to_string(),
+        )
+        .await
+        .expect("create item")
+        .assert_status(StatusCode::CREATED);
+    let created: Item = created.json();
+    assert_eq!(created.title, "Desk Lamp");
+
+    let page = server
+        .get("/")
+        .await
+        .expect("index page")
+        .assert_status(StatusCode::OK);
+    let html = page.text();
+
+    assert!(html.starts_with("<!DOCTYPE html>"), "full document: {html}");
+    assert!(html.contains("<h1>Simple API</h1>"));
+    assert!(html.contains("<caption>Items</caption>"));
+    assert!(html.contains("Desk Lamp"));
+    assert!(html.contains("25.99"));
+    assert!(html.contains("role=\"status\""));
+    assert!(html.contains("<label for=\"title\">Title</label>"));
+    assert!(html.contains("aria-describedby=\"title-hint\""));
+    assert!(html.contains("<button type=\"submit\">Create item</button>"));
+
+    let quote = server
+        .post_json(
+            "/workflows/quote",
+            json!({ "price_cents": 1000 }).to_string(),
+        )
+        .await
+        .expect("quote workflow")
+        .assert_status(StatusCode::OK);
+    let quote: serde_json::Value = quote.json();
+    assert_eq!(quote["subtotal"], 1000);
+    assert_eq!(quote["tax"], 80);
+    assert_eq!(quote["total"], 1080);
+
+    let spec = server
+        .get("/openapi.json")
+        .await
+        .expect("openapi document")
+        .assert_status(StatusCode::OK);
+    let spec: serde_json::Value = spec.json();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/items"]["get"].is_object());
+    assert!(spec["paths"]["/workflows/quote"]["post"].is_object());
+
+    let graphql = server
+        .post_json(
+            "/graphql",
+            json!({ "query": "{ items { title } }" }).to_string(),
+        )
+        .await
+        .expect("graphql query")
+        .assert_status(StatusCode::OK);
+    let graphql: serde_json::Value = graphql.json();
+    assert_eq!(graphql["data"]["items"][0]["title"], "Desk Lamp");
+
+    // Realtime handshake: a signed ticket subscribes; no ticket is rejected.
+    let ticket = workbench_simple_api::realtime_signer()
+        .issue("tester", "default", Some("items".into()), 60)
+        .expect("realtime ticket");
+    let client = reqwest::Client::new();
+    let sse = client
+        .get(server.url(&format!("/sse/items?ticket={ticket}")))
+        .send()
+        .await
+        .expect("sse handshake");
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert!(
+        sse.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+    );
+    drop(sse);
+
+    let unauthorized = client
+        .get(server.url("/sse/items"))
+        .send()
+        .await
+        .expect("unauthenticated sse");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+#[tokio::test]
+async fn test_simple_api_serves_grpc_items() {
+    use prost::Message;
+    use tower::ServiceExt;
+
+    let backend = SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite connects");
+    let pool = DatabasePool::new(backend, DatabaseConfig::new("memory://test"));
+    migrator()
+        .run_pending(pool.backend())
+        .await
+        .expect("migrations apply");
+    workbench_simple_api::Item::create()
+        .id("item-1")
+        .title("Desk Lamp")
+        .price_cents(2599)
+        .created_at(1)
+        .execute(pool.backend())
+        .await
+        .expect("seed item");
+    let app = build_app(pool).await.expect("app builds");
+
+    let mut payload = Vec::new();
+    workbench_simple_api::items_v1::ListRequest {}
+        .encode(&mut payload)
+        .expect("encode request");
+    let mut framed = vec![0_u8];
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/items.v1.Items/List")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(axum::body::Body::from(framed))
+        .expect("grpc request");
+    let response = app.oneshot(request).await.expect("grpc response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("grpc body");
+    assert!(body.len() > 5, "framed response: {body:?}");
+    let message =
+        workbench_simple_api::items_v1::ListResponse::decode(&body[5..]).expect("decode response");
+    assert_eq!(message.titles, vec!["Desk Lamp".to_string()]);
 }

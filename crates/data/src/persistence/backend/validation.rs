@@ -184,9 +184,14 @@ fn sanitize_non_nested_block_comments_inner<'a>(
     }
 
     Ok(match out {
-        Some(vec) => std::borrow::Cow::Owned(String::from_utf8(vec).expect(
-            "replacing non-newline bytes inside block comment with ASCII ' ' preserves valid UTF-8",
-        )),
+        // Why: replacing non-newline bytes inside block comments with ASCII ' '
+        // preserves valid UTF-8, so this conversion is expected to succeed; propagate
+        // an error instead of panicking if that invariant is ever violated.
+        Some(vec) => std::borrow::Cow::Owned(String::from_utf8(vec).map_err(|err| {
+            PersistenceError::TransactionError(format!(
+                "failed to sanitize SQL block comments: {err}"
+            ))
+        })?),
         None => std::borrow::Cow::Borrowed(statement),
     })
 }

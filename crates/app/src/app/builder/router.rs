@@ -1,8 +1,11 @@
 use axum::routing::{MethodRouter, Router};
 
+#[cfg(feature = "static-embed")]
+use super::PackageAssetMount;
 use super::middleware::validate_middleware_config;
 use super::{BuildError, RumeBuilder};
 use crate::app::context::AppContext;
+use crate::package::{PackageContext, PackageError};
 use rume_http::routing::RouteRegistry;
 use std::sync::Arc;
 
@@ -373,6 +376,7 @@ where
         mut ctx: AppContext<E, C, S>,
         startup_modules: &[Arc<dyn crate::module::Module>],
     ) -> Result<BuiltRouterWithCtx<E, C, S>, BuildError> {
+        let effective_role = self.effective_role();
         let RumeBuilder {
             router,
             middleware,
@@ -389,8 +393,39 @@ where
             compression,
             redaction,
             realtime,
+            ops,
+            dev,
+            dev_probes,
+            service_error,
+            package_error,
+            packages,
+            package_boots,
+            #[cfg(feature = "static-embed")]
+            package_assets,
+            config_defaults,
             ..
         } = self;
+
+        if let Some(err) = service_error {
+            return Err(BuildError::Service(err));
+        }
+        if let Some(err) = package_error {
+            return Err(BuildError::Package(err));
+        }
+
+        // Package config defaults run before the application's values are
+        // considered: each closure only fills missing entries, so application
+        // configuration always wins.
+        for default in config_defaults {
+            if !(default.apply)(&mut ctx.config as &mut dyn std::any::Any) {
+                return Err(BuildError::Package(PackageError::ConfigDefault {
+                    package: default.package,
+                    expected_type: default.expected_type,
+                    message: "application config type does not match this package default"
+                        .to_string(),
+                }));
+            }
+        }
 
         // --- Step 1: Module preflight & route mounting ---
         let app_routes = route_registry
@@ -403,6 +438,20 @@ where
             m.register_health_checks(&mut ctx.health_checks);
         }
 
+        // Package boot hooks run once, after every package has registered and
+        // the module graph/health checks are known, but before serving traffic.
+        for (package, version, boot) in package_boots {
+            let package_ctx = PackageContext {
+                package,
+                version,
+                paths: ctx.paths.clone(),
+                availability: ctx.availability.clone(),
+                lifecycle: ctx.lifecycle.clone(),
+                services: ctx.services.clone(),
+            };
+            boot(package_ctx).map_err(BuildError::Package)?;
+        }
+
         let router = merge_module_router(router, module_axum)?;
         {
             let mut reg = route_registry
@@ -411,6 +460,19 @@ where
             reg.extend(module_routes);
             ctx.route_registry = reg.clone();
         }
+
+        // Package assets are mounted last, under `/vendor/<namespace>`, after
+        // every application and module route is known. A namespace that
+        // overlaps any route fails closed instead of silently shadowing it.
+        #[cfg(feature = "static-embed")]
+        let router = {
+            validate_package_asset_routes(&package_assets, &ctx.route_registry)?;
+            let mut router = router;
+            for asset in package_assets {
+                router = router.nest(&format!("/vendor/{}", asset.namespace), asset.router);
+            }
+            router
+        };
 
         // --- Step 2: Validation phase (fail closed, before any middleware wraps) ---
         validate_middleware_config(
@@ -512,6 +574,73 @@ where
             }
         }
 
+        // 2b. Mount protected ops and dev instrumentation outside user middleware but
+        // inside the framework transport layers. Both have their own authentication and
+        // must not be gated by tenant/auth middleware.
+        let inspection_manifest = if ops.is_some() || dev.is_some() {
+            let modules = super::inspect::module_entries(startup_modules);
+            Some(
+                super::inspect::assemble(
+                    &ctx.paths,
+                    &modules,
+                    &packages,
+                    &[],
+                    ctx.route_registry.routes(),
+                )
+                .map_err(|err| BuildError::Ops(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(ops) = ops {
+            let base = ops.path().to_string();
+            ensure_reserved_path_free(&ctx, &base, "ops")?;
+
+            let manifest = inspection_manifest.clone().expect("built for ops");
+            let state = crate::app::ops::OpsState::new(
+                manifest,
+                ctx.availability.clone(),
+                ctx.lifecycle.clone(),
+                ctx.health_checks.clone(),
+            );
+            let ops_router = crate::app::ops::router(ops, state)
+                .map_err(|err| BuildError::Ops(err.to_string()))?;
+            router = router.merge(ops_router);
+        }
+
+        if let Some(dev) = dev {
+            let base = dev.path().to_string();
+            ensure_reserved_path_free(&ctx, &base, "dev")?;
+
+            let mut probes = std::collections::BTreeMap::new();
+            for probe in dev_probes {
+                let name = probe.name();
+                if probes.insert(name, probe).is_some() {
+                    return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
+                }
+            }
+
+            let manifest = inspection_manifest.expect("built for dev");
+            let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
+                .with_capacity(dev.capacity())
+                .with_probes(probes);
+            let state = crate::app::dev::DevState::new(
+                manifest,
+                ctx.availability.clone(),
+                ctx.lifecycle.clone(),
+                ctx.health_checks.clone(),
+                surface,
+            );
+            let dev_router = crate::app::dev::router(dev, state.clone())
+                .map_err(|err| BuildError::Dev(err.to_string()))?;
+            router = router.merge(dev_router);
+            router = router.layer(axum::middleware::from_fn_with_state(
+                state,
+                crate::app::dev::record_request,
+            ));
+        }
+
         // 3. Apply the 4-layer framework transport & observability onion.
         //
         // Why: Axum's `Router::layer` wraps inner -> outer, so request entry runs
@@ -573,6 +702,59 @@ where
 }
 
 type BuiltRouterWithCtx<E, C, S> = (Router<AppContext<E, C, S>>, AppContext<E, C, S>);
+
+/// Rejects package asset namespaces that overlap an application or module route.
+#[cfg(feature = "static-embed")]
+fn validate_package_asset_routes<E, C, S>(
+    assets: &[PackageAssetMount<E, C, S>],
+    registry: &RouteRegistry,
+) -> Result<(), BuildError>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    for asset in assets {
+        let base = format!("/vendor/{}", asset.namespace);
+        let prefix = format!("{base}/");
+        if let Some(route) = registry
+            .routes()
+            .iter()
+            .find(|route| route.path == base || route.path.starts_with(&prefix))
+        {
+            return Err(BuildError::Package(PackageError::AssetRouteCollision {
+                package: asset.package.clone(),
+                namespace: asset.namespace.clone(),
+                path: route.path.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects mounting a reserved surface under a path already owned by a route.
+fn ensure_reserved_path_free<E, C, S>(
+    ctx: &AppContext<E, C, S>,
+    base: &str,
+    surface: &str,
+) -> Result<(), BuildError>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    if ctx
+        .route_registry
+        .routes()
+        .iter()
+        .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
+    {
+        return Err(BuildError::Ops(format!(
+            "{surface} path '{base}' collides with a registered route"
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) fn collect_and_validate_routes(
     startup_modules: &[Arc<dyn crate::module::Module>],

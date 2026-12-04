@@ -21,4 +21,4 @@ pub use resolver::{
     CachedDbTenantResolver, HeaderTenantResolver, PathPrefixTenantResolver, SqlTenantStore,
     SubdomainTenantResolver, TenantKeyExtractor, TenantResolver, TenantStore,
 };
-pub use rume_data::persistence::{TenantIsolationStrategy, TenantPoolManager};
+pub use rume_data::persistence::{TenantIsolationStrategy, TenantPoolRouter};

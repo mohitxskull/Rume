@@ -11,12 +11,18 @@ members = [
     "crates/app",
     "crates/grpc",
     "crates/graphql",
+    "crates/manifest",
+    "crates/ai",
+    "crates/views",
+    "crates/ui",
+    "crates/workflow",
     "crates/testing",
     "crates/core",
     "crates/crash",
     "crates/cli",
     "crates/macro",
     "crates/xtask",
+    "apps/docs",
     "workbench/simple-api",
     "workbench/modular-monolith",
     "workbench/multi-instance",
@@ -45,6 +51,11 @@ rume-enterprise = { path = "crates/enterprise", version = "=0.1.0" }
 rume-app = { path = "crates/app", version = "=0.1.0" }
 rume-grpc = { path = "crates/grpc", version = "=0.1.0" }
 rume-graphql = { path = "crates/graphql", version = "=0.1.0" }
+rume-manifest = { path = "crates/manifest", version = "=0.1.0" }
+rume-ai = { path = "crates/ai", version = "=0.1.0" }
+rume-views = { path = "crates/views", version = "=0.1.0" }
+rume-ui = { path = "crates/ui", version = "=0.1.0" }
+rume-workflow = { path = "crates/workflow", version = "=0.1.0" }
 rume-testing = { path = "crates/testing", version = "=0.1.0" }
 axum = "0.8.9"
 tower = "0.5.3"

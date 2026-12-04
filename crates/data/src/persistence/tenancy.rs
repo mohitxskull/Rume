@@ -26,13 +26,13 @@ pub enum TenantIsolationStrategy {
 
 /// Manages database pools and tenant-isolated transactions across isolation strategies.
 #[derive(Debug, Clone)]
-pub struct TenantPoolManager<B: DatabaseBackend> {
+pub struct TenantPoolRouter<B: DatabaseBackend> {
     strategy: TenantIsolationStrategy,
     shared_pool: Option<DatabasePool<B>>,
     tenant_pools: Arc<RwLock<HashMap<String, DatabasePool<B>>>>,
 }
 
-impl<B: DatabaseBackend> TenantPoolManager<B> {
+impl<B: DatabaseBackend> TenantPoolRouter<B> {
     /// Creates a manager using PostgreSQL Row-Level Security on a shared pool.
     pub fn new_rls(pool: DatabasePool<B>) -> Self {
         Self {
@@ -197,7 +197,7 @@ mod tests {
             .unwrap();
         let pool_b = DatabasePool::new(backend_b, DatabaseConfig::new("sqlite::memory:"));
 
-        let manager = TenantPoolManager::new_database_per_tenant();
+        let manager = TenantPoolRouter::new_database_per_tenant();
         manager.register_tenant_pool("tenant-a", pool_a).unwrap();
         manager.register_tenant_pool("tenant-b", pool_b).unwrap();
 
@@ -238,7 +238,7 @@ mod tests {
     async fn tenant_pool_manager_schema_per_tenant_rejects_invalid_schema_identifier() {
         let backend = SqliteBackend::in_memory().await.unwrap();
         let pool = DatabasePool::new(backend, DatabaseConfig::new("sqlite::memory:"));
-        let manager = TenantPoolManager::new_schema_per_tenant(pool, "tenant_");
+        let manager = TenantPoolRouter::new_schema_per_tenant(pool, "tenant_");
 
         let err = manager
             .tenant_transaction("bad-hyphen", |_tx| async move { Ok(()) })
@@ -251,13 +251,13 @@ mod tests {
     async fn tenant_pool_manager_pool_for_tenant_rejects_rls_and_schema_per_tenant() {
         let backend_rls = SqliteBackend::in_memory().await.unwrap();
         let pool_rls = DatabasePool::new(backend_rls, DatabaseConfig::new("sqlite::memory:"));
-        let rls_manager = TenantPoolManager::new_rls(pool_rls);
+        let rls_manager = TenantPoolRouter::new_rls(pool_rls);
         let rls_err = rls_manager.pool_for_tenant("tenant-a").unwrap_err();
         assert!(matches!(rls_err, PersistenceError::TransactionError(_)));
 
         let backend_schema = SqliteBackend::in_memory().await.unwrap();
         let pool_schema = DatabasePool::new(backend_schema, DatabaseConfig::new("sqlite::memory:"));
-        let schema_manager = TenantPoolManager::new_schema_per_tenant(pool_schema, "tenant_");
+        let schema_manager = TenantPoolRouter::new_schema_per_tenant(pool_schema, "tenant_");
         let schema_err = schema_manager.pool_for_tenant("tenant_a").unwrap_err();
         assert!(matches!(schema_err, PersistenceError::TransactionError(_)));
     }

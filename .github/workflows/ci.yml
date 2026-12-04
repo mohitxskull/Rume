@@ -39,6 +39,8 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       # Clippy MUST check all targets across all features (postgres, mysql, sqlite, redis)
       # to ensure no feature-gated code or platform integrations introduce warnings or unsafe code.
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -55,6 +57,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Run workspace doc-tests
         run: cargo test --workspace --doc --all-features
       - name: Build rume documentation
@@ -80,6 +84,8 @@ jobs:
         with:
           toolchain: "1.96"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Check workspace against declared MSRV
         run: cargo check --workspace --all-features
 
@@ -118,6 +124,9 @@ jobs:
           - package: rume-macros
             name: "rume-macros"
             features: ""
+            # trybuild snapshots are compiler-version specific; keep this job
+            # on the toolchain the .stderr files were generated with.
+            toolchain: "1.99.1"
           - package: workbench-simple-api
             name: "workbench-simple-api"
             features: ""
@@ -173,8 +182,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: ${{ matrix.toolchain || 'stable' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Build and test ${{ matrix.name }}
         run: cargo test -p ${{ matrix.package }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }}
         env:

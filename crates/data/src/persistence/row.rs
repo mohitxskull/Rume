@@ -248,6 +248,14 @@ impl<T: FromDbValue> FromDbValue for Option<T> {
 }
 
 /// A generic database row containing ordered column names and corresponding [`DbValue`] entries.
+///
+/// ```
+/// use rume_data::persistence::{DbRow, DbValue};
+///
+/// let row = DbRow::new(vec!["id".into()], vec![DbValue::Int(7)]);
+/// let id: i64 = row.get("id").expect("id column");
+/// assert_eq!(id, 7);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct DbRow {
     columns: Vec<String>,

@@ -13,6 +13,7 @@ use crate::persistence::config::DatabaseConfig;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::row::DbRow;
 
+/// Outbox table schema for PostgreSQL.
 pub const OUTBOX_TABLE_SCHEMA: &str = include_str!("../../sql/postgres/outbox_schema.sql");
 const MIGRATIONS_SCHEMA: &str = include_str!("../../sql/postgres/migrations_schema.sql");
 

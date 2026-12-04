@@ -1,23 +1,27 @@
 //! Ticket and session authentication/tenancy extractors for real-time endpoints.
 
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use rume_security::auth::{AuthUser, Session, SignedTokenClaims, TokenSigner};
 use rume_security::tenant::Tenant;
+use std::collections::BTreeMap;
 
 use crate::realtime::hub::{RealtimeError, RealtimeHub};
 
 const REALTIME_TICKET_PURPOSE: &str = "realtime";
 
+/// Header carrying the browser tab's socket ID on broadcast HTTP requests.
+pub const SOCKET_ID_HEADER: &str = "x-socket-id";
+
+/// Query parameter carrying the browser tab's socket ID on WebSocket/SSE upgrades.
+pub const SOCKET_ID_QUERY_PARAM: &str = "socket_id";
+
+/// Maximum accepted socket ID length in bytes.
+pub const MAX_SOCKET_ID_LEN: usize = 128;
+
 fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 /// Verified claims extracted from a real-time ticket.
@@ -122,6 +126,66 @@ impl RealtimeAuth {
             )));
         }
         Ok(())
+    }
+}
+
+/// Browser-tab socket ID used only for delivery exclusion (`to_others`).
+///
+/// The ID is read from the [`SOCKET_ID_HEADER`] header or the
+/// [`SOCKET_ID_QUERY_PARAM`] query parameter. It is client-supplied routing
+/// metadata: it is validated and bounded, but never trusted for authorization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SocketId(pub Option<String>);
+
+impl SocketId {
+    /// Returns the socket ID when the client supplied one.
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    /// Consumes the extractor, returning a generated ID when none was supplied.
+    ///
+    /// A generated ID can never match a `to_others` exclusion (the client does
+    /// not know it), which keeps the default behavior "deliver everything".
+    pub fn into_socket_id(self) -> String {
+        self.0.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    }
+}
+
+fn validate_socket_id(value: &str) -> Result<&str, RealtimeError> {
+    if value.is_empty()
+        || value.len() > MAX_SOCKET_ID_LEN
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        // Why: never echo the raw value back; it is client-controlled and may
+        // contain control characters.
+        return Err(RealtimeError::InvalidIdentifier {
+            kind: "socket_id",
+            value: value.chars().filter(|c| !c.is_control()).take(32).collect(),
+        });
+    }
+    Ok(value)
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SocketId {
+    type Rejection = RealtimeError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let from_header = parts
+            .headers
+            .get(SOCKET_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let from_query = parts
+            .uri
+            .query()
+            .and_then(|query| extract_query_param(query, SOCKET_ID_QUERY_PARAM));
+
+        match from_header.or(from_query) {
+            Some(value) => Ok(Self(Some(validate_socket_id(value)?.to_string()))),
+            None => Ok(Self(None)),
+        }
     }
 }
 

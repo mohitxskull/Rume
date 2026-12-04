@@ -222,11 +222,12 @@ impl JobQueue for TestJobQueue {
         delay: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async move {
-            let mut lock_guard = self.jobs.write().ok();
-            if let Some(existing) = lock_guard
-                .as_mut()
-                .and_then(|l| l.iter_mut().find(|j| j.id == job.id))
-            {
+            // Why: keep the in-memory queue usable when a prior test panic poisoned the lock.
+            let mut lock_guard = self
+                .jobs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(existing) = lock_guard.iter_mut().find(|j| j.id == job.id) {
                 existing.assigned_worker = None;
                 existing.lease_token = None;
                 existing.available_at = Instant::now() + delay;

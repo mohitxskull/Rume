@@ -1,0 +1,1 @@
+ALTER TABLE rume_migrations ADD COLUMN IF NOT EXISTS applied_order BIGINT NOT NULL DEFAULT 0

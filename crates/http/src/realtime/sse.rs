@@ -1,6 +1,7 @@
 //! Axum Server-Sent Events (SSE) handler with lag handling and graceful reconnect drain.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use axum::Extension;
 use axum::extract::Path;
@@ -8,12 +9,19 @@ use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use futures_util::stream::Stream;
 
-use crate::realtime::auth::RealtimeAuth;
+use crate::broadcast::presence::{PresenceConnections, PresenceReleaseGuard};
+use crate::realtime::auth::{RealtimeAuth, SocketId};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv};
 
 /// Axum handler streaming tenant-scoped room events over Server-Sent Events.
+///
+/// When an `Arc<PresenceConnections>` extension is installed, dropping the
+/// stream releases the socket's presence memberships through a drop guard. A
+/// request without a socket ID is not tracked and relies on heartbeat expiry.
 pub async fn sse_handler(
     auth: RealtimeAuth,
+    socket_id: SocketId,
+    presence: Option<Extension<Arc<PresenceConnections>>>,
     Path(room): Path<String>,
     Extension(hub): Extension<RealtimeHub>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, RealtimeError> {
@@ -22,40 +30,82 @@ pub async fn sse_handler(
     let guard = hub.track_connection();
     let keepalive_interval = hub.config().heartbeat_interval;
     let tenant_id = auth.tenant_id;
+    let socket_id = socket_id.into_socket_id();
+    let presence_guard = presence
+        .map(|Extension(connections)| PresenceReleaseGuard::new(connections, socket_id.clone()));
 
     let stream = futures_util::stream::unfold(
-        (sub, guard, tenant_id, room, false),
-        |(mut sub, guard, tenant_id, room, done)| async move {
+        (
+            sub,
+            guard,
+            presence_guard,
+            tenant_id,
+            room,
+            socket_id,
+            false,
+        ),
+        |(mut sub, guard, presence_guard, tenant_id, room, socket_id, done)| async move {
             if done {
                 return None;
             }
-            match sub.recv().await {
-                RealtimeRecv::Event(ev) => {
-                    let mut sse_ev = Event::default().event(ev.event).data(ev.data.to_string());
-                    if let Some(id) = ev.id {
-                        sse_ev = sse_ev.id(id);
+            loop {
+                match sub.recv().await {
+                    // Why: `to_others` is delivery-only routing metadata; the
+                    // excluded tab silently skips the event while every other
+                    // subscriber still receives it.
+                    RealtimeRecv::Event(ev) if ev.is_excluded_for(&socket_id) => continue,
+                    RealtimeRecv::Event(ev) => {
+                        let mut sse_ev = Event::default().event(ev.event).data(ev.data.to_string());
+                        if let Some(id) = ev.id {
+                            sse_ev = sse_ev.id(id);
+                        }
+                        return Some((
+                            Ok(sse_ev),
+                            (
+                                sub,
+                                guard,
+                                presence_guard,
+                                tenant_id,
+                                room,
+                                socket_id,
+                                false,
+                            ),
+                        ));
                     }
-                    Some((Ok(sse_ev), (sub, guard, tenant_id, room, false)))
+                    RealtimeRecv::Lagged(skipped) => {
+                        tracing::warn!(
+                            skipped,
+                            tenant_id = %tenant_id,
+                            room = %room,
+                            "sse subscriber lagged"
+                        );
+                        let sse_ev = Event::default()
+                            .event("lagged")
+                            .data(format!(r#"{{"skipped":{skipped}}}"#));
+                        return Some((
+                            Ok(sse_ev),
+                            (
+                                sub,
+                                guard,
+                                presence_guard,
+                                tenant_id,
+                                room,
+                                socket_id,
+                                false,
+                            ),
+                        ));
+                    }
+                    RealtimeRecv::Shutdown => {
+                        let sse_ev = Event::default()
+                            .event("reconnect")
+                            .data("server shutting down");
+                        return Some((
+                            Ok(sse_ev),
+                            (sub, guard, presence_guard, tenant_id, room, socket_id, true),
+                        ));
+                    }
+                    RealtimeRecv::Closed => return None,
                 }
-                RealtimeRecv::Lagged(skipped) => {
-                    tracing::warn!(
-                        skipped,
-                        tenant_id = %tenant_id,
-                        room = %room,
-                        "sse subscriber lagged"
-                    );
-                    let sse_ev = Event::default()
-                        .event("lagged")
-                        .data(format!(r#"{{"skipped":{skipped}}}"#));
-                    Some((Ok(sse_ev), (sub, guard, tenant_id, room, false)))
-                }
-                RealtimeRecv::Shutdown => {
-                    let sse_ev = Event::default()
-                        .event("reconnect")
-                        .data("server shutting down");
-                    Some((Ok(sse_ev), (sub, guard, tenant_id, room, true)))
-                }
-                RealtimeRecv::Closed => None,
             }
         },
     );

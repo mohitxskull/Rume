@@ -10,6 +10,7 @@ use crate::outbox::{
     BoxFuture as OutboxFuture, OutboxError, OutboxMessage, OutboxRepository, OutboxStatus,
     TransactionalOutbox,
 };
+use crate::sql_row::optional;
 
 const OUTBOX_CLAIM_SQL: &str = rume_data::sql::SQLITE_OUTBOX_CLAIM;
 const INSERT_OUTBOX_SQL: &str = rume_data::sql::SQLITE_OUTBOX_INSERT;
@@ -25,6 +26,7 @@ const SQLITE_OUTBOX_FAILED_COUNT_SQL: &str = rume_data::sql::SQLITE_OUTBOX_FAILE
 const SQLITE_OUTBOX_FETCH_FAILED_SQL: &str = rume_data::sql::SQLITE_OUTBOX_FETCH_FAILED;
 const SQLITE_OUTBOX_REPROCESS_FAILED_SQL: &str = rume_data::sql::SQLITE_OUTBOX_REPROCESS_FAILED;
 const SQLITE_OUTBOX_PURGE_PUBLISHED_SQL: &str = rume_data::sql::SQLITE_OUTBOX_PURGE_PUBLISHED;
+const SQLITE_BEGIN_IMMEDIATE: &str = include_str!("../../sql/sqlite/begin_immediate.sql");
 
 fn parse_sqlite_outbox_row(row: &SqliteRow) -> Result<OutboxMessage, OutboxError> {
     let id: String = row
@@ -47,14 +49,14 @@ fn parse_sqlite_outbox_row(row: &SqliteRow) -> Result<OutboxMessage, OutboxError
         _ => OutboxStatus::Pending,
     };
     let retry_count: i32 = row.try_get("retry_count").unwrap_or(0);
-    let last_error: Option<String> = row.try_get("last_error").ok();
+    let last_error: Option<String> = optional(row, "last_error");
     let created_at: i64 = row
         .try_get("created_at")
         .map_err(|e| OutboxError::Repository(e.to_string()))?;
-    let next_retry_at: Option<i64> = row.try_get("next_retry_at").ok();
-    let lease_token: Option<String> = row.try_get("lease_token").ok();
-    let lease_expires_at: Option<i64> = row.try_get("lease_expires_at").ok();
-    let trace_context: Option<String> = row.try_get("trace_context").ok();
+    let next_retry_at: Option<i64> = optional(row, "next_retry_at");
+    let lease_token: Option<String> = optional(row, "lease_token");
+    let lease_expires_at: Option<i64> = optional(row, "lease_expires_at");
+    let trace_context: Option<String> = optional(row, "trace_context");
 
     Ok(OutboxMessage {
         id,
@@ -137,7 +139,7 @@ impl OutboxRepository for SqliteBackend {
             // built-in per-row random UUID expression or lease tokens become batch-scoped.
             let mut tx = self
                 .pool()
-                .begin_with("BEGIN IMMEDIATE")
+                .begin_with(SQLITE_BEGIN_IMMEDIATE)
                 .await
                 .map_err(|e| OutboxError::Repository(e.to_string()))?;
 

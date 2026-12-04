@@ -37,9 +37,13 @@ tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
+# Compile-checked crate docs for the `Model` derive.
+rume-macros = { path = "../macro" }
 
 [features]
 default = []
+# Optional typed model/query layer (derive support lives in `rume-macros`).
+model = []
 sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:sqlparser"]
 postgres = ["dep:sqlx", "sqlx/postgres", "dep:sqlparser"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:sqlparser"]

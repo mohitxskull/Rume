@@ -1,0 +1,469 @@
+#![cfg(feature = "model")]
+
+use rume_data::model::{
+    Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, Model, ModelFuture,
+    PersistenceError, SqlDialect,
+};
+
+#[derive(Debug, PartialEq)]
+struct Post {
+    id: i64,
+    title: String,
+    views: i64,
+    published_at: Option<String>,
+}
+
+impl FromRow for Post {
+    fn from_row(row: &DbRow) -> Result<Self, PersistenceError> {
+        Ok(Self {
+            id: row.get("id")?,
+            title: row.get("title")?,
+            views: row.get("views")?,
+            published_at: row.get("published_at")?,
+        })
+    }
+}
+
+impl Model for Post {
+    const TABLE: &'static str = "posts";
+    const COLUMNS: &'static [&'static str] = &["id", "title", "views", "published_at"];
+    const PRIMARY_KEY: &'static str = "id";
+    type Key = i64;
+
+    fn find_by_key<'a, B>(
+        backend: &'a B,
+        key: Self::Key,
+    ) -> rume_data::model::ModelFuture<'a, Result<Option<Self>, PersistenceError>>
+    where
+        B: rume_data::model::DatabaseBackend + ?Sized,
+    {
+        Box::pin(async move { Post::query().filter(Post::id.eq(key)).first(backend).await })
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl Post {
+    const id: Column<i64> = Column::new("posts", "id");
+    const title: Column<String> = Column::new("posts", "title");
+    const views: Column<i64> = Column::new("posts", "views");
+    const published_at: Column<Option<String>> = Column::new("posts", "published_at");
+}
+
+#[derive(Debug, PartialEq)]
+struct TenantPost {
+    id: i64,
+    tenant_id: String,
+    title: String,
+}
+
+impl FromRow for TenantPost {
+    fn from_row(row: &DbRow) -> Result<Self, PersistenceError> {
+        Ok(Self {
+            id: row.get("id")?,
+            tenant_id: row.get("tenant_id")?,
+            title: row.get("title")?,
+        })
+    }
+}
+
+impl Model for TenantPost {
+    const TABLE: &'static str = "tenant_posts";
+    const COLUMNS: &'static [&'static str] = &["id", "tenant_id", "title"];
+    const PRIMARY_KEY: &'static str = "id";
+    const TENANT_COLUMN: Option<&'static str> = Some("tenant_id");
+    type Key = i64;
+
+    fn tenant_condition(tenant_id: &str) -> Option<Condition> {
+        Some(TenantPost::tenant_id.eq(tenant_id.to_string()))
+    }
+
+    fn find_by_key<'a, B>(
+        backend: &'a B,
+        key: Self::Key,
+    ) -> ModelFuture<'a, Result<Option<Self>, PersistenceError>>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        Box::pin(async move {
+            TenantPost::query()
+                .filter(TenantPost::id.eq(key))
+                .unscoped()
+                .first(backend)
+                .await
+        })
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl TenantPost {
+    const id: Column<i64> = Column::new("tenant_posts", "id");
+    const tenant_id: Column<String> = Column::new("tenant_posts", "tenant_id");
+    const title: Column<String> = Column::new("tenant_posts", "title");
+}
+
+fn sample_query() -> rume_data::model::ModelQuery<Post> {
+    Post::query()
+        .filter(Post::views.gt(100) & Post::published_at.is_not_null())
+        .filter(!Post::title.is_in(["draft".to_string(), "spam".to_string()]))
+        .order_by(Post::published_at.desc())
+        .order_by(Post::id.asc())
+        .limit(10)
+}
+
+#[test]
+fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
+    let query = sample_query();
+
+    let sqlite = query.build(SqlDialect::Sqlite).expect("sqlite SQL");
+    assert_eq!(
+        sqlite.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         WHERE (\"posts\".\"views\" > ? AND \"posts\".\"published_at\" IS NOT NULL) \
+         AND NOT (\"posts\".\"title\" IN (?, ?)) \
+         ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT ?"
+    );
+    assert_eq!(
+        sqlite.params,
+        vec![
+            DbValue::Int(100),
+            DbValue::Text("draft".into()),
+            DbValue::Text("spam".into()),
+            DbValue::Int(10),
+        ]
+    );
+
+    let postgres = query.build(SqlDialect::Postgres).expect("postgres SQL");
+    assert_eq!(
+        postgres.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         WHERE (\"posts\".\"views\" > $1 AND \"posts\".\"published_at\" IS NOT NULL) \
+         AND NOT (\"posts\".\"title\" IN ($2, $3)) \
+         ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT $4"
+    );
+    assert_eq!(postgres.params, sqlite.params);
+
+    let mysql = query.build(SqlDialect::MySql).expect("mysql SQL");
+    assert_eq!(
+        mysql.sql,
+        "SELECT `id`, `title`, `views`, `published_at` FROM `posts` \
+         WHERE (`posts`.`views` > ? AND `posts`.`published_at` IS NOT NULL) \
+         AND NOT (`posts`.`title` IN (?, ?)) \
+         ORDER BY `posts`.`published_at` DESC, `posts`.`id` ASC LIMIT ?"
+    );
+    assert_eq!(mysql.params, sqlite.params);
+
+    let paged = Post::query()
+        .order_by(Post::id.asc())
+        .limit(2)
+        .offset(4)
+        .build(SqlDialect::Sqlite)
+        .expect("paged SQL");
+    assert_eq!(
+        paged.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         ORDER BY \"posts\".\"id\" ASC LIMIT ? OFFSET ?"
+    );
+    assert_eq!(paged.params, vec![DbValue::Int(2), DbValue::Int(4)]);
+
+    assert!(
+        Post::query().offset(1).build(SqlDialect::Sqlite).is_err(),
+        "OFFSET without LIMIT must fail closed"
+    );
+}
+
+#[test]
+fn empty_in_lists_render_valid_boolean_predicates() {
+    let none: [i64; 0] = [];
+    let excluded = Post::query()
+        .filter(Post::id.is_in(none))
+        .build(SqlDialect::Sqlite)
+        .expect("empty IN");
+    assert!(excluded.sql.ends_with("WHERE 1 = 0"));
+    assert!(excluded.params.is_empty());
+
+    let none: [i64; 0] = [];
+    let included = Post::query()
+        .filter(Post::id.is_not_in(none))
+        .build(SqlDialect::Sqlite)
+        .expect("empty NOT IN");
+    assert!(included.sql.ends_with("WHERE 1 = 1"));
+    assert!(included.params.is_empty());
+}
+
+#[test]
+fn condition_from_another_table_fails_closed() {
+    let other: Column<i64> = Column::new("comments", "id");
+    let err = Post::query()
+        .filter(other.eq(1))
+        .build(SqlDialect::Sqlite)
+        .expect_err("cross-table condition must be rejected");
+    assert!(matches!(err, PersistenceError::QueryFailed(_)));
+}
+
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use super::*;
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    async fn seeded_backend() -> SqliteBackend {
+        let backend = SqliteBackend::in_memory().await.expect("sqlite in-memory");
+        backend
+            .execute(
+                "CREATE TABLE posts (\
+                    id INTEGER PRIMARY KEY, \
+                    title TEXT NOT NULL, \
+                    views INTEGER NOT NULL, \
+                    published_at TEXT\
+                )",
+            )
+            .await
+            .expect("create posts");
+
+        let rows = [
+            (1_i64, "First", 5_i64, None::<String>),
+            (2, "Second", 20, Some("2024-01-01".to_string())),
+            (3, "Third", 30, Some("2024-02-01".to_string())),
+            (4, "Fourth", 10, Some("2024-03-01".to_string())),
+        ];
+        for (id, title, views, published_at) in rows {
+            backend
+                .execute_params(
+                    "INSERT INTO posts (id, title, views, published_at) VALUES (?, ?, ?, ?)",
+                    &[
+                        DbValue::Int(id),
+                        DbValue::Text(title.to_string()),
+                        DbValue::Int(views),
+                        DbValue::from(published_at),
+                    ],
+                )
+                .await
+                .expect("insert post");
+        }
+        backend
+    }
+
+    #[tokio::test]
+    async fn sqlite_round_trip_filters_orders_limits_finds_and_counts() {
+        let backend = seeded_backend().await;
+
+        let posts = Post::query()
+            .filter(Post::views.gt(10) & Post::published_at.is_not_null())
+            .order_by(Post::views.desc())
+            .limit(2)
+            .get(&backend)
+            .await
+            .expect("filtered posts");
+        assert_eq!(
+            posts.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+
+        let found = Post::query()
+            .filter(Post::id.eq(2))
+            .first(&backend)
+            .await
+            .expect("find post")
+            .expect("post exists");
+        assert_eq!(found.title, "Second");
+        assert_eq!(found.views, 20);
+
+        let missing = Post::query()
+            .filter(Post::id.eq(99))
+            .first(&backend)
+            .await
+            .expect("find missing post");
+        assert!(missing.is_none());
+
+        let count = Post::query()
+            .filter(Post::views.ge(10))
+            .count(&backend)
+            .await
+            .expect("count posts");
+        assert_eq!(count, 3);
+
+        assert!(
+            Post::query()
+                .filter(Post::id.eq(1))
+                .exists(&backend)
+                .await
+                .expect("exists")
+        );
+        assert!(
+            !Post::query()
+                .filter(Post::id.eq(99))
+                .exists(&backend)
+                .await
+                .expect("missing")
+        );
+
+        let sum: Option<i64> = Post::query()
+            .aggregate(&backend, Post::views.sum())
+            .await
+            .expect("sum");
+        assert_eq!(sum, Some(65));
+
+        let avg: Option<f64> = Post::query()
+            .aggregate(&backend, Post::views.avg())
+            .await
+            .expect("avg");
+        assert!((avg.expect("avg") - 16.25).abs() < f64::EPSILON);
+
+        let max: Option<i64> = Post::query()
+            .filter(Post::published_at.is_not_null())
+            .aggregate(&backend, Post::views.max())
+            .await
+            .expect("max");
+        assert_eq!(max, Some(30));
+
+        let page = Post::query()
+            .order_by(Post::id.asc())
+            .paginate(&backend, rume_data::model::OffsetPageRequest::new(2, 2))
+            .await
+            .expect("page");
+        assert_eq!(page.total, 4);
+        assert_eq!(page.page, 2);
+        assert_eq!(page.per_page, 2);
+        assert_eq!(page.total_pages, 2);
+        assert!(page.has_prev);
+        assert!(!page.has_next);
+        assert_eq!(
+            page.items.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        let in_list = Post::query()
+            .filter(Post::id.is_in([1_i64, 4]))
+            .order_by(Post::id.asc())
+            .get(&backend)
+            .await
+            .expect("IN posts");
+        assert_eq!(
+            in_list.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn write_builders_round_trip_on_sqlite() {
+        use rume_data::model::{ModelCreate, ModelUpdate, fetch_by_key};
+        use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        backend
+            .execute(
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, \
+                 views INTEGER NOT NULL DEFAULT 0, published_at TEXT)",
+            )
+            .await
+            .expect("schema");
+
+        let created = ModelCreate::<Post>::new(["title"])
+            .set("title", "Hello")
+            .execute(&backend)
+            .await
+            .expect("insert");
+        assert_eq!(created.id, 1);
+        assert_eq!(created.title, "Hello");
+        assert_eq!(created.views, 0);
+        assert_eq!(created.published_at, None);
+
+        let missing = ModelCreate::<Post>::new(["title"])
+            .execute(&backend)
+            .await
+            .expect_err("missing required column");
+        assert!(
+            missing.to_string().contains("missing required column"),
+            "{missing}"
+        );
+
+        let unknown = ModelCreate::<Post>::new(["title"]).set("nope", "x");
+        assert!(unknown.build_insert(SqlDialect::Sqlite).is_err());
+
+        let updated = ModelUpdate::<Post>::new("id", created.id)
+            .set("title", "Updated")
+            .execute(&backend)
+            .await
+            .expect("update");
+        assert_eq!(updated.title, "Updated");
+
+        let fetched = fetch_by_key::<Post, _>(&backend, DbValue::Int(created.id))
+            .await
+            .expect("fetch")
+            .expect("exists");
+        assert_eq!(fetched.title, "Updated");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn tenant_scope_is_enforced_and_filters_rows_on_sqlite() {
+        use rume_data::model::TenantScope;
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        backend
+            .execute(
+                "CREATE TABLE tenant_posts (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, \
+                 title TEXT NOT NULL)",
+            )
+            .await
+            .expect("schema");
+        for (id, tenant, title) in [(1_i64, "acme", "a"), (2, "globex", "b"), (3, "acme", "c")] {
+            backend
+                .execute_params(
+                    "INSERT INTO tenant_posts (id, tenant_id, title) VALUES (?, ?, ?)",
+                    &[
+                        DbValue::Int(id),
+                        DbValue::Text(tenant.into()),
+                        DbValue::Text(title.into()),
+                    ],
+                )
+                .await
+                .expect("insert");
+        }
+
+        let err = TenantPost::query()
+            .get(&backend)
+            .await
+            .expect_err("unscoped query must fail");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+        let scope = TenantScope::<TenantPost>::new("acme").expect("scope");
+        let posts = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .order_by(TenantPost::id.asc())
+            .get(&backend)
+            .await
+            .expect("rows");
+        assert_eq!(
+            posts.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        let filtered = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .filter(TenantPost::title.eq("a".to_string()))
+            .get(&backend)
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.len(), 1);
+
+        let count = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .count(&backend)
+            .await
+            .expect("count");
+        assert_eq!(count, 2);
+
+        let all = TenantPost::query()
+            .unscoped()
+            .order_by(TenantPost::id.asc())
+            .get(&backend)
+            .await
+            .expect("all rows");
+        assert_eq!(all.len(), 3);
+    }
+}

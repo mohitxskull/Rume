@@ -110,8 +110,10 @@ impl PasswordHasher {
         password: &SecretString,
         phc_hash: &str,
     ) -> Result<bool, AuthError> {
-        let parsed = PasswordHash::new(phc_hash)
-            .map_err(|_| AuthError::InvalidCredentials("malformed password hash".to_owned()))?;
+        let parsed = PasswordHash::new(phc_hash).map_err(|e| {
+            tracing::debug!(error = %e, "rejected malformed password hash");
+            AuthError::InvalidCredentials("malformed password hash".to_owned())
+        })?;
 
         if parsed.algorithm != ARGON2ID_IDENT {
             return Err(AuthError::InvalidCredentials(

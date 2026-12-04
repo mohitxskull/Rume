@@ -1,15 +1,18 @@
 //! Foundation types, configuration, environment loading, errors, and health contracts for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod config;
 pub mod env;
 pub mod error;
 pub mod health;
 pub mod paths;
+pub mod runtime;
 pub mod ssrf;
 pub mod state;
 pub mod telemetry;
+pub mod time;
 pub mod util;
 
 pub use error::{AppError, ValidationErrorDetail};

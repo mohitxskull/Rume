@@ -1,6 +1,7 @@
 //! Domain events, transactional outbox, and background job queues for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod broker;
 pub mod cron;
@@ -9,6 +10,8 @@ pub mod jobs;
 pub mod mailer;
 pub mod outbox;
 pub mod pubsub;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod sql_row;
 pub mod webhooks;
 
 #[cfg(test)]

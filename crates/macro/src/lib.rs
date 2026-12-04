@@ -1,6 +1,7 @@
 //! Procedural macros for Rume persistence: SQL asset embedding and migration discovery.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,8 +12,12 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token, Visibility, parse_macro_input};
 
+mod fill;
 mod from_row;
+mod live;
+mod model;
 mod openapi_schema;
+mod views;
 
 struct SqlAssetsArgs {
     vis: Visibility,
@@ -751,6 +756,40 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
+/// Renders HTML with compile-time tag balancing and escaped interpolation.
+///
+/// Interpolated values (`{ expr }` in text position) are escaped unless they
+/// are already `Html`. Attributes accept literals (`class="card"`) or
+/// expressions (`data-id=(post.id)`), and are always escaped.
+///
+/// The expansion expects `::rume::views` to be in scope. Callers that depend on
+/// `rume-views` directly can prefix the markup with `crate = rume_views;`.
+#[proc_macro]
+pub fn html(input: TokenStream) -> TokenStream {
+    views::expand(input)
+}
+
+/// Turns an async view function into a live fragment.
+///
+/// ```ignore
+/// #[live(room = "orders")]
+/// async fn order_table(ctx: ViewContext) -> Html {
+///     html! { <table id="orders"></table> }
+/// }
+/// ```
+///
+/// The function must be `async`, take exactly one plain `ViewContext`
+/// argument, and return `Html` or `Result<Html, ViewError>`. Options:
+/// `room = "..."` (required), `target = "..."` (defaults to the function name),
+/// and `crate = path` (defaults to `::rume::views`).
+#[proc_macro_attribute]
+pub fn live(args: TokenStream, item: TokenStream) -> TokenStream {
+    match live::expand(args.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// Derives `HasOpenApiSchema` for a struct, reflecting field types, `Option<T>`
 /// optionality, `#[serde(...)]` attributes, and common `#[garde(...)]` rules.
 #[proc_macro_derive(HasOpenApiSchema, attributes(openapi, serde, garde))]
@@ -762,6 +801,22 @@ pub fn derive_has_openapi_schema(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(FromRow, attributes(from_row))]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
     from_row::expand(input)
+}
+
+/// Derives the typed `Model` surface: table metadata, typed columns, `query`,
+/// `find`, and `FromRow` hydration.
+#[proc_macro_derive(
+    Model,
+    attributes(model, key, column, default, tenant, belongs_to, has_one, has_many)
+)]
+pub fn derive_model(input: TokenStream) -> TokenStream {
+    model::expand(input)
+}
+
+/// Derives a `<Model>Create::fill` method from an input struct.
+#[proc_macro_derive(Fill, attributes(fills, fill))]
+pub fn derive_fill(input: TokenStream) -> TokenStream {
+    fill::expand(input)
 }
 
 #[cfg(test)]

@@ -175,9 +175,9 @@ impl PostgresSchemaFixture {
         // lingering server backends and drops the schema.
         tokio::time::timeout(std::time::Duration::from_secs(5), self.pool.close_async())
             .await
-            .map_err(|_| {
+            .map_err(|e| {
                 PersistenceError::ConnectionFailed(format!(
-                    "timed out draining pool for schema '{}' (is a transaction still open?)",
+                    "timed out draining pool for schema '{}' (is a transaction still open?): {e}",
                     self.schema_name
                 ))
             })?;

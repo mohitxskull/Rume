@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET status = 'pending', wake_at = NULL, error = NULL, updated_at = $1 WHERE id = $2 AND status = 'failed'

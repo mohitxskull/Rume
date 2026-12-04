@@ -162,6 +162,16 @@ pub fn run_features() -> Result<(), Box<dyn std::error::Error>> {
             "rume",
             "--no-default-features",
             "--features",
+            "ui",
+        ],
+        &[
+            "check",
+            "-j",
+            "2",
+            "-p",
+            "rume",
+            "--no-default-features",
+            "--features",
             "http-client",
         ],
         &[

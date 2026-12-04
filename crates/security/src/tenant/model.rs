@@ -11,6 +11,13 @@ use crate::tenant::error::TenantError;
 use rume_foundation::error::AppError;
 
 /// An identified tenant in a multi-tenant application.
+///
+/// ```
+/// use rume_security::tenant::Tenant;
+///
+/// let tenant = Tenant::new("t-1", "acme");
+/// assert_eq!(tenant.slug, "acme");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     /// Unique tenant identifier (e.g. UUID).
@@ -40,6 +47,7 @@ impl Tenant {
 pub struct TenantContext<T = Tenant>(pub T);
 
 impl<T> TenantContext<T> {
+    /// Returns the wrapped tenant value.
     pub fn into_inner(self) -> T {
         self.0
     }
@@ -77,6 +85,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + Sync> FromRequestParts<S> for T
 pub struct OptionalTenant<T = Tenant>(pub Option<T>);
 
 impl<T> OptionalTenant<T> {
+    /// Returns the optional tenant value.
     pub fn into_inner(self) -> Option<T> {
         self.0
     }

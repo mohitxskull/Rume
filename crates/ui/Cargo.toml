@@ -1,0 +1,12 @@
+[package]
+name = "rume-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Accessible, unstyled HTML components for Rume views."
+
+[dependencies]
+# Typed, escaped markup primitives. Live transport stays optional for a lean
+# component-only build.
+rume-views = { path = "../views", version = "=0.1.0", default-features = false }

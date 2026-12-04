@@ -45,6 +45,14 @@ impl Default for OffsetPageQuery {
 
 impl OffsetPageQuery {
     /// Converts this validated HTTP query into a [`OffsetPageRequest`].
+    ///
+    /// ```
+    /// use rume_http::pagination::OffsetPageQuery;
+    ///
+    /// let request = OffsetPageQuery { page: 2, per_page: 20 }.into_request();
+    /// assert_eq!(request.offset(), 20);
+    /// assert_eq!(request.limit(), 20);
+    /// ```
     pub fn into_request(self) -> OffsetPageRequest {
         OffsetPageRequest::new(self.page, self.per_page)
     }

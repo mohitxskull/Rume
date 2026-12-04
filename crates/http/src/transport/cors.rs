@@ -21,7 +21,12 @@ pub enum CorsConfigError {
     LiteralWildcardNotAllowed(&'static str),
     /// A configured origin, header name/value, or HTTP method failed validation.
     #[error("invalid CORS {field}: {reason}")]
-    InvalidValue { field: &'static str, reason: String },
+    InvalidValue {
+        /// CORS dimension that failed validation.
+        field: &'static str,
+        /// Why it was rejected.
+        reason: String,
+    },
 }
 
 /// Allowed values for a CORS header dimension (origins, methods, headers, or exposed headers).
@@ -57,6 +62,12 @@ pub struct CorsConfig {
 
 impl CorsConfig {
     /// Creates a default fail-closed CORS configuration denying all cross-origin requests.
+    ///
+    /// ```
+    /// use rume_http::transport::CorsConfig;
+    ///
+    /// let _cors = CorsConfig::new().allow_origin("https://example.com");
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }

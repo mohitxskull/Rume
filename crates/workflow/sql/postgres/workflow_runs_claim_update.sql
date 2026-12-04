@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET wake_at = $1 WHERE id = $2 AND wake_at IS NOT NULL AND wake_at <= $3

@@ -11,13 +11,11 @@ use crate::jobs::error::JobError;
 use crate::jobs::job::{BoxFuture, Job, QueuedJob, RawJob};
 use crate::jobs::queue::JobQueue;
 use crate::jobs::retry::RetryPolicy;
+use crate::sql_row::{optional, optional_at};
 use rume_data::persistence::postgres::PostgresBackend;
 
 fn current_epoch_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    rume_foundation::time::now().timestamp_millis()
 }
 
 const JOBS_SCHEMA: &str = rume_data::sql::PG_JOBS_SCHEMA;
@@ -37,6 +35,12 @@ const JOBS_RENEW_LEASE_SQL: &str = rume_data::sql::PG_JOBS_RENEW_LEASE;
 const JOBS_LIST_DEAD_LETTERS_SQL: &str = rume_data::sql::PG_JOBS_LIST_DEAD_LETTERS;
 const JOBS_REPLAY_DEAD_LETTER_SQL: &str = rume_data::sql::PG_JOBS_REPLAY_DEAD_LETTER;
 const JOBS_PURGE_SQL: &str = rume_data::sql::PG_JOBS_PURGE;
+const PG_JOBS_DEQUEUE_IN_QUEUES: &str =
+    include_str!("../../sql/postgres/jobs_dequeue_in_queues.sql");
+const PG_JOBS_DEQUEUE_EXCLUDING_QUEUES: &str =
+    include_str!("../../sql/postgres/jobs_dequeue_excluding_queues.sql");
+const PG_JOBS_HAS_IN_FLIGHT_FOR_WORKERS: &str =
+    include_str!("../../sql/postgres/jobs_has_in_flight_for_workers.sql");
 
 /// Production PostgreSQL-backed implementation of [`JobQueue`].
 #[derive(Clone)]
@@ -204,31 +208,14 @@ impl JobQueue for PostgresJobQueue {
             let new_lease_token = Uuid::new_v4().to_string();
 
             let row: Option<PgRow> = if let Some(qs) = queue_filter {
-                sqlx::query(
-                    "UPDATE rume_jobs
-SET status = 'in_flight',
-    assigned_worker = $1,
-    attempt = attempt + 1,
-    lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $2,
-    lease_token = $3
-WHERE id IN (
-    SELECT id FROM rume_jobs
-    WHERE queue = ANY($4)
-      AND ((status = 'pending' AND available_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
-       OR (status = 'in_flight' AND lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
-    ORDER BY priority DESC, available_at ASC, created_at ASC
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-)
-RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_backoff_ms, backoff_factor, timeout_ms, idempotency_key, tenant_id, assigned_worker, available_at, lease_token, trace_context, queue, priority;",
-                )
-                .bind(&wid)
-                .bind(lease_duration_ms)
-                .bind(&new_lease_token)
-                .bind(qs)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| JobError::Fatal(e.to_string()))?
+                sqlx::query(PG_JOBS_DEQUEUE_IN_QUEUES)
+                    .bind(&wid)
+                    .bind(lease_duration_ms)
+                    .bind(&new_lease_token)
+                    .bind(qs)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| JobError::Fatal(e.to_string()))?
             } else {
                 sqlx::query(JOBS_CLAIM_SQL)
                     .bind(&wid)
@@ -248,16 +235,14 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
                 let initial_backoff_ms: i64 = r.try_get(5).unwrap_or(1000);
                 let max_backoff_ms: i64 = r.try_get(6).unwrap_or(60000);
                 let backoff_factor: f64 = r.try_get(7).unwrap_or(2.0);
-                let timeout_ms: Option<i64> = r.try_get(8).ok();
-                let idempotency_key: Option<String> = r.try_get(9).ok();
-                let tenant_id: Option<String> = r.try_get(10).ok();
-                let assigned_worker: Option<String> = r.try_get(11).ok();
+                let timeout_ms: Option<i64> = optional_at(&r, 8);
+                let idempotency_key: Option<String> = optional_at(&r, 9);
+                let tenant_id: Option<String> = optional_at(&r, 10);
+                let assigned_worker: Option<String> = optional_at(&r, 11);
                 let available_at_ms: i64 = r.try_get(12).unwrap_or(0);
-                let lease_token: Option<String> = r.try_get(13).ok();
-                let trace_context: Option<String> = r
-                    .try_get(14)
-                    .ok()
-                    .or_else(|| r.try_get("trace_context").ok());
+                let lease_token: Option<String> = optional_at(&r, 13);
+                let trace_context: Option<String> =
+                    optional_at(&r, 14).or_else(|| optional(&r, "trace_context"));
                 let queue: String = r.try_get(15).unwrap_or_else(|_| "default".to_string());
                 let priority: i32 = r.try_get(16).unwrap_or(0);
 
@@ -315,31 +300,14 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
                 i64::try_from(self.default_lease_duration.as_millis()).unwrap_or(i64::MAX);
             let new_lease_token = Uuid::new_v4().to_string();
 
-            let row: Option<PgRow> = sqlx::query(
-                "UPDATE rume_jobs
-SET status = 'in_flight',
-    assigned_worker = $1,
-    attempt = attempt + 1,
-    lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $2,
-    lease_token = $3
-WHERE id IN (
-    SELECT id FROM rume_jobs
-    WHERE NOT (queue = ANY($4))
-      AND ((status = 'pending' AND available_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
-       OR (status = 'in_flight' AND lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
-    ORDER BY priority DESC, available_at ASC, created_at ASC
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-)
-RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_backoff_ms, backoff_factor, timeout_ms, idempotency_key, tenant_id, assigned_worker, available_at, lease_token, trace_context, queue, priority;",
-            )
-            .bind(&wid)
-            .bind(lease_duration_ms)
-            .bind(&new_lease_token)
-            .bind(excluded)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
+            let row: Option<PgRow> = sqlx::query(PG_JOBS_DEQUEUE_EXCLUDING_QUEUES)
+                .bind(&wid)
+                .bind(lease_duration_ms)
+                .bind(&new_lease_token)
+                .bind(excluded)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             if let Some(r) = row {
                 let id: String = r.try_get(0).map_err(|e| JobError::Fatal(e.to_string()))?;
@@ -350,16 +318,14 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
                 let initial_backoff_ms: i64 = r.try_get(5).unwrap_or(1000);
                 let max_backoff_ms: i64 = r.try_get(6).unwrap_or(60000);
                 let backoff_factor: f64 = r.try_get(7).unwrap_or(2.0);
-                let timeout_ms: Option<i64> = r.try_get(8).ok();
-                let idempotency_key: Option<String> = r.try_get(9).ok();
-                let tenant_id: Option<String> = r.try_get(10).ok();
-                let assigned_worker: Option<String> = r.try_get(11).ok();
+                let timeout_ms: Option<i64> = optional_at(&r, 8);
+                let idempotency_key: Option<String> = optional_at(&r, 9);
+                let tenant_id: Option<String> = optional_at(&r, 10);
+                let assigned_worker: Option<String> = optional_at(&r, 11);
                 let available_at_ms: i64 = r.try_get(12).unwrap_or(0);
-                let lease_token: Option<String> = r.try_get(13).ok();
-                let trace_context: Option<String> = r
-                    .try_get(14)
-                    .ok()
-                    .or_else(|| r.try_get("trace_context").ok());
+                let lease_token: Option<String> = optional_at(&r, 13);
+                let trace_context: Option<String> =
+                    optional_at(&r, 14).or_else(|| optional(&r, "trace_context"));
                 let queue: String = r.try_get(15).unwrap_or_else(|_| "default".to_string());
                 let priority: i32 = r.try_get(16).unwrap_or(0);
 
@@ -561,13 +527,11 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
     ) -> BoxFuture<'_, Result<bool, JobError>> {
         let workers = worker_ids.to_vec();
         Box::pin(async move {
-            let row = sqlx::query(
-                "SELECT EXISTS(SELECT 1 FROM rume_jobs WHERE status = 'in_flight' AND assigned_worker = ANY($1))",
-            )
-            .bind(&workers)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
+            let row = sqlx::query(PG_JOBS_HAS_IN_FLIGHT_FOR_WORKERS)
+                .bind(&workers)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             let exists: bool = row.try_get(0).unwrap_or(false);
             Ok(exists)
@@ -616,10 +580,10 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
                 let initial_backoff_ms: i64 = r.try_get(5).unwrap_or(1000);
                 let max_backoff_ms: i64 = r.try_get(6).unwrap_or(60000);
                 let backoff_factor: f64 = r.try_get(7).unwrap_or(2.0);
-                let timeout_ms: Option<i64> = r.try_get(8).ok();
-                let idempotency_key: Option<String> = r.try_get(9).ok();
-                let tenant_id: Option<String> = r.try_get(10).ok();
-                let assigned_worker: Option<String> = r.try_get(11).ok();
+                let timeout_ms: Option<i64> = optional_at(&r, 8);
+                let idempotency_key: Option<String> = optional_at(&r, 9);
+                let tenant_id: Option<String> = optional_at(&r, 10);
+                let assigned_worker: Option<String> = optional_at(&r, 11);
                 // Why: `trace_context` is explicitly projected by `jobs_list_dead_letters.sql`;
                 // failing loudly instead of `.ok()` ensures any future projection or schema
                 // regression surfaces immediately rather than silently dropping W3C trace links.

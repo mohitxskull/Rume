@@ -31,11 +31,17 @@ pub type RotationCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub enum SecretProviderError {
     /// The requested secret key was not found.
     #[error("secret '{key}' not found")]
-    NotFound { key: String },
+    NotFound {
+        /// Missing secret key.
+        key: String,
+    },
 
     /// The provider does not support rotating the requested secret.
     #[error("secret rotation is not supported for '{key}'")]
-    RotationUnsupported { key: String },
+    RotationUnsupported {
+        /// Secret key that cannot be rotated.
+        key: String,
+    },
 
     /// An underlying backend or transport error occurred.
     #[error("secret backend error: {0}")]

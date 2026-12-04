@@ -29,6 +29,20 @@ pub struct TestServer {
 
 impl TestServer {
     /// Starts a real HTTP server on an ephemeral TCP port (`127.0.0.1:0`) with the provided router.
+    ///
+    /// ```no_run
+    /// use axum::{Router, routing::get};
+    /// use rume_testing::TestServer;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let router = Router::new().route("/health", get(|| async { "ok" }));
+    /// let server = TestServer::start(router).await?;
+    /// let response = server.get("/health").await?;
+    /// assert_eq!(response.text(), "ok");
+    /// server.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn start(router: impl Into<Router<()>>) -> Result<Self, std::io::Error> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -213,10 +227,10 @@ impl TestServer {
             // drain and fails deterministically if a handler hangs.
             tokio::time::timeout(Duration::from_secs(5), task)
                 .await
-                .map_err(|_| {
+                .map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "test server graceful shutdown timed out",
+                        format!("test server graceful shutdown timed out: {e}"),
                     )
                 })?
                 .map_err(std::io::Error::other)?;

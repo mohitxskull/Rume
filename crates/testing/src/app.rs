@@ -54,7 +54,12 @@ impl TestApp {
     /// Disarms the default [`Drop`] hook on `self` so that decomposing the test app does not
     /// trigger immediate synchronous teardown before the caller can start their own server or runner.
     pub fn into_parts(mut self) -> (Router<()>, Option<TeardownHook>) {
-        let cleanup = self.cleanup.get_mut().ok().and_then(|c| c.take());
+        // Why: recover the guard on poison so a prior test panic cannot silently skip teardown.
+        let cleanup = self
+            .cleanup
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
         (self.router.clone(), cleanup)
     }
 
@@ -176,6 +181,7 @@ impl<S> TestAppBuilder<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    /// Creates a builder around `state`.
     pub fn new(state: S) -> Self {
         Self {
             state,
@@ -184,11 +190,13 @@ where
         }
     }
 
+    /// Replaces the router under test.
     pub fn router(mut self, router: impl Into<Router<S>>) -> Self {
         self.router = router.into();
         self
     }
 
+    /// Adds one route to the router under test.
     pub fn route(mut self, path: &str, method_router: axum::routing::MethodRouter<S>) -> Self {
         self.router = self.router.route(path, method_router);
         self
@@ -209,6 +217,7 @@ where
         self
     }
 
+    /// Builds the test app.
     pub async fn build(self) -> TestApp {
         let cleanup = self.cleanup;
         let router = self.router.with_state(self.state);

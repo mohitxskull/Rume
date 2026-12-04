@@ -1,0 +1,135 @@
+//! Navigation primitives: breadcrumbs and skip links.
+
+use rume_views::{Html, html};
+
+use crate::IntoContent;
+
+/// One breadcrumb entry: a link or the current page.
+#[derive(Clone, Debug)]
+pub struct Crumb {
+    label: Html,
+    href: Option<String>,
+}
+
+impl Crumb {
+    /// A link to another page.
+    pub fn link(label: impl IntoContent, href: impl Into<String>) -> Self {
+        Self {
+            label: label.into_content(),
+            href: Some(href.into()),
+        }
+    }
+
+    /// The current page (rendered with `aria-current="page"`).
+    pub fn current(label: impl IntoContent) -> Self {
+        Self {
+            label: label.into_content(),
+            href: None,
+        }
+    }
+}
+
+/// An accessible breadcrumb trail.
+#[derive(Clone, Debug, Default)]
+pub struct Breadcrumb {
+    crumbs: Vec<Crumb>,
+    label: Option<String>,
+}
+
+impl Breadcrumb {
+    /// Creates a breadcrumb from ordered crumbs.
+    pub fn new(crumbs: impl IntoIterator<Item = Crumb>) -> Self {
+        Self {
+            crumbs: crumbs.into_iter().collect(),
+            label: None,
+        }
+    }
+
+    /// Overrides the navigation label (`aria-label`, default `"Breadcrumb"`).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Renders the breadcrumb.
+    pub fn render(&self) -> Html {
+        let mut items = Html::empty();
+        for crumb in &self.crumbs {
+            let item = match &crumb.href {
+                Some(href) => {
+                    html! { crate = rume_views; <li><a href=(href.as_str())>{ &crumb.label }</a></li> }
+                }
+                None => {
+                    html! { crate = rume_views; <li><span aria-current="page">{ &crumb.label }</span></li> }
+                }
+            };
+            items.push(item);
+        }
+        let label = self.label.as_deref().unwrap_or("Breadcrumb");
+        html! {
+            crate = rume_views;
+            <nav aria-label=(label)>
+                <ol class="breadcrumb">{ items }</ol>
+            </nav>
+        }
+    }
+}
+
+/// A skip link that jumps keyboard users to the main content.
+#[derive(Clone, Debug)]
+pub struct SkipLink {
+    target: String,
+    label: Html,
+}
+
+impl SkipLink {
+    /// Creates a skip link to `#target`.
+    pub fn new(target: impl Into<String>, label: impl IntoContent) -> Self {
+        Self {
+            target: target.into(),
+            label: label.into_content(),
+        }
+    }
+
+    /// Renders the skip link.
+    pub fn render(&self) -> Html {
+        html! {
+            crate = rume_views;
+            <a href=(format!("#{}", self.target)) class="skip-link">{ &self.label }</a>
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Breadcrumb, Crumb, SkipLink};
+
+    #[test]
+    fn breadcrumb_marks_the_current_page() {
+        let breadcrumb = Breadcrumb::new([
+            Crumb::link("Home", "/"),
+            Crumb::link("Posts", "/posts"),
+            Crumb::current("Hello"),
+        ])
+        .render();
+        assert_eq!(
+            breadcrumb.as_str(),
+            "<nav aria-label=\"Breadcrumb\"><ol class=\"breadcrumb\"><li><a href=\"/\">Home</a></li><li><a href=\"/posts\">Posts</a></li><li><span aria-current=\"page\">Hello</span></li></ol></nav>"
+        );
+    }
+
+    #[test]
+    fn breadcrumb_escapes_labels_and_hrefs() {
+        let breadcrumb = Breadcrumb::new([Crumb::link("\"><script>", "/\"><script>")]).render();
+        assert!(breadcrumb.as_str().contains("&quot;&gt;&lt;script&gt;"));
+        assert!(!breadcrumb.as_str().contains("<script>"));
+    }
+
+    #[test]
+    fn skip_link_points_at_the_target() {
+        assert_eq!(
+            SkipLink::new("main", "Skip to content").render().as_str(),
+            "<a href=\"#main\" class=\"skip-link\">Skip to content</a>"
+        );
+    }
+}

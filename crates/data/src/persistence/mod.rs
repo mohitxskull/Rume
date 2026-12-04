@@ -51,4 +51,4 @@ pub use row::{DbRow, FromDbValue, FromRow};
 pub use seed::{SeedRegistry, SeedReport, Seeder, SqlFileSeeder};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteBackend, SqliteTransaction};
-pub use tenancy::{TenantIsolationStrategy, TenantPoolManager};
+pub use tenancy::{TenantIsolationStrategy, TenantPoolRouter};

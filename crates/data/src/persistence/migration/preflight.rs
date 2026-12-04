@@ -115,12 +115,32 @@ pub(super) fn delete_migration_query(dialect: &str) -> &'static str {
 
 pub(super) const LIST_APPLIED_MIGRATIONS_SQL: &str = PG_MIGRATION_LIST_APPLIED;
 pub(super) const NEXT_APPLIED_ORDER_SQL: &str =
-    "SELECT COALESCE(MAX(applied_order), 0) + 1 FROM rume_migrations";
-#[cfg(feature = "mysql")]
-pub(super) const APPLIED_ORDER_MYSQL_COUNT_SQL: &str = "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rume_migrations' AND COLUMN_NAME = 'applied_order'";
+    include_str!("../../../sql/common/migration_next_applied_order.sql");
+pub(super) const APPLIED_ORDER_MYSQL_COUNT_SQL: &str =
+    include_str!("../../../sql/mysql/migration_applied_order_count.sql");
 pub(super) const APPLIED_ORDER_SQLITE_COUNT_SQL: &str =
-    "SELECT COUNT(*) FROM pragma_table_info('rume_migrations') WHERE name = 'applied_order'";
-pub(super) const LIST_APPLIED_ORDER_SQL: &str = "SELECT id, applied_order, applied_at FROM rume_migrations ORDER BY applied_order DESC, applied_at DESC";
+    include_str!("../../../sql/sqlite/migration_applied_order_count.sql");
+pub(super) const LIST_APPLIED_ORDER_SQL: &str =
+    include_str!("../../../sql/common/migration_list_applied_order.sql");
+
+// Applied-order column maintenance SQL, externalized from inline string literals.
+pub(super) const PG_ADD_APPLIED_ORDER_SQL: &str =
+    include_str!("../../../sql/postgres/migration_add_applied_order.sql");
+pub(super) const SQLITE_ADD_APPLIED_ORDER_SQL: &str =
+    include_str!("../../../sql/sqlite/migration_add_applied_order.sql");
+pub(super) const ADD_APPLIED_ORDER_SQL: &str =
+    include_str!("../../../sql/common/migration_add_applied_order.sql");
+pub(super) const PROBE_APPLIED_ORDER_SQL: &str =
+    include_str!("../../../sql/common/migration_probe_applied_order.sql");
+
+// Transaction-control SQL used by the MySQL migration paths.
+#[cfg(feature = "mysql")]
+pub(super) const MYSQL_START_TRANSACTION: &str =
+    include_str!("../../../sql/mysql/start_transaction.sql");
+#[cfg(feature = "mysql")]
+pub(super) const COMMIT_SQL: &str = include_str!("../../../sql/common/commit.sql");
+#[cfg(feature = "mysql")]
+pub(super) const ROLLBACK_SQL: &str = include_str!("../../../sql/common/rollback.sql");
 
 pub(super) fn select_rollback_target<'a>(
     migrations: &'a [Migration],
@@ -150,19 +170,12 @@ pub(super) async fn ensure_applied_order_column_tx<T: DatabaseTransaction>(
 ) -> Result<(), PersistenceError> {
     match dialect {
         "postgres" => {
-            tx.execute(
-                "ALTER TABLE rume_migrations ADD COLUMN IF NOT EXISTS applied_order BIGINT NOT NULL DEFAULT 0",
-            )
-            .await?;
+            tx.execute(PG_ADD_APPLIED_ORDER_SQL).await?;
         }
         "sqlite" => {
             let count = tx.query_scalar(APPLIED_ORDER_SQLITE_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
-                let alter = tx
-                    .execute(
-                        "ALTER TABLE rume_migrations ADD COLUMN applied_order INTEGER NOT NULL DEFAULT 0",
-                    )
-                    .await;
+                let alter = tx.execute(SQLITE_ADD_APPLIED_ORDER_SQL).await;
                 if let Err(err) = alter {
                     // Why: tolerate a concurrent ADD COLUMN only after re-verifying the column.
                     let recount = tx.query_scalar(APPLIED_ORDER_SQLITE_COUNT_SQL).await?;
@@ -185,20 +198,12 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
 ) -> Result<(), PersistenceError> {
     match backend.dialect() {
         "postgres" => {
-            backend
-                .execute(
-                    "ALTER TABLE rume_migrations ADD COLUMN IF NOT EXISTS applied_order BIGINT NOT NULL DEFAULT 0",
-                )
-                .await?;
+            backend.execute(PG_ADD_APPLIED_ORDER_SQL).await?;
         }
         "sqlite" => {
             let count = backend.query_scalar(APPLIED_ORDER_SQLITE_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
-                let alter = backend
-                    .execute(
-                        "ALTER TABLE rume_migrations ADD COLUMN applied_order INTEGER NOT NULL DEFAULT 0",
-                    )
-                    .await;
+                let alter = backend.execute(SQLITE_ADD_APPLIED_ORDER_SQL).await;
                 if let Err(err) = alter {
                     // Why: `applied_migrations` runs outside the migration lock, so a concurrent
                     // migrator may add the column first; tolerate only after re-verifying it.
@@ -210,26 +215,14 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
             }
         }
         "mysql" => {
-            let count = backend
-                .query_scalar(
-                    "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rume_migrations' AND COLUMN_NAME = 'applied_order'",
-                )
-                .await?;
+            let count = backend.query_scalar(APPLIED_ORDER_MYSQL_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
-                let alter = backend
-                    .execute(
-                        "ALTER TABLE rume_migrations ADD COLUMN applied_order BIGINT NOT NULL DEFAULT 0",
-                    )
-                    .await;
+                let alter = backend.execute(ADD_APPLIED_ORDER_SQL).await;
                 if let Err(err) = alter {
                     // Why: `applied_migrations` runs outside the named lock, so a concurrent
                     // migrator may add the column first (duplicate-column error); tolerate only
                     // after re-verifying the column exists.
-                    let recount = backend
-                        .query_scalar(
-                            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rume_migrations' AND COLUMN_NAME = 'applied_order'",
-                        )
-                        .await?;
+                    let recount = backend.query_scalar(APPLIED_ORDER_MYSQL_COUNT_SQL).await?;
                     if recount.as_deref() == Some("0") {
                         return Err(err);
                     }
@@ -240,21 +233,18 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
             // Why: Custom `DatabaseBackend` dialects have no dialect-specific catalog query, so
             // probe `applied_order` directly and run standard SQL `ALTER TABLE ... ADD COLUMN`
             // only if the probe fails (re-probing after any concurrent `ALTER` race).
-            if backend
-                .query_scalar("SELECT applied_order FROM rume_migrations WHERE 1 = 0")
-                .await
-                .is_err()
-            {
-                let alter = backend
-                    .execute(
-                        "ALTER TABLE rume_migrations ADD COLUMN applied_order BIGINT NOT NULL DEFAULT 0",
-                    )
-                    .await;
-                if let Err(err) = alter {
-                    backend
-                        .query_scalar("SELECT applied_order FROM rume_migrations WHERE 1 = 0")
-                        .await
-                        .map_err(|_| err)?;
+            if backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await.is_err() {
+                let alter = backend.execute(ADD_APPLIED_ORDER_SQL).await;
+                if let Err(err) = alter
+                    && let Err(probe_err) = backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await
+                {
+                    // Why: the ALTER error is what callers act on, but the re-probe
+                    // failure explains why we could not confirm the column exists.
+                    tracing::debug!(
+                        error = %probe_err,
+                        "re-probe of applied_order column after ALTER failure also failed"
+                    );
+                    return Err(err);
                 }
             }
         }
@@ -292,11 +282,7 @@ pub(super) async fn ensure_applied_order_column_mysql(
 ) -> Result<(), PersistenceError> {
     let count = mysql_conn_query_scalar_params(conn, APPLIED_ORDER_MYSQL_COUNT_SQL, &[]).await?;
     if count.as_deref() == Some("0") {
-        let alter = mysql_conn_execute_raw(
-            conn,
-            "ALTER TABLE rume_migrations ADD COLUMN applied_order BIGINT NOT NULL DEFAULT 0",
-        )
-        .await;
+        let alter = mysql_conn_execute_raw(conn, ADD_APPLIED_ORDER_SQL).await;
         if let Err(err) = alter {
             // Why: a concurrent migrator may have added the column between the check and the
             // ALTER; tolerate the duplicate-column failure only after re-verifying the column.
@@ -362,10 +348,7 @@ pub(super) fn parse_clock_or_now(clock_res: Result<Option<String>, PersistenceEr
     {
         ts
     } else {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        rume_foundation::time::now().timestamp().max(0) as u64
     };
     now as i64
 }

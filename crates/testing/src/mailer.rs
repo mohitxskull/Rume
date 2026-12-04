@@ -49,7 +49,7 @@ impl Mailer for TestMailer {
             let mut guard = self
                 .sent
                 .write()
-                .map_err(|_| MailerError::Send("TestMailer lock poisoned".into()))?;
+                .map_err(|e| MailerError::Send(format!("TestMailer lock poisoned: {e}")))?;
             guard.push(message);
             Ok(())
         })

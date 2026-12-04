@@ -17,26 +17,42 @@ use tokio::time::timeout;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HealthStatus {
+    /// The check passed.
     Ok,
+    /// The check passed with a warning.
     Warning,
+    /// The check failed.
     Failed,
 }
 
 /// A single health check result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthCheckResult {
+    /// Name of the check.
     pub name: String,
+    /// Outcome status.
     pub status: HealthStatus,
+    /// Human-readable message.
     pub message: String,
+    /// Structured metadata attached to the result.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, serde_json::Value>,
+    /// Whether the result came from the cache.
     pub cached: bool,
+    /// Execution duration in milliseconds, when measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
 
 impl HealthCheckResult {
     /// Creates a healthy result.
+    ///
+    /// ```
+    /// use rume_foundation::health::{HealthCheckResult, HealthStatus};
+    ///
+    /// let result = HealthCheckResult::ok("db", "reachable");
+    /// assert_eq!(result.status, HealthStatus::Ok);
+    /// ```
     pub fn ok(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -91,7 +107,9 @@ impl HealthCheckResult {
 
 /// A health check that can be registered.
 pub trait HealthCheck: Send + Sync + std::fmt::Debug {
+    /// Name of the check.
     fn name(&self) -> &str;
+    /// Runs the check.
     fn run(&self) -> Pin<Box<dyn Future<Output = HealthCheckResult> + Send>>;
 }
 
@@ -100,16 +118,22 @@ pub trait HealthCheck: Send + Sync + std::fmt::Debug {
 /// Why: Keeps `rume-foundation` independent of `rume-observability` while
 /// allowing metrics registries to record health check latency and status.
 pub trait HealthCheckObserver: Send + Sync + std::fmt::Debug {
+    /// Records one health check execution.
     fn record_health_check(&self, name: &str, status: HealthStatus, duration: Duration);
 }
 
 /// A full health report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthReport {
+    /// Whether every check passed.
     pub is_healthy: bool,
+    /// Aggregate status string.
     pub status: String,
+    /// RFC 3339 timestamp of completion.
     pub finished_at: String,
+    /// Debug information attached to the report.
     pub debug_info: BTreeMap<String, serde_json::Value>,
+    /// Individual check results.
     pub checks: Vec<HealthCheckResult>,
 }
 
@@ -140,7 +164,7 @@ pub struct HealthChecks {
 impl HealthChecks {
     /// Create a new empty health checks registry.
     ///
-    /// Default timeout is [`DEFAULT_TIMEOUT`] (5s) and caching is disabled.
+    /// Default timeout is 5 seconds and caching is disabled.
     pub fn new() -> Self {
         Self {
             checks: Vec::new(),
@@ -192,7 +216,7 @@ impl HealthChecks {
     /// Set the per-check timeout. A check that does not complete within this
     /// duration is marked [`HealthStatus::Failed`].
     ///
-    /// Default: [`DEFAULT_TIMEOUT`] (5 seconds).
+    /// Default: 5 seconds.
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = duration;
         self
@@ -255,8 +279,7 @@ impl HealthChecks {
 
     /// Run all checks concurrently without cache interaction.
     async fn execute_checks(&self) -> HealthReport {
-        let mut handles: Vec<(String, tokio::task::JoinHandle<HealthCheckResult>)> =
-            Vec::with_capacity(self.checks.len());
+        let mut handles: Vec<(String, tokio::task::JoinHandle<HealthCheckResult>)> = Vec::new();
         for check in &self.checks {
             let name = check.name().to_string();
             let check = Arc::clone(check);
@@ -458,10 +481,7 @@ impl Default for HealthChecks {
 }
 
 fn current_timestamp() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_default()
+    crate::time::now().timestamp().max(0).to_string()
 }
 
 fn debug_info() -> BTreeMap<String, serde_json::Value> {

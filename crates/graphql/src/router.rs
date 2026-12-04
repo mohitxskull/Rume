@@ -18,10 +18,15 @@ use rume_security::tenant::Tenant;
 /// Enforces `max_depth`, `max_complexity`, and `introspection` limits on a [`SchemaBuilder`].
 #[derive(Debug, Clone)]
 pub struct GraphQlConfig {
+    /// Endpoint path (default `/graphql`).
     pub path: String,
+    /// Whether the GraphiQL GET UI is served.
     pub graphiql_enabled: bool,
+    /// Whether schema introspection is allowed.
     pub introspection: bool,
+    /// Maximum query depth, when limited.
     pub max_depth: Option<usize>,
+    /// Maximum query complexity, when limited.
     pub max_complexity: Option<usize>,
 }
 
@@ -39,6 +44,15 @@ impl Default for GraphQlConfig {
 
 impl GraphQlConfig {
     /// Creates a new [`GraphQlConfig`] with default limits at the given endpoint path.
+    ///
+    /// ```
+    /// use rume_graphql::GraphQlConfig;
+    ///
+    /// let config = GraphQlConfig::new("/api/graphql")
+    ///     .with_graphiql(true)
+    ///     .with_max_depth(Some(8));
+    /// assert_eq!(config.path, "/api/graphql");
+    /// ```
     pub fn new(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),

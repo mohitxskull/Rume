@@ -85,8 +85,9 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             if quantity == 0 {
                 return Ok(());
             }
-            let qty_i64 = i64::try_from(quantity)
-                .map_err(|_| MeteringError::Store("usage quantity exceeds i64::MAX".into()))?;
+            let qty_i64 = i64::try_from(quantity).map_err(|e| {
+                MeteringError::Store(format!("usage quantity exceeds i64::MAX: {e}"))
+            })?;
             let id = counter_id(tenant_id, metric);
             let stmt = select_sql(
                 self.backend.dialect(),

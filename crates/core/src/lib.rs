@@ -5,6 +5,19 @@
 //! leverage built-in modules, persistence, background jobs, multi-tenancy, transactional
 //! outbox, sagas, resilience, authentication, and architectural verification.
 //!
+//! # Hello, Rume
+//!
+//! ```no_run
+//! use rume::Rume;
+//!
+//! # async fn example() -> Result<(), std::io::Error> {
+//! Rume::new()
+//!     .get("/", || async { "Hello, Rume!" })
+//!     .run()
+//!     .await
+//! # }
+//! ```
+//!
 //! # Stability Tiers & SemVer Guarantees
 //!
 //! Rume categorizes its subsystem APIs into explicit stability tiers with concrete pre-1.0 contracts:
@@ -17,6 +30,7 @@
 //!   *Contract:* Active design iteration. May change across versions based on validation workloads without formal deprecation windows.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub use rume_app::app;
 pub use rume_data::cache;
@@ -29,6 +43,9 @@ pub use rume_enterprise::saga;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
 pub use rume_foundation::error;
+#[cfg(feature = "testing")]
+pub use rume_foundation::time::TestClock;
+pub use rume_foundation::time::{Clock, SystemClock, now};
 pub use rume_foundation::util;
 #[cfg(feature = "graphql")]
 pub use rume_graphql as graphql;
@@ -37,7 +54,11 @@ pub use rume_grpc as grpc;
 pub use rume_http::client;
 pub use rume_http::http_cache;
 pub use rume_http::pagination;
-pub use rume_http::realtime;
+/// Real-time WebSocket/SSE transport plus presence migration registration.
+pub mod realtime {
+    pub use rume_http::broadcast::presence::{RUME_PRESENCE_MIGRATION_ID, presence_migration};
+    pub use rume_http::realtime::*;
+}
 pub use rume_http::resilience;
 #[cfg(feature = "scim")]
 pub use rume_http::scim;
@@ -47,6 +68,7 @@ pub use rume_http::tls;
 pub use rume_http::transport;
 pub use rume_http::upload;
 pub use rume_http::validation;
+pub use rume_manifest as manifest;
 pub use rume_messaging::broker;
 pub use rume_messaging::cron;
 pub use rume_messaging::events;
@@ -64,8 +86,24 @@ pub use rume_security::security;
 pub use rume_security::tenant;
 #[cfg(feature = "testing")]
 pub use rume_testing as testing;
+#[cfg(feature = "ui")]
+pub use rume_ui as ui;
+#[cfg(feature = "views")]
+pub use rume_views as views;
+#[cfg(feature = "workflow")]
+pub use rume_workflow as workflow;
 
 pub mod prelude;
+
+/// Optional typed model/query layer with the `Model` derive.
+#[cfg(feature = "model")]
+pub mod model {
+    mod binding;
+
+    pub use binding::ModelPath;
+    pub use rume_data::model::*;
+    pub use rume_macros::{Fill, Model};
+}
 
 /// OpenAPI v3.1 specification, docs UI, and `HasOpenApiSchema` derive.
 pub mod openapi {
@@ -112,4 +150,46 @@ pub use events::{DistributedEventBus, Event, EventBus};
 pub use module::{Module, ModuleContext};
 pub use routing::Router;
 pub use rume_data::{MetricsRegistryPoolExt, params};
+#[cfg(feature = "model")]
+pub use rume_macros::Model;
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_migration_is_registered_through_the_facade() {
+        for dialect in ["postgres", "mysql", "sqlite"] {
+            let migration = realtime::presence_migration(dialect)
+                .unwrap_or_else(|| panic!("{dialect} presence migration"));
+            assert_eq!(migration.id, realtime::RUME_PRESENCE_MIGRATION_ID);
+            let migrator = persistence::migration::Migrator::new().add_migration(migration);
+            assert_eq!(migrator.migrations().len(), 1);
+            assert_eq!(
+                migrator.migrations()[0].id,
+                realtime::RUME_PRESENCE_MIGRATION_ID
+            );
+        }
+        assert!(realtime::presence_migration("oracle").is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn presence_migration_applies_on_sqlite_through_the_facade() {
+        let backend = persistence::sqlite::SqliteBackend::in_memory()
+            .await
+            .expect("sqlite in-memory backend");
+        let migrator = persistence::migration::Migrator::new().add_migration(
+            realtime::presence_migration("sqlite").expect("sqlite presence migration"),
+        );
+        let summary = migrator
+            .run_pending(&backend)
+            .await
+            .expect("apply presence migration");
+        assert_eq!(
+            summary.applied,
+            vec![realtime::RUME_PRESENCE_MIGRATION_ID.to_string()]
+        );
+    }
+}

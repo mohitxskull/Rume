@@ -1,0 +1,1 @@
+SELECT COALESCE(MAX(applied_order), 0) + 1 FROM rume_migrations

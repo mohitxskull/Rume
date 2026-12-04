@@ -9,6 +9,10 @@ pub mod common;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[path = "containers/model.rs"]
+#[cfg(all(feature = "model", any(feature = "postgres", feature = "mysql")))]
+pub mod model;
+
 #[path = "containers/mysql.rs"]
 #[cfg(feature = "mysql")]
 pub mod mysql;

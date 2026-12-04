@@ -5,7 +5,10 @@ pub mod hub;
 pub mod sse;
 pub mod ws;
 
-pub use auth::{RealtimeAuth, RealtimeTicket, RealtimeTicketSigner, redact_ticket_query};
+pub use auth::{
+    MAX_SOCKET_ID_LEN, RealtimeAuth, RealtimeTicket, RealtimeTicketSigner, SOCKET_ID_HEADER,
+    SOCKET_ID_QUERY_PARAM, SocketId, redact_ticket_query,
+};
 pub use hub::{RealtimeConfig, RealtimeError, RealtimeEvent, RealtimeHub, RealtimeRecv};
 pub use sse::sse_handler;
 pub use ws::ws_handler;
@@ -24,15 +27,28 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+    use crate::broadcast::presence::{PresenceConnections, PresenceMembership};
 
     const TEST_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 
     fn build_test_router(hub: RealtimeHub, signer: RealtimeTicketSigner) -> Router {
-        Router::new()
+        build_test_router_with_presence(hub, signer, None)
+    }
+
+    fn build_test_router_with_presence(
+        hub: RealtimeHub,
+        signer: RealtimeTicketSigner,
+        presence: Option<Arc<PresenceConnections>>,
+    ) -> Router {
+        let router = Router::new()
             .route("/ws/{room}", get(ws_handler))
             .route("/sse/{room}", get(sse_handler))
             .layer(Extension(hub))
-            .layer(Extension(signer))
+            .layer(Extension(signer));
+        match presence {
+            Some(connections) => router.layer(Extension(connections)),
+            None => router,
+        }
     }
 
     async fn spawn_test_server(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -245,6 +261,152 @@ mod tests {
         assert!(
             no_cross.is_err(),
             "tenant-b must not receive tenant-a broadcast"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_skips_events_excluded_for_its_socket_id() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub.clone(), signer)).await;
+
+        let mut excluded =
+            TestWsClient::connect(addr, &format!("/ws/lobby?ticket={ticket}&socket_id=tab-a"))
+                .await
+                .expect("excluded ws connect");
+        let mut other =
+            TestWsClient::connect(addr, &format!("/ws/lobby?ticket={ticket}&socket_id=tab-b"))
+                .await
+                .expect("other ws connect");
+
+        hub.publish(
+            "acme",
+            "lobby",
+            RealtimeEvent::new("chat", serde_json::json!({"msg": "hello"})).except_socket("tab-a"),
+        )
+        .await
+        .expect("publish");
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), other.read_frame())
+            .await
+            .expect("other ws timeout")
+            .expect("other ws frame");
+        match frame {
+            WsFrame::Text(txt) => assert!(txt.contains("hello"), "unexpected text: {txt}"),
+            other => panic!("expected Text frame, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), excluded.read_frame())
+                .await
+                .is_err(),
+            "the excluded socket must not receive the event"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_skips_events_excluded_for_its_socket_id() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub.clone(), signer)).await;
+        let client = reqwest::Client::new();
+
+        let mut excluded = client
+            .get(format!(
+                "http://{addr}/sse/lobby?ticket={ticket}&socket_id=tab-a"
+            ))
+            .send()
+            .await
+            .expect("excluded sse");
+        let mut other = client
+            .get(format!(
+                "http://{addr}/sse/lobby?ticket={ticket}&socket_id=tab-b"
+            ))
+            .send()
+            .await
+            .expect("other sse");
+        assert_eq!(other.status(), reqwest::StatusCode::OK);
+
+        hub.publish(
+            "acme",
+            "lobby",
+            RealtimeEvent::new("chat", serde_json::json!({"msg": "hello"})).except_socket("tab-a"),
+        )
+        .await
+        .expect("publish");
+
+        let chunk = tokio::time::timeout(Duration::from_secs(2), other.chunk())
+            .await
+            .expect("other sse timeout")
+            .expect("other sse chunk ok")
+            .expect("other sse chunk some");
+        assert!(
+            String::from_utf8_lossy(&chunk).contains("hello"),
+            "the non-excluded SSE client must receive the event"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), excluded.chunk())
+                .await
+                .is_err(),
+            "the excluded SSE client must not receive the event"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_disconnect_releases_presence_connections() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (connections, mut receiver) = PresenceConnections::new(8);
+        let membership = PresenceMembership::new("acme", "presence-teams.7", "user-1");
+        connections.register("tab-ws", membership.clone());
+
+        let (addr, server) = spawn_test_server(build_test_router_with_presence(
+            hub,
+            signer,
+            Some(Arc::clone(&connections)),
+        ))
+        .await;
+
+        let ws =
+            TestWsClient::connect(addr, &format!("/ws/lobby?ticket={ticket}&socket_id=tab-ws"))
+                .await
+                .expect("ws connect");
+        drop(ws);
+
+        let released = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("ws disconnect release timeout")
+            .expect("ws disconnect release");
+        assert_eq!(released, membership);
+        assert_eq!(connections.connection_count(&membership), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_socket_ids() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let too_long = "a".repeat(MAX_SOCKET_ID_LEN + 1);
+        let result = TestWsClient::connect(
+            addr,
+            &format!("/ws/lobby?ticket={ticket}&socket_id={too_long}"),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(400)),
+            "oversized socket id must be rejected"
         );
 
         server.abort();

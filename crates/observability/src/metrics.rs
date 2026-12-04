@@ -122,6 +122,7 @@ impl<F> DynamicPoolExporter<F>
 where
     F: Fn() -> PoolStatus + Send + Sync + 'static,
 {
+    /// Creates an exporter named `name` that reads pool status from `status_fn`.
     pub fn new(name: impl Into<String>, status_fn: F) -> Self {
         Self {
             name: name.into(),
@@ -159,6 +160,16 @@ where
 /// [`MetricsRegistry::export_metrics`] and [`MetricsRegistry::snapshot`], and
 /// optionally exported over OTLP when `feature = "otel"` is enabled and
 /// `OTEL_EXPORTER_OTLP_ENDPOINT` is configured.
+///
+/// ```
+/// use rume_observability::MetricsRegistry;
+///
+/// let registry = MetricsRegistry::new();
+/// registry.inc_in_flight();
+/// assert_eq!(registry.in_flight(), 1);
+/// registry.dec_in_flight();
+/// assert_eq!(registry.in_flight(), 0);
+/// ```
 #[derive(Clone)]
 pub struct MetricsRegistry {
     inner: Arc<Inner>,
@@ -404,9 +415,8 @@ impl MetricsRegistry {
 
     /// Records an HTTP request completion with method, status, and duration.
     ///
-    /// The method label is cardinality-bounded via [`http_method_label`]:
-    /// known methods are tracked individually and everything else is reported
-    /// under `OTHER`.
+    /// The method label is cardinality-bounded: known methods are tracked
+    /// individually and everything else is reported under `OTHER`.
     pub fn record_http_request(&self, method: &str, status: u16, duration: Duration) {
         let method = http_method_label(method);
         let status = status.to_string();

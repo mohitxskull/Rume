@@ -1,0 +1,46 @@
+# Rume
+
+> Rume is an explicit, typed, production-ready application shell for Axum, written in Rust.
+
+Rume is pre-1.0 (0.1.x, Rust Edition 2024, MSRV 1.96). Public APIs and these
+documents may change. Paths below are relative to the docs/ directory.
+
+## Getting started
+
+- [Installation](getting-started/installation.md): Toolchain requirements, the rume crate, feature flags, and installing the CLI.
+- [Quick start](getting-started/quick-start.md): The smallest Rume app and a scaffolded project.
+- [Project structure](getting-started/project-structure.md): Scaffolded project layout and the Rume workspace crate map.
+
+## Concepts
+
+- [Modules](concepts/modules.md): The Module trait, explicit dependencies, and encapsulated domain state.
+- [Lifecycle](concepts/lifecycle.md): Startup ordering, readiness, graceful shutdown, and hook composition.
+- [Configuration](concepts/configuration.md): Layered TOML files, environment resolution, typed loading, and secret redaction.
+- [Errors](concepts/errors.md): AppError variants, status mapping, and RFC 9457 Problem Details.
+
+## Guides
+
+- [Routing](guides/routing.md): Handlers, RouteSpec, parameter matchers, router composition, and route inspection.
+- [Middleware](guides/middleware.md): Named Tower middleware, groups, ordering, and fail-closed validation.
+- [Persistence](guides/persistence.md): Database pools, transactions, embedded migrations, SQL assets, and SQL validation.
+- [Data models](guides/data-models.md): The optional Model derive, typed columns, composable conditions, and ModelQuery limits.
+- [Workflows](guides/workflows.md): Durable workflows, recorded steps and sleeps, replay, SQL store, worker, leases, recovery, and CLI.
+- [Broadcasting](guides/broadcasting.md): Channel kinds and validation, broadcast events, dispatchers, presence stores, queued delivery, authorization, and the realtime hub.
+- [Views](guides/views.md): Escaped HTML, the html! macro, head metadata, layouts, streaming, suspense, live fragments, UI primitives, and the frontend strategy.
+- [Packages](guides/packages.md): RumePackage, PackageRegistrar contributions, version requirements, migrations, assets, and scaffolding.
+- [Runtime and services](guides/runtime-and-services.md): RuntimeService, RuntimeSupervisor, process roles, service bindings, and the HTTP service client.
+- [Ops surface](guides/ops.md): The protected read-only /_ops endpoints, capabilities, and fail-closed authentication.
+- [Dev dashboard](guides/dev-dashboard.md): The rume dev supervisor, dashboard and dev endpoints, infrastructure provisioning, --fresh, and stale namespace GC.
+- [MCP servers](guides/mcp.md): The project MCP (rume mcp, stdio or Streamable HTTP), the docs MCP (rume-docs mcp and /docs/mcp), AI rule/context/prompt commands, installable skill, and shipped vs planned tools.
+- [Testing](guides/testing.md): TestApp, TestServer, fluent TestClient, assertion suite, lifecycle-aware tests, and deterministic practices.
+- [Observability](guides/observability.md): Tracing, OpenTelemetry export, Prometheus metrics, and health probes.
+
+## Reference
+
+- [CLI](reference/cli.md): Every rume command and flag, from scaffolding and packages to migrations, workflows, MCP, and OpenAPI export.
+- [Stability and versioning](reference/stability.md): SemVer policy, per-crate stability tiers, and breaking-change rules.
+
+## Meta
+
+- [Documentation index](index.md): Landing page grouping the docs by capability.
+- [Docs README](README.md): Tree layout, frontmatter contract, and how the index and docs MCP consume pages.

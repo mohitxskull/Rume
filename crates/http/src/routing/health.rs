@@ -19,7 +19,9 @@ pub use rume_foundation::health::{
 /// Minimal state carrying [`Availability`] and [`HealthChecks`] for [`health_routes`].
 #[derive(Debug, Clone)]
 pub struct HealthRoutesState {
+    /// Shared availability handle.
     pub availability: Availability,
+    /// Registered health checks.
     pub health_checks: HealthChecks,
 }
 

@@ -1,8 +1,11 @@
 //! Testing helpers and declarative test harness for Rume applications.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod app;
+pub mod assertions;
+pub mod client;
 pub mod events;
 pub mod ext;
 pub mod fixtures;
@@ -14,6 +17,7 @@ pub mod module_harness;
 pub mod server;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
+pub use client::{TestClient, TestRequest};
 pub use events::TestEventBus;
 pub use ext::RumeTestingExt;
 #[cfg(feature = "postgres")]
