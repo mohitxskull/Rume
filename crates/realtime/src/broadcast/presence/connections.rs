@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rume_foundation::runtime::{
-    BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService,
+    BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService, RuntimeStatus,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -283,6 +283,7 @@ impl RuntimeService for PresenceCleanupService {
                 })?;
             let presence = Arc::clone(&self.presence);
             let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
 
             let join = tokio::spawn(async move {
                 loop {
@@ -297,7 +298,12 @@ impl RuntimeService for PresenceCleanupService {
                             Some(membership) => {
                                 leave_membership(presence.as_ref(), membership).await
                             }
-                            None => return,
+                            None => {
+                                status_tx.send_replace(RuntimeStatus::Failed(
+                                    "presence release channel closed unexpectedly".to_string(),
+                                ));
+                                return;
+                            }
                         },
                     }
                 }
@@ -307,14 +313,19 @@ impl RuntimeService for PresenceCleanupService {
                 while let Some(membership) = receiver.recv().await {
                     leave_membership(presence.as_ref(), membership).await;
                 }
+                status_tx.send_replace(RuntimeStatus::Stopped);
             });
 
-            Ok(RuntimeHandle::new("presence-cleanup", move |_timeout| {
-                Box::pin(async move {
-                    let _ = shutdown_tx.send(true);
-                    matches!(join.await, Ok(()))
-                })
-            }))
+            Ok(RuntimeHandle::monitored(
+                "presence-cleanup",
+                move |_timeout| {
+                    Box::pin(async move {
+                        let _ = shutdown_tx.send(true);
+                        matches!(join.await, Ok(()))
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 }

@@ -1366,9 +1366,18 @@ impl<Q: JobQueue> rume_foundation::runtime::RuntimeService for JobWorker<Q> {
     > {
         Box::pin(async move {
             let handle = JobWorker::start(self);
-            Ok(rume_foundation::runtime::RuntimeHandle::new(
+            let (status_tx, status_rx) =
+                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
                 "job-worker",
-                move |timeout| Box::pin(async move { handle.shutdown(timeout).await }),
+                move |timeout| {
+                    Box::pin(async move {
+                        let drained = handle.shutdown(timeout).await;
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
+                        drained
+                    })
+                },
+                status_rx,
             ))
         })
     }

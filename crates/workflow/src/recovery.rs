@@ -11,7 +11,7 @@
 //! scheduling failure.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -51,7 +51,7 @@ pub struct WorkflowRecovery<S: Store> {
     lease: Duration,
     limit: usize,
     interval: Duration,
-    status: Arc<Mutex<RuntimeStatus>>,
+    status: watch::Sender<RuntimeStatus>,
 }
 
 impl<S: Store> WorkflowRecovery<S> {
@@ -63,7 +63,10 @@ impl<S: Store> WorkflowRecovery<S> {
             lease: DEFAULT_RECOVERY_LEASE,
             limit: DEFAULT_RECOVERY_LIMIT,
             interval: DEFAULT_RECOVERY_INTERVAL,
-            status: Arc::new(Mutex::new(RuntimeStatus::Running)),
+            status: {
+                let (status, _) = watch::channel(RuntimeStatus::Running);
+                status
+            },
         }
     }
 
@@ -128,10 +131,7 @@ impl<S: Store> WorkflowRecovery<S> {
                 Ok(_) => RuntimeStatus::Running,
                 Err(_) => RuntimeStatus::Failed("workflow recovery pass failed".to_string()),
             };
-            *self
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = next_status;
+            self.status.send_replace(next_status);
 
             tokio::select! {
                 biased;
@@ -140,10 +140,7 @@ impl<S: Store> WorkflowRecovery<S> {
             }
         }
 
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = RuntimeStatus::Stopped;
+        self.status.send_replace(RuntimeStatus::Stopped);
     }
 }
 
@@ -155,7 +152,7 @@ impl<S: Store> Clone for WorkflowRecovery<S> {
             lease: self.lease,
             limit: self.limit,
             interval: self.interval,
-            status: Arc::clone(&self.status),
+            status: self.status.clone(),
         }
     }
 }
@@ -183,36 +180,35 @@ impl<S: Store> RuntimeService for WorkflowRecovery<S> {
     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
         let recovery = self.clone();
         Box::pin(async move {
-            *recovery
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = RuntimeStatus::Running;
+            recovery.status.send_replace(RuntimeStatus::Running);
+            let status_rx = recovery.status.subscribe();
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let join = tokio::spawn(async move { recovery.run_loop(shutdown_rx).await });
 
-            Ok(RuntimeHandle::new("workflow-recovery", move |timeout| {
-                Box::pin(async move {
-                    let _ = shutdown_tx.send(true);
-                    let mut join = join;
-                    match tokio::time::timeout(timeout, &mut join).await {
-                        Ok(Ok(())) => true,
-                        Ok(Err(_)) => false,
-                        Err(_) => {
-                            join.abort();
-                            let _ = join.await;
-                            false
+            Ok(RuntimeHandle::monitored(
+                "workflow-recovery",
+                move |timeout| {
+                    Box::pin(async move {
+                        let _ = shutdown_tx.send(true);
+                        let mut join = join;
+                        match tokio::time::timeout(timeout, &mut join).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(_)) => false,
+                            Err(_) => {
+                                join.abort();
+                                let _ = join.await;
+                                false
+                            }
                         }
-                    }
-                })
-            }))
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 
     fn status(&self) -> RuntimeStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.status.borrow().clone()
     }
 }
 

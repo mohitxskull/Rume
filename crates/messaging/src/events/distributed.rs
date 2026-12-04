@@ -394,16 +394,20 @@ impl rume_foundation::runtime::RuntimeService for DistributedEventBus {
                 }
             }
 
-            Ok(rume_foundation::runtime::RuntimeHandle::new(
+            let (status_tx, status_rx) =
+                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
                 "distributed-events",
                 move |_timeout| {
                     Box::pin(async move {
                         for bridge in bridges {
                             bridge.shutdown().await;
                         }
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
                         true
                     })
                 },
+                status_rx,
             ))
         })
     }

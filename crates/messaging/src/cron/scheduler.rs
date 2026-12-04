@@ -566,9 +566,18 @@ impl rume_foundation::runtime::RuntimeService for CronScheduler {
         let scheduler = self.clone();
         Box::pin(async move {
             let handle = scheduler.start();
-            Ok(rume_foundation::runtime::RuntimeHandle::new(
+            let (status_tx, status_rx) =
+                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
                 "cron",
-                move |timeout| Box::pin(async move { handle.shutdown(timeout).await.is_ok() }),
+                move |timeout| {
+                    Box::pin(async move {
+                        let drained = handle.shutdown(timeout).await.is_ok();
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
+                        drained
+                    })
+                },
+                status_rx,
             ))
         })
     }

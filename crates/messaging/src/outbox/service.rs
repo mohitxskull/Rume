@@ -48,21 +48,27 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
             // Why: `OutboxRelayHandle` owns drain plus join under ONE absolute deadline;
             // applying `timeout` to each step separately could take up to `2 * timeout`.
             let handle = relay.start_owned(interval);
-            Ok(RuntimeHandle::new("outbox-relay", move |timeout| {
-                Box::pin(async move {
-                    match handle.shutdown_outcome(timeout).await {
-                        DrainOutcome::Drained => true,
-                        DrainOutcome::TimedOut => false,
-                        // Why: `RuntimeHandle` can only report `bool`, so surface a
-                        // fatal drain error in the logs instead of silently returning
-                        // `false` indistinguishable from a timeout.
-                        DrainOutcome::Failed(err) => {
-                            tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
-                            false
-                        }
-                    }
-                })
-            }))
+            let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+            Ok(RuntimeHandle::monitored(
+                "outbox-relay",
+                move |timeout| {
+                    Box::pin(async move {
+                        let outcome = match handle.shutdown_outcome(timeout).await {
+                            DrainOutcome::Drained => (true, RuntimeStatus::Stopped),
+                            DrainOutcome::TimedOut => (false, RuntimeStatus::Stopped),
+                            // Why: surface a fatal drain error as a failed status
+                            // instead of silently returning `false` like a timeout.
+                            DrainOutcome::Failed(err) => {
+                                tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
+                                (false, RuntimeStatus::Failed(err.to_string()))
+                            }
+                        };
+                        status_tx.send_replace(outcome.1);
+                        outcome.0
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 

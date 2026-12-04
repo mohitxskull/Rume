@@ -596,14 +596,18 @@ impl rume_foundation::runtime::RuntimeService for RealtimeHub {
     > {
         let hub = self.clone();
         Box::pin(async move {
-            Ok(rume_foundation::runtime::RuntimeHandle::new(
+            let (status_tx, status_rx) =
+                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
                 "realtime",
                 move |_timeout| {
                     Box::pin(async move {
                         hub.shutdown().await;
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
                         true
                     })
                 },
+                status_rx,
             ))
         })
     }
