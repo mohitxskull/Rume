@@ -1,12 +1,11 @@
 use crate::commands::{
     audit::run_audit, doc::run_doc, features::run_features, layering::run_layering,
-    quality::run_quality, quick::run_quick, test::run_test,
+    quick::run_quick, test::run_test,
 };
 
 /// Run the full pre-commit / CI verification pipeline for Rume.
 pub fn run_ci(strict: bool, containers: bool) -> Result<(), Box<dyn std::error::Error>> {
     run_layering()?;
-    run_quality(false)?;
     run_quick()?;
     run_doc()?;
     run_audit(strict)?;

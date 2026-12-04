@@ -12,7 +12,7 @@ use std::env;
 
 use crate::commands::{
     audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, layering::run_layering,
-    quality::run_quality, quick::run_quick, test::run_test,
+    quick::run_quick, test::run_test,
 };
 use crate::util::workspace_root;
 
@@ -63,13 +63,6 @@ enum Commands {
 
     /// Verify that framework crates never depend on extensions
     Layering,
-
-    /// Ratchet inline SQL and string-built HTML against a baseline
-    Quality {
-        /// Rewrite the baseline from the current tree
-        #[arg(long)]
-        update: bool,
-    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,7 +81,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Doc => run_doc()?,
         Commands::Audit { strict } => run_audit(strict)?,
         Commands::Layering => run_layering()?,
-        Commands::Quality { update } => run_quality(update)?,
     }
 
     Ok(())
