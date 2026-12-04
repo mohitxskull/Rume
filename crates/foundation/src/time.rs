@@ -55,6 +55,16 @@ impl Clock for SystemClock {
 }
 
 /// Manually controlled clock for tests and deterministic simulation.
+///
+/// ```
+/// use chrono::DateTime;
+/// use rume_foundation::time::TestClock;
+///
+/// let clock = TestClock::frozen_at(DateTime::from_timestamp(0, 0).unwrap());
+/// let start = clock.now();
+/// clock.advance(std::time::Duration::from_secs(60));
+/// assert_eq!((clock.now() - start).num_seconds(), 60);
+/// ```
 #[derive(Debug, Clone)]
 pub struct TestClock {
     now: Arc<Mutex<DateTime<Utc>>>,

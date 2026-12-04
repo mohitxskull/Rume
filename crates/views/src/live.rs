@@ -247,6 +247,13 @@ pub struct LiveRegistry {
 
 impl LiveRegistry {
     /// Creates an empty registry.
+    ///
+    /// ```
+    /// use rume_views::LiveRegistry;
+    ///
+    /// let registry = LiveRegistry::new();
+    /// assert!(registry.rooms().is_empty());
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }

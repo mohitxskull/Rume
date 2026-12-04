@@ -36,6 +36,15 @@ impl Matcher {
     /// Returns the validated string on success, or a generic error message on
     /// failure. The error message does NOT echo the raw input value to avoid
     /// leaking user-controlled data into error responses.
+    ///
+    /// ```
+    /// use rume_http::routing::Matcher;
+    ///
+    /// assert!(Matcher::Number.validate("42").is_ok());
+    /// assert!(Matcher::Number.validate("4x").is_err());
+    /// assert!(Matcher::Uuid.validate("not-a-uuid").is_err());
+    /// assert!(Matcher::Slug.validate("hello-world").is_ok());
+    /// ```
     pub fn validate(&self, value: &str) -> Result<String, String> {
         match self {
             Matcher::Number => {
