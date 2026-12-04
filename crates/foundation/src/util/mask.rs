@@ -59,8 +59,10 @@ pub fn mask_email(email: &str) -> String {
         let first = local.chars().next().unwrap_or('*');
         format!("{first}***@{domain}")
     } else {
-        let first = local.chars().next().unwrap();
-        let last = local.chars().last().unwrap();
+        // Why: `local_count > 2` guarantees both ends exist, but masking is
+        // diagnostic code that must never panic on arbitrary UTF-8 input.
+        let first = local.chars().next().unwrap_or('*');
+        let last = local.chars().next_back().unwrap_or(first);
         format!("{first}***{last}@{domain}")
     }
 }
@@ -83,5 +85,12 @@ mod tests {
         assert_eq!(mask_email("a@b.com"), "a***@b.com");
         assert_eq!(mask_email("ab@example.com"), "a***@example.com");
         assert_eq!(mask_email("not-an-email"), "******");
+    }
+
+    #[test]
+    fn mask_email_never_panics_on_multibyte_local_parts() {
+        assert_eq!(mask_email("日本@example.com"), "日***@example.com");
+        assert_eq!(mask_email("日本語@example.com"), "日***語@example.com");
+        assert_eq!(mask_email("é@example.com"), "é***@example.com");
     }
 }

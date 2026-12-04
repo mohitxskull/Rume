@@ -262,11 +262,18 @@ impl HealthChecks {
                 .checks
                 .iter()
                 .map(|check| {
+                    // Why: `all_cached` above guarantees an entry, but a
+                    // cache lookup must never be able to panic the health
+                    // endpoint. Fall back to a failed result if it vanished.
                     let mut result = cache
                         .get(check.name())
-                        .expect("cached result present")
-                        .1
-                        .clone();
+                        .map(|(_, result)| result.clone())
+                        .unwrap_or_else(|| {
+                            HealthCheckResult::failed(
+                                check.name(),
+                                "cached result missing for registered check",
+                            )
+                        });
                     result.cached = true;
                     result
                 })
