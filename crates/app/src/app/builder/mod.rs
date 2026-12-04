@@ -206,6 +206,108 @@ where
     }
 }
 
+/// Process-level configuration read from environment variables and argv.
+///
+/// Parsed once at the run boundary so [`RumeBuilder::new`] never reads ambient
+/// process state. Explicit builder setters always win over these values.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessOverrides {
+    role: Option<rume_foundation::runtime::RuntimeRole>,
+    mode: Option<ApplicationMode>,
+    task_name: Option<String>,
+    task_list: bool,
+    dev: Option<crate::app::dev::DevConfig>,
+}
+
+impl ProcessOverrides {
+    /// Reads the process environment and argv.
+    pub fn from_env_and_args() -> Self {
+        let args: Vec<String> = std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        Self::parse(
+            |key| std::env::var(key).ok(),
+            &args,
+            crate::app::dev::DevConfig::from_env(),
+        )
+    }
+
+    fn parse(
+        env: impl Fn(&str) -> Option<String>,
+        args: &[String],
+        dev: Option<crate::app::dev::DevConfig>,
+    ) -> Self {
+        let has_arg = |name: &str| args.iter().any(|arg| arg == name);
+
+        let inspect = env("RUME_INSPECT");
+        let mode = if inspect.as_deref() == Some("openapi") || has_arg("--rume-inspect-openapi") {
+            Some(ApplicationMode::OpenApi)
+        } else if inspect.is_some() || has_arg("--inspect") || has_arg("--rume-inspect-routes") {
+            Some(ApplicationMode::Inspect)
+        } else if env("RUME_TASK").is_some_and(|value| !value.is_empty())
+            || env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
+            || args.iter().any(|arg| {
+                arg == "--rume-list-tasks"
+                    || arg == "--rume-task"
+                    || arg.starts_with("--rume-task=")
+            })
+        {
+            Some(ApplicationMode::Task)
+        } else {
+            None
+        };
+
+        let role = env("RUME_ROLE")
+            .and_then(|value| rume_foundation::runtime::RuntimeRole::parse(&value))
+            .or_else(|| {
+                args.iter().find_map(|arg| {
+                    arg.strip_prefix("--rume-role=")
+                        .and_then(rume_foundation::runtime::RuntimeRole::parse)
+                })
+            });
+
+        let task_name = args
+            .iter()
+            .enumerate()
+            .find_map(|(index, arg)| {
+                if arg == "--rume-task" {
+                    args.get(index + 1)
+                        .cloned()
+                        .filter(|value| !value.is_empty())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                args.iter().find_map(|arg| {
+                    arg.strip_prefix("--rume-task=")
+                        .map(str::to_string)
+                        .filter(|value| !value.is_empty())
+                })
+            })
+            .or_else(|| env("RUME_TASK").filter(|value| !value.is_empty()));
+
+        let task_list = env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
+            || has_arg("--rume-list-tasks");
+
+        Self {
+            role,
+            mode,
+            task_name,
+            task_list,
+            dev,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.role.is_none()
+            && self.mode.is_none()
+            && self.task_name.is_none()
+            && !self.task_list
+            && self.dev.is_none()
+    }
+}
+
 /// A configured Rume application.
 ///
 /// `Rume` is a marker type for the builder API. Every Rume application carries
@@ -414,6 +516,8 @@ where
     task_name: Option<String>,
     /// OpenAPI metadata used by [`ApplicationMode::OpenApi`] (populated via `.openapi()` or `.openapi_info()`).
     openapi_info: Option<rume_http::openapi::OpenApiInfo>,
+    /// Process env/argv overrides, populated once at the run boundary.
+    process: ProcessOverrides,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -453,10 +557,9 @@ where
             tls: None,
             realtime: None,
             ops: None,
-            // Why: `rume dev` passes RUME_DEV_TOKEN to its children so the
-            // dashboard works without app boilerplate. The dev router still
-            // refuses to mount in production and still requires the token.
-            dev: crate::app::dev::DevConfig::from_env(),
+            // Why: process env is read at the run boundary via
+            // `ProcessOverrides`, never in `new()`.
+            dev: None,
             dev_probes: Vec::new(),
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
@@ -470,6 +573,7 @@ where
             config_defaults: Vec::new(),
             task_name: None,
             openapi_info: None,
+            process: ProcessOverrides::default(),
         }
     }
 
@@ -717,31 +821,38 @@ where
         self
     }
 
+    /// Supplies pre-parsed process env/argv overrides.
+    ///
+    /// Use this to run deterministically without reading the ambient process
+    /// environment (the run boundary otherwise calls
+    /// [`ProcessOverrides::from_env_and_args`] automatically).
+    pub fn process_overrides(mut self, overrides: ProcessOverrides) -> Self {
+        self.process = overrides;
+        self
+    }
+
+    /// Reads process env/argv once at the run boundary.
+    fn apply_process_overrides(&mut self) {
+        if !self.process.is_empty() {
+            return;
+        }
+        let overrides = ProcessOverrides::from_env_and_args();
+        if self.dev.is_none() {
+            self.dev = overrides.dev.clone();
+        }
+        self.process = overrides;
+    }
+
     /// Resolves the effective role from the builder, `RUME_ROLE`, or `--rume-role`.
     pub fn effective_role(&self) -> rume_foundation::runtime::RuntimeRole {
-        use rume_foundation::runtime::RuntimeRole;
-
-        if let Some(role) = self.role {
-            return role;
-        }
-        if let Ok(value) = std::env::var("RUME_ROLE")
-            && let Some(role) = RuntimeRole::parse(&value)
-        {
-            return role;
-        }
-        for arg in std::env::args_os() {
-            let arg = arg.to_string_lossy();
-            if let Some(value) = arg.strip_prefix("--rume-role=")
-                && let Some(role) = RuntimeRole::parse(value)
-            {
-                return role;
-            }
-        }
-        RuntimeRole::All
+        self.role
+            .or(self.process.role)
+            .unwrap_or(rume_foundation::runtime::RuntimeRole::All)
     }
 
     /// Decomposes the builder into the parts a test application needs.
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
+        self.apply_process_overrides();
         let modules = self.modules.clone();
         let resolved_modules = crate::app::lifecycle::resolve_modules(&modules)?;
         let on_shutdown = std::mem::take(&mut self.on_shutdown);
@@ -1025,29 +1136,7 @@ where
     }
 
     fn effective_mode(&self) -> ApplicationMode {
-        if std::env::var_os("RUME_INSPECT").as_deref() == Some(std::ffi::OsStr::new("openapi"))
-            || std::env::args_os()
-                .any(|a| a.as_os_str() == std::ffi::OsStr::new("--rume-inspect-openapi"))
-        {
-            ApplicationMode::OpenApi
-        } else if std::env::var_os("RUME_INSPECT").is_some()
-            || std::env::args_os().any(|a| {
-                a.as_os_str() == std::ffi::OsStr::new("--inspect")
-                    || a.as_os_str() == std::ffi::OsStr::new("--rume-inspect-routes")
-            })
-        {
-            ApplicationMode::Inspect
-        } else if std::env::var("RUME_TASK").is_ok_and(|v| !v.is_empty())
-            || std::env::var("RUME_TASK_LIST").is_ok_and(|v| !v.is_empty())
-            || std::env::args_os().any(|a| {
-                let s = a.to_string_lossy();
-                s == "--rume-list-tasks" || s == "--rume-task" || s.starts_with("--rume-task=")
-            })
-        {
-            ApplicationMode::Task
-        } else {
-            self.mode
-        }
+        self.process.mode.unwrap_or(self.mode)
     }
 
     fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
@@ -1151,28 +1240,10 @@ where
     }
 
     fn resolve_cli_task_name(&self) -> Option<String> {
-        let mut args = std::env::args_os();
-        while let Some(arg) = args.next() {
-            let s = arg.to_string_lossy();
-            if s == "--rume-task" {
-                if let Some(val) = args.next() {
-                    let v = val.to_string_lossy().into_owned();
-                    if !v.is_empty() {
-                        return Some(v);
-                    }
-                }
-            } else if let Some(val) = s.strip_prefix("--rume-task=")
-                && !val.is_empty()
-            {
-                return Some(val.to_string());
-            }
-        }
-        if let Ok(val) = std::env::var("RUME_TASK")
-            && !val.is_empty()
-        {
-            return Some(val);
-        }
-        self.task_name.clone()
+        self.process
+            .task_name
+            .clone()
+            .or_else(|| self.task_name.clone())
     }
 
     pub(crate) async fn run_task_mode(mut self) -> Result<(), std::io::Error> {
@@ -1183,9 +1254,7 @@ where
             ));
         }
 
-        let list_mode = std::env::var("RUME_TASK_LIST").is_ok_and(|v| !v.is_empty())
-            || std::env::args_os()
-                .any(|a| a.as_os_str() == std::ffi::OsStr::new("--rume-list-tasks"));
+        let list_mode = self.process.task_list;
         let selected_task = self.resolve_cli_task_name();
 
         let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
@@ -1285,10 +1354,11 @@ where
     }
 
     /// Runs the application with a custom shutdown signal.
-    pub async fn run_with_signal<F>(self, signal: F) -> Result<(), std::io::Error>
+    pub async fn run_with_signal<F>(mut self, signal: F) -> Result<(), std::io::Error>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.apply_process_overrides();
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1317,13 +1387,14 @@ where
 
     /// Runs the application on an already-bound listener with a custom signal.
     pub async fn run_with_listener_and_signal<F>(
-        self,
+        mut self,
         listener: TcpListener,
         signal: F,
     ) -> Result<(), std::io::Error>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.apply_process_overrides();
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1683,5 +1754,80 @@ mod guard_tests {
     #[tokio::test]
     async fn shutting_down_without_an_owned_guard_is_a_noop() {
         shutdown_observability_guard(None).await;
+    }
+
+    fn test_builder() -> RumeBuilder<(), (), ()> {
+        let ctx = AppContext::new(
+            (),
+            (),
+            ProjectPaths::from_current_dir(),
+            crate::app::state::Availability::new(),
+            rume_http::routing::HealthChecks::new(),
+            (),
+        );
+        RumeBuilder::new(ctx)
+    }
+
+    #[test]
+    fn process_overrides_parse_precedence_matches_previous_behavior() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let env = |key: &str| match key {
+            "RUME_ROLE" => Some("worker".to_string()),
+            "RUME_TASK" => Some("reindex".to_string()),
+            _ => None,
+        };
+        let args = vec![
+            "app".to_string(),
+            "--rume-role=relay".to_string(),
+            "--rume-task=other".to_string(),
+        ];
+        let overrides = ProcessOverrides::parse(env, &args, None);
+
+        // Env wins over argv for the role (previous `effective_role` order).
+        assert_eq!(overrides.role, Some(RuntimeRole::Worker));
+        // Argv wins over env for the task name (previous `resolve_cli_task_name` order).
+        assert_eq!(overrides.task_name.as_deref(), Some("other"));
+        assert_eq!(overrides.mode, Some(ApplicationMode::Task));
+    }
+
+    #[test]
+    fn inspect_mode_precedence_is_openapi_then_inspect() {
+        let args = vec!["app".to_string()];
+        assert_eq!(
+            ProcessOverrides::parse(|_| Some("openapi".into()), &args, None).mode,
+            Some(ApplicationMode::OpenApi)
+        );
+        assert_eq!(
+            ProcessOverrides::parse(|_| Some("routes".into()), &args, None).mode,
+            Some(ApplicationMode::Inspect)
+        );
+        assert_eq!(ProcessOverrides::parse(|_| None, &args, None).mode, None);
+    }
+
+    #[test]
+    fn explicit_builder_role_wins_over_process_overrides() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let overrides = ProcessOverrides {
+            role: Some(RuntimeRole::Worker),
+            ..ProcessOverrides::default()
+        };
+        let builder = test_builder()
+            .role(RuntimeRole::Relay)
+            .process_overrides(overrides);
+        assert_eq!(builder.effective_role(), RuntimeRole::Relay);
+    }
+
+    #[test]
+    fn process_role_applies_when_builder_has_no_explicit_role() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let overrides = ProcessOverrides {
+            role: Some(RuntimeRole::Worker),
+            ..ProcessOverrides::default()
+        };
+        let builder = test_builder().process_overrides(overrides);
+        assert_eq!(builder.effective_role(), RuntimeRole::Worker);
     }
 }

@@ -52,6 +52,8 @@ rume-data = { workspace = true, features = ["sqlite"] }
 
 [features]
 default = []
+# Typed model binding extractor (`routing::model_binding`).
+model = ["rume-data/model"]
 redis = ["rume-security/redis", "dep:deadpool-redis", "dep:redis"]
 postgres = ["rume-data/postgres"]
 dns-srv = ["dep:hickory-resolver"]

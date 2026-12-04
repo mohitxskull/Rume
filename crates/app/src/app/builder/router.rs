@@ -498,7 +498,7 @@ where
         // group's position, in listed order).
         //
         // Capture and record MatchedPath on the active tracing span if routes are present
-        let router = if !ctx.route_registry.is_empty() {
+        let mut router = if !ctx.route_registry.is_empty() {
             router.route_layer(axum::middleware::from_fn(
                 |req: axum::extract::Request, next: axum::middleware::Next| async move {
                     if let Some(mp) = req
@@ -519,11 +519,10 @@ where
             router
         };
 
-        // Why: Axum's `with_state(ctx)` snapshots `ctx` by value (including non-`Arc`
-        // `RouteRegistry` and `HealthChecks`), so cloning `ctx` into `with_state`
-        // and returning the finalized `ctx` keeps `TestAppParts.ctx`, `on_ready`,
-        // and `on_shutdown` in sync with module routes and health checks.
-        let mut router: Router<AppContext<E, C, S>> = router.with_state(ctx.clone());
+        // Why: state is bound exactly once by the terminal caller (`run` serves
+        // `router.with_state(serve_ctx)`; `into_test_parts` binds the finalized
+        // ctx). Binding here too double-applied `with_state` and snapshotted a
+        // second copy of `RouteRegistry`/`HealthChecks`.
 
         // 0a. Apply `HttpCacheLayer` strictly inside all user `.layer()` and `.middleware()`
         // layers so `TenantLayer` and auth middleware always run before cache key derivation.
