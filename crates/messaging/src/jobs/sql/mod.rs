@@ -55,7 +55,10 @@ pub struct SqlJobQueue<B: DatabaseBackend> {
 }
 
 impl<B: DatabaseBackend> SqlJobQueue<B> {
-    pub(crate) fn from_database_backend(backend: B) -> Self {
+    /// Wraps an already-configured [`DatabaseBackend`] without running migrations.
+    ///
+    /// Prefer [`SqlJobQueue::from_migrated`] when the jobs schema may not exist yet.
+    pub fn from_database_backend(backend: B) -> Self {
         Self {
             backend,
             default_lease_duration: Duration::from_secs(60),

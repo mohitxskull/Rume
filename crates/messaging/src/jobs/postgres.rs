@@ -3,7 +3,7 @@
 //! [`PostgresJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
 //! implementation; the PostgreSQL-specific SQL lives in the shared queue module.
 
-use sqlx::PgPool;
+use rume_data::sql::PgPool;
 
 use rume_data::persistence::PostgresBackend;
 

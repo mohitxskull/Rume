@@ -4,9 +4,10 @@
 //! `DatabaseTransaction` traits. Every query is the same SQL asset the former
 //! per-dialect modules used (owned by `rume-messaging` under
 //! `crates/messaging/sql/`), with one exception: PostgreSQL's batch
-//! `UPDATE ... FROM unnest($1::text[], $2::text[])` lease claim cannot be
-//! expressed through [`DbValue`] (there is no array variant), so it runs the
-//! equivalent single-row update from `crates/messaging/sql/postgres/`.
+//! `UPDATE ... FROM unnest($1::text[], $2::text[])` lease claim cannot bind
+//! arrays through [`DbValue`], so it runs one batched
+//! `UPDATE ... FROM (VALUES ...)` statement whose placeholder list is expanded
+//! from the bound parameters.
 //!
 //! The concrete `rume_data` backends keep their `OutboxRepository` /
 //! `TransactionalOutbox` implementations through the forwarding shims in
@@ -57,8 +58,8 @@ impl<B: DatabaseBackend> SqlOutboxRepository<B> {
 /// The per-dialect SQL used by [`SqlOutboxRepository`].
 ///
 /// Every entry points at the same asset the former per-dialect modules used;
-/// only `claim_lease` for PostgreSQL is a new single-row asset (see the
-/// behaviour notes in the module documentation).
+/// PostgreSQL's `claim_lease` is the batched `VALUES` template rendered by
+/// [`render_claim_lease_batch`].
 #[derive(Clone, Copy)]
 struct OutboxSql {
     insert: &'static str,
@@ -79,8 +80,22 @@ struct OutboxSql {
     purge_published: &'static str,
 }
 
-const PG_OUTBOX_CLAIM_LEASE_ROW: &str =
-    include_str!("../../../sql/postgres/outbox_claim_lease_row.sql");
+const PG_OUTBOX_CLAIM_LEASE_BATCH: &str =
+    include_str!("../../../sql/postgres/outbox_claim_lease_batch.sql");
+
+/// Marker replaced by [`render_claim_lease_batch`].
+const VALUES_MARKER: &str = "/*VALUES*/";
+
+/// Expands the batched lease-claim `VALUES` list for `count` claimed messages.
+///
+/// `$1` is the lease duration, so message pairs start at `$2`.
+fn render_claim_lease_batch(template: &str, count: usize) -> String {
+    let values = (0..count)
+        .map(|index| format!("(${}, ${})", 2 + index * 2, 3 + index * 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    template.replace(VALUES_MARKER, &values)
+}
 
 impl OutboxSql {
     fn for_dialect(dialect: SqlDialect) -> Self {
@@ -89,7 +104,7 @@ impl OutboxSql {
                 insert: crate::sql::PG_OUTBOX_INSERT,
                 fetch_pending: crate::sql::PG_OUTBOX_FETCH_PENDING,
                 claim: crate::sql::PG_OUTBOX_CLAIM,
-                claim_lease: PG_OUTBOX_CLAIM_LEASE_ROW,
+                claim_lease: PG_OUTBOX_CLAIM_LEASE_BATCH,
                 select_lease_expires_at: None,
                 renew_lease: crate::sql::PG_OUTBOX_RENEW_LEASE,
                 mark_published: crate::sql::PG_OUTBOX_MARK_PUBLISHED,

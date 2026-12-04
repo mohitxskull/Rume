@@ -3,7 +3,7 @@
 //! [`SqliteJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
 //! implementation.
 
-use sqlx::SqlitePool;
+use rume_data::sql::SqlitePool;
 
 use rume_data::persistence::SqliteBackend;
 
@@ -41,8 +41,8 @@ impl SqlJobQueue<SqliteBackend> {
 mod tests {
     use std::time::Duration;
 
+    use rume_data::sql::SqlitePool;
     use serde::{Deserialize, Serialize};
-    use sqlx::SqlitePool;
 
     use crate::jobs::error::JobError;
     use crate::jobs::job::{BoxFuture, Job};
@@ -312,7 +312,9 @@ mod tests {
             const NAME: &'static str = "test.short_lease";
         }
 
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
+            .await
+            .unwrap();
         let queue = SqliteJobQueue::connect_and_migrate(pool)
             .await
             .unwrap()
@@ -652,7 +654,7 @@ mod tests {
             }
         }
 
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+        let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("sqlite memory");
         let queue = Arc::new(

@@ -41,9 +41,9 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-sqlite = ["rume-data/sqlite", "dep:sqlx", "sqlx/sqlite"]
+sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres", "dep:sqlx", "sqlx/postgres"]
-mysql = ["rume-data/mysql", "dep:sqlx", "sqlx/mysql"]
+mysql = ["rume-data/mysql"]
 redis = ["rume-data/redis", "dep:redis"]
 nats = ["dep:async-nats"]
 rabbitmq = ["dep:lapin"]

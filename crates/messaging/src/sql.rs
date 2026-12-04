@@ -4,7 +4,9 @@
 //! `rume-data` still executes (or that a `rume-data` caller shares) are
 //! re-exported here so callers have a single SQL path per crate.
 
-pub use rume_data::sql::PG_JOBS_SCHEMA;
+pub use rume_data::sql::{
+    MYSQL_OUTBOX_SCHEMA, PG_JOBS_SCHEMA, PG_OUTBOX_SCHEMA, SQLITE_OUTBOX_SCHEMA,
+};
 
 /// Claim the next batch of pending jobs.
 pub const PG_JOBS_CLAIM: &str = include_str!("../sql/postgres/jobs_claim.sql");

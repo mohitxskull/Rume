@@ -138,3 +138,24 @@ fn claim_overrides_replace_attempt_worker_and_token() {
     assert_eq!(job.assigned_worker.as_deref(), Some("worker-b"));
     assert_eq!(job.lease_token.as_deref(), Some("token-b"));
 }
+
+#[test]
+fn jobs_migrations_are_registered_for_every_dialect() {
+    use super::{JOBS_MIGRATION_ID, migrations};
+
+    let mut schemas = Vec::new();
+    for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+        let migrations = migrations(dialect);
+        assert_eq!(
+            migrations.len(),
+            1,
+            "{dialect:?} must register one migration"
+        );
+        assert_eq!(migrations[0].id, JOBS_MIGRATION_ID, "{dialect:?}");
+        let up_sql = migrations[0].up_sql.as_deref().expect("up sql");
+        assert!(!up_sql.trim().is_empty(), "{dialect:?} schema empty");
+        schemas.push(up_sql.to_string());
+    }
+    assert_ne!(schemas[0], schemas[1]);
+    assert_ne!(schemas[1], schemas[2]);
+}

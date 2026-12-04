@@ -12,7 +12,6 @@ rume-data.workspace = true
 rume-messaging.workspace = true
 rume-observability.workspace = true
 futures-util.workspace = true
-sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
 serde.workspace = true
@@ -29,6 +28,6 @@ rume-data = { workspace = true, features = ["sqlite"] }
 [features]
 default = []
 redis = ["dep:redis", "rume-data/redis"]
-sqlite = ["dep:sqlx", "sqlx/sqlite", "rume-data/sqlite"]
-postgres = ["dep:sqlx", "sqlx/postgres", "rume-data/postgres"]
-mysql = ["dep:sqlx", "sqlx/mysql", "rume-data/mysql"]
+sqlite = ["rume-data/sqlite"]
+postgres = ["rume-data/postgres"]
+mysql = ["rume-data/mysql"]

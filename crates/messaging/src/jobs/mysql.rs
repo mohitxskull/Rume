@@ -3,7 +3,7 @@
 //! [`MysqlJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
 //! implementation; the MySQL-specific SQL lives in the shared queue module.
 
-use sqlx::MySqlPool;
+use rume_data::sql::MySqlPool;
 
 use rume_data::persistence::MysqlBackend;
 

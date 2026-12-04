@@ -7,7 +7,10 @@ use crate::outbox::error::OutboxError;
 use crate::outbox::message::{OutboxMessage, OutboxStatus};
 use crate::outbox::repository::{BoxFuture, OutboxRepository, TransactionalOutbox};
 
-use super::{OutboxSql, SqlOutboxRepository, outbox_insert_params, parse_outbox_row, repo_err};
+use super::{
+    OutboxSql, SqlOutboxRepository, outbox_insert_params, parse_outbox_row,
+    render_claim_lease_batch, repo_err,
+};
 
 impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
     fn save(&self, msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
@@ -59,12 +62,9 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
             }
             .map_err(repo_err)?;
 
-            // Why: PostgreSQL clamped an oversized lease duration with `try_from`, while
-            // MySQL/SQLite cast it; keep each dialect's exact historical behaviour.
-            let lease_secs = match dialect {
-                SqlDialect::Postgres => i64::try_from(lease_duration_secs).unwrap_or(i64::MAX),
-                SqlDialect::MySql | SqlDialect::Sqlite => lease_duration_secs as i64,
-            };
+            // Why: clamp uniformly on every dialect so an oversized `u64` lease never wraps
+            // negative (`i64::MAX` seconds is already beyond any useful lease).
+            let lease_secs = i64::try_from(lease_duration_secs).unwrap_or(i64::MAX);
 
             let rows = tx
                 .fetch_all(sql.claim, &[DbValue::from(limit as i64)])
@@ -72,29 +72,15 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                 .map_err(repo_err)?;
 
             let mut claimed = Vec::with_capacity(rows.len());
+            let mut postgres_leases: Vec<(String, String)> = Vec::new();
             for row in &rows {
                 let mut msg = parse_outbox_row(row, dialect)?;
                 let token = rume_foundation::id::uuid_v4().to_string();
                 match dialect {
                     SqlDialect::Postgres => {
-                        // Why: the historical batch `UPDATE ... FROM unnest($1,$2)` cannot be
-                        // expressed through `DbValue` (no array variant), so the same lease
-                        // update runs per row. Rows, tokens, and expiry values are identical;
-                        // only the number of round-trips changes.
-                        let updated = tx
-                            .fetch_optional(
-                                sql.claim_lease,
-                                &[
-                                    DbValue::from(token.as_str()),
-                                    DbValue::from(lease_secs),
-                                    DbValue::from(msg.id.as_str()),
-                                ],
-                            )
-                            .await
-                            .map_err(repo_err)?;
-                        msg.lease_expires_at = updated
-                            .and_then(|row| row.get_by_index::<i64>(0).ok())
-                            .map(|exp| exp.max(0) as u64);
+                        // Why: PostgreSQL batches the lease update after the loop (one
+                        // statement for the whole claim), so only collect the pair here.
+                        postgres_leases.push((msg.id.clone(), token.clone()));
                     }
                     SqlDialect::MySql => {
                         tx.execute_params(
@@ -147,6 +133,28 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                 msg.status = OutboxStatus::InFlight;
                 msg.lease_token = Some(token);
                 claimed.push(msg);
+            }
+
+            if dialect == SqlDialect::Postgres && !postgres_leases.is_empty() {
+                // Why: one `UPDATE ... FROM (VALUES ...)` for the whole claim is O(1)
+                // statements instead of one round-trip per claimed message.
+                let statement = render_claim_lease_batch(sql.claim_lease, postgres_leases.len());
+                let mut params = Vec::with_capacity(1 + postgres_leases.len() * 2);
+                params.push(DbValue::from(lease_secs));
+                for (id, token) in &postgres_leases {
+                    params.push(DbValue::from(id.as_str()));
+                    params.push(DbValue::from(token.as_str()));
+                }
+                let updated = tx.fetch_all(&statement, &params).await.map_err(repo_err)?;
+                let mut expiry_by_id = std::collections::HashMap::with_capacity(updated.len());
+                for row in updated {
+                    let id: String = row.get_by_index(0).map_err(repo_err)?;
+                    let expiry: i64 = row.get_by_index(1).unwrap_or(0);
+                    expiry_by_id.insert(id, expiry.max(0) as u64);
+                }
+                for msg in &mut claimed {
+                    msg.lease_expires_at = expiry_by_id.get(&msg.id).copied();
+                }
             }
 
             tx.commit().await.map_err(repo_err)?;

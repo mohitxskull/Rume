@@ -360,13 +360,13 @@ impl<B: DatabaseBackend> BatchStore for SqlBatchRepository<B> {
 pub enum SqlBatchStore {
     /// SQLite-backed batch store.
     #[cfg(feature = "sqlite")]
-    Sqlite(sqlx::SqlitePool),
+    Sqlite(rume_data::sql::SqlitePool),
     /// PostgreSQL-backed batch store.
     #[cfg(feature = "postgres")]
-    Postgres(sqlx::PgPool),
+    Postgres(rume_data::sql::PgPool),
     /// MySQL-backed batch store.
     #[cfg(feature = "mysql")]
-    Mysql(sqlx::MySqlPool),
+    Mysql(rume_data::sql::MySqlPool),
 }
 
 /// Constructs the generic repository for the store's variant and boxes `$call`.
@@ -446,98 +446,14 @@ async fn run_batch_migrations<B: DatabaseBackend>(backend: B) -> Result<(), JobE
     Ok(())
 }
 
-/// Legacy sqlx row projection kept for the compatibility `load_batch` path.
-macro_rules! map_batch_row {
-    ($row:expr) => {{
-        use sqlx::Row;
-        let id: String = $row
-            .try_get(0)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let name: String = $row
-            .try_get(1)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let total_jobs: i32 = $row
-            .try_get(2)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let pending_jobs: i32 = $row
-            .try_get(3)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let completed_jobs: i32 = $row
-            .try_get(4)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let failed_jobs: i32 = $row
-            .try_get(5)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let status_str: String = $row
-            .try_get(6)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let then_job_name: Option<String> = crate::sql_row::optional($row, "then_job_name");
-        let then_job_payload: Option<Vec<u8>> = crate::sql_row::optional($row, "then_job_payload");
-        let finally_job_name: Option<String> = crate::sql_row::optional($row, "finally_job_name");
-        let finally_job_payload: Option<Vec<u8>> =
-            crate::sql_row::optional($row, "finally_job_payload");
-        let then_dispatched: bool = crate::sql_row::optional_at($row, 11).unwrap_or(false);
-        let finally_dispatched: bool = crate::sql_row::optional_at($row, 12).unwrap_or(false);
-
-        Ok::<JobBatch, JobError>(JobBatch {
-            id: BatchId(id),
-            name,
-            total_jobs: total_jobs.max(0) as u32,
-            pending_jobs: pending_jobs.max(0) as u32,
-            completed_jobs: completed_jobs.max(0) as u32,
-            failed_jobs: failed_jobs.max(0) as u32,
-            status: parse_batch_status(&status_str)?,
-            then_job_name,
-            then_job_payload,
-            finally_job_name,
-            finally_job_payload,
-            then_dispatched,
-            finally_dispatched,
-        })
-    }};
-}
-
 impl BatchStore for SqlBatchStore {
     fn create_batch(&self, batch: JobBatch) -> BoxFuture<'_, Result<JobBatch, JobError>> {
         dispatch_batch!(self, |repo| repo.create_batch(batch))
     }
 
-    // Why: kept on the legacy sqlx path so `crate::sql_row` (outside this task's
-    // allowed paths) stays referenced; the generic repository implements the same
-    // read for new callers. Delete together with `sql_row.rs`.
     fn load_batch(&self, id: &BatchId) -> BoxFuture<'_, Result<Option<JobBatch>, JobError>> {
-        let id = id.0.clone();
-        Box::pin(async move {
-            match self {
-                #[cfg(feature = "sqlite")]
-                SqlBatchStore::Sqlite(pool) => {
-                    let row = sqlx::query(crate::sql::SQLITE_BATCHES_LOAD)
-                        .bind(&id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| JobError::Fatal(e.to_string()))?;
-                    row.as_ref().map(|r| map_batch_row!(r)).transpose()
-                }
-                #[cfg(feature = "postgres")]
-                SqlBatchStore::Postgres(pool) => {
-                    let row = sqlx::query(crate::sql::PG_BATCHES_LOAD)
-                        .bind(&id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| JobError::Fatal(e.to_string()))?;
-                    row.as_ref().map(|r| map_batch_row!(r)).transpose()
-                }
-                #[cfg(feature = "mysql")]
-                SqlBatchStore::Mysql(pool) => {
-                    let row = sqlx::query(crate::sql::MYSQL_BATCHES_LOAD)
-                        .bind(&id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| JobError::Fatal(e.to_string()))?;
-                    row.as_ref().map(|r| map_batch_row!(r)).transpose()
-                }
-            }
-        })
+        let id = id.clone();
+        dispatch_batch!(self, |repo| repo.load_batch(&id))
     }
 
     fn record_job_success(

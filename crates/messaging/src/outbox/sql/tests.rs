@@ -199,3 +199,278 @@ mod sqlite_outbox_tests {
         assert_eq!(failed[0].retry_count, 2);
     }
 }
+
+mod statement_counting {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rume_data::persistence::backend::{
+        BoxFuture as DataBoxFuture, DatabaseBackend, DatabaseTransaction, DbValue,
+    };
+    use rume_data::persistence::{DbRow, PersistenceError};
+
+    use crate::outbox::OutboxRepository;
+
+    use super::*;
+
+    /// Backend that records every driver call and synthesizes claim rows.
+    #[derive(Debug, Clone)]
+    struct CountingBackend {
+        dialect: SqlDialect,
+        claim_rows: usize,
+        statements: Arc<AtomicUsize>,
+        int_params: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl CountingBackend {
+        fn new(dialect: SqlDialect, claim_rows: usize) -> Self {
+            Self {
+                dialect,
+                claim_rows,
+                statements: Arc::new(AtomicUsize::new(0)),
+                int_params: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn statement_count(&self) -> usize {
+            self.statements.load(Ordering::SeqCst)
+        }
+
+        fn recorded_int_params(&self) -> Vec<i64> {
+            self.int_params.lock().expect("int params").clone()
+        }
+
+        fn record(&self, params: &[DbValue]) {
+            self.statements.fetch_add(1, Ordering::SeqCst);
+            let mut ints = self.int_params.lock().expect("int params");
+            for param in params {
+                if let DbValue::Int(value) = param {
+                    ints.push(*value);
+                }
+            }
+        }
+
+        fn outbox_row(index: usize) -> DbRow {
+            let columns = [
+                "id",
+                "event_type",
+                "payload",
+                "status",
+                "retry_count",
+                "created_at",
+                "last_error",
+                "next_retry_at",
+                "lease_token",
+                "lease_expires_at",
+                "trace_context",
+            ];
+            DbRow::new(
+                columns.iter().map(|column| column.to_string()).collect(),
+                vec![
+                    DbValue::Text(format!("msg-{index}")),
+                    DbValue::Text("event.test".into()),
+                    DbValue::Bytes(Vec::new()),
+                    DbValue::Text("pending".into()),
+                    DbValue::Int(0),
+                    DbValue::Int(0),
+                    DbValue::Null,
+                    DbValue::Null,
+                    DbValue::Null,
+                    DbValue::Null,
+                    DbValue::Null,
+                ],
+            )
+        }
+
+        fn lease_row(value: i64) -> DbRow {
+            DbRow::new(
+                vec!["lease_expires_at".to_string()],
+                vec![DbValue::Int(value)],
+            )
+        }
+    }
+
+    impl DatabaseBackend for CountingBackend {
+        type Transaction = CountingTransaction;
+
+        fn ping(&self) -> DataBoxFuture<'_, Result<(), PersistenceError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn execute_params(
+            &self,
+            _statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<u64, PersistenceError>> {
+            self.record(params);
+            Box::pin(async { Ok(1) })
+        }
+
+        fn query_scalar_params(
+            &self,
+            _query: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Option<String>, PersistenceError>> {
+            self.record(params);
+            Box::pin(async { Ok(Some("0".into())) })
+        }
+
+        fn fetch_all(
+            &self,
+            statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Vec<DbRow>, PersistenceError>> {
+            self.record(params);
+            let rows: Vec<DbRow> = if statement.contains("(VALUES") {
+                (0..self.claim_rows)
+                    .map(|index| {
+                        DbRow::new(
+                            vec!["id".to_string(), "lease_expires_at".to_string()],
+                            vec![
+                                DbValue::Text(format!("msg-{index}")),
+                                DbValue::Int(1_000 + index as i64),
+                            ],
+                        )
+                    })
+                    .collect()
+            } else {
+                (0..self.claim_rows).map(Self::outbox_row).collect()
+            };
+            Box::pin(async move { Ok(rows) })
+        }
+
+        fn fetch_optional(
+            &self,
+            statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Option<DbRow>, PersistenceError>> {
+            self.record(params);
+            let row = if statement.contains("RETURNING lease_expires_at")
+                || statement.starts_with("SELECT lease_expires_at")
+            {
+                Some(Self::lease_row(1_234))
+            } else if statement.contains("FOR UPDATE SKIP LOCKED") {
+                Some(Self::outbox_row(0))
+            } else {
+                None
+            };
+            Box::pin(async move { Ok(row) })
+        }
+
+        fn begin_transaction(
+            &self,
+        ) -> DataBoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
+            self.statements.fetch_add(1, Ordering::SeqCst);
+            let backend = self.clone();
+            Box::pin(async move { Ok(CountingTransaction { backend }) })
+        }
+
+        fn dialect(&self) -> SqlDialect {
+            self.dialect
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CountingTransaction {
+        backend: CountingBackend,
+    }
+
+    impl DatabaseTransaction for CountingTransaction {
+        fn dialect(&self) -> SqlDialect {
+            self.backend.dialect
+        }
+
+        fn execute_params(
+            &self,
+            statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<u64, PersistenceError>> {
+            self.backend.execute_params(statement, params)
+        }
+
+        fn query_scalar_params(
+            &self,
+            query: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Option<String>, PersistenceError>> {
+            self.backend.query_scalar_params(query, params)
+        }
+
+        fn fetch_all(
+            &self,
+            statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Vec<DbRow>, PersistenceError>> {
+            self.backend.fetch_all(statement, params)
+        }
+
+        fn fetch_optional(
+            &self,
+            statement: &str,
+            params: &[DbValue],
+        ) -> DataBoxFuture<'_, Result<Option<DbRow>, PersistenceError>> {
+            self.backend.fetch_optional(statement, params)
+        }
+
+        fn commit(&self) -> DataBoxFuture<'_, Result<(), PersistenceError>> {
+            self.backend.statements.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rollback(&self) -> DataBoxFuture<'_, Result<(), PersistenceError>> {
+            self.backend.statements.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_outbox_claim_uses_o1_statements_for_any_batch_size() {
+        for limit in [1usize, 2, 10, 50, 100] {
+            let backend = CountingBackend::new(SqlDialect::Postgres, limit);
+            let repository = SqlOutboxRepository::new(backend.clone());
+
+            let claimed = repository
+                .claim_pending_with_lease(limit, 30)
+                .await
+                .expect("claim");
+
+            assert_eq!(claimed.len(), limit, "every claimed row must be returned");
+            assert!(
+                claimed.iter().all(|msg| msg.lease_expires_at.is_some()),
+                "batched lease update must populate every expiry"
+            );
+            // begin + claim SELECT + one batched lease UPDATE + commit
+            assert_eq!(
+                backend.statement_count(),
+                4,
+                "limit {limit} must execute a constant number of statements"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_clamps_oversized_lease_on_every_dialect() {
+        for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+            let backend = CountingBackend::new(dialect, 1);
+            let repository = SqlOutboxRepository::new(backend.clone());
+
+            let claimed = repository
+                .claim_pending_with_lease(1, u64::MAX)
+                .await
+                .expect("oversized lease must not overflow");
+
+            assert_eq!(claimed.len(), 1, "{dialect:?}");
+            assert!(
+                backend.recorded_int_params().contains(&i64::MAX),
+                "{dialect:?} must clamp the lease to i64::MAX"
+            );
+            assert!(
+                backend
+                    .recorded_int_params()
+                    .iter()
+                    .all(|value| *value >= 0),
+                "{dialect:?} must never bind a negative lease"
+            );
+        }
+    }
+}

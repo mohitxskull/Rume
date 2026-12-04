@@ -233,37 +233,37 @@ pub struct SqlSagaStore {
 impl SqlSagaStore {
     /// Creates a SQLite-backed saga store with a 60-second default claim lease TTL.
     #[cfg(feature = "sqlite")]
-    pub fn sqlite(pool: sqlx::SqlitePool) -> Self {
+    pub fn sqlite(pool: rume_data::sql::SqlitePool) -> Self {
         Self::from_database_backend(rume_data::persistence::SqliteBackend::from_pool(pool))
     }
 
     /// Runs the saga migrations and creates a SQLite-backed saga store.
     #[cfg(feature = "sqlite")]
-    pub async fn sqlite_migrated(pool: sqlx::SqlitePool) -> Result<Self, SagaError> {
+    pub async fn sqlite_migrated(pool: rume_data::sql::SqlitePool) -> Result<Self, SagaError> {
         Self::from_migrated_backend(rume_data::persistence::SqliteBackend::from_pool(pool)).await
     }
 
     /// Creates a PostgreSQL-backed saga store with a 60-second default claim lease TTL.
     #[cfg(feature = "postgres")]
-    pub fn postgres(pool: sqlx::PgPool) -> Self {
+    pub fn postgres(pool: rume_data::sql::PgPool) -> Self {
         Self::from_database_backend(rume_data::persistence::PostgresBackend::from_pool(pool))
     }
 
     /// Runs the saga migrations and creates a PostgreSQL-backed saga store.
     #[cfg(feature = "postgres")]
-    pub async fn postgres_migrated(pool: sqlx::PgPool) -> Result<Self, SagaError> {
+    pub async fn postgres_migrated(pool: rume_data::sql::PgPool) -> Result<Self, SagaError> {
         Self::from_migrated_backend(rume_data::persistence::PostgresBackend::from_pool(pool)).await
     }
 
     /// Creates a MySQL-backed saga store with a 60-second default claim lease TTL.
     #[cfg(feature = "mysql")]
-    pub fn mysql(pool: sqlx::MySqlPool) -> Self {
+    pub fn mysql(pool: rume_data::sql::MySqlPool) -> Self {
         Self::from_database_backend(rume_data::persistence::MysqlBackend::from_pool(pool))
     }
 
     /// Runs the saga migrations and creates a MySQL-backed saga store.
     #[cfg(feature = "mysql")]
-    pub async fn mysql_migrated(pool: sqlx::MySqlPool) -> Result<Self, SagaError> {
+    pub async fn mysql_migrated(pool: rume_data::sql::MySqlPool) -> Result<Self, SagaError> {
         Self::from_migrated_backend(rume_data::persistence::MysqlBackend::from_pool(pool)).await
     }
 
@@ -276,7 +276,10 @@ impl SqlSagaStore {
         Ok(Self::from_database_backend(backend))
     }
 
-    fn from_database_backend<B: DatabaseBackend>(backend: B) -> Self {
+    /// Wraps an already-configured [`DatabaseBackend`] without running migrations.
+    ///
+    /// Prefer the `*_migrated` constructors when the saga schema may not exist yet.
+    pub fn from_database_backend<B: DatabaseBackend>(backend: B) -> Self {
         Self {
             executor: Arc::new(backend),
             claim_ttl: Duration::from_secs(60),
@@ -550,8 +553,8 @@ mod tests {
     use super::*;
     use crate::saga::coordinator::store::SagaStatus;
 
-    async fn sqlite_store() -> (sqlx::SqlitePool, SqlSagaStore) {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+    async fn sqlite_store() -> (rume_data::sql::SqlitePool, SqlSagaStore) {
+        let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect sqlite::memory:");
         let store = SqlSagaStore::sqlite_migrated(pool.clone())
@@ -988,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn sql_saga_store_rejects_renew_and_cas_after_claim_ttl_expiry() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+        let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect sqlite::memory:");
         let store = SqlSagaStore::sqlite_migrated(pool)
