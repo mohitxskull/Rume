@@ -31,7 +31,7 @@ rume-views = { workspace = true, optional = true }
 # Optional accessible, unstyled UI primitives built on the view layer.
 rume-ui = { workspace = true, optional = true }
 # Optional durable workflow engine.
-rume-workflow = { workspace = true, optional = true }
+rume-workflow.workspace = true
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
 rume-testing = { workspace = true, optional = true }
 # Optional gRPC server integration.
@@ -55,7 +55,7 @@ postgres = [
     "rume-security/postgres",
     "rume-http/postgres",
     "rume-realtime/postgres",
-    "rume-enterprise/postgres",
+    "rume-workflow/postgres",
     "rume-testing?/postgres",
 ]
 redis = [
@@ -65,6 +65,7 @@ redis = [
     "rume-http/redis",
     "rume-realtime/redis",
     "rume-enterprise/redis",
+    "rume-workflow/redis",
 ]
 http-client = ["rume-security/http-client"]
 dns-srv = ["rume-http/dns-srv"]
@@ -74,14 +75,14 @@ sqlite = [
     "rume-data/sqlite",
     "rume-messaging/sqlite",
     "rume-security/sqlite",
-    "rume-enterprise/sqlite",
+    "rume-workflow/sqlite",
     "rume-testing?/sqlite",
 ]
 mysql = [
     "rume-data/mysql",
     "rume-messaging/mysql",
     "rume-security/mysql",
-    "rume-enterprise/mysql",
+    "rume-workflow/mysql",
     "rume-testing?/mysql",
 ]
 saml = ["rume-enterprise/saml"]
@@ -97,7 +98,7 @@ grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
 ui = ["views", "dep:rume-ui"]
-workflow = ["dep:rume-workflow"]
+workflow = []
 
 [dev-dependencies]
 # Why: `tokio`, `sqlx`, and `uuid` belong in `[dev-dependencies]` rather than runtime

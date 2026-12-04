@@ -171,7 +171,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
     /// Creates a new saga workflow with the given name.
     ///
     /// ```
-    /// use rume_enterprise::saga::{Saga, SagaError};
+    /// use rume_workflow::saga::{Saga, SagaError};
     ///
     /// let saga = Saga::<()>::new("checkout").step(
     ///     "charge",

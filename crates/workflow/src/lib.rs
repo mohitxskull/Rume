@@ -65,6 +65,7 @@ mod error;
 pub mod lease;
 mod recovery;
 mod run;
+pub mod saga;
 mod sql;
 mod store;
 mod worker;
