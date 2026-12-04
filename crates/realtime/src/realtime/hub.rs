@@ -289,7 +289,7 @@ impl RealtimeHub {
         Self {
             inner: Arc::new(RealtimeHubInner {
                 config,
-                node_id: uuid::Uuid::new_v4().to_string(),
+                node_id: rume_foundation::id::uuid_v4().to_string(),
                 channels: RwLock::new(HashMap::new()),
                 pubsub: None,
                 pubsub_tasks: Mutex::new(HashMap::new()),

@@ -20,7 +20,7 @@ pub struct LeaseId(String);
 impl LeaseId {
     /// Creates a new unique lease identifier.
     pub fn new() -> Self {
-        Self(format!("lease-{}", uuid::Uuid::new_v4()))
+        Self(format!("lease-{}", rume_foundation::id::uuid_v4()))
     }
 
     /// Returns the underlying string representation of the lease identifier.
@@ -200,7 +200,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
         max_keys: usize,
         window: Duration,
     ) -> BoxFuture<'a, Result<bool, CacheError>> {
-        let unique_id = format!("lease-{}", uuid::Uuid::new_v4());
+        let unique_id = format!("lease-{}", rume_foundation::id::uuid_v4());
         Box::pin(async move {
             self.record_key(tenant_id, &unique_id, Some(window), max_keys)
                 .await
@@ -522,7 +522,7 @@ mod redis_store {
         ) -> BoxFuture<'a, Result<bool, CacheError>> {
             // Use UUID instead of SystemTime nanos to avoid lease-id collisions when concurrent
             // requests share the same nanosecond across multi-instance nodes.
-            let unique_id = format!("lease-{}", uuid::Uuid::new_v4());
+            let unique_id = format!("lease-{}", rume_foundation::id::uuid_v4());
             Box::pin(async move {
                 self.record_key(tenant_id, &unique_id, Some(window), max_keys)
                     .await

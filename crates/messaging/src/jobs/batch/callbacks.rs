@@ -1,7 +1,5 @@
 use std::time::{Duration, Instant};
 
-use uuid::Uuid;
-
 use crate::jobs::error::JobError;
 use crate::jobs::job::{QueuedJob, RawJob};
 use crate::jobs::queue::JobQueue;
@@ -55,7 +53,7 @@ impl JobBatch {
             && store.try_claim_then(&self.id).await?
         {
             let queued = QueuedJob {
-                id: Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 name,
                 queue: "default".to_string(),
                 priority: 0,
@@ -91,7 +89,7 @@ impl JobBatch {
             && store.try_claim_finally(&self.id).await?
         {
             let queued = QueuedJob {
-                id: Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 name,
                 queue: "default".to_string(),
                 priority: 0,

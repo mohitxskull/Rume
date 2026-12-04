@@ -145,7 +145,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
         Box::pin(async move {
             const BATCH_CLAIM_LEASE_MS: i64 = 60_000;
             let dialect = self.backend.dialect();
-            let claim_token = uuid::Uuid::new_v4().to_string();
+            let claim_token = rume_foundation::id::uuid_v4().to_string();
 
             // Phase 1 (short DB transaction — ZERO network I/O):
             // Why: decoupling DB locks from `BillingSink` network I/O prevents a slow
@@ -300,7 +300,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                             return Err(MeteringError::Store(err.to_string()));
                         }
                     };
-                    let batch_id = uuid::Uuid::new_v4().to_string();
+                    let batch_id = rume_foundation::id::uuid_v4().to_string();
                     let insert_batch_stmt = dialect.select(
                         sql::PG_USAGE_METERING_BATCH_INSERT,
                         sql::MYSQL_USAGE_METERING_BATCH_INSERT,

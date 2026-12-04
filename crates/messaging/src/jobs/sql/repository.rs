@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use rume_foundation::sql::SqlDialect;
-use uuid::Uuid;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::{BoxFuture, Job, QueuedJob, RawJob};
@@ -87,7 +86,7 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
         let sql = JobSql::for_dialect(dialect);
         let lease_duration = self.default_lease_duration;
         let lease_duration_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
-        let new_lease_token = Uuid::new_v4().to_string();
+        let new_lease_token = rume_foundation::id::uuid_v4().to_string();
 
         match dialect {
             SqlDialect::Postgres | SqlDialect::Sqlite => {
@@ -207,7 +206,7 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
     }
 
     fn enqueue_raw(&self, job: RawJob, delay: Duration) -> BoxFuture<'_, Result<String, JobError>> {
-        let id = Uuid::new_v4().to_string();
+        let id = rume_foundation::id::uuid_v4().to_string();
         let backend = self.backend();
         let dialect = backend.dialect();
         let sql = JobSql::for_dialect(dialect);

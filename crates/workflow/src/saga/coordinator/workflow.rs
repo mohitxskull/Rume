@@ -379,7 +379,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
     /// Callers that need the mutated `Ctx` or rollback intent preserved across transient
     /// storage failures should use [`Saga::run_recoverable`].
     pub async fn run(&self, ctx: Ctx) -> Result<SagaReport<Ctx>, SagaError> {
-        let saga_id = uuid::Uuid::new_v4().to_string();
+        let saga_id = rume_foundation::id::uuid_v4().to_string();
         self.run_with_id(&saga_id, ctx).await
     }
 
@@ -389,7 +389,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
         &self,
         ctx: Ctx,
     ) -> Result<SagaReport<Ctx>, SagaRecoveryError<Ctx>> {
-        let saga_id = uuid::Uuid::new_v4().to_string();
+        let saga_id = rume_foundation::id::uuid_v4().to_string();
         self.run_with_id_recoverable(&saga_id, ctx).await
     }
 

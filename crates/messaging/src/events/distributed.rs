@@ -110,7 +110,7 @@ impl DistributedEventBus {
     /// Creates a new distributed event bus with a fresh unique `node_id`.
     pub fn new(local: EventBus, pubsub: Arc<dyn PubSub>) -> Self {
         Self {
-            node_id: Uuid::new_v4(),
+            node_id: rume_foundation::id::uuid_v4(),
             local,
             pubsub,
             bridge_starters: BridgeStarters::default(),

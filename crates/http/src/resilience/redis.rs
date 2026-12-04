@@ -97,7 +97,7 @@ impl RedisRateLimiter {
 
         let window_ms = Self::effective_window_ms(self.config.window);
         let max_req = self.config.max_requests as i64;
-        let rand_id = uuid::Uuid::new_v4().to_string();
+        let rand_id = rume_foundation::id::uuid_v4().to_string();
 
         // Why: `redis.replicate_commands()` is required on Redis < 7.0 before calling
         // non-deterministic `TIME` followed by write commands (`ZREMRANGEBYSCORE`, `ZADD`,

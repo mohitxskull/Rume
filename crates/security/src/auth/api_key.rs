@@ -6,8 +6,6 @@ use std::sync::Arc;
 use crate::sql;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::distr::Alphanumeric;
-use rand::{Rng as _, RngExt as _};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
@@ -125,12 +123,16 @@ fn generate_api_key(
     expires_at: Option<u64>,
     now_epoch_sec: u64,
 ) -> IssuedApiKey {
-    let mut rng = rand::rng();
-    let prefix_rand: String = (0..12)
-        .map(|_| char::from(rng.sample(Alphanumeric)))
+    const ALPHANUMERIC: &[u8; 62] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut prefix_bytes = [0u8; 12];
+    rume_foundation::id::fill_bytes(&mut prefix_bytes);
+    let prefix_rand: String = prefix_bytes
+        .iter()
+        .map(|byte| char::from(ALPHANUMERIC[(*byte as usize) % ALPHANUMERIC.len()]))
         .collect();
     let mut secret_bytes = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(secret_bytes.as_mut());
+    rume_foundation::id::fill_bytes(secret_bytes.as_mut());
     let secret_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
     let plaintext = format!("rk_{prefix_rand}_{}", *secret_b64);
     let prefix = plaintext[..12].to_string();
@@ -138,7 +140,7 @@ fn generate_api_key(
 
     IssuedApiKey {
         record: ApiKeyRecord {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: rume_foundation::id::uuid_v4().to_string(),
             prefix,
             key_hash,
             user_id: user_id.to_string(),

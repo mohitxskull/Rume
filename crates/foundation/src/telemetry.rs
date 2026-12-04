@@ -50,7 +50,7 @@ pub struct RequestId(pub String);
 impl RequestId {
     /// Generate a new, unique UUID v4 formatted request ID backed by the OS CSPRNG.
     pub fn generate() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
+        Self(crate::id::uuid_v4().to_string())
     }
 
     /// Access the underlying string slice.

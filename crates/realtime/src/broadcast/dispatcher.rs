@@ -1034,7 +1034,7 @@ mod tests {
             job: RawJob,
             delay: Duration,
         ) -> BoxFuture<'_, Result<String, JobError>> {
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = rume_foundation::id::uuid_v4().to_string();
             self.jobs.lock().push(QueuedJob {
                 id: id.clone(),
                 name: job.name,

@@ -1,7 +1,5 @@
 //! `OutboxRepository` / `TransactionalOutbox` implementations for [`SqlOutboxRepository`].
 
-use uuid::Uuid;
-
 use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use rume_foundation::sql::SqlDialect;
 
@@ -76,7 +74,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
             let mut claimed = Vec::with_capacity(rows.len());
             for row in &rows {
                 let mut msg = parse_outbox_row(row, dialect)?;
-                let token = Uuid::new_v4().to_string();
+                let token = rume_foundation::id::uuid_v4().to_string();
                 match dialect {
                     SqlDialect::Postgres => {
                         // Why: the historical batch `UPDATE ... FROM unnest($1,$2)` cannot be

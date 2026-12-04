@@ -381,7 +381,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             let dialect = self.backend.dialect();
             let now_ms = now.timestamp_millis();
             let leased_until = lease_deadline(now, lease);
-            let token = uuid::Uuid::new_v4().to_string();
+            let token = rume_foundation::id::uuid_v4().to_string();
 
             // Why: the read and the lease stamp share one transaction. On
             // PostgreSQL/MySQL the row lock serializes competing claims;

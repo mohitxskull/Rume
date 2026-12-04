@@ -187,7 +187,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             }
 
             let new_session = Session {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 ..old_session
             };
             let params = upsert_params(&new_session, current_epoch_secs())?;

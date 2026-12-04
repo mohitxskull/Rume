@@ -391,7 +391,8 @@ impl CacheBackend for RedisCacheBackend {
 
     fn invalidate_tag_keys(&self, tag: &str) -> BoxFuture<'_, Result<Vec<String>, CacheError>> {
         let tk = self.tag_set_key(tag);
-        let staging_key = self.tag_evict_key(tag, &uuid::Uuid::new_v4().simple().to_string());
+        let staging_key =
+            self.tag_evict_key(tag, &rume_foundation::id::uuid_v4().simple().to_string());
         let persist_key = self.tag_persist_key(tag);
         let val_prefix = format!("{{{}}}:val:", self.namespace.prefix());
         Box::pin(async move {

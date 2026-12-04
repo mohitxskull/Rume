@@ -7,6 +7,7 @@ pub mod config;
 pub mod env;
 pub mod error;
 pub mod health;
+pub mod id;
 pub mod paths;
 pub mod runtime;
 pub mod sql;

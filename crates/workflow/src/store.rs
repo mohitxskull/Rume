@@ -24,7 +24,7 @@ pub struct RunId(String);
 impl RunId {
     /// Generates a random UUID v4 run ID.
     pub fn generate() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
+        Self(rume_foundation::id::uuid_v4().to_string())
     }
 
     /// Returns the ID as a string slice.
@@ -414,7 +414,7 @@ impl Store for InMemoryStore {
             if run.status.is_terminal() || run.leased_until.is_some_and(|until| until > now) {
                 return Ok(None);
             }
-            run.lease_token = Some(uuid::Uuid::new_v4().to_string());
+            run.lease_token = Some(rume_foundation::id::uuid_v4().to_string());
             run.leased_until = Some(lease_deadline(now, lease));
             Ok(Some(run.clone()))
         })

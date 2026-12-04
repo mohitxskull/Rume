@@ -217,7 +217,7 @@ impl SagaStore for RedisSagaStore {
         &'a self,
         record: &'a SagaRecord,
     ) -> BoxFuture<'a, Result<String, SagaError>> {
-        let token = uuid::Uuid::new_v4().to_string();
+        let token = rume_foundation::id::uuid_v4().to_string();
         Box::pin(async move {
             self.save_record_cas_with_claim(record, 0, Some(&token))
                 .await?;
@@ -285,7 +285,7 @@ impl SagaStore for RedisSagaStore {
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
-            let token = uuid::Uuid::new_v4().to_string();
+            let token = rume_foundation::id::uuid_v4().to_string();
             let ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
 
             let acquired: Option<String> = redis::cmd("SET")

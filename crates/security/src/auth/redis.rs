@@ -199,7 +199,7 @@ impl SessionStore for RedisSessionStore {
 
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
         let old_key = self.key(old_id);
-        let new_id = uuid::Uuid::new_v4().to_string();
+        let new_id = rume_foundation::id::uuid_v4().to_string();
         let new_key = self.key(&new_id);
 
         Box::pin(async move {

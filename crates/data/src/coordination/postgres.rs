@@ -4,7 +4,6 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use sqlx::{PgPool, Row};
-use uuid::Uuid;
 
 use crate::coordination::error::CoordinationError;
 use crate::coordination::leader::{LeaderElector, LeaderLease};
@@ -81,7 +80,7 @@ impl DistributedLock for PostgresDistributedLock {
             // so pool checkout and query RTT count against the local lease deadline (`RC-01`).
             let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
-            let lease_id = Uuid::new_v4().to_string();
+            let lease_id = rume_foundation::id::uuid_v4().to_string();
 
             let row = sqlx::query(LOCK_ACQUIRE_SQL)
                 .bind(&res)

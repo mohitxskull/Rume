@@ -252,7 +252,7 @@ impl SessionStore for InMemorySessionStore {
             state.prune_expired(now);
 
             let new_session = Session {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 user_id: existing.user_id,
                 tenant_id: existing.tenant_id.clone(),
                 roles: existing.roles,

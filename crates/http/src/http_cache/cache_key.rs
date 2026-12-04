@@ -71,7 +71,7 @@ pub(super) async fn bump_generation(backend: &dyn CacheBackend, gen_key: &str, t
     // any prior counter. A sequential `u64` RMW counter resets to `1` whenever `gen_key`
     // expires or is evicted, which can collide with a still-live entry cached under
     // generation `1` and resurrect stale data (`RC-03`).
-    let token = uuid::Uuid::new_v4().as_u128();
+    let token = rume_foundation::id::uuid_v4().as_u128();
     let _ = backend
         .set(
             gen_key,

@@ -4,8 +4,6 @@ use std::fmt::Debug;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use uuid::Uuid;
-
 use crate::cache::redis::RedisCacheBackend;
 use crate::coordination::error::CoordinationError;
 use crate::coordination::lock::{
@@ -152,7 +150,7 @@ impl DistributedLock for RedisDistributedLock {
 
             let lock_key = self.lock_key(&res);
             let fence_key = self.fence_key(&res);
-            let lease_id = Uuid::new_v4().to_string();
+            let lease_id = rume_foundation::id::uuid_v4().to_string();
 
             // Why: Check contention first, then increment the fencing counter before writing
             // the lease. Because Lua scripts run atomically in Redis, a contended call still

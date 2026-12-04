@@ -74,7 +74,7 @@ impl RealtimeTicketSigner {
             subject: subject.into(),
             expires_at: now.saturating_add(ttl_secs.max(1)),
             issued_at: now,
-            nonce: uuid::Uuid::new_v4().to_string(),
+            nonce: rume_foundation::id::uuid_v4().to_string(),
             metadata,
         };
         self.signer
@@ -148,7 +148,8 @@ impl SocketId {
     /// A generated ID can never match a `to_others` exclusion (the client does
     /// not know it), which keeps the default behavior "deliver everything".
     pub fn into_socket_id(self) -> String {
-        self.0.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        self.0
+            .unwrap_or_else(|| rume_foundation::id::uuid_v4().to_string())
     }
 }
 

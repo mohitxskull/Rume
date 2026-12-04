@@ -6,7 +6,6 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use thiserror::Error;
-use uuid::Uuid;
 
 /// Status outcome of an audited event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +52,7 @@ impl AuditRecord {
         let timestamp_ms = rume_foundation::time::now().timestamp_millis().max(0) as u64;
 
         Self {
-            id: Uuid::new_v4().to_string(),
+            id: rume_foundation::id::uuid_v4().to_string(),
             timestamp_ms,
             actor_id: None,
             action: action.into(),

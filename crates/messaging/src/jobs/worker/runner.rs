@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use tokio::time::sleep;
 use tracing::Instrument;
-use uuid::Uuid;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::QueuedJob;
@@ -158,7 +157,7 @@ impl<Q: JobQueue> JobWorker<Q> {
         let (poll_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (abort_tx, _) = tokio::sync::watch::channel(false);
-        let worker_id = format!("worker-{}", Uuid::new_v4());
+        let worker_id = format!("worker-{}", rume_foundation::id::uuid_v4());
         Self {
             worker_id,
             queue,

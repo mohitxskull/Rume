@@ -228,8 +228,8 @@ impl CsrfConfig {
     /// Auto-generates a cryptographically strong 32-byte HMAC secret for token signing.
     pub fn with_random_secret(mut self) -> Self {
         let mut secret = Vec::with_capacity(32);
-        secret.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        secret.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
+        secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
         self.secret = Some(Zeroizing::new(secret));
         self
     }
@@ -301,7 +301,7 @@ impl CsrfConfig {
     }
 
     fn generate_token_at(&self, binding_context: &str, issued_at_secs: u64) -> String {
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let nonce = rume_foundation::id::uuid_v4().simple().to_string();
         if let Some(secret) = &self.secret {
             let sig = compute_csrf_hmac(secret, binding_context, issued_at_secs, &nonce);
             format!("{nonce}.{issued_at_secs:x}.{sig}")

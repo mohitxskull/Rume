@@ -7,7 +7,6 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt};
 use rume_foundation::ssrf::{SsrfSafeDnsResolver, validate_host};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::signer::sign_webhook_payload;
 use super::store::{WebhookDeliveryRecord, WebhookDeliveryStatus, WebhookDeliveryStore};
@@ -329,7 +328,7 @@ impl WebhookDispatcher {
                             + chrono::Duration::from_std(DEFAULT_WEBHOOK_CLAIM_LEASE)
                                 .unwrap_or_default();
                         let mut record = WebhookDeliveryRecord {
-                            id: Uuid::new_v4().to_string(),
+                            id: rume_foundation::id::uuid_v4().to_string(),
                             endpoint_id: endpoint.id.clone(),
                             event_type,
                             payload: payload_str,
