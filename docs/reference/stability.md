@@ -34,7 +34,7 @@ before and after 1.0.
 | Tier | Promise | Crates |
 | --- | --- | --- |
 | 1 — Framework surface | Breaking changes require a ledger entry and a migration note. | `rume`, `rume-foundation`, `rume-app`, `rume-http`, `rume-data`, `rume-security`, `rume-messaging`, `rume-testing`, `rume-observability` |
-| 2 — Stabilizing | APIs may change between minor releases as features settle. | `rume-views`, `rume-ui`, `rume-workflow`, `rume-manifest`, `rume-grpc`, `rume-graphql`, `rume-enterprise`, `rume-ai`, `rume-docs-mcp` |
+| 2 — Stabilizing | APIs may change between minor releases as features settle. | `rume-views`, `rume-ui`, `rume-workflow`, `rume-manifest`, `rume-grpc`, `rume-graphql`, `rume-enterprise`, `rume-ai` |
 | 3 — Tooling and internals | No API promise; may change in any release. | `rume-macros` (generated surface follows the facade), `rume-cli` (commands and flags), `rume-crash`, `xtask` |
 
 Tier 3 does not mean unstable behavior: it means the surface is either

@@ -1,11 +1,11 @@
-//! `rume-docs-mcp`: stdio MCP server for Rume docs and source.
+//! `rume-docs mcp`: stdio MCP server for docs and source.
 
 use std::path::PathBuf;
 
-use rume_docs_mcp::{DocsIndex, DocsMcpServer, IndexConfig, VersionSource};
+use super::{DocsIndex, DocsMcpServer, IndexConfig, VersionSource};
 
-#[tokio::main]
-async fn main() {
+/// Runs the stdio MCP server with the given arguments (after `mcp`).
+pub async fn run(args: Vec<String>) {
     let mut source = PathBuf::from(".");
     let mut version = std::env::var("RUME_DOCS_VERSION").ok();
     let mut sha = std::env::var("RUME_DOCS_SHA").ok();
@@ -14,7 +14,6 @@ async fn main() {
     let mut no_source = false;
     let mut allow_sources: Vec<String> = Vec::new();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -131,13 +130,13 @@ async fn main() {
         return;
     }
 
-    rume_docs_mcp::run_stdio(&server).await;
+    super::run_stdio(&server).await;
 }
 
 fn print_help() {
     println!(
-        "rume-docs-mcp: read-only docs and source MCP server\n\n\
-         Usage: rume-docs-mcp [--source <path>] [--version <version>] [--sha <sha>]\n\
+        "rume-docs mcp: read-only docs and source MCP server\n\n\
+         Usage: rume-docs mcp [--source <path>] [--version <version>] [--sha <sha>]\n\
                               [--allow-source <path>]... [--no-source] [--json]\n\n\
          Options:\n\
            -s, --source <path>   Repository root for the single-version index (default: .)\n\

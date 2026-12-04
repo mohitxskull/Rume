@@ -58,7 +58,7 @@ impl DocsError {
         match self {
             Self::PathNotAllowed(_) => format!(
                 "Source tools only read allowlisted files ({}). Run list_source to see indexed paths.",
-                crate::index::SOURCE_ALLOWLIST.join(", ")
+                crate::docs_mcp::index::SOURCE_ALLOWLIST.join(", ")
             ),
             Self::NotFound(_) => {
                 "Run list_docs or list_source to see what this server has indexed.".to_string()

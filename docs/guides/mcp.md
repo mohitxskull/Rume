@@ -5,7 +5,7 @@ tags: [mcp, ai, cli, docs, tooling, skill, http]
 crate: tooling
 capability: mcp
 version: 0.1
-summary: The rume CLI ships the project MCP server. rume mcp exposes a project's manifest, routes, modules, config, OpenAPI, SQL linting, diagnostics, and prompts over stdio or stateless Streamable HTTP; the separate rume-docs-mcp extension indexes documentation and allowlisted source. The CLI also renders agent rules, context, and prompts, and the rume skill packages guidance for agents.
+summary: The rume CLI ships the project MCP server. rume mcp exposes a project's manifest, routes, modules, config, OpenAPI, SQL linting, diagnostics, and prompts over stdio or stateless Streamable HTTP; the docs app additionally serves a docs/source MCP over stdio (rume-docs mcp) and HTTP (/docs/mcp). The CLI also renders agent rules, context, and prompts, and the rume skill packages guidance for agents.
 ---
 
 # MCP servers
@@ -77,26 +77,28 @@ Every request is authenticated with a bearer token unless `--no-auth` was
 passed on a loopback bind. Non-loopback binds require both `--allow-remote`
 and a token.
 
-## Docs/source MCP: `rume-docs-mcp`
+## Docs/source MCP: `rume-docs mcp`
 
 ```bash
-rume-docs-mcp [--source <repo-root>] [--version <ver>] [--sha <sha>] [--json]
+rume-docs mcp [--source <repo-root>] [--version <ver>] [--sha <sha>]
+              [--allow-source <path>]... [--no-source] [--json]
 ```
 
-The docs/source MCP server is the `rume-docs-mcp` extension binary, not a
-framework CLI command. It indexes the docs tree and allowlisted source from
-`--source` (default the current directory). `--version` defaults to
-`RUME_DOCS_VERSION`; `--sha` defaults to `RUME_DOCS_SHA` or `unknown`, and
-`RUME_DOCS_VERSIONS` serves multiple checkouts. See
-[Extensions → Docs MCP](../extensions/docs-mcp.md) for the full reference.
+The docs MCP is served by the docs application binary (`rume-docs`, from
+`apps/docs`), not by the framework CLI. It indexes the docs tree and
+allowlisted source from `--source` (default the current directory).
+`--version` defaults to `RUME_DOCS_VERSION`; `--sha` defaults to
+`RUME_DOCS_SHA` or `unknown`, and `RUME_DOCS_VERSIONS` serves multiple
+checkouts. `--allow-source` replaces the default source allowlist and
+`--no-source` indexes documentation only.
 
 Tools: `search_docs`, `read_doc`, `list_docs`, `grep_docs`, `search_source`,
 `read_source`, `list_source`, `grep_source`, `crate_map`, and `explain_error`.
 `read_doc` supports heading scoping and pagination; source tools only read
 allowlisted repository files.
 
-The `rume-docs-mcp` binary accepts `--json` and a multi-version
-`RUME_DOCS_VERSIONS` list of `label=path` entries.
+The docs site also serves the same MCP over HTTP at `/docs/mcp`
+(stateless Streamable HTTP).
 
 ## AI tooling: `rume ai:*`
 
@@ -131,9 +133,9 @@ Prefer a project-local install so the skill matches the project's Rume version.
 
 ## Shipped vs planned
 
-Shipped: the `rume mcp` stdio and HTTP transports, the `rume-docs-mcp` docs
-MCP extension, `rume ai:rules`, `rume ai:context`, `rume ai:prompt`, and the
-`rume` skill directory.
+Shipped: the `rume mcp` stdio and HTTP transports, the docs MCP served by
+`rume-docs` (stdio and `/docs/mcp`), `rume ai:rules`, `rume ai:context`,
+`rume ai:prompt`, and the `rume` skill directory.
 
 Planned (not implemented in this repository): a hosted public docs MCP at
 `https://rume.dev/docs/mcp` (final host may change), per-version site content,

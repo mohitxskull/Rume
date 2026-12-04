@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use crate::index::{DocsIndex, VersionSource};
+use crate::docs_mcp::index::{DocsIndex, VersionSource};
 
 pub fn write(root: &Path, path: &str, contents: &str) {
     let full = root.join(path);

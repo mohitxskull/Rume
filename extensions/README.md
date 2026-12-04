@@ -12,8 +12,8 @@ An extension:
    crate) as a normal dependency. Never reach into private framework internals.
 2. **Is one-way.** `extensions/* → crates/*` is allowed; `crates/* →
    extensions/*` is not.
-3. **Owns its docs.** Every extension ships a README and a page under
-   `docs/extensions/`, linked from the docs index.
+3. **Owns its docs.** Every extension ships a README and a documentation page,
+   linked from the docs index.
 4. **Owns its tests and example.** Extensions are tested against the public
    facade alone, which proves they do not secretly rely on internals.
 5. **Is publish-ready.** Description, license, repository, keywords, and a
@@ -23,9 +23,8 @@ An extension:
 
 ## Current extensions
 
-| Crate | Purpose |
-| --- | --- |
-| `rume-docs-mcp` | Documentation/source MCP server usable by any docs tree. |
+None ship right now. The documentation MCP moved into `apps/docs` because the
+docs application is its only consumer.
 
 Planned: `rume-inertia`, `rume-ui-shadcn`, `rume-ui-mantine`, `rume-vite`,
 `rume-nextjs`.
@@ -40,5 +39,5 @@ extensions/<name>/
   tests/
 ```
 
-Add it to the workspace `members`, document it in `docs/extensions/<name>.md`,
-and keep the dependency direction one-way.
+Add it to the workspace `members`, document it in the docs tree, and keep the
+dependency direction one-way.

@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::error::DocsError;
-use crate::frontmatter;
-pub use crate::frontmatter::Frontmatter;
+use crate::docs_mcp::error::DocsError;
+use crate::docs_mcp::frontmatter;
+pub use crate::docs_mcp::frontmatter::Frontmatter;
 
 /// Maximum serialized size of one tool response.
 pub const MAX_RESPONSE_BYTES: usize = 30 * 1024;
@@ -226,19 +226,6 @@ pub struct VersionIndex {
 /// bounded by [`MAX_SOURCE_FILE_BYTES`] and only the [`SOURCE_ALLOWLIST`]
 /// trees are read, so startup cost and memory stay linear in the number of
 /// served checkouts.
-///
-/// ```no_run
-/// use rume_docs_mcp::{DocsIndex, IndexConfig};
-///
-/// let index = DocsIndex::build_with_config(
-///     "/path/to/repo",
-///     "0.1.0",
-///     "abc123",
-///     &IndexConfig::docs_only(),
-/// )
-/// .expect("index the docs tree");
-/// let _hits = index.search_docs("routing", 5);
-/// ```
 #[derive(Debug, Clone)]
 pub struct DocsIndex {
     versions: BTreeMap<String, VersionIndex>,
@@ -1633,7 +1620,7 @@ fn json_len(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{fixture, version_fixture};
+    use crate::docs_mcp::test_support::{fixture, version_fixture};
 
     #[test]
     fn sections_split_on_headings() {

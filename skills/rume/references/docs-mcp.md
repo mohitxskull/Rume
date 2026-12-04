@@ -1,13 +1,15 @@
 # Docs MCP (documentation and source)
 
-Status: **shipped locally** as the `rume-docs-mcp` extension (stdio). The hosted public
-endpoint at `https://rume.dev/docs/mcp` is **planned** (not yet shipped).
+Status: **shipped locally** by the docs application (`rume-docs mcp` for stdio, and
+`/docs/mcp` over HTTP). The hosted public endpoint at `https://rume.dev/docs/mcp` is
+**planned** (not yet shipped).
 
-`rume-docs-mcp` indexes the docs tree and allowlisted source from a checkout
-and serves them over stdio. The planned hosted server would be remote MCP over
-Streamable HTTP at `https://rume.dev/docs/mcp` (final host may change):
-stateless, read-only, rate-limited, serving Rume documentation and source
-version-matched to a released tag.
+`rume-docs mcp` indexes the docs tree and allowlisted source from a checkout
+and serves them over stdio; the docs site serves the same MCP over HTTP. The
+planned hosted server would be remote MCP over Streamable HTTP at
+`https://rume.dev/docs/mcp` (final host may change): stateless, read-only,
+rate-limited, serving Rume documentation and source version-matched to a
+released tag.
 
 ## When to use it
 
@@ -32,7 +34,7 @@ the project MCP (`references/project-mcp.md`).
 - Default: latest stable. Every response echoes the version and git SHA used.
 - Unknown version: the server returns a structured error listing available
   versions; choose one and retry.
-- Contributors/offline: `rume-docs-mcp --source .` serves the working checkout
+- Contributors/offline: `rume-docs mcp --source .` serves the working checkout
   (`--version` and `--sha` label the responses). It also indexes multiple
   versions from `RUME_DOCS_VERSIONS` (`label=path,...`).
 
@@ -76,9 +78,9 @@ the project MCP (`references/project-mcp.md`).
 
 ## Content and privacy
 
-- Source allowlist: `crates/`, `workbench/`, `Cargo.toml`, `README.md`,
-  `SECURITY.md`, and published docs. Never indexed: `.git`, `target`,
-  `prompts`, `.agents`, local `AGENTS.md`, `.env`, or secrets.
+- Source allowlist: `src/`, `crates/`, `apps/`, `extensions/`, `workbench/`,
+  `Cargo.toml`, `README.md`, `SECURITY.md`, and published docs. Never indexed:
+  `.git`, `target`, `prompts`, `.agents`, local `AGENTS.md`, `.env`, or secrets.
 - Send only framework queries: public API names, crate names, doc slugs, and
   error messages. Never send project source, config values, SQL, traces, or
   customer data.

@@ -7,9 +7,9 @@ use rume_ai::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::error::DocsError;
-use crate::index::{DocsIndex, MAX_RESPONSE_BYTES};
-use crate::tools;
+use crate::docs_mcp::error::DocsError;
+use crate::docs_mcp::index::{DocsIndex, MAX_RESPONSE_BYTES};
+use crate::docs_mcp::tools;
 
 /// Outcome of one HTTP POST carrying a JSON-RPC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,11 +39,6 @@ impl DocsMcpServer {
     /// Creates a server that shares an index with another owner.
     pub fn from_shared(index: Arc<DocsIndex>) -> Self {
         Self { index }
-    }
-
-    /// The index this server answers from.
-    pub fn index(&self) -> &DocsIndex {
-        &self.index
     }
 
     /// The tool catalog advertised by `tools/list`.
@@ -98,16 +93,6 @@ impl DocsMcpServer {
             }
             other => self.handle_single(other),
         }
-    }
-
-    /// Handles one JSON-RPC message received over a transport such as HTTP.
-    ///
-    /// Returns `None` for notifications and batches made only of
-    /// notifications. The stdio loop uses [`Self::handle_line`]; HTTP handlers
-    /// use [`Self::handle_http`], which adds status classification without
-    /// duplicating any dispatch logic.
-    pub async fn handle_message(&self, message: &str) -> Option<String> {
-        self.handle_line(message).await
     }
 
     /// Handles one HTTP POST body carrying a JSON-RPC request or batch.
@@ -192,7 +177,7 @@ impl DocsMcpServer {
                 "tools": { "listChanged": false }
             },
             "serverInfo": {
-                "name": "rume-docs-mcp",
+                "name": "rume-docs",
                 "version": self.index.version
             },
             "instructions": "Read-only MCP server for Rume documentation and source. Every response is bounded to 30 KB and carries the Rume version and source SHA. Source tools only read allowlisted repository files."
@@ -251,7 +236,7 @@ fn extract_id(value: &Value) -> Id {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{fixture, version_fixture};
+    use crate::docs_mcp::test_support::{fixture, version_fixture};
 
     fn server() -> (tempfile::TempDir, DocsMcpServer) {
         let (dir, index) = fixture();
@@ -286,7 +271,7 @@ mod tests {
             json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }),
         );
         assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+        assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs");
         assert_eq!(response["result"]["serverInfo"]["version"], "0.1.0");
         assert!(response["result"]["capabilities"]["tools"].is_object());
 
@@ -357,7 +342,10 @@ mod tests {
             "tools/call",
             json!({ "name": "search_docs", "arguments": { "query": "routing", "version": "9.9.9" } }),
         );
-        assert_eq!(response["error"]["code"], crate::error::VERSION_UNAVAILABLE);
+        assert_eq!(
+            response["error"]["code"],
+            crate::docs_mcp::error::VERSION_UNAVAILABLE
+        );
         assert_eq!(response["error"]["data"]["requested"], "9.9.9");
         assert_eq!(response["error"]["data"]["available"][0], "0.1.0");
         assert!(response["error"]["data"]["help"].is_string());
@@ -413,7 +401,10 @@ mod tests {
                 "arguments": { "path": "crates/alpha/src/lib.rs", "version": "9.9" }
             }),
         );
-        assert_eq!(unknown["error"]["code"], crate::error::VERSION_UNAVAILABLE);
+        assert_eq!(
+            unknown["error"]["code"],
+            crate::docs_mcp::error::VERSION_UNAVAILABLE
+        );
         assert_eq!(unknown["error"]["data"]["available"], json!(["0.1", "0.2"]));
     }
 
@@ -425,7 +416,10 @@ mod tests {
             "tools/call",
             json!({ "name": "read_source", "arguments": { "path": ".env" } }),
         );
-        assert_eq!(response["error"]["code"], crate::error::PATH_NOT_ALLOWED);
+        assert_eq!(
+            response["error"]["code"],
+            crate::docs_mcp::error::PATH_NOT_ALLOWED
+        );
         assert!(response["error"]["data"]["path"].is_string());
     }
 
@@ -451,7 +445,7 @@ mod tests {
             panic!("initialize must return JSON, got {reply:?}");
         };
         let response: Value = serde_json::from_str(&body).expect("JSON response");
-        assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+        assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs");
 
         let reply = runtime.block_on(server.handle_http(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"RouteSpec"}}}"#,
@@ -511,6 +505,9 @@ mod tests {
             panic!("tools/call must return JSON, got {reply:?}");
         };
         let response: Value = serde_json::from_str(&body).expect("JSON response");
-        assert_eq!(response["error"]["code"], crate::error::PATH_NOT_ALLOWED);
+        assert_eq!(
+            response["error"]["code"],
+            crate::docs_mcp::error::PATH_NOT_ALLOWED
+        );
     }
 }

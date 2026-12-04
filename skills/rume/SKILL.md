@@ -16,7 +16,7 @@ Route the question before reading anything, then cite what you used.
    `--http`). It reads the app manifest: modules, routes, config, and OpenAPI.
 2. **Framework/API/source question** ("which crate owns the realtime hub?",
    "show me `RealtimeHub::publish`", "why did E0277 happen?") → use the docs MCP.
-   Prefer the local `rume-docs-mcp` extension when a checkout is available; the hosted
+   Prefer `rume-docs mcp` when a checkout is available; the hosted
    docs MCP at `https://rume.dev/docs/mcp` is planned (final host may change).
    Pass the Rume version from `Cargo.lock` when known.
 3. **Neither is available** → use the CLI: `rume inspect`,
@@ -30,7 +30,7 @@ tool exists.
 | Surface | Entry point | Status |
 |---|---|---|
 | Project MCP | `rume mcp` | available: stdio; HTTP with `--http` |
-| Docs MCP | `rume-docs-mcp` | available: stdio |
+| Docs MCP | `rume-docs mcp` | available: stdio and `/docs/mcp` |
 | Hosted docs MCP | `https://rume.dev/docs/mcp` | planned (not yet shipped) |
 | CLI | `rume <command>` | available (`docs/reference/cli.md`) |
 

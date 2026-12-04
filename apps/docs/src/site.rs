@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::docs_mcp::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
 use axum::Router;
 use axum::extract::{Extension, Path as AxumPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
@@ -18,7 +19,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{StreamExt, stream};
 use rume::RumeBuilder;
-use rume_docs_mcp::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
 use rume_foundation::util::html::escape_html;
 use serde::Deserialize;
 

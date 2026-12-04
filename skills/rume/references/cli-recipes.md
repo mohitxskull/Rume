@@ -98,7 +98,7 @@ rume mcp                              # project MCP over stdio
 rume mcp --http 127.0.0.1:9401         # stateless Streamable HTTP
 rume mcp --allow run-task             # opt into the mutating task tool
 rume mcp --json                       # print the catalog and exit
-rume-docs-mcp --source .            # docs/source MCP over stdio
+rume-docs mcp --source .           # docs/source MCP over stdio
 rume ai:context                       # compact project map
 rume ai:rules --format cursor         # render one rule format
 rume ai:rules --format all --out rules # write every format
@@ -108,7 +108,7 @@ rume ai:prompt "add a route" --include docs/guides/routing.md
 - `rume mcp` is read-only by default; `--read-only` is explicit and conflicts
   with `--allow`. With `--http`, pass `--token` (or `RUME_MCP_TOKEN`), and add
   `--allow-remote` for a non-loopback bind. `--no-auth` is loopback-only.
-- `rume-docs-mcp` indexes a checkout; `--source` defaults to the current
+- `rume-docs mcp` indexes a checkout; `--source` defaults to the current
   directory and `--version`/`--sha` label every response.
 - `ai:rules` formats are `agents`, `claude`, `cursor`, `copilot`, and `all`
   (rules only). `ai:prompt --include` paths must stay under `docs/`; without

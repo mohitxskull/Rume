@@ -301,7 +301,7 @@ async fn mcp_initialize_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(content_type(&headers).starts_with("application/json"));
-    assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+    assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs");
     assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
 }
 
@@ -443,7 +443,7 @@ async fn mcp_post_remains_stateless_after_sse_get() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs-mcp");
+    assert_eq!(response["result"]["serverInfo"]["name"], "rume-docs");
 }
 
 #[tokio::test]

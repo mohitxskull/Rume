@@ -6,7 +6,7 @@
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::server::DocsMcpServer;
+use crate::docs_mcp::server::DocsMcpServer;
 
 /// Serves requests from `reader` and writes responses to `writer` until EOF.
 ///
@@ -55,7 +55,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_support::fixture;
+    use crate::docs_mcp::test_support::fixture;
 
     #[tokio::test]
     async fn serve_answers_requests_and_skips_notifications() {

@@ -226,9 +226,9 @@ and `review-sql`.
 
 ## `docs:mcp`
 
-Moved to the `rume-docs-mcp` extension binary. Run `rume-docs-mcp` directly
-(see [Extensions → Docs MCP](../extensions/docs-mcp.md)); the framework CLI no
-longer embeds docs infrastructure.
+Moved out of the framework CLI. The docs MCP is served by the docs application:
+run `rume-docs mcp` for stdio or use the HTTP endpoint at `/docs/mcp`
+(see [MCP servers](../guides/mcp.md)).
 
 ## `ai:rules`
 

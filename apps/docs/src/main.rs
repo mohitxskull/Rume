@@ -9,6 +9,11 @@ use rume_docs_site::DocsSite;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("mcp") {
+        rume_docs_site::run_mcp(args.collect()).await;
+        return Ok(());
+    }
     let root = std::env::var_os("DOCS_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(find_docs_root);

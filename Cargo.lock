@@ -5837,32 +5837,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "rume-docs-mcp"
-version = "0.1.0"
-dependencies = [
- "rume-ai",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "walkdir",
-]
-
-[[package]]
 name = "rume-docs-site"
 version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
  "rume",
- "rume-docs-mcp",
+ "rume-ai",
  "rume-foundation",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tower",
+ "walkdir",
 ]
 
 [[package]]
