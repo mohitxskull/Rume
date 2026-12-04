@@ -5610,6 +5610,7 @@ dependencies = [
  "rume-observability",
  "rume-security",
  "rume-testing",
+ "rume-ui",
  "rume-views",
  "rume-workflow",
  "rustls",
@@ -6030,6 +6031,13 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "rume-ui"
+version = "0.1.0"
+dependencies = [
+ "rume-views",
 ]
 
 [[package]]

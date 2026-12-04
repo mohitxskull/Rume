@@ -114,6 +114,43 @@ target. `MemoryLiveSource::channel` is the in-memory event source, and
 dependency-free client that subscribes to the endpoint in
 `data-rume-live` and applies id-preserving morph patches.
 
+## UI primitives
+
+`rume-ui` (facade feature `ui`, `rume::ui`) is an optional set of accessible,
+unstyled components built on `rume-views`: buttons, inputs, labels, fields,
+alerts, badges, spinners, visually hidden text, cards, breadcrumbs, skip links,
+tables, and dialogs. They render semantic HTML with the ARIA wiring assistive
+technology needs and no visual design; style them through the `class` hooks.
+
+```rust
+use rume::ui::{Button, ButtonKind, Field, InputKind, Tone, Alert};
+
+let save = Button::new("Save").kind(ButtonKind::Submit).render();
+let email = Field::new("email", "Email")
+    .input(|input| input.kind(InputKind::Email).required(true))
+    .hint("We never share it.")
+    .render();
+let alert = Alert::new("Saved.").tone(Tone::Success).render();
+```
+
+Content parameters accept `Html` as trusted markup and `&str`/`String` as text
+that is escaped through `IntoContent`. Components are plain values with
+`render() -> Html`; there is no component registry and no JavaScript.
+
+## Frontend strategy
+
+API-first, HTML-first, and SPA-first coexist in one application:
+
+- **API-first:** `RouteSpec`, OpenAPI, and `rume openapi ts` for mobile, agents,
+  and multiple clients.
+- **HTML-first:** `rume-views` and `rume-ui` for docs, admin, dashboards, and
+  content.
+- **SPA-first:** bring your own frontend. Inertia is intentionally *not* part of
+  core; it is a supported package-level pattern you can implement with the typed
+  TS client and the broadcast bridge. A future `rume-inertia` package must stay
+  opt-in, ship typed props, handle the `X-Inertia` protocol (409 reloads, 303
+  after mutations), and never add a default JS stack.
+
 ## Related
 
 - [Broadcasting](broadcasting.md)

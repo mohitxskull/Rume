@@ -72,6 +72,8 @@ pub use rume_security::security;
 pub use rume_security::tenant;
 #[cfg(feature = "testing")]
 pub use rume_testing as testing;
+#[cfg(feature = "ui")]
+pub use rume_ui as ui;
 #[cfg(feature = "views")]
 pub use rume_views as views;
 #[cfg(feature = "workflow")]

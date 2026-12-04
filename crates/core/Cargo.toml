@@ -27,6 +27,8 @@ rume-app.workspace = true
 rume-manifest.workspace = true
 # Optional HTML view layer: trusted markup, layouts, and typed head metadata.
 rume-views = { workspace = true, optional = true }
+# Optional accessible, unstyled UI primitives built on the view layer.
+rume-ui = { workspace = true, optional = true }
 # Optional durable workflow engine.
 rume-workflow = { workspace = true, optional = true }
 # Testing helpers, TestApp, TestServer, and declarative harnesses.
@@ -91,6 +93,7 @@ scim = ["rume-http/scim"]
 grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
+ui = ["views", "dep:rume-ui"]
 workflow = ["dep:rume-workflow"]
 
 [dev-dependencies]
