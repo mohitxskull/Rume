@@ -2231,7 +2231,7 @@ async fn container_postgres_rls_enforces_tenant_isolation_via_set_tenant_context
 #[tokio::test]
 async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
     use rume_foundation::time::{TestClock, scope};
-    use rume_http::broadcast::{
+    use rume_realtime::broadcast::{
         Member, PresenceError, PresenceStore, SqlPresenceStore, presence_migration,
     };
     use serde_json::json;

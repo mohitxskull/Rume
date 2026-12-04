@@ -19,6 +19,7 @@ rume-messaging.workspace = true
 rume-security.workspace = true
 # HTTP routing, OpenAPI, validation, and resilience.
 rume-http.workspace = true
+rume-realtime.workspace = true
 # Enterprise SAML/SCIM and Saga workflows.
 rume-enterprise.workspace = true
 # Application builder, lifecycle, and module composition.
@@ -53,6 +54,7 @@ postgres = [
     "rume-messaging/postgres",
     "rume-security/postgres",
     "rume-http/postgres",
+    "rume-realtime/postgres",
     "rume-enterprise/postgres",
     "rume-testing?/postgres",
 ]
@@ -61,6 +63,7 @@ redis = [
     "rume-messaging/redis",
     "rume-security/redis",
     "rume-http/redis",
+    "rume-realtime/redis",
     "rume-enterprise/redis",
 ]
 http-client = ["rume-security/http-client"]

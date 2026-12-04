@@ -911,7 +911,7 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 #[tokio::test]
 async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     use rume_foundation::time::{TestClock, scope};
-    use rume_http::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
+    use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
 
     let _node = common::containers::shared_redis().await;

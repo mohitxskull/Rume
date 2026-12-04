@@ -2,16 +2,16 @@
 title: Broadcasting
 description: Typed real-time channels, broadcast events, presence, queued delivery, and the WebSocket/SSE hub.
 tags: [broadcasting, realtime, presence, channels, websocket, sse]
-crate: rume-http
+crate: rume-realtime
 capability: broadcasting
 version: 0.1
-summary: rume-http's broadcast module bridges typed events to tenant-scoped real-time rooms. Channel names are validated centrally, dispatchers deliver immediately or through a job queue, presence stores track members with heartbeat expiry, and the RealtimeHub serves WebSocket and SSE subscribers with optional PubSub fan-out.
+summary: rume-realtime's broadcast module bridges typed events to tenant-scoped real-time rooms. Channel names are validated centrally, dispatchers deliver immediately or through a job queue, presence stores track members with heartbeat expiry, and the RealtimeHub serves WebSocket and SSE subscribers with optional PubSub fan-out.
 ---
 
 # Broadcasting
 
 `rume::realtime` re-exports the hub and presence migration; broadcast
-dispatchers, channels, and presence stores live in `rume_http::broadcast`.
+dispatchers, channels, and presence stores live in `rume_realtime::broadcast`.
 Channels never carry a tenant: the hub scopes rooms by `(tenant_id, room)`.
 
 ## Channels
@@ -27,7 +27,7 @@ validates an existing wire name.
 ## Broadcast events
 
 ```rust
-use rume_http::broadcast::{Broadcast, BroadcastError, Channel};
+use rume_realtime::broadcast::{Broadcast, BroadcastError, Channel};
 use rume_messaging::events::Event;
 
 #[derive(Clone, serde::Serialize)]

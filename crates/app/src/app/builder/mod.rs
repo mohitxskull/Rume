@@ -378,7 +378,7 @@ where
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
     /// Optional real-time WebSocket/SSE hub.
-    realtime: Option<rume_http::realtime::RealtimeHub>,
+    realtime: Option<rume_realtime::realtime::RealtimeHub>,
     /// Optional protected operational surface.
     ops: Option<crate::app::ops::OpsConfig>,
     /// Optional development instrumentation surface.
@@ -900,8 +900,8 @@ where
         self
     }
 
-    /// Attach a [`rume_http::realtime::RealtimeHub`] to application extensions and graceful shutdown.
-    pub fn realtime(mut self, hub: rume_http::realtime::RealtimeHub) -> Self {
+    /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
+    pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
         self.realtime = Some(hub);
         self
     }
@@ -1590,7 +1590,7 @@ where
     role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
-    realtime: Option<rume_http::realtime::RealtimeHub>,
+    realtime: Option<rume_realtime::realtime::RealtimeHub>,
 }
 
 async fn serve_plain_http<F>(

@@ -11,6 +11,7 @@ rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data.workspace = true
 rume-http.workspace = true
+rume-realtime.workspace = true
 rume-manifest.workspace = true
 axum.workspace = true
 tower.workspace = true

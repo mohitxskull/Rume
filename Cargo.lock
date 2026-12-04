@@ -5697,6 +5697,7 @@ dependencies = [
  "rume-manifest",
  "rume-messaging",
  "rume-observability",
+ "rume-realtime",
  "rume-security",
  "rume-testing",
  "rume-ui",
@@ -5750,6 +5751,7 @@ dependencies = [
  "rume-http",
  "rume-manifest",
  "rume-observability",
+ "rume-realtime",
  "rume-security",
  "rust-embed",
  "rustls",
@@ -6057,6 +6059,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rume-realtime"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "deadpool-redis",
+ "futures-util",
+ "parking_lot 0.13.0",
+ "redis",
+ "reqwest",
+ "rume-data",
+ "rume-foundation",
+ "rume-messaging",
+ "rume-observability",
+ "rume-security",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rume-security"
 version = "0.1.0"
 dependencies = [
@@ -6126,8 +6152,8 @@ dependencies = [
  "axum",
  "futures-util",
  "rume-foundation",
- "rume-http",
  "rume-macros",
+ "rume-realtime",
  "serde",
  "serde_json",
  "thiserror",

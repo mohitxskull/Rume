@@ -1309,8 +1309,8 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
 
 #[tokio::test]
 async fn rume_builder_realtime_attaches_hub_and_drains_on_shutdown() {
-    let hub = rume_http::realtime::RealtimeHub::new(
-        rume_http::realtime::RealtimeConfig::default()
+    let hub = rume_realtime::realtime::RealtimeHub::new(
+        rume_realtime::realtime::RealtimeConfig::default()
             .with_shutdown_drain_timeout(Duration::from_millis(200)),
     );
     let hub_check = hub.clone();
@@ -1324,7 +1324,7 @@ async fn rume_builder_realtime_attaches_hub_and_drains_on_shutdown() {
             .realtime(hub)
             .get(
                 "/hub-node",
-                |axum::Extension(h): axum::Extension<rume_http::realtime::RealtimeHub>| async move {
+                |axum::Extension(h): axum::Extension<rume_realtime::realtime::RealtimeHub>| async move {
                     h.node_id().to_string()
                 },
             )
