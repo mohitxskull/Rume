@@ -13,7 +13,7 @@ use crate::broadcast::error::BroadcastError;
 ///
 /// ```
 /// use rume_messaging::events::Event;
-/// use rume_http::broadcast::{Broadcast, BroadcastError, Channel};
+/// use rume_realtime::broadcast::{Broadcast, BroadcastError, Channel};
 ///
 /// #[derive(Debug, Clone, serde::Serialize)]
 /// struct OrderShipped {
