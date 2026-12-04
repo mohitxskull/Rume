@@ -58,39 +58,64 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Cookie `SameSite` policy.
+///
+/// `None` is only representable together with a `Secure` cookie: the constructor
+/// and [`CsrfConfig::with_same_site`] force `Secure` for it, matching browser
+/// requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SameSitePolicy {
+    /// Send the cookie only on same-site requests.
+    #[default]
+    Strict,
+    /// Send the cookie on same-site and top-level cross-site navigations.
+    Lax,
+    /// Send the cookie on all requests; requires `Secure`.
+    None,
+}
+
+impl SameSitePolicy {
+    /// Parses a `SameSite` value (case-insensitive), defaulting to [`Self::Strict`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "lax" => Self::Lax,
+            "none" => Self::None,
+            _ => Self::Strict,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+
+    fn requires_secure(self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// CSRF protection configuration.
+///
+/// Fields are private and every value is validated on construction, so an
+/// invalid secret length or `SameSite=None` without `Secure` cannot be built.
 #[derive(Clone)]
 pub struct CsrfConfig {
-    /// Header name to read the client token from (default: `x-csrf-token`).
-    pub header_name: String,
-    /// Cookie name storing the CSRF token (default: `csrf_token`).
-    pub cookie_name: String,
-    /// Set of URL path prefixes exempt from CSRF validation.
-    pub exempt_prefixes: BTreeSet<String>,
+    header_name: String,
+    cookie_name: String,
+    exempt_prefixes: BTreeSet<String>,
     /// Optional secret key for HMAC-signing tokens to defeat subdomain cookie tossing.
-    ///
-    /// Full subdomain cookie-tossing protection applies to session-bound requests (carrying a
-    /// configured session cookie or authenticated [`AuthUser`] extension); anonymous requests
-    /// bind to `"anon"`.
-    pub secret: Option<Zeroizing<Vec<u8>>>,
-    /// Lifetime of signed CSRF tokens before expiration (default: 12 hours).
-    pub token_ttl: Duration,
-    /// Optional session cookie name used to bind CSRF tokens to the caller's session
-    /// (default: `Some("rume_session")`).
-    pub session_cookie_name: Option<String>,
-    /// Explicit opt-in to allow unauthenticated double-submit tokens when `secret` is None.
-    /// Default is `false` (fail-closed) to protect against subdomain cookie-tossing in production.
-    pub allow_unauthenticated: bool,
-    /// Whether to automatically generate and inject the CSRF cookie on safe requests (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
-    pub auto_inject_cookie: bool,
-    /// Cookie path (default: `/`).
-    pub cookie_path: String,
-    /// Cookie SameSite policy (default: `Strict`).
-    pub cookie_same_site: String,
-    /// Cookie Secure flag (default: `true`; set to `false` only for local non-TLS development/testing).
-    pub cookie_secure: bool,
-    /// Cookie HttpOnly flag (default: `false` so client-side JavaScript can read it for double-submit headers).
-    pub cookie_http_only: bool,
+    secret: Option<Zeroizing<Vec<u8>>>,
+    token_ttl: Duration,
+    session_cookie_name: Option<String>,
+    allow_unauthenticated: bool,
+    auto_inject_cookie: bool,
+    cookie_path: String,
+    cookie_same_site: SameSitePolicy,
+    cookie_secure: bool,
+    cookie_http_only: bool,
 }
 
 impl std::fmt::Debug for CsrfConfig {
@@ -112,6 +137,25 @@ impl std::fmt::Debug for CsrfConfig {
     }
 }
 
+impl CsrfConfig {
+    /// Creates a CSRF configuration signed with `secret` (minimum
+    /// [`MIN_CSRF_SECRET_LEN`] bytes).
+    pub fn signed(secret: impl Into<Vec<u8>>) -> Result<Self, CsrfConfigError> {
+        Self::default().with_secret(secret)
+    }
+
+    /// Creates an HMAC-less double-submit configuration.
+    ///
+    /// This is only safe when the cookie cannot be set by a sibling subdomain;
+    /// prefer [`Self::signed`] in production.
+    pub fn double_submit() -> Self {
+        Self {
+            allow_unauthenticated: true,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for CsrfConfig {
     fn default() -> Self {
         Self {
@@ -124,7 +168,7 @@ impl Default for CsrfConfig {
             allow_unauthenticated: false,
             auto_inject_cookie: false,
             cookie_path: "/".to_string(),
-            cookie_same_site: "Strict".to_string(),
+            cookie_same_site: SameSitePolicy::Strict,
             cookie_secure: true,
             cookie_http_only: false,
         }
@@ -132,7 +176,10 @@ impl Default for CsrfConfig {
 }
 
 impl CsrfConfig {
-    /// Creates a default CSRF configuration.
+    /// Creates a legacy default CSRF configuration (double-submit without a
+    /// secret, rejecting mutating requests unless `allow_unauthenticated` is set).
+    ///
+    /// Prefer [`Self::signed`] or [`Self::double_submit`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -214,13 +261,25 @@ impl CsrfConfig {
     }
 
     /// Sets the cookie SameSite attribute (default: `Strict`).
+    ///
+    /// `SameSite=None` forces the `Secure` flag on.
     pub fn with_same_site(mut self, same_site: impl Into<String>) -> Self {
-        self.cookie_same_site = same_site.into();
+        let same_site: String = same_site.into();
+        self.cookie_same_site = SameSitePolicy::parse(&same_site);
+        if self.cookie_same_site.requires_secure() {
+            self.cookie_secure = true;
+        }
         self
     }
 
     /// Sets the cookie Secure flag.
+    ///
+    /// Ignored (`true` retained) when the SameSite policy is [`SameSitePolicy::None`].
     pub fn with_secure(mut self, secure: bool) -> Self {
+        if !secure && self.cookie_same_site.requires_secure() {
+            tracing::warn!("SameSite=None requires Secure; ignoring with_secure(false)");
+            return self;
+        }
         self.cookie_secure = secure;
         self
     }
@@ -312,7 +371,10 @@ impl CsrfConfig {
     pub fn make_cookie_header(&self, token: &str) -> String {
         let mut cookie = format!(
             "{}={}; Path={}; SameSite={}",
-            self.cookie_name, token, self.cookie_path, self.cookie_same_site
+            self.cookie_name,
+            token,
+            self.cookie_path,
+            self.cookie_same_site.as_str()
         );
         if self.cookie_secure {
             cookie.push_str("; Secure");
@@ -401,18 +463,7 @@ impl CsrfLayer {
     }
 
     /// Creates a CSRF protection layer with custom configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `config.secret` is `Some` with fewer than [`MIN_CSRF_SECRET_LEN`] bytes.
     pub fn with_config(config: CsrfConfig) -> Self {
-        assert!(
-            config
-                .secret
-                .as_ref()
-                .is_none_or(|s| s.len() >= MIN_CSRF_SECRET_LEN),
-            "CSRF HMAC secret must be at least {MIN_CSRF_SECRET_LEN} bytes; supply a high-entropy shared key or use CsrfLayer::with_random_secret()"
-        );
         if config.secret.is_none() && !config.allow_unauthenticated {
             tracing::warn!(
                 "CsrfLayer initialized without HMAC secret or allow_unauthenticated; CSRF token verification will fail closed"
@@ -630,20 +681,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "CSRF HMAC secret must be at least 32 bytes")]
-    fn test_csrf_layer_with_config_rejects_short_secret() {
-        let config = CsrfConfig {
-            secret: Some(Zeroizing::new(vec![1u8; 16])),
-            ..Default::default()
-        };
-        let _ = CsrfLayer::with_config(config);
-    }
-
-    #[test]
     fn test_csrf_with_random_secret_and_explicit_secret_sign_and_verify() {
-        let config = CsrfConfig::default()
-            .with_secret(b"high-entropy-shared-secret-key!!".to_vec())
-            .unwrap();
+        let config = CsrfConfig::signed(b"high-entropy-shared-secret-key!!".to_vec()).unwrap();
         let token = config.generate_token();
         assert!(config.verify_token(&token));
 
@@ -652,11 +691,21 @@ mod tests {
         assert!(!dbg.contains("high-entropy"));
 
         let _layer = CsrfLayer::with_random_secret();
-        let short_struct = CsrfConfig {
-            secret: Some(Zeroizing::new(vec![0u8; 16])),
-            ..Default::default()
-        };
-        assert!(!short_struct.verify_token("anything.1.deadbeef"));
+    }
+
+    #[test]
+    fn same_site_none_requires_secure() {
+        let config = CsrfConfig::double_submit()
+            .with_secure(false)
+            .with_same_site("None");
+        assert!(config.cookie_secure);
+        assert_eq!(config.cookie_same_site, SameSitePolicy::None);
+        assert!(config.make_cookie_header("tok").contains("SameSite=None"));
+        assert!(config.make_cookie_header("tok").contains("Secure"));
+
+        // Lowering SameSite away from None may then disable Secure.
+        let relaxed = config.with_same_site("Lax").with_secure(false);
+        assert!(!relaxed.cookie_secure);
     }
 
     #[test]

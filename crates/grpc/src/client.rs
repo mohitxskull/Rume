@@ -74,47 +74,73 @@ impl Default for RetryPolicy {
 
 /// Typed configuration for [`GrpcTransport`].
 ///
-/// `service_identity` is required; everything else has a production-safe
-/// default.
+/// Fields are private and `service_identity` is validated by the fallible
+/// constructor, so an empty identity cannot be represented.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcTransportConfig {
-    /// Identity asserted on every call (mTLS identity or service token subject).
-    pub service_identity: String,
-    /// Contract/API version sent in `x-api-version`.
-    pub api_version: String,
-    /// When set, calls must carry exactly this tenant ID.
-    pub expected_tenant: Option<String>,
-    /// Whether a tenant ID is mandatory.
-    pub tenant_requirement: TenantRequirement,
-    /// Overall timeout across all retry attempts for one call.
-    pub timeout: Duration,
-    /// TCP/TLS connect timeout used by [`GrpcTransport::connect`].
-    pub connect_timeout: Duration,
-    /// Retry policy (non-idempotent calls are never retried).
-    pub retry: RetryPolicy,
+    service_identity: String,
+    api_version: String,
+    expected_tenant: Option<String>,
+    tenant_requirement: TenantRequirement,
+    timeout: Duration,
+    connect_timeout: Duration,
+    retry: RetryPolicy,
 }
 
 impl GrpcTransportConfig {
-    /// Creates a config for `service_identity` with safe defaults.
-    pub fn new(service_identity: impl Into<String>) -> Self {
-        Self {
+    /// Creates a validated config for `service_identity` with safe defaults.
+    ///
+    /// # Errors
+    /// Returns an opaque [`AppError`] when `service_identity` is empty or
+    /// contains characters invalid in gRPC metadata.
+    pub fn new(service_identity: impl Into<String>) -> Result<Self, AppError> {
+        let config = Self {
             service_identity: service_identity.into(),
-            ..Self::default()
-        }
-    }
-}
-
-impl Default for GrpcTransportConfig {
-    fn default() -> Self {
-        Self {
-            service_identity: String::new(),
             api_version: DEFAULT_API_VERSION.to_string(),
             expected_tenant: None,
             tenant_requirement: TenantRequirement::Optional,
             timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(2),
             retry: RetryPolicy::default(),
-        }
+        };
+        validate_config(&config)?;
+        Ok(config)
+    }
+
+    /// Sets the contract/API version sent in `x-api-version`.
+    pub fn with_api_version(mut self, api_version: impl Into<String>) -> Self {
+        self.api_version = api_version.into();
+        self
+    }
+
+    /// Requires calls to carry exactly `tenant`.
+    pub fn with_expected_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.expected_tenant = Some(tenant.into());
+        self
+    }
+
+    /// Sets whether a tenant ID is mandatory.
+    pub fn with_tenant_requirement(mut self, requirement: TenantRequirement) -> Self {
+        self.tenant_requirement = requirement;
+        self
+    }
+
+    /// Sets the overall per-call timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the TCP/TLS connect timeout.
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Sets the retry policy.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 }
 
@@ -829,18 +855,16 @@ mod tests {
     }
 
     fn config() -> GrpcTransportConfig {
-        GrpcTransportConfig {
-            service_identity: "orders-service".to_string(),
-            expected_tenant: Some("acme".to_string()),
-            tenant_requirement: TenantRequirement::Required,
-            timeout: Duration::from_secs(5),
-            retry: RetryPolicy {
+        GrpcTransportConfig::new("orders-service")
+            .expect("valid config")
+            .with_expected_tenant("acme")
+            .with_tenant_requirement(TenantRequirement::Required)
+            .with_timeout(Duration::from_secs(5))
+            .with_retry(RetryPolicy {
                 max_attempts: 3,
                 initial_backoff: Duration::ZERO,
                 max_backoff: Duration::ZERO,
-            },
-            ..GrpcTransportConfig::default()
-        }
+            })
     }
 
     fn call_context() -> GrpcCallContext {
@@ -860,8 +884,7 @@ mod tests {
     async fn config_and_context_validation_fails_closed() {
         let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
 
-        let err = GrpcTransport::new(channel.clone(), GrpcTransportConfig::default())
-            .expect_err("empty identity");
+        let err = GrpcTransportConfig::new("").expect_err("empty identity");
         assert!(matches!(err, AppError::Internal { .. }));
 
         let mut bad = config();
