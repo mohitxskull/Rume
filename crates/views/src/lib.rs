@@ -62,6 +62,7 @@ pub mod component;
 pub mod context;
 pub mod fragment;
 pub mod html;
+pub mod live;
 pub mod stream;
 pub mod view;
 
@@ -69,7 +70,13 @@ pub use component::{AsyncComponent, Component, ComponentFuture, ViewError};
 pub use context::ViewContext;
 pub use fragment::Fragment;
 pub use html::{Html, escape_attribute, escape_text};
-pub use rume_macros::html;
+#[cfg(feature = "live")]
+pub use live::RealtimeLiveSource;
+pub use live::{
+    LIVE_CLIENT_JS, LiveError, LiveEvent, LiveFragment, LiveFuture, LiveRecvFuture, LiveRegistry,
+    LiveSource, MemoryLiveSender, MemoryLiveSource, PATCH_EVENT, Patch, PatchMode, live_sse,
+};
+pub use rume_macros::{html, live};
 pub use stream::{StreamingView, ViewStream};
 pub use view::{Head, Layout, Page, View};
 

@@ -12,6 +12,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token, Visibility, parse_macro_input};
 
 mod from_row;
+mod live;
 mod model;
 mod openapi_schema;
 mod views;
@@ -764,6 +765,27 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn html(input: TokenStream) -> TokenStream {
     views::expand(input)
+}
+
+/// Turns an async view function into a live fragment.
+///
+/// ```ignore
+/// #[live(room = "orders")]
+/// async fn order_table(ctx: ViewContext) -> Html {
+///     html! { <table id="orders"></table> }
+/// }
+/// ```
+///
+/// The function must be `async`, take exactly one plain `ViewContext`
+/// argument, and return `Html` or `Result<Html, ViewError>`. Options:
+/// `room = "..."` (required), `target = "..."` (defaults to the function name),
+/// and `crate = path` (defaults to `::rume::views`).
+#[proc_macro_attribute]
+pub fn live(args: TokenStream, item: TokenStream) -> TokenStream {
+    match live::expand(args.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
 }
 
 /// Derives `HasOpenApiSchema` for a struct, reflecting field types, `Option<T>`
