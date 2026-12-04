@@ -26,6 +26,11 @@ impl SqlJobQueue<SqliteBackend> {
         Self::from_database_backend(backend.clone())
     }
 
+    /// Runs the jobs migrations and creates a queue over `pool`.
+    pub async fn connect_and_migrate(pool: SqlitePool) -> Result<Self, super::error::JobError> {
+        Self::from_migrated(SqliteBackend::from_pool(pool)).await
+    }
+
     /// Returns a reference to the underlying SQLite connection pool.
     pub fn pool(&self) -> &SqlitePool {
         self.backend().pool()
@@ -78,8 +83,9 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect in-memory sqlite");
-        let queue = SqliteJobQueue::new(pool);
-        queue.init_schema().await.expect("init_schema");
+        let queue = SqliteJobQueue::connect_and_migrate(pool)
+            .await
+            .expect("init_schema");
         queue
     }
 
@@ -307,8 +313,10 @@ mod tests {
         }
 
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        let queue = SqliteJobQueue::new(pool).with_lease_duration(Duration::from_millis(25));
-        queue.init_schema().await.unwrap();
+        let queue = SqliteJobQueue::connect_and_migrate(pool)
+            .await
+            .unwrap()
+            .with_lease_duration(Duration::from_millis(25));
 
         queue.enqueue(ShortLeaseJob).await.unwrap();
         let claimed = queue.dequeue_for("worker-1").await.unwrap().unwrap();
@@ -364,10 +372,11 @@ mod tests {
             .await
             .expect("sqlite");
         let queue = Arc::new(
-            SqliteJobQueue::new(backend.pool().clone())
+            SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+                .await
+                .expect("init_schema")
                 .with_lease_duration(Duration::from_millis(50)),
         );
-        queue.init_schema().await.expect("init_schema");
 
         queue
             .enqueue(PoisonJob { id: "p-1".into() })
@@ -487,8 +496,11 @@ mod tests {
         let backend = rume_data::persistence::SqliteBackend::in_memory()
             .await
             .expect("sqlite");
-        let queue = Arc::new(SqliteJobQueue::new(backend.pool().clone()));
-        queue.init_schema().await.expect("init_schema");
+        let queue = Arc::new(
+            SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+                .await
+                .expect("init_schema"),
+        );
 
         // Enqueue 2 slow jobs (slow queue concurrency = 1) and 2 fast jobs.
         queue.enqueue(SlowJob).await.expect("slow 1");
@@ -643,8 +655,11 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("sqlite memory");
-        let queue = Arc::new(SqliteJobQueue::new(pool));
-        queue.init_schema().await.expect("init schema");
+        let queue = Arc::new(
+            SqliteJobQueue::connect_and_migrate(pool)
+                .await
+                .expect("init schema"),
+        );
 
         // Enqueue 2 high-priority slow jobs and 1 low-priority fast job.
         queue.enqueue(HighPrioSlowJob { id: 1 }).await.unwrap();

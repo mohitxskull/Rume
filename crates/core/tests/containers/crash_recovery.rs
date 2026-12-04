@@ -154,8 +154,9 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
         .await
         .expect("connect to pg");
 
-    let queue = PostgresJobQueue::new(pool.clone());
-    queue.init_schema().await.expect("schema initialized");
+    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("schema initialized");
 
     // 1. Enqueue durable job
     let job_id = queue
@@ -250,7 +251,12 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
     // Initialize core schema
     let backend = rume::persistence::postgres::PostgresBackend::from_pool(pool.clone());
     let migrator = rume::persistence::migration::Migrator::new()
-        .with_rume_core(rume::persistence::SqlDialect::Postgres);
+        .add_migrations(rume::persistence::migration::core_migrations(
+            rume::persistence::SqlDialect::Postgres,
+        ))
+        .add_migrations(rume::persistence::migration::audit_migrations(
+            rume::persistence::SqlDialect::Postgres,
+        ));
     migrator
         .run_pending(&backend)
         .await

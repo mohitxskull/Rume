@@ -281,8 +281,7 @@ async fn test_csrf_signed_tokens_and_cookie_tossing_protection() {
 #[tokio::test]
 async fn test_audit_logging() {
     let backend = SqliteBackend::in_memory().await.unwrap();
-    let logger = SqlAuditLogger::new(backend);
-    logger.init_table().await.unwrap();
+    let logger = SqlAuditLogger::from_migrated(backend).await.unwrap();
 
     let record = AuditRecord::new("user.login", "user", AuditStatus::Success)
         .with_actor("user-999")
@@ -321,8 +320,7 @@ async fn test_audit_logging() {
 #[tokio::test]
 async fn test_audit_logging_sql_injection_resilience_and_id_preservation() {
     let backend = SqliteBackend::in_memory().await.unwrap();
-    let logger = SqlAuditLogger::new(backend);
-    logger.init_table().await.unwrap();
+    let logger = SqlAuditLogger::from_migrated(backend).await.unwrap();
 
     let malicious_record = AuditRecord::new("user.inject", "account", AuditStatus::Failure)
         .with_actor("corp\\attacker\\' OR '1'='1; --")

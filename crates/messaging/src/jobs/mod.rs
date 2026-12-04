@@ -19,7 +19,7 @@ pub mod sqlite;
 pub mod worker;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub use sql::SqlJobQueue;
+pub use sql::{JOBS_MIGRATION_ID, SqlJobQueue, migrations};
 
 #[cfg(feature = "redis")]
 pub use self::redis::{RedisHeartbeatRegistry, RedisIdempotencyStore};

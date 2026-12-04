@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::sql;
+use rume_data::persistence::migration::{Migration, Migrator};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, SqlDialect};
 
 use super::meter::{
@@ -12,6 +13,22 @@ use super::meter::{
 const CURRENT_WINDOW: &str = "current";
 const CURRENT_PERIOD_START: &str = "1970-01-01T00:00:00Z";
 const MYSQL_CURRENT_PERIOD_START: &str = "1970-01-01 00:00:00";
+
+/// Migration identifier for the usage metering tables.
+pub const USAGE_METERING_MIGRATION_ID: &str = "20261204_104_rume_usage_metering";
+
+/// Returns the usage-metering schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        USAGE_METERING_MIGRATION_ID,
+        "Initialize Rume usage metering tables",
+        dialect.select(
+            sql::PG_USAGE_METERING_SCHEMA,
+            sql::MYSQL_USAGE_METERING_SCHEMA,
+            sql::SQLITE_USAGE_METERING_SCHEMA,
+        ),
+    )]
+}
 
 fn period_start_for_dialect(dialect: SqlDialect) -> &'static str {
     // Why: MySQL 8.0+ strict mode rejects RFC 3339 `T`/`Z` literals in `DATETIME(6)`
@@ -45,18 +62,14 @@ impl<B: DatabaseBackend> SqlUsageMeter<B> {
         Self { backend }
     }
 
-    /// Ensures the `rume_usage_counters` schema exists on the underlying backend.
-    pub async fn ensure_schema(&self) -> Result<(), MeteringError> {
-        let ddl = self.backend.dialect().select(
-            sql::PG_USAGE_METERING_SCHEMA,
-            sql::MYSQL_USAGE_METERING_SCHEMA,
-            sql::SQLITE_USAGE_METERING_SCHEMA,
-        );
-        self.backend
-            .execute(ddl)
+    /// Runs the usage-metering migrations and returns a meter over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, MeteringError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(backend.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| MeteringError::Store(e.to_string()))
+            .map_err(|e| MeteringError::Store(e.to_string()))?;
+        Ok(Self::new(backend))
     }
 }
 
@@ -513,9 +526,10 @@ mod tests {
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
-        let meter_a = SqlUsageMeter::new(Arc::clone(&backend));
+        let meter_a = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
         let meter_b = SqlUsageMeter::new(Arc::clone(&backend));
-        meter_a.ensure_schema().await.expect("ensure_schema");
 
         // Record initial usage.
         meter_a
@@ -645,8 +659,9 @@ mod tests {
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
-        let meter = SqlUsageMeter::new(Arc::clone(&backend));
-        meter.ensure_schema().await.expect("ensure_schema");
+        let meter = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
         meter.record_usage("t1", "api", 5).await.expect("seed 5");
 
         let started = Arc::new(Notify::new());
@@ -697,8 +712,9 @@ mod tests {
                 .await
                 .expect("open sqlite memory"),
         );
-        let meter = SqlUsageMeter::new(Arc::clone(&backend));
-        meter.ensure_schema().await.expect("ensure_schema");
+        let _meter = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
 
         // Worker A inserts a staged batch with `tok-a`.
         backend

@@ -183,7 +183,7 @@ fn core_down_scripts_never_drop_ledger_or_audit_tables() {
 }
 
 #[test]
-fn with_rume_core_registers_core_and_audit_ahead_of_app_migrations() {
+fn core_and_audit_migrations_register_ahead_of_app_migrations() {
     // Pin the exact SHA-256 checksums of `20261104_001_rume_core_schemas` per dialect so any
     // accidental SQL edit that would trigger `MigrationChecksumMismatch` on deployed databases
     // fails this test immediately.
@@ -204,12 +204,13 @@ fn with_rume_core_registers_core_and_audit_ahead_of_app_migrations() {
 
     for (dialect, expected_checksum) in expected_core_checksums {
         let migrator = Migrator::new()
+            .add_migrations(core_migrations(dialect))
+            .add_migrations(audit_migrations(dialect))
             .add_migration(Migration::from_sql(
                 "20261105_001_app",
                 "App migration",
                 "CREATE TABLE app_items (id INT);",
-            ))
-            .with_rume_core(dialect);
+            ));
 
         let migrations = migrator.migrations();
         assert_eq!(
@@ -298,7 +299,7 @@ async fn rume_auth_migration_applies_and_rolls_back_on_sqlite() {
     let backend = crate::persistence::SqliteBackend::in_memory()
         .await
         .expect("in-memory sqlite");
-    let migrator = Migrator::new().with_rume_auth(SqlDialect::Sqlite);
+    let migrator = Migrator::new().add_migrations(auth_migrations(SqlDialect::Sqlite));
 
     let summary = migrator
         .run_pending(&backend)
@@ -363,21 +364,24 @@ async fn rume_auth_migration_applies_and_rolls_back_on_sqlite() {
 
 #[test]
 fn rume_core_and_audit_migration_checksums_remain_unchanged() {
-    let sqlite_core = Migrator::new().with_rume_core(SqlDialect::Sqlite);
+    let sqlite_core = Migrator::new()
+        .add_migrations(core_migrations(SqlDialect::Sqlite))
+        .add_migrations(audit_migrations(SqlDialect::Sqlite));
     assert_eq!(sqlite_core.migrations().len(), 2);
     assert_eq!(sqlite_core.migrations()[0].id, RUME_CORE_MIGRATION_ID);
     assert_eq!(sqlite_core.migrations()[1].id, RUME_AUDIT_MIGRATION_ID);
     assert_ne!(
         sqlite_core.migrations()[0].checksum(),
         Migrator::new()
-            .with_rume_auth(SqlDialect::Sqlite)
+            .add_migrations(auth_migrations(SqlDialect::Sqlite))
             .migrations()[0]
             .checksum()
     );
 
     let combined = Migrator::new()
-        .with_rume_core(SqlDialect::Sqlite)
-        .with_rume_auth(SqlDialect::Sqlite);
+        .add_migrations(core_migrations(SqlDialect::Sqlite))
+        .add_migrations(audit_migrations(SqlDialect::Sqlite))
+        .add_migrations(auth_migrations(SqlDialect::Sqlite));
     assert_eq!(combined.migrations().len(), 3);
     assert_eq!(combined.migrations()[0].id, RUME_CORE_MIGRATION_ID);
     assert_eq!(combined.migrations()[1].id, RUME_AUDIT_MIGRATION_ID);

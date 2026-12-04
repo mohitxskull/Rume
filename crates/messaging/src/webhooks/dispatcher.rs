@@ -877,8 +877,9 @@ mod tests {
                     .await
                     .expect("sqlite memory"),
             );
-            let sql_store = SqlWebhookDeliveryStore::new(backend);
-            sql_store.ensure_schema().await.expect("ensure_schema");
+            let sql_store = SqlWebhookDeliveryStore::from_migrated(backend)
+                .await
+                .expect("ensure_schema");
             assert_stale_worker_fenced_while_reclaimer_in_flight(&sql_store).await;
         }
     }

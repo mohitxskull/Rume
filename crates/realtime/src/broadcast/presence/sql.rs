@@ -56,6 +56,11 @@ pub fn presence_migration(dialect: SqlDialect) -> Migration {
     .with_down(PRESENCE_DOWN)
 }
 
+/// Returns the presence schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![presence_migration(dialect)]
+}
+
 /// Returns the comma-separated bind placeholders for `count` parameters.
 fn placeholders(dialect: SqlDialect, count: usize) -> String {
     (1..=count)
@@ -180,6 +185,19 @@ impl<B: DatabaseBackend> SqlPresenceStore<B> {
     /// Returns the underlying database backend.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Runs the presence migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: B) -> Result<Self, PresenceError> {
+        rume_data::persistence::migration::Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(&backend)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to migrate presence schema");
+                PresenceError::Backend
+            })?;
+        Ok(Self::new(backend))
     }
 
     /// Prunes every expired member and returns how many rows were removed.

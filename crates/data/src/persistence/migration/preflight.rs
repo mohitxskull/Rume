@@ -2,7 +2,9 @@
 //! rollback-target selection, and the applied-order schema handling shared by every
 //! backend.
 
-use super::runner::Migration;
+use super::runner::{
+    Migration, RUME_AUDIT_MIGRATION_ID, RUME_AUTH_MIGRATION_ID, RUME_CORE_MIGRATION_ID,
+};
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction};
 use crate::persistence::builder::SqlDialect;
 use crate::persistence::error::PersistenceError;
@@ -111,6 +113,68 @@ pub(super) fn delete_migration_query(dialect: SqlDialect) -> &'static str {
         SqlDialect::MySql => MYSQL_MIGRATION_DELETE,
         SqlDialect::Sqlite => SQLITE_MIGRATION_DELETE,
     }
+}
+
+/// Returns the legacy core persistence migration (outbox, jobs, locks, leader) for `dialect`.
+///
+/// Why: `20261104_001_rume_core_schemas` is already applied in deployed databases and its
+/// checksum is pinned by tests, so it stays byte-for-byte immutable. New subsystems are
+/// registered as their own append-only migrations instead of extending this one.
+pub fn core_migrations(dialect: SqlDialect) -> Vec<Migration> {
+    let (up_sql, down_sql) = match dialect {
+        SqlDialect::Postgres => (
+            format!("{}\n{}\n{}\n{}", PG_OUTBOX, PG_JOBS, PG_LOCKS, PG_LEADER),
+            PG_CORE_DOWN,
+        ),
+        SqlDialect::MySql => (MYSQL_OUTBOX.to_string(), MYSQL_CORE_DOWN),
+        SqlDialect::Sqlite => (SQLITE_OUTBOX.to_string(), SQLITE_CORE_DOWN),
+    };
+    vec![
+        Migration::from_sql(
+            RUME_CORE_MIGRATION_ID,
+            "Initialize Rume core persistence tables",
+            up_sql,
+        )
+        .with_down(down_sql),
+    ]
+}
+
+/// Returns the audit-log migrations for `dialect`.
+///
+/// The audit table is intentionally irreversible: rolling back never drops
+/// pre-existing audit history.
+pub fn audit_migrations(dialect: SqlDialect) -> Vec<Migration> {
+    let up_sql = match dialect {
+        SqlDialect::Postgres => PG_AUDIT,
+        SqlDialect::MySql => MYSQL_AUDIT,
+        SqlDialect::Sqlite => SQLITE_AUDIT,
+    };
+    vec![Migration::from_sql(
+        RUME_AUDIT_MIGRATION_ID,
+        "Initialize Rume audit log table",
+        up_sql,
+    )]
+}
+
+/// Returns the auth, session, API-key, RBAC, and multi-tenancy migrations for `dialect`.
+///
+/// These tables share one append-only migration because the original
+/// `20261126_001_rume_auth_schemas` migration is already applied in deployed
+/// databases and must not be rewritten.
+pub fn auth_migrations(dialect: SqlDialect) -> Vec<Migration> {
+    let (up_sql, down_sql) = match dialect {
+        SqlDialect::Postgres => (PG_AUTH_SCHEMA, PG_AUTH_DOWN),
+        SqlDialect::MySql => (MYSQL_AUTH_SCHEMA, MYSQL_AUTH_DOWN),
+        SqlDialect::Sqlite => (SQLITE_AUTH_SCHEMA, SQLITE_AUTH_DOWN),
+    };
+    vec![
+        Migration::from_sql(
+            RUME_AUTH_MIGRATION_ID,
+            "Initialize Rume auth and multi-tenancy tables",
+            up_sql,
+        )
+        .with_down(down_sql),
+    ]
 }
 
 pub(super) const LIST_APPLIED_MIGRATIONS_SQL: &str = PG_MIGRATION_LIST_APPLIED;

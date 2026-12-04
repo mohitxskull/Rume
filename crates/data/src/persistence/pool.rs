@@ -100,8 +100,13 @@ impl<B: DatabaseBackend> DatabasePool<B> {
         if !self.config.auto_migrate {
             return Ok(None);
         }
-        let migrator =
-            crate::persistence::migration::Migrator::new().with_rume_core(self.backend.dialect());
+        let migrator = crate::persistence::migration::Migrator::new()
+            .add_migrations(crate::persistence::migration::core_migrations(
+                self.backend.dialect(),
+            ))
+            .add_migrations(crate::persistence::migration::audit_migrations(
+                self.backend.dialect(),
+            ));
         self.apply_auto_migrations(&migrator).await
     }
 

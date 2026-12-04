@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::sql;
 use chrono::{DateTime, Utc};
+use rume_data::persistence::migration::{Migration, Migrator};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue, SqlDialect};
 
 use super::WebhookError;
@@ -305,6 +306,22 @@ fn decode_delivery_row(row: &DbRow) -> Result<WebhookDeliveryRecord, WebhookErro
     })
 }
 
+/// Migration identifier for the webhook deliveries table.
+pub const WEBHOOK_DELIVERIES_MIGRATION_ID: &str = "20261204_102_rume_webhook_deliveries";
+
+/// Returns the webhook-delivery schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        WEBHOOK_DELIVERIES_MIGRATION_ID,
+        "Initialize Rume webhook deliveries table",
+        dialect.select(
+            sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
+            sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
+            sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+        ),
+    )]
+}
+
 /// Persistent SQL [`WebhookDeliveryStore`] across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone)]
 pub struct SqlWebhookDeliveryStore<B: DatabaseBackend> {
@@ -317,18 +334,14 @@ impl<B: DatabaseBackend> SqlWebhookDeliveryStore<B> {
         Self { backend }
     }
 
-    /// Ensures the `rume_webhook_deliveries` schema exists on the underlying backend.
-    pub async fn ensure_schema(&self) -> Result<(), WebhookError> {
-        let ddl = self.backend.dialect().select(
-            sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
-        );
-        self.backend
-            .execute(ddl)
+    /// Runs the webhook-delivery migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, WebhookError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(backend.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| WebhookError::Store(e.to_string()))
+            .map_err(|e| WebhookError::Store(e.to_string()))?;
+        Ok(Self::new(backend))
     }
 }
 
@@ -582,8 +595,9 @@ mod tests {
                 .await
                 .expect("sqlite memory"),
         );
-        let store = SqlWebhookDeliveryStore::new(backend);
-        store.ensure_schema().await.expect("ensure_schema");
+        let store = SqlWebhookDeliveryStore::from_migrated(backend)
+            .await
+            .expect("ensure_schema");
 
         // Whole-second timestamp (12:00:00.000000Z) vs fractional (12:00:00.500000Z).
         // With unpadded RFC 3339, "...00Z" > "...00.250000Z" because ASCII 'Z' (90) > '.' (46),

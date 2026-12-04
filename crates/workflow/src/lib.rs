@@ -82,7 +82,7 @@ pub use recovery::{
 pub use run::{Run, StepBuilder};
 pub use sql::{
     SqlWorkflowStore, WORKFLOW_LEASE_MIGRATION_ID, WORKFLOW_MIGRATION_ID,
-    migrator as workflow_migrator,
+    migrations as workflow_migrations, migrator as workflow_migrator,
 };
 pub use store::{
     BoxFuture, Commit, InMemoryStore, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store,

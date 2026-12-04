@@ -166,8 +166,9 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     let pool = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite in-memory");
-    let queue = SqliteJobQueue::new(pool.clone());
-    queue.init_schema().await.expect("init jobs schema");
+    let queue = SqliteJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("init jobs schema");
 
     // 1. Priority ordering in SqliteJobQueue
     queue
@@ -214,8 +215,9 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         .expect("ack second");
 
     // 2. JobBatch + SqlBatchStore with `then` & `finally` callbacks
-    let batch_store = SqlBatchStore::Sqlite(pool);
-    batch_store.init_schema().await.expect("init batch schema");
+    let batch_store = SqlBatchStore::from_migrated(SqlBatchStore::Sqlite(pool))
+        .await
+        .expect("init batch schema");
 
     let batch = BatchBuilder::new("e2e-batch")
         .add_job(BatchWorkJob { item: 1 })
@@ -507,8 +509,11 @@ async fn milestone_d_distributed_events_saga_and_broker_e2e() {
     let saga_pool = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite in-memory");
-    let saga_store = Arc::new(SqlSagaStore::sqlite(saga_pool));
-    saga_store.init_schema().await.expect("init saga schema");
+    let saga_store = Arc::new(
+        SqlSagaStore::sqlite_migrated(saga_pool)
+            .await
+            .expect("init saga schema"),
+    );
 
     #[derive(Clone, Default)]
     struct SagaCtx {

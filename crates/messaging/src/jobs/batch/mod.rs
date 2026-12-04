@@ -14,6 +14,6 @@ mod tests;
 pub use builder::BatchBuilder;
 pub use memory::InMemoryBatchStore;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub use sql::SqlBatchStore;
+pub use sql::{BATCHES_MIGRATION_ID, SqlBatchStore, migrations};
 pub use store::BatchStore;
 pub use types::{BatchId, BatchStatus, JobBatch};

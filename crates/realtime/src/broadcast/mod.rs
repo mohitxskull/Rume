@@ -41,7 +41,7 @@ pub use job::{BroadcastJob, BroadcastJobHandler, DEFAULT_BROADCAST_QUEUE};
 pub use presence::{
     DEFAULT_PRESENCE_LEAVE_CAPACITY, DEFAULT_PRESENCE_TTL, InMemoryPresenceStore,
     PresenceCleanupService, PresenceConnections, PresenceError, PresenceMembership,
-    PresenceReleaseGuard, PresenceStore, RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore,
+    PresenceReleaseGuard, PresenceStore, RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, migrations,
     presence_migration,
 };
 #[cfg(feature = "redis")]

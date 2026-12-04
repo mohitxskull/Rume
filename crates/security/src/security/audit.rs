@@ -103,6 +103,16 @@ pub type AuditFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AuditError>> +
 
 use rume_data::persistence::backend::DatabaseBackend;
 
+/// Returns the append-only audit-log migrations for `dialect`.
+///
+/// The audit schema is owned by `rume-data` (shared across crates); this wrapper
+/// keeps the subsystem reachable from the security module that uses it.
+pub fn migrations(
+    dialect: rume_data::persistence::SqlDialect,
+) -> Vec<rume_data::persistence::migration::Migration> {
+    rume_data::persistence::migration::audit_migrations(dialect)
+}
+
 /// Trait implemented by audit log sinks (database, syslog, Kafka).
 pub trait AuditLogger: Debug + Send + Sync + 'static {
     /// Records an audit log event.
@@ -142,14 +152,14 @@ impl<B: DatabaseBackend> SqlAuditLogger<B> {
         Self { backend }
     }
 
-    /// Initializes the audit log database table using dialect-specific DDL.
-    pub async fn init_table(&self) -> Result<(), AuditError> {
-        let schema = Self::schema_for_dialect(self.backend.dialect());
-        self.backend
-            .execute(schema)
+    /// Runs the audit-log migrations and returns a logger over `backend`.
+    pub async fn from_migrated(backend: B) -> Result<Self, AuditError> {
+        rume_data::persistence::migration::Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(&backend)
             .await
             .map_err(|e| AuditError::Sink(e.to_string()))?;
-        Ok(())
+        Ok(Self::new(backend))
     }
 
     /// Returns the underlying database backend.

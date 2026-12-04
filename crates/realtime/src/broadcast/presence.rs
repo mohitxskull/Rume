@@ -40,7 +40,7 @@ pub use connections::{
     DEFAULT_PRESENCE_LEAVE_CAPACITY, PresenceCleanupService, PresenceConnections,
     PresenceMembership, PresenceReleaseGuard,
 };
-pub use sql::{RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, presence_migration};
+pub use sql::{RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, migrations, presence_migration};
 
 /// Default presence time-to-live used by [`InMemoryPresenceStore::default`].
 pub const DEFAULT_PRESENCE_TTL: Duration = Duration::from_secs(60);

@@ -25,11 +25,24 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use rume_data::persistence::backend::DatabaseBackend;
+use rume_data::persistence::migration::{Migration, Migrator};
 use rume_foundation::sql::SqlDialect;
 
 use crate::jobs::error::JobError;
 
 use dialect::JobSql;
+
+/// Migration identifier for the durable jobs table.
+pub const JOBS_MIGRATION_ID: &str = "20261204_100_rume_jobs";
+
+/// Returns the durable jobs schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        JOBS_MIGRATION_ID,
+        "Initialize Rume durable jobs table",
+        JobSql::for_dialect(dialect).schema,
+    )]
+}
 
 /// Durable background job queue over any [`DatabaseBackend`].
 ///
@@ -60,20 +73,14 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
         &self.backend
     }
 
-    /// Initializes the `rume_jobs` table and indexes for the backend's dialect.
-    pub async fn init_schema(&self) -> Result<(), JobError> {
-        let dialect = self.backend.dialect();
-        let schema = JobSql::for_dialect(dialect).schema;
-        let context = match dialect {
-            SqlDialect::Postgres => "failed to init schema",
-            SqlDialect::MySql => "failed to init mysql jobs schema",
-            SqlDialect::Sqlite => "failed to init sqlite jobs schema",
-        };
-        self.backend
-            .execute(schema)
+    /// Runs the jobs migrations and returns a queue over `backend`.
+    pub async fn from_migrated(backend: B) -> Result<Self, JobError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(&backend)
             .await
-            .map_err(|e| JobError::Fatal(format!("{context}: {e}")))?;
-        Ok(())
+            .map_err(|e| JobError::Fatal(format!("failed to migrate jobs schema: {e}")))?;
+        Ok(Self::from_database_backend(backend))
     }
 }
 

@@ -59,15 +59,6 @@ impl PostgresDistributedLock {
         }
     }
 
-    /// Initializes the `rume_locks` table and sequence if not already present.
-    pub async fn init_schema(&self) -> Result<(), CoordinationError> {
-        sqlx::raw_sql(Self::SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
-        Ok(())
-    }
-
     /// Prunes expired locks from the database to prevent unbounded table bloat.
     pub async fn prune_expired(&self) -> Result<usize, CoordinationError> {
         let res = sqlx::query(COORD_PRUNE_LOCKS_SQL)
@@ -185,15 +176,6 @@ impl PostgresLeaderElector {
         Self {
             pool: backend.pool().clone(),
         }
-    }
-
-    /// Initializes the `rume_leaders` table and sequence if not already present.
-    pub async fn init_schema(&self) -> Result<(), CoordinationError> {
-        sqlx::raw_sql(Self::SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
-        Ok(())
     }
 
     /// Prunes expired leader leases from the database.

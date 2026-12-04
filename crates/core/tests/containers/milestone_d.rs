@@ -30,8 +30,9 @@ mod mysql_tests {
             .await
             .expect("connect mysql");
 
-        let queue = MysqlJobQueue::new(pool.clone());
-        queue.init_schema().await.expect("init mysql jobs schema");
+        let queue = MysqlJobQueue::connect_and_migrate(pool.clone())
+            .await
+            .expect("init mysql jobs schema");
         queue
             .enqueue(MysqlSmokeJob {
                 label: "hello".into(),
@@ -48,11 +49,11 @@ mod mysql_tests {
             .await
             .expect("ack mysql job");
 
-        let saga_store = Arc::new(SqlSagaStore::mysql(pool));
-        saga_store
-            .init_schema()
-            .await
-            .expect("init mysql saga schema");
+        let saga_store = Arc::new(
+            SqlSagaStore::mysql_migrated(pool)
+                .await
+                .expect("init mysql saga schema"),
+        );
 
         let saga = Saga::<()>::new("mysql-saga")
             .with_store(Arc::clone(&saga_store) as Arc<dyn SagaStore>)
@@ -117,8 +118,11 @@ mod postgres_tests {
             .expect("pg message present");
         assert_eq!(msg.payload, b"pg-hello");
 
-        let saga_store = Arc::new(SqlSagaStore::postgres(pool));
-        saga_store.init_schema().await.expect("init pg saga schema");
+        let saga_store = Arc::new(
+            SqlSagaStore::postgres_migrated(pool)
+                .await
+                .expect("init pg saga schema"),
+        );
 
         let saga = Saga::<()>::new("pg-saga")
             .with_store(Arc::clone(&saga_store) as Arc<dyn SagaStore>)

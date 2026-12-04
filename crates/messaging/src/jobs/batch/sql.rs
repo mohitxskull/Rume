@@ -5,6 +5,7 @@
 //! variant constructors (`SqlBatchStore::Sqlite(pool)`, ...) and dispatches to it.
 
 use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
+use rume_data::persistence::migration::{Migration, Migrator};
 use rume_data::persistence::{DbRow, FromDbValue};
 use rume_foundation::sql::SqlDialect;
 
@@ -16,6 +17,18 @@ use super::types::{BatchId, BatchStatus, JobBatch};
 
 fn fatal(error: impl std::fmt::Display) -> JobError {
     JobError::Fatal(error.to_string())
+}
+
+/// Migration identifier for the job batches table.
+pub const BATCHES_MIGRATION_ID: &str = "20261204_101_rume_job_batches";
+
+/// Returns the job-batch schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        BATCHES_MIGRATION_ID,
+        "Initialize Rume job batches table",
+        BatchSql::for_dialect(dialect).schema,
+    )]
 }
 
 fn parse_batch_status(raw: &str) -> Result<BatchStatus, JobError> {
@@ -152,21 +165,6 @@ struct SqlBatchRepository<B: DatabaseBackend> {
 impl<B: DatabaseBackend> SqlBatchRepository<B> {
     fn new(backend: B) -> Self {
         Self { backend }
-    }
-
-    async fn init_schema(&self) -> Result<(), JobError> {
-        let dialect = self.backend.dialect();
-        let schema = BatchSql::for_dialect(dialect).schema;
-        let context = match dialect {
-            SqlDialect::Postgres => "failed to init pg batches",
-            SqlDialect::MySql => "failed to init mysql batches",
-            SqlDialect::Sqlite => "failed to init sqlite batches",
-        };
-        self.backend
-            .execute(schema)
-            .await
-            .map_err(|e| JobError::Fatal(format!("{context}: {e}")))?;
-        Ok(())
     }
 
     /// Records one `(batch, job)` outcome idempotently and returns the updated batch.
@@ -410,12 +408,42 @@ macro_rules! dispatch_batch {
 }
 
 impl SqlBatchStore {
-    /// Initializes the `rume_job_batches` table for the configured SQL dialect.
-    pub async fn init_schema(&self) -> Result<(), JobError> {
-        let init: BoxFuture<'_, Result<(), JobError>> =
-            dispatch_batch!(self, |repo| repo.init_schema());
-        init.await
+    /// Runs the batch migrations against the store's pool and returns the store.
+    pub async fn from_migrated(store: Self) -> Result<Self, JobError> {
+        match &store {
+            #[cfg(feature = "sqlite")]
+            SqlBatchStore::Sqlite(pool) => {
+                run_batch_migrations(rume_data::persistence::SqliteBackend::from_pool(
+                    pool.clone(),
+                ))
+                .await?;
+            }
+            #[cfg(feature = "postgres")]
+            SqlBatchStore::Postgres(pool) => {
+                run_batch_migrations(rume_data::persistence::PostgresBackend::from_pool(
+                    pool.clone(),
+                ))
+                .await?;
+            }
+            #[cfg(feature = "mysql")]
+            SqlBatchStore::Mysql(pool) => {
+                run_batch_migrations(rume_data::persistence::MysqlBackend::from_pool(
+                    pool.clone(),
+                ))
+                .await?;
+            }
+        }
+        Ok(store)
     }
+}
+
+async fn run_batch_migrations<B: DatabaseBackend>(backend: B) -> Result<(), JobError> {
+    Migrator::new()
+        .add_migrations(migrations(backend.dialect()))
+        .run_pending_backend(&backend)
+        .await
+        .map_err(|e| JobError::Fatal(format!("failed to migrate batches schema: {e}")))?;
+    Ok(())
 }
 
 /// Legacy sqlx row projection kept for the compatibility `load_batch` path.

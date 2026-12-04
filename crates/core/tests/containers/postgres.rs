@@ -50,6 +50,17 @@ async fn setup_postgres_pool(
     (node, pool)
 }
 
+/// Applies the core Rume schema (outbox, jobs, locks, leaders) to `backend`.
+async fn migrate_core(backend: &PostgresBackend) {
+    Migrator::new()
+        .add_migrations(rume::persistence::migration::core_migrations(
+            rume::persistence::SqlDialect::Postgres,
+        ))
+        .run_pending_backend(backend)
+        .await
+        .expect("init core schemas");
+}
+
 #[tokio::test]
 async fn test_postgres_unified_database_conformance_suite() {
     let (_container, pool) = setup_postgres_pool(16).await;
@@ -574,10 +585,7 @@ async fn test_postgres_pool_connection_limits_and_timeout() {
 async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let lock_svc = PostgresDistributedLock::from_backend(pool.backend());
-    lock_svc
-        .init_schema()
-        .await
-        .expect("init lock schema failed");
+    migrate_core(pool.backend()).await;
 
     // Worker 1 acquires lock
     let mut guard1 = lock_svc
@@ -636,10 +644,7 @@ async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
 async fn test_postgres_distributed_lock_ttl_expiration_recovery() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let lock_svc = PostgresDistributedLock::from_backend(pool.backend());
-    lock_svc
-        .init_schema()
-        .await
-        .expect("init lock schema failed");
+    migrate_core(pool.backend()).await;
 
     // Acquire with short 100ms TTL
     let mut guard1 = lock_svc
@@ -689,10 +694,7 @@ async fn test_postgres_distributed_lock_ttl_expiration_recovery() {
 async fn test_postgres_leader_election_failover_and_resignation() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let elector = PostgresLeaderElector::from_backend(pool.backend());
-    elector
-        .init_schema()
-        .await
-        .expect("init leader schema failed");
+    migrate_core(pool.backend()).await;
 
     // Candidate A acquires leadership
     let lease_a = elector
@@ -777,7 +779,7 @@ impl Job for SendInvoiceJob {
 async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     // Enqueue a job
     let job_id = queue
@@ -815,7 +817,7 @@ async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
 async fn test_postgres_job_queue_concurrency_skip_locked() {
     let (_container, pool) = setup_postgres_pool(8).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     // Enqueue 10 jobs
     for i in 0..10 {
@@ -881,7 +883,7 @@ async fn test_postgres_job_queue_concurrency_skip_locked() {
 async fn test_postgres_job_queue_abandoned_worker_reclaim_and_dlq() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let job_id = queue
         .enqueue(SendInvoiceJob {
@@ -952,7 +954,7 @@ impl Job for IdempotentChargeJob {
 async fn test_postgres_job_queue_idempotency_deduplication() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let job = IdempotentChargeJob {
         charge_id: "charge-unique-42".into(),
@@ -1005,7 +1007,7 @@ async fn test_postgres_realistic_enterprise_transaction_pipeline() {
         .expect("init outbox failed");
 
     let queue = Arc::new(PostgresJobQueue::from_backend(backend));
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     backend
         .execute("CREATE TABLE IF NOT EXISTS enterprise_orders (id VARCHAR(255) PRIMARY KEY, tenant_id VARCHAR(255) NOT NULL, amount INT NOT NULL);")
@@ -1234,7 +1236,7 @@ async fn test_postgres_outbox_superseded_worker_cannot_change_state_after_reclai
 async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_before_reclaim() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let expire_job = |job_id: String| {
         let backend = pool.backend();
@@ -1330,7 +1332,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
 async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let job_id = queue
         .enqueue(SendInvoiceJob {
@@ -1376,7 +1378,7 @@ async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue =
         PostgresJobQueue::from_backend(pool.backend()).with_lease_duration(Duration::from_secs(2));
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let job_id = queue
         .enqueue(SendInvoiceJob {
@@ -1445,7 +1447,7 @@ async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
 async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let job_id = queue
         .enqueue(SendInvoiceJob {
@@ -1508,7 +1510,7 @@ async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
 async fn postgres_job_queue_purge_completed_respects_retention_window() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let old_id = queue
         .enqueue(SendInvoiceJob {
@@ -1613,7 +1615,7 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
         PostgresJobQueue::from_backend(pool.backend())
             .with_lease_duration(Duration::from_millis(600)),
     );
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let mut registry = JobRegistry::new();
     let job_completed = Arc::new(AtomicUsize::new(0));
@@ -2032,7 +2034,7 @@ async fn test_postgres_fetch_pending_does_not_skip_locked_rows() {
 async fn postgres_list_dead_letters_preserves_trace_context() {
     let (_container, pool) = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
-    queue.init_schema().await.expect("init job schema failed");
+    migrate_core(pool.backend()).await;
 
     let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     let job_id = queue

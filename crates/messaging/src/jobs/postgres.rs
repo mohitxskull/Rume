@@ -26,6 +26,11 @@ impl SqlJobQueue<PostgresBackend> {
         Self::from_database_backend(backend.clone())
     }
 
+    /// Runs the jobs migrations and creates a queue over `pool`.
+    pub async fn connect_and_migrate(pool: PgPool) -> Result<Self, super::error::JobError> {
+        Self::from_migrated(PostgresBackend::from_pool(pool)).await
+    }
+
     /// Access the underlying connection pool.
     pub fn pool(&self) -> &PgPool {
         self.backend().pool()

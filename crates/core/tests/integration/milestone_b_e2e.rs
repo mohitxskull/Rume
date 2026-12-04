@@ -52,7 +52,9 @@ async fn setup_auth_sqlite() -> Arc<SqliteBackend> {
             .await
             .expect("create in-memory sqlite backend"),
     );
-    let migrator = Migrator::new().with_rume_auth(rume::persistence::SqlDialect::Sqlite);
+    let migrator = Migrator::new().add_migrations(rume::persistence::migration::auth_migrations(
+        rume::persistence::SqlDialect::Sqlite,
+    ));
     let summary = migrator
         .run_pending(backend.as_ref())
         .await

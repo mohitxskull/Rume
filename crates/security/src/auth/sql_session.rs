@@ -219,7 +219,10 @@ mod tests {
 
     async fn setup_sqlite() -> Arc<SqliteBackend> {
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let migrator = Migrator::new().with_rume_auth(rume_data::persistence::SqlDialect::Sqlite);
+        let migrator =
+            Migrator::new().add_migrations(rume_data::persistence::migration::auth_migrations(
+                rume_data::persistence::SqlDialect::Sqlite,
+            ));
         migrator.run_pending(backend.as_ref()).await.unwrap();
         backend
     }

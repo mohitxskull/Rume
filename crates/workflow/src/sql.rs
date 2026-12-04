@@ -65,25 +65,27 @@ const PG_WORKFLOW_CLAIM_LEASE_UPDATE: &str =
 const WORKFLOW_CLAIM_LEASE_UPDATE: &str =
     include_str!("../sql/common/workflow_runs_claim_lease_update.sql");
 
+/// Returns the workflow journal migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![
+        Migration::from_sql(
+            WORKFLOW_MIGRATION_ID,
+            "Initialize Rume workflow runs",
+            schema_sql(dialect),
+        )
+        .with_down(WORKFLOW_MIGRATION_DOWN),
+        Migration::from_sql(
+            WORKFLOW_LEASE_MIGRATION_ID,
+            "Add advance leases to Rume workflow runs",
+            lease_schema_sql(dialect),
+        )
+        .with_down(lease_down_sql(dialect)),
+    ]
+}
+
 /// Migration registry for the workflow tables, selected by dialect.
 pub fn migrator(dialect: SqlDialect) -> Migrator {
-    Migrator::new()
-        .add_migration(
-            Migration::from_sql(
-                WORKFLOW_MIGRATION_ID,
-                "Initialize Rume workflow runs",
-                schema_sql(dialect),
-            )
-            .with_down(WORKFLOW_MIGRATION_DOWN),
-        )
-        .add_migration(
-            Migration::from_sql(
-                WORKFLOW_LEASE_MIGRATION_ID,
-                "Add advance leases to Rume workflow runs",
-                lease_schema_sql(dialect),
-            )
-            .with_down(lease_down_sql(dialect)),
-        )
+    Migrator::new().add_migrations(migrations(dialect))
 }
 
 fn schema_sql(dialect: SqlDialect) -> &'static str {
@@ -315,15 +317,13 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         &self.backend
     }
 
-    /// Applies the workflow schema through the Rume migration ledger.
-    ///
-    /// Idempotent; safe to call at boot.
-    pub async fn ensure_schema(&self) -> Result<(), StoreError> {
-        migrator(self.backend.dialect())
-            .run_pending(self.backend.as_ref())
+    /// Runs the workflow migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, StoreError> {
+        migrator(backend.dialect())
+            .run_pending(backend.as_ref())
             .await
             .map_err(persistence_error)?;
-        Ok(())
+        Ok(Self::new(backend))
     }
 }
 
@@ -792,10 +792,16 @@ mod tests {
         use rume_data::persistence::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let migrations = migrator(SqlDialect::Sqlite);
+        migrations
+            .run_pending(backend.as_ref())
+            .await
+            .expect("schema");
+        migrations
+            .run_pending(backend.as_ref())
+            .await
+            .expect("schema is idempotent");
         let store = SqlWorkflowStore::new(backend);
-
-        store.ensure_schema().await.expect("schema");
-        store.ensure_schema().await.expect("schema is idempotent");
 
         let id = RunId::from("run-1");
         store
@@ -841,8 +847,9 @@ mod tests {
         use rume_data::persistence::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-        let store = SqlWorkflowStore::new(backend);
-        store.ensure_schema().await.expect("schema");
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
 
         let id = RunId::from("run-append");
         store
@@ -931,8 +938,9 @@ mod tests {
         use rume_data::persistence::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-        let store = SqlWorkflowStore::new(backend);
-        store.ensure_schema().await.expect("schema");
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
 
         for (id, name, created) in [
             ("a", "alpha", 100),
@@ -1032,8 +1040,9 @@ mod tests {
         use rume_data::persistence::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-        let store = SqlWorkflowStore::new(backend);
-        store.ensure_schema().await.expect("schema");
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
 
         for (id, created) in [
             ("sleeping", 100),

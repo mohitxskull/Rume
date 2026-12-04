@@ -13,7 +13,7 @@ mod workflow;
 #[cfg(feature = "redis")]
 pub use redis_store::RedisSagaStore;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub use sql_store::SqlSagaStore;
+pub use sql_store::{SAGA_MIGRATION_ID, SqlSagaStore, migrations as saga_migrations};
 pub use store::{InMemorySagaStore, SagaRecord, SagaStatus, SagaStore};
 pub use workflow::{
     Saga, SagaRecoveryError, SagaRecoveryHandle, SagaRecoveryPhase, SagaReport,

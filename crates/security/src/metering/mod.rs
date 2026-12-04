@@ -79,8 +79,7 @@ mod tests {
         use std::sync::Arc;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let meter = SqlUsageMeter::new(backend);
-        meter.ensure_schema().await.unwrap();
+        let meter = SqlUsageMeter::from_migrated(backend).await.unwrap();
 
         meter.record_usage("t1", "tokens", 100).await.unwrap();
         meter.record_usage("t1", "tokens", 25).await.unwrap();

@@ -200,8 +200,9 @@ async fn in_memory_store_enforces_leases() {
 #[tokio::test]
 async fn sqlite_store_enforces_leases() {
     let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-    let store = SqlWorkflowStore::new(backend);
-    store.ensure_schema().await.expect("schema");
+    let store = SqlWorkflowStore::from_migrated(backend)
+        .await
+        .expect("schema");
     renew_lease_conformance(&store).await;
     lease_conformance(store).await;
 }

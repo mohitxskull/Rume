@@ -127,8 +127,11 @@ async fn realistic_enterprise_pipeline_end_to_end() {
         .connect(&pg_config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(PostgresJobQueue::new(pg_pool));
-    queue.init_schema().await.expect("init jobs schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pg_pool)
+            .await
+            .expect("init jobs schema"),
+    );
 
     let metrics = Arc::new(MetricsRegistry::new());
 
@@ -529,9 +532,12 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
 
     // Initialize PostgreSQL job queue sharing the EXACT same database pool
     let pg_pool = pg_backend.pool().clone();
-    let queue =
-        Arc::new(PostgresJobQueue::new(pg_pool).with_lease_duration(Duration::from_millis(1500)));
-    queue.init_schema().await.expect("init jobs schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pg_pool)
+            .await
+            .expect("init jobs schema")
+            .with_lease_duration(Duration::from_millis(1500)),
+    );
 
     let pool = Arc::new(DatabasePool::new(
         (*pg_backend).clone(),
@@ -862,22 +868,14 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
             .expect("connect to isolated postgres"),
     );
 
-    // Initialize required schemas: outbox, jobs, leader election
-    pg_backend
-        .init_outbox_table()
+    // Initialize required schemas: outbox, jobs, leader election.
+    rume::persistence::migration::Migrator::new()
+        .add_migrations(rume::persistence::migration::core_migrations(
+            rume::persistence::SqlDialect::Postgres,
+        ))
+        .run_pending_backend(pg_backend.as_ref())
         .await
-        .expect("init outbox table");
-    let queue = Arc::new(
-        PostgresJobQueue::new(pg_backend.pool().clone())
-            .with_lease_duration(Duration::from_millis(1500)),
-    );
-    queue.init_schema().await.expect("init jobs schema");
-
-    let leader_elector = PostgresLeaderElector::from_backend(&pg_backend);
-    leader_elector
-        .init_schema()
-        .await
-        .expect("init leader election schema");
+        .expect("init core schemas");
 
     let pool = Arc::new(DatabasePool::new(
         (*pg_backend).clone(),

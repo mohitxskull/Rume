@@ -9,6 +9,13 @@ use rume::persistence::{
 };
 use rume::prelude::*;
 
+/// Builds a migrator containing the core and audit subsystem migrations for `dialect`.
+fn core_migrator(dialect: SqlDialect) -> Migrator {
+    Migrator::new()
+        .add_migrations(rume::persistence::migration::core_migrations(dialect))
+        .add_migrations(rume::persistence::migration::audit_migrations(dialect))
+}
+
 #[tokio::test]
 async fn pool_lifecycle_and_capacity_limits() {
     let config = DatabaseConfig::new("memory://test")
@@ -501,13 +508,11 @@ async fn test_migration_empty_checksum_rejected_fails_closed() {
 async fn migrator_with_rume_core_registers_and_applies_core_persistence() {
     let backend = SqliteBackend::in_memory().await.expect("sqlite in memory");
 
-    let migrator = Migrator::new()
-        .with_rume_core(SqlDialect::Sqlite)
-        .add_migration(Migration::from_sql(
-            "20261104_002_custom_app",
-            "Application schema",
-            "CREATE TABLE app_data (key TEXT PRIMARY KEY, val TEXT);",
-        ));
+    let migrator = core_migrator(SqlDialect::Sqlite).add_migration(Migration::from_sql(
+        "20261104_002_custom_app",
+        "Application schema",
+        "CREATE TABLE app_data (key TEXT PRIMARY KEY, val TEXT);",
+    ));
 
     let summary = migrator.run_pending_backend(&backend).await.unwrap();
     assert_eq!(summary.applied.len(), 3);
@@ -542,7 +547,7 @@ async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledge
     ];
 
     for (dialect, expected_core_checksum) in expected_digests {
-        let migrator = Migrator::new().with_rume_core(dialect);
+        let migrator = core_migrator(dialect);
         assert_eq!(
             migrator.migrations().len(),
             2,
@@ -564,7 +569,7 @@ async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledge
     }
 
     let backend = SqliteBackend::in_memory().await.expect("sqlite in memory");
-    let migrator = Migrator::new().with_rume_core(SqlDialect::Sqlite);
+    let migrator = core_migrator(SqlDialect::Sqlite);
 
     let summary = migrator.run_pending_backend(&backend).await.unwrap();
     assert_eq!(
@@ -653,9 +658,7 @@ async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledge
         .expect("apply pre-upgrade app migration");
 
     // Upgrade to with_rume_core + app_m: core and audit apply AFTER app_m.
-    let upgraded_migrator = Migrator::new()
-        .add_migration(app_m)
-        .with_rume_core(SqlDialect::Sqlite);
+    let upgraded_migrator = core_migrator(SqlDialect::Sqlite).add_migration(app_m);
     let upgraded = upgraded_migrator
         .run_pending_backend(&upgrade_backend)
         .await

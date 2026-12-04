@@ -115,7 +115,8 @@ where
     let original_checksum = migration1.checksum();
 
     let migrator = Migrator::new()
-        .with_rume_core(dialect)
+        .add_migrations(rume_data::persistence::migration::core_migrations(dialect))
+        .add_migrations(rume_data::persistence::migration::audit_migrations(dialect))
         .add_migration(migration1.clone());
     migrator.run_pending(pool.backend()).await?;
 

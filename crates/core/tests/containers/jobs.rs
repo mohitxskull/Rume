@@ -25,8 +25,11 @@ async fn start_postgres_queue() -> (
         .connect(&config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(PostgresJobQueue::new(pool));
-    queue.init_schema().await.expect("schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pool)
+            .await
+            .expect("schema"),
+    );
     (node, queue)
 }
 
