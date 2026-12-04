@@ -159,7 +159,7 @@ mod redis_tests {
         assert_eq!(msg.payload, b"redis-hello");
 
         let pool = common::containers::create_isolated_redis_pool().await;
-        let saga_store = Arc::new(RedisSagaStore::new(pool));
+        let saga_store = Arc::new(RedisSagaStore::new(rume::redis::RedisPool::new(pool)));
         let saga_id = format!("redis-saga-{}", uuid::Uuid::new_v4().simple());
         let saga = Saga::<()>::new("redis-saga")
             .with_store(Arc::clone(&saga_store) as Arc<dyn SagaStore>)

@@ -72,12 +72,10 @@ impl LockGuard {
 }
 
 /// Safe upper bound fallback when monotonic addition overflows on extreme durations.
-#[cfg(any(test, feature = "postgres", feature = "redis"))]
 const MAX_SAFE_LEASE_FALLBACK: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Adds `duration` to `base` without panicking on monotonic overflow, falling back
 /// to a safe 1-year clamped bound (or `base` if even that overflows).
-#[cfg(any(test, feature = "postgres", feature = "redis"))]
 pub(crate) fn checked_lease_deadline(
     base: MonotonicInstant,
     duration: Duration,
@@ -98,8 +96,7 @@ pub(crate) fn checked_lease_deadline(
 
 /// Computes the effective millisecond TTL (`>= 1`) and a conservative local deadline
 /// captured before dispatching a backend lease operation.
-#[cfg(any(test, feature = "postgres", feature = "redis"))]
-pub(crate) fn conservative_lease_deadline(ttl: Duration) -> (u64, MonotonicInstant) {
+pub fn conservative_lease_deadline(ttl: Duration) -> (u64, MonotonicInstant) {
     // Why: clamp `ttl_ms` to `MAX_SAFE_LEASE_FALLBACK` (1 year, well below `i64::MAX / 2`)
     // so extreme durations such as `Duration::MAX` cannot overflow Postgres `BIGINT`
     // (`epoch_ms + ttl_ms`) or Redis `PX` millisecond limits (`RC-18`).

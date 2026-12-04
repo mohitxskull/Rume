@@ -27,7 +27,7 @@ use thiserror::Error;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "redis")]
-use deadpool_redis::Pool;
+use rume_data::redis::{RedisConnection, RedisPool};
 
 use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::registry::Member;
@@ -305,7 +305,7 @@ pub const REDIS_PRESENCE_KEY_PREFIX: &str = "rume:presence:";
 #[cfg(feature = "redis")]
 #[derive(Clone)]
 pub struct RedisPresenceStore {
-    pool: Pool,
+    pool: RedisPool,
     prefix: String,
     default_ttl: Duration,
 }
@@ -322,8 +322,8 @@ impl std::fmt::Debug for RedisPresenceStore {
 
 #[cfg(feature = "redis")]
 impl RedisPresenceStore {
-    /// Creates a store from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a store from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
             prefix: REDIS_PRESENCE_KEY_PREFIX.to_string(),
@@ -357,7 +357,7 @@ impl RedisPresenceStore {
         redis_presence_key(&self.prefix, tenant_id, channel)
     }
 
-    async fn connection(&self) -> Result<deadpool_redis::Connection, PresenceError> {
+    async fn connection(&self) -> Result<RedisConnection, PresenceError> {
         self.pool.get().await.map_err(|err| {
             tracing::error!(error = %err, "failed to acquire redis presence connection");
             PresenceError::Unavailable

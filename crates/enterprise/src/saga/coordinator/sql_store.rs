@@ -12,6 +12,8 @@ use super::BoxFuture;
 use super::store::{SagaRecord, SagaStatus, SagaStore};
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use crate::saga::error::SagaError;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+use rume_data::coordination::lock::conservative_lease_deadline;
 
 /// Durable SQL-backed [`SagaStore`] with atomic CAS and lease-fenced execution claims.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -200,7 +202,7 @@ where
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 fn ttl_millis(ttl: Duration) -> i64 {
-    i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX)
+    i64::try_from(conservative_lease_deadline(ttl).0).unwrap_or(i64::MAX)
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]

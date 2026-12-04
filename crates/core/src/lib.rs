@@ -36,6 +36,8 @@ pub use rume_app::app;
 pub use rume_data::cache;
 pub use rume_data::coordination;
 pub use rume_data::persistence;
+#[cfg(feature = "redis")]
+pub use rume_data::redis;
 pub use rume_data::sql;
 pub use rume_data::storage;
 pub use rume_enterprise::enterprise;

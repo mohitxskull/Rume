@@ -57,7 +57,7 @@ impl<T: SamlReplayCache + 'static> AsyncSamlReplayCache for SyncReplayCacheAdapt
 #[cfg(feature = "redis")]
 #[derive(Debug, Clone)]
 pub struct RedisSamlReplayCache {
-    pool: deadpool_redis::Pool,
+    pool: rume_data::redis::RedisPool,
     key_prefix: String,
     max_clock_skew_secs: u64,
 }
@@ -65,7 +65,7 @@ pub struct RedisSamlReplayCache {
 #[cfg(feature = "redis")]
 impl RedisSamlReplayCache {
     /// Creates a new [`RedisSamlReplayCache`] with default prefix `"rume:saml:replay:"` and 300s skew.
-    pub fn new(pool: deadpool_redis::Pool) -> Self {
+    pub fn new(pool: rume_data::redis::RedisPool) -> Self {
         Self {
             pool,
             key_prefix: "rume:saml:replay:".to_string(),
@@ -117,7 +117,7 @@ impl AsyncSamlReplayCache for RedisSamlReplayCache {
                 SamlError::Malformed(format!("redis replay cache connection failed: {e}"))
             })?;
 
-            let res: Option<String> = deadpool_redis::redis::cmd("SET")
+            let res: Option<String> = redis::cmd("SET")
                 .arg(&key)
                 .arg("1")
                 .arg("NX")

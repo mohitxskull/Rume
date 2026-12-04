@@ -22,7 +22,6 @@ parking_lot.workspace = true
 futures-util.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
 reqwest.workspace = true
-deadpool-redis = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -31,5 +30,5 @@ tower.workspace = true
 
 [features]
 default = []
-redis = ["dep:deadpool-redis", "dep:redis", "rume-data/redis", "rume-security/redis", "rume-messaging/redis"]
+redis = ["dep:redis", "rume-data/redis", "rume-security/redis", "rume-messaging/redis"]
 postgres = ["rume-data/postgres"]

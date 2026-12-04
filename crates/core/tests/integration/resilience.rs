@@ -691,7 +691,7 @@ async fn rate_limiter_check_redis_returns_backend_error_on_current_thread_runtim
         window: Duration::from_secs(60),
         ..Default::default()
     };
-    let limiter = RateLimiter::redis(pool, config);
+    let limiter = RateLimiter::redis(rume::redis::RedisPool::new(pool), config);
 
     // Runs inside a `current_thread` runtime: before the RC-08 fix this panicked with
     // "cannot block on a runtime from within a runtime".

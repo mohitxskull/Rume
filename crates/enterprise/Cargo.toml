@@ -25,7 +25,6 @@ quick-xml = { workspace = true, optional = true }
 saml-rs = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 bergshamra = { workspace = true, optional = true }
-deadpool-redis = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 
@@ -40,7 +39,7 @@ tracing-subscriber.workspace = true
 default = []
 scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
-redis = ["dep:deadpool-redis", "dep:redis"]
+redis = ["rume-data/redis", "dep:redis"]
 sqlite = ["rume-data/sqlite", "dep:sqlx", "sqlx/sqlite"]
 postgres = ["rume-data/postgres", "dep:sqlx", "sqlx/postgres"]
 mysql = ["rume-data/mysql", "dep:sqlx", "sqlx/mysql"]

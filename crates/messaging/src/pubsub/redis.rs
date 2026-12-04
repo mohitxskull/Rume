@@ -2,15 +2,15 @@
 
 use std::fmt::Debug;
 
-use deadpool_redis::Pool;
 use futures_util::StreamExt;
+use rume_data::redis::RedisPool;
 
 use crate::pubsub::{BoxFuture, PubSub, PubSubError, PubSubMessage, PubSubSubscription};
 
 /// Redis [`PubSub`] backend using `PUBLISH` and `SUBSCRIBE`.
 #[derive(Clone)]
 pub struct RedisPubSub {
-    pool: Pool,
+    pool: RedisPool,
     // Why: `deadpool_redis::Manager` keeps its `redis::Client` private and hands out
     // `MultiplexedConnection`s, which cannot enter `SUBSCRIBE` mode; `from_url` / `with_client`
     // retain a `redis::Client` so `subscribe()` can open a dedicated `redis::aio::PubSub`.
@@ -26,14 +26,14 @@ impl Debug for RedisPubSub {
 }
 
 impl RedisPubSub {
-    /// Creates a new [`RedisPubSub`] from a `deadpool_redis::Pool` (supports `publish` only).
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new [`RedisPubSub`] from a [`RedisPool`] (supports `publish` only).
+    pub fn new(pool: RedisPool) -> Self {
         Self { pool, client: None }
     }
 
-    /// Creates a new [`RedisPubSub`] with both a `deadpool_redis::Pool` and a `redis::Client`
+    /// Creates a new [`RedisPubSub`] with both a [`RedisPool`] and a `redis::Client`
     /// for dedicated `SUBSCRIBE` connections.
-    pub fn with_client(pool: Pool, client: redis::Client) -> Self {
+    pub fn with_client(pool: RedisPool, client: redis::Client) -> Self {
         Self {
             pool,
             client: Some(client),
@@ -42,9 +42,7 @@ impl RedisPubSub {
 
     /// Creates a new [`RedisPubSub`] from a Redis connection URL (supports both `publish` and `subscribe`).
     pub fn from_url(url: &str) -> Result<Self, PubSubError> {
-        let config = deadpool_redis::Config::from_url(url);
-        let pool = config
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+        let pool = RedisPool::from_url(url)
             .map_err(|e| PubSubError::Transport(format!("failed to create redis pool: {e}")))?;
         let client = redis::Client::open(url)
             .map_err(|e| PubSubError::Transport(format!("failed to open redis client: {e}")))?;
@@ -55,7 +53,7 @@ impl RedisPubSub {
     }
 
     /// Returns a reference to the underlying Redis pool.
-    pub fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &RedisPool {
         &self.pool
     }
 }

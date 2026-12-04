@@ -130,7 +130,7 @@ impl RateLimiter {
 
     /// Creates a cluster-wide distributed rate limiter backed by Redis.
     #[cfg(feature = "redis")]
-    pub fn redis(pool: deadpool_redis::Pool, config: RateLimitConfig) -> Self {
+    pub fn redis(pool: rume_data::redis::RedisPool, config: RateLimitConfig) -> Self {
         Self {
             config: config.clone(),
             backend: RateLimiterBackend::Redis(crate::resilience::redis::RedisRateLimiter::new(

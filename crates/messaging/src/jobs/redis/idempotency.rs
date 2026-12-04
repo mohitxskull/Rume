@@ -1,12 +1,13 @@
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::{IdempotencyStatus, IdempotencyStore};
 use rume_data::cache::redis::RedisCacheBackend;
+use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::redis::RedisPool;
 
 const COMPLETE_WITH_TOKEN_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -61,13 +62,42 @@ else
 end
 "#;
 
+static TRY_ACQUIRE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local current = redis.call('GET', KEYS[1])
+        if not current then
+            local val = 'IN_PROGRESS'
+            if ARGV[2] ~= '' then
+                val = 'IN_PROGRESS:' .. ARGV[2]
+            end
+            redis.call('SET', KEYS[1], val, 'PX', ARGV[1])
+            return { 1, false }
+        else
+            if current == 'IN_PROGRESS' or string.sub(current, 1, 12) == 'IN_PROGRESS:' then
+                return { 2, false }
+            else
+                return { 3, current }
+            end
+        end
+        "#,
+    )
+});
+
+static COMPLETE_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(COMPLETE_WITH_TOKEN_SCRIPT));
+static RELEASE_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RELEASE_WITH_TOKEN_SCRIPT));
+static EXTEND_LOCK_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(EXTEND_LOCK_WITH_TOKEN_SCRIPT));
+
 /// Redis-backed implementation of [`IdempotencyStore`].
 ///
 /// Guarantees cluster-wide idempotency locking and cached execution results across
 /// multiple application instances.
 #[derive(Clone)]
 pub struct RedisIdempotencyStore {
-    pool: Pool,
+    pool: RedisPool,
     prefix: String,
 }
 
@@ -80,8 +110,8 @@ impl Debug for RedisIdempotencyStore {
 }
 
 impl RedisIdempotencyStore {
-    /// Creates a new idempotency store from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new idempotency store from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
             prefix: "rume:idempotency:".to_string(),
@@ -120,8 +150,7 @@ fn idempotency_ttl_ms(ttl: Duration) -> Result<u64, JobError> {
             "idempotency TTL must be greater than zero".into(),
         ));
     }
-    let clamped = i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX);
-    Ok(clamped as u64)
+    Ok(conservative_lease_deadline(ttl).0)
 }
 
 impl IdempotencyStore for RedisIdempotencyStore {
@@ -154,27 +183,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // 1. If key doesn't exist, set 'IN_PROGRESS' (or 'IN_PROGRESS:<token>') with TTL, return {1, nil} (New)
             // 2. If key is 'IN_PROGRESS' or starts with 'IN_PROGRESS:', return {2, nil} (InProgress)
             // 3. If key starts with 'COMPLETED:', return {3, payload} (Completed)
-            let script = redis::Script::new(
-                r#"
-                local current = redis.call('GET', KEYS[1])
-                if not current then
-                    local val = 'IN_PROGRESS'
-                    if ARGV[2] ~= '' then
-                        val = 'IN_PROGRESS:' .. ARGV[2]
-                    end
-                    redis.call('SET', KEYS[1], val, 'PX', ARGV[1])
-                    return { 1, false }
-                else
-                    if current == 'IN_PROGRESS' or string.sub(current, 1, 12) == 'IN_PROGRESS:' then
-                        return { 2, false }
-                    else
-                        return { 3, current }
-                    end
-                end
-                "#,
-            );
-
-            let res: (i64, redis::Value) = script
+            let res: (i64, redis::Value) = TRY_ACQUIRE_SCRIPT
                 .key(&redis_key)
                 .arg(ttl_ms)
                 .arg(&token)
@@ -238,9 +247,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // bare `'IN_PROGRESS'` lock, and a non-empty fencing token (`ARGV[3] ~= ''`)
             // may ONLY match `'IN_PROGRESS:' .. ARGV[3]`, never a bare `'IN_PROGRESS'` lock.
             let ttl_ms = 86_400_000_u64;
-            let script = redis::Script::new(COMPLETE_WITH_TOKEN_SCRIPT);
 
-            let res: i64 = script
+            let res: i64 = COMPLETE_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&val)
                 .arg(ttl_ms)
@@ -277,9 +285,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // Evicts key if bare IN_PROGRESS (with empty token), matching IN_PROGRESS:<token>, or COMPLETED (with empty token).
             // Why: empty token (`ARGV[1] == ''`) must never break a fenced `IN_PROGRESS:<token>` lock,
             // and a non-empty fencing token (`ARGV[1] ~= ''`) must never release an unfenced bare `IN_PROGRESS` lock.
-            let script = redis::Script::new(RELEASE_WITH_TOKEN_SCRIPT);
-
-            let res: i64 = script
+            let res: i64 = RELEASE_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&token)
                 .invoke_async(&mut *conn)
@@ -316,9 +322,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
 
             // Why: empty token (`ARGV[1] == ''`) may only extend an unfenced
             // bare `'IN_PROGRESS'` lock, never a fenced `'IN_PROGRESS:<token>'` lock.
-            let script = redis::Script::new(EXTEND_LOCK_WITH_TOKEN_SCRIPT);
-
-            let res: i64 = script
+            let res: i64 = EXTEND_LOCK_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&token)
                 .arg(extension_ms)
@@ -392,6 +396,9 @@ mod tests {
         assert!(idempotency_ttl_ms(Duration::ZERO).is_err());
         assert_eq!(idempotency_ttl_ms(Duration::from_micros(500)).unwrap(), 1);
         assert_eq!(idempotency_ttl_ms(Duration::from_secs(15)).unwrap(), 15_000);
-        assert_eq!(idempotency_ttl_ms(Duration::MAX).unwrap(), i64::MAX as u64);
+        assert_eq!(
+            idempotency_ttl_ms(Duration::MAX).unwrap(),
+            rume_data::redis::MAX_LEASE_TTL_MS
+        );
     }
 }

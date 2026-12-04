@@ -15,11 +15,11 @@ use crate::common;
 
 async fn start_redis_pool() -> (
     &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    deadpool_redis::Pool,
+    rume_data::redis::RedisPool,
 ) {
     let node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    (node, pool)
+    (node, rume_data::redis::RedisPool::new(pool))
 }
 
 async fn start_postgres_queue() -> (

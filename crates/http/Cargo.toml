@@ -31,7 +31,6 @@ hmac.workspace = true
 subtle.workspace = true
 secrecy.workspace = true
 infer.workspace = true
-deadpool-redis = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
@@ -54,7 +53,7 @@ rume-data = { workspace = true, features = ["sqlite"] }
 default = []
 # Typed model binding extractor (`routing::model_binding`).
 model = ["rume-data/model"]
-redis = ["rume-security/redis", "dep:deadpool-redis", "dep:redis"]
+redis = ["rume-security/redis", "rume-data/redis", "dep:redis"]
 postgres = ["rume-data/postgres"]
 dns-srv = ["dep:hickory-resolver"]
 tls = [

@@ -1,12 +1,53 @@
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::HeartbeatRegistry;
 use rume_data::cache::redis::RedisCacheBackend;
+use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::redis::RedisPool;
+
+static RECORD_HEARTBEAT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        local expires_at = now_ms + tonumber(ARGV[2])
+        redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
+        return 1
+        "#,
+    )
+});
+
+static IS_ALIVE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+        if not score then return 0 end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        if tonumber(score) > now_ms then return 1 else return 0 end
+        "#,
+    )
+});
+
+static REAP_DEAD_WORKERS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+        if #dead > 0 then
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+        end
+        return dead
+        "#,
+    )
+});
 
 /// Redis-backed implementation of [`HeartbeatRegistry`].
 ///
@@ -14,7 +55,7 @@ use rume_data::cache::redis::RedisCacheBackend;
 /// across a cluster and reliably detect/reap deceased workers.
 #[derive(Clone)]
 pub struct RedisHeartbeatRegistry {
-    pool: Pool,
+    pool: RedisPool,
     set_key: String,
 }
 
@@ -27,8 +68,8 @@ impl Debug for RedisHeartbeatRegistry {
 }
 
 impl RedisHeartbeatRegistry {
-    /// Creates a new heartbeat registry from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new heartbeat registry from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
             set_key: "rume:jobs:heartbeats".to_string(),
@@ -58,7 +99,7 @@ fn heartbeat_ttl_ms(ttl: Duration) -> Result<i64, JobError> {
             "heartbeat TTL must be greater than zero".into(),
         ));
     }
-    Ok(i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX))
+    Ok(conservative_lease_deadline(ttl).0 as i64)
 }
 
 impl HeartbeatRegistry for RedisHeartbeatRegistry {
@@ -78,18 +119,7 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compute expires_at using Redis server TIME to eliminate host clock skew
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                local expires_at = now_ms + tonumber(ARGV[2])
-                redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
-                return 1
-                "#,
-            );
-
-            let _: () = script
+            let _: () = RECORD_HEARTBEAT_SCRIPT
                 .key(&self.set_key)
                 .arg(&wid)
                 .arg(ttl_ms)
@@ -111,17 +141,7 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compare score against Redis server TIME to eliminate host clock skew
-            let script = redis::Script::new(
-                r#"
-                local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
-                if not score then return 0 end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                if tonumber(score) > now_ms then return 1 else return 0 end
-                "#,
-            );
-
-            let alive: i64 = script
+            let alive: i64 = IS_ALIVE_SCRIPT
                 .key(&self.set_key)
                 .arg(&wid)
                 .invoke_async(&mut *conn)
@@ -141,20 +161,7 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Query dead worker IDs with score <= Redis server TIME, remove them atomically, and return list
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-                if #dead > 0 then
-                    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-                end
-                return dead
-                "#,
-            );
-
-            let dead_workers: Vec<String> = script
+            let dead_workers: Vec<String> = REAP_DEAD_WORKERS_SCRIPT
                 .key(&self.set_key)
                 .invoke_async(&mut *conn)
                 .await
@@ -174,6 +181,9 @@ mod tests {
         assert!(heartbeat_ttl_ms(Duration::ZERO).is_err());
         assert_eq!(heartbeat_ttl_ms(Duration::from_micros(500)).unwrap(), 1);
         assert_eq!(heartbeat_ttl_ms(Duration::from_secs(30)).unwrap(), 30_000);
-        assert_eq!(heartbeat_ttl_ms(Duration::MAX).unwrap(), i64::MAX);
+        assert_eq!(
+            heartbeat_ttl_ms(Duration::MAX).unwrap(),
+            rume_data::redis::MAX_LEASE_TTL_MS as i64
+        );
     }
 }

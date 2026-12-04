@@ -878,7 +878,8 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 
     let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    let cache = RedisSamlReplayCache::new(pool.clone()).with_max_clock_skew_secs(30);
+    let cache = RedisSamlReplayCache::new(rume::redis::RedisPool::new(pool.clone()))
+        .with_max_clock_skew_secs(30);
 
     let now = 1_700_000_000_u64;
     let assertion_id = format!("_saml_replay_{}", uuid::Uuid::new_v4().simple());
@@ -916,7 +917,7 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
 
     let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    let store = RedisPresenceStore::new(pool)
+    let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool))
         .with_prefix(format!(
             "rume:test:presence:{}:",
             uuid::Uuid::new_v4().simple()

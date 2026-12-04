@@ -7,24 +7,24 @@
 //! - Namespace isolation and health ping checks
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::cache::backend::{BoxFuture, CacheBackend};
 use crate::cache::error::CacheError;
+use crate::redis::{RedisNamespace, RedisPool};
 
 /// Production Redis-backed implementation of [`CacheBackend`].
 #[derive(Clone)]
 pub struct RedisCacheBackend {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisCacheBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisCacheBackend")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
@@ -36,7 +36,7 @@ const TAG_INVALIDATION_SCAN_COUNT: usize = 256;
 /// and unlinking its persist marker. All three keys are declared in `KEYS` and share the
 /// backend's `{...}` cluster hash tag so it never triggers `CROSSSLOT` or blocks Redis with
 /// `SMEMBERS` + `DEL` (`RC-22`).
-const DETACH_TAG_SCRIPT: &str = r#"
+const DETACH_TAG_SCRIPT_SRC: &str = r#"
     if redis.call('EXISTS', KEYS[1]) == 0 then
         redis.call('UNLINK', KEYS[3])
         return 0
@@ -46,89 +46,122 @@ const DETACH_TAG_SCRIPT: &str = r#"
     return 1
 "#;
 
-/// Ensures a Redis cache prefix carries a non-empty `{...}` cluster hash tag so multi-key
-/// Lua scripts and chunked `UNLINK` batches always map to one Redis Cluster hash slot (`RC-22`).
-fn ensure_cache_cluster_hash_tag(prefix: &str) -> String {
-    if let Some(open) = prefix.find('{')
-        && let Some(close_rel) = prefix[open + 1..].find('}')
-        && close_rel > 0
-    {
-        return prefix.to_string();
-    }
-    let trimmed = prefix.trim_end_matches(':');
-    if trimmed.is_empty() {
-        "{rume:cache}:".to_string()
-    } else if prefix.ends_with(':') {
-        format!("{{{trimmed}}}:")
-    } else {
-        format!("{{{trimmed}}}")
-    }
-}
+static DETACH_TAG_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(DETACH_TAG_SCRIPT_SRC));
+
+const SET_WITH_TAGS_SCRIPT_SRC: &str = r#"
+    for i = 2, #KEYS, 2 do
+        local tk = KEYS[i]
+        local pk = KEYS[i + 1]
+        if tk == KEYS[1] or pk == KEYS[1] then
+            return redis.error_reply('WRONGTYPE value key collides with a tag key')
+        end
+        local tt = redis.call('TYPE', tk)['ok']
+        if tt ~= 'none' and tt ~= 'set' then
+            return redis.error_reply('WRONGTYPE tag key is not a set')
+        end
+        local pt = redis.call('TYPE', pk)['ok']
+        if pt ~= 'none' and pt ~= 'string' then
+            return redis.error_reply('WRONGTYPE tag persist key is not a string')
+        end
+    end
+    local val_ttl = tonumber(ARGV[2])
+    if val_ttl < 0 then
+        redis.call('SET', KEYS[1], ARGV[1])
+    else
+        redis.call('SET', KEYS[1], ARGV[1], 'PX', val_ttl)
+    end
+    local tag_ttl = tonumber(ARGV[3])
+    for i = 2, #KEYS, 2 do
+        local tk = KEYS[i]
+        local pk = KEYS[i + 1]
+        redis.call('SADD', tk, KEYS[1])
+        if tag_ttl < 0 then
+            redis.call('SET', pk, '1')
+            redis.call('PERSIST', tk)
+        elseif redis.call('EXISTS', pk) == 1 then
+            redis.call('PERSIST', tk)
+        else
+            local cur = redis.call('PTTL', tk)
+            if cur == -2 or cur == -1 or cur < tag_ttl then
+                redis.call('PEXPIRE', tk, tag_ttl)
+            end
+        end
+    end
+    return 1
+"#;
+
+static SET_WITH_TAGS_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(SET_WITH_TAGS_SCRIPT_SRC));
 
 impl RedisCacheBackend {
     /// Creates a new Redis cache backend from a connection URL (e.g. `"redis://127.0.0.1:6379"`).
     pub fn new(url: &str) -> Result<Self, CacheError> {
-        let config = deadpool_redis::Config::from_url(url);
-        let pool = config
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .map_err(|e| CacheError::Backend(format!("failed to create redis pool: {e}")))?;
+        let pool = RedisPool::from_url(url).map_err(|e| CacheError::Backend(e.to_string()))?;
+        let namespace =
+            RedisNamespace::new("rume:cache").map_err(|e| CacheError::Backend(e.to_string()))?;
 
-        Ok(Self {
-            pool,
-            prefix: "{rume:cache}:".to_string(),
-        })
+        Ok(Self { pool, namespace })
     }
 
-    /// Creates a Redis cache backend from an existing `deadpool_redis::Pool`.
-    pub fn from_pool(pool: Pool) -> Self {
-        Self {
-            pool,
-            prefix: "{rume:cache}:".to_string(),
-        }
+    /// Creates a Redis cache backend from an existing [`RedisPool`].
+    pub fn from_pool(pool: RedisPool) -> Self {
+        let namespace =
+            RedisNamespace::new("rume:cache").expect("the built-in cache namespace is valid");
+        Self { pool, namespace }
     }
 
     /// Configures a custom key prefix for cache namespace isolation.
     ///
-    /// Automatically wraps untagged prefixes in a Redis Cluster `{...}` hash tag so
-    /// tagged writes and tag invalidations never trigger `CROSSSLOT`.
+    /// If the prefix already carries a `{...}` Cluster hash tag, that tag becomes the
+    /// namespace; otherwise the trimmed prefix is used. Invalid prefixes fall back to
+    /// the default `rume:cache` namespace.
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = ensure_cache_cluster_hash_tag(&prefix.into());
+        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
+            self.namespace = namespace;
+        }
         self
     }
 
     /// Returns a reference to the underlying connection pool.
-    pub fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &RedisPool {
         &self.pool
+    }
+
+    /// Returns the validated key namespace.
+    pub fn namespace(&self) -> &RedisNamespace {
+        &self.namespace
     }
 
     fn prefixed_key(&self, key: &str) -> String {
         // Why: separate value keys (`{prefix}val:{key}`) and tag set keys
         // (`{prefix}tag:{tag}`) into disjoint subspaces so a user key like
         // `"tag:users"` can never collide with tag set `"users"` (`RC-06`).
-        format!("{}val:{}", self.prefix, key)
+        self.namespace.namespace_scoped("val", key)
     }
 
     fn tag_set_key(&self, tag: &str) -> String {
-        format!("{}tag:{}", self.prefix, tag)
+        self.namespace.namespace_scoped("tag", tag)
     }
 
     fn tag_evict_key(&self, tag: &str, token: &str) -> String {
-        format!("{}tag_evict:{}:{}", self.prefix, tag, token)
+        self.namespace
+            .namespace_scoped("tag_evict", &format!("{tag}:{token}"))
     }
 
     fn tag_persist_key(&self, tag: &str) -> String {
         // Why: place persist markers in a disjoint `tag_persist:` subspace rather than
         // `tag:<t>:persist` so a user tag literally named `"foo:persist"` can never
         // collide with the persist marker for tag `"foo"` and trigger `WRONGTYPE` (`RC-23`).
-        format!("{}tag_persist:{}", self.prefix, tag)
+        self.namespace.namespace_scoped("tag_persist", tag)
     }
 
     fn clear_pattern(&self) -> String {
-        format!("{}*", escape_redis_glob(&self.prefix))
+        format!("{{{}}}:*", escape_redis_glob(self.namespace.prefix()))
     }
 
     fn clear_prefix_patterns(&self, prefix: &str) -> [String; 3] {
-        let escaped_base = escape_redis_glob(&self.prefix);
+        let escaped_base = format!("{{{}}}:", escape_redis_glob(self.namespace.prefix()));
         let escaped_ns = escape_redis_glob(prefix);
         [
             format!("{escaped_base}val:{escaped_ns}*"),
@@ -138,7 +171,7 @@ impl RedisCacheBackend {
     }
 
     async fn scan_and_delete(
-        conn: &mut deadpool_redis::Connection,
+        conn: &mut crate::redis::RedisConnection,
         pattern: &str,
     ) -> Result<(), CacheError> {
         let mut cursor: u64 = 0;
@@ -299,52 +332,9 @@ impl CacheBackend for RedisCacheBackend {
             // already holds a string would leave the value written but untagged; the next
             // leader would then read it as a hit and report success without tag membership.
             // Missing tag sets and existing sets stay valid.
-            const SET_WITH_TAGS_SCRIPT: &str = r#"
-                for i = 2, #KEYS, 2 do
-                    local tk = KEYS[i]
-                    local pk = KEYS[i + 1]
-                    if tk == KEYS[1] or pk == KEYS[1] then
-                        return redis.error_reply('WRONGTYPE value key collides with a tag key')
-                    end
-                    local tt = redis.call('TYPE', tk)['ok']
-                    if tt ~= 'none' and tt ~= 'set' then
-                        return redis.error_reply('WRONGTYPE tag key is not a set')
-                    end
-                    local pt = redis.call('TYPE', pk)['ok']
-                    if pt ~= 'none' and pt ~= 'string' then
-                        return redis.error_reply('WRONGTYPE tag persist key is not a string')
-                    end
-                end
-                local val_ttl = tonumber(ARGV[2])
-                if val_ttl < 0 then
-                    redis.call('SET', KEYS[1], ARGV[1])
-                else
-                    redis.call('SET', KEYS[1], ARGV[1], 'PX', val_ttl)
-                end
-                local tag_ttl = tonumber(ARGV[3])
-                for i = 2, #KEYS, 2 do
-                    local tk = KEYS[i]
-                    local pk = KEYS[i + 1]
-                    redis.call('SADD', tk, KEYS[1])
-                    if tag_ttl < 0 then
-                        redis.call('SET', pk, '1')
-                        redis.call('PERSIST', tk)
-                    elseif redis.call('EXISTS', pk) == 1 then
-                        redis.call('PERSIST', tk)
-                    else
-                        local cur = redis.call('PTTL', tk)
-                        if cur == -2 or cur == -1 or cur < tag_ttl then
-                            redis.call('PEXPIRE', tk, tag_ttl)
-                        end
-                    end
-                end
-                return 1
-            "#;
-
             let (val_ttl_arg, tag_ttl_arg) = redis_ttl_args(ttl);
 
-            let script = redis::Script::new(SET_WITH_TAGS_SCRIPT);
-            let mut invocation = script.prepare_invoke();
+            let mut invocation = SET_WITH_TAGS_SCRIPT.prepare_invoke();
             invocation.key(&k);
             for (tk, persist_key) in &tag_key_pairs {
                 invocation.key(tk).key(persist_key);
@@ -403,7 +393,7 @@ impl CacheBackend for RedisCacheBackend {
         let tk = self.tag_set_key(tag);
         let staging_key = self.tag_evict_key(tag, &uuid::Uuid::new_v4().simple().to_string());
         let persist_key = self.tag_persist_key(tag);
-        let val_prefix = format!("{}val:", self.prefix);
+        let val_prefix = format!("{{{}}}:val:", self.namespace.prefix());
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -416,7 +406,7 @@ impl CacheBackend for RedisCacheBackend {
             // then drain members outside Lua via chunked `SSCAN` + pipelined `UNLINK` so tag
             // invalidation never blocks Redis with `O(N)` `SMEMBERS`/`DEL` in Lua and never
             // triggers `CROSSSLOT` on Redis Cluster (`RC-22`).
-            let detached: i32 = redis::Script::new(DETACH_TAG_SCRIPT)
+            let detached: i32 = DETACH_TAG_SCRIPT
                 .key(&tk)
                 .key(&staging_key)
                 .key(&persist_key)
@@ -587,10 +577,10 @@ mod tests {
         }
 
         // Detach Lua script must be O(1) without SMEMBERS or undeclared DELs.
-        assert!(!DETACH_TAG_SCRIPT.contains("SMEMBERS"));
-        assert!(!DETACH_TAG_SCRIPT.contains("ipairs"));
-        assert!(DETACH_TAG_SCRIPT.contains("RENAME"));
-        assert!(DETACH_TAG_SCRIPT.contains("UNLINK"));
+        assert!(!DETACH_TAG_SCRIPT_SRC.contains("SMEMBERS"));
+        assert!(!DETACH_TAG_SCRIPT_SRC.contains("ipairs"));
+        assert!(DETACH_TAG_SCRIPT_SRC.contains("RENAME"));
+        assert!(DETACH_TAG_SCRIPT_SRC.contains("UNLINK"));
     }
 
     #[test]

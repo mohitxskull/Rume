@@ -1,21 +1,23 @@
 //! Redis-backed durable [`SagaStore`] using atomic Lua CAS and claim leases.
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use deadpool_redis::Pool;
-use deadpool_redis::redis::Script;
+use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::redis::{RedisNamespace, RedisPool};
 
 use super::BoxFuture;
 use super::store::{SagaRecord, SagaStore};
 use crate::saga::error::SagaError;
 
-// Why: Share the `{rume:saga}` Redis Cluster hash tag across record keys, claim keys,
-// and the incomplete index set so multi-key Lua scripts (`CAS_SAVE_LUA`) and `MGET`
-// in `list_incomplete` always map to the same hash slot and never trigger `CROSSSLOT`.
-const INCOMPLETE_SET_KEY: &str = "{rume:saga}:incomplete";
 /// Maximum number of saga record keys fetched per `MGET` round-trip in `list_incomplete` (`RC-23`).
 const MGET_BATCH_SIZE: usize = 500;
+
+static CAS_SAVE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(CAS_SAVE_LUA));
+static RENEW_CLAIM: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RENEW_CLAIM_LUA));
+static RELEASE_CLAIM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RELEASE_CLAIM_LUA));
 
 const CAS_SAVE_LUA: &str = r#"
 local raw = redis.call('GET', KEYS[1])
@@ -74,7 +76,8 @@ return 0
 /// Durable Redis-backed [`SagaStore`].
 #[derive(Clone)]
 pub struct RedisSagaStore {
-    pool: Pool,
+    pool: RedisPool,
+    namespace: RedisNamespace,
     claim_ttl: Duration,
     terminal_ttl: Option<Duration>,
 }
@@ -90,9 +93,11 @@ impl Debug for RedisSagaStore {
 
 impl RedisSagaStore {
     /// Creates a new [`RedisSagaStore`] with a 60-second default claim lease TTL.
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
+            namespace: RedisNamespace::new("rume:saga")
+                .expect("the built-in saga namespace is valid"),
             claim_ttl: Duration::from_secs(60),
             terminal_ttl: None,
         }
@@ -112,16 +117,20 @@ impl RedisSagaStore {
     }
 
     /// Returns a reference to the underlying Redis pool.
-    pub fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &RedisPool {
         &self.pool
     }
 
-    fn record_key(saga_id: &str) -> String {
-        format!("{{rume:saga}}:record:{saga_id}")
+    fn record_key(&self, saga_id: &str) -> String {
+        self.namespace.member(&format!("record:{saga_id}"))
     }
 
-    fn claim_key(saga_id: &str) -> String {
-        format!("{{rume:saga}}:claim:{saga_id}")
+    fn claim_key(&self, saga_id: &str) -> String {
+        self.namespace.member(&format!("claim:{saga_id}"))
+    }
+
+    fn incomplete_set_key(&self) -> String {
+        self.namespace.member("incomplete")
     }
 }
 
@@ -151,9 +160,9 @@ impl SagaStore for RedisSagaStore {
         let claim_token = claim_token.unwrap_or("").to_string();
         let terminal_ttl_ms = self
             .terminal_ttl
-            .map(|d| u64::try_from(d.as_millis().max(1)).unwrap_or(u64::MAX))
+            .map(|d| conservative_lease_deadline(d).0)
             .unwrap_or(0);
-        let claim_ttl_ms = u64::try_from(self.claim_ttl.as_millis().max(1)).unwrap_or(u64::MAX);
+        let claim_ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
         Box::pin(async move {
             let payload = serde_json::to_string(&record)
                 .map_err(|e| storage_err(Some(&record.saga_id), e))?;
@@ -169,10 +178,10 @@ impl SagaStore for RedisSagaStore {
                 .await
                 .map_err(|e| storage_err(Some(&record.saga_id), e))?;
 
-            let (ok, current_version): (i32, u64) = Script::new(CAS_SAVE_LUA)
-                .key(Self::record_key(&record.saga_id))
-                .key(INCOMPLETE_SET_KEY)
-                .key(Self::claim_key(&record.saga_id))
+            let (ok, current_version): (i32, u64) = CAS_SAVE
+                .key(self.record_key(&record.saga_id))
+                .key(self.incomplete_set_key())
+                .key(self.claim_key(&record.saga_id))
                 .arg(expected_version)
                 .arg(payload)
                 .arg(&record.saga_id)
@@ -225,8 +234,8 @@ impl SagaStore for RedisSagaStore {
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
-            let raw: Option<String> = deadpool_redis::redis::cmd("GET")
-                .arg(Self::record_key(&saga_id))
+            let raw: Option<String> = redis::cmd("GET")
+                .arg(self.record_key(&saga_id))
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
@@ -241,8 +250,8 @@ impl SagaStore for RedisSagaStore {
         Box::pin(async move {
             let mut conn = self.pool.get().await.map_err(|e| storage_err(None, e))?;
 
-            let ids: Vec<String> = deadpool_redis::redis::cmd("SMEMBERS")
-                .arg(INCOMPLETE_SET_KEY)
+            let ids: Vec<String> = redis::cmd("SMEMBERS")
+                .arg(self.incomplete_set_key())
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| storage_err(None, e))?;
@@ -253,8 +262,8 @@ impl SagaStore for RedisSagaStore {
 
             let mut records = Vec::new();
             for id_chunk in ids.chunks(MGET_BATCH_SIZE) {
-                let keys: Vec<String> = id_chunk.iter().map(|id| Self::record_key(id)).collect();
-                let values: Vec<Option<String>> = deadpool_redis::redis::cmd("MGET")
+                let keys: Vec<String> = id_chunk.iter().map(|id| self.record_key(id)).collect();
+                let values: Vec<Option<String>> = redis::cmd("MGET")
                     .arg(&keys)
                     .query_async(&mut conn)
                     .await
@@ -277,10 +286,10 @@ impl SagaStore for RedisSagaStore {
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
             let token = uuid::Uuid::new_v4().to_string();
-            let ttl_ms = u64::try_from(self.claim_ttl.as_millis().max(1)).unwrap_or(u64::MAX);
+            let ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
 
-            let acquired: Option<String> = deadpool_redis::redis::cmd("SET")
-                .arg(Self::claim_key(&saga_id))
+            let acquired: Option<String> = redis::cmd("SET")
+                .arg(self.claim_key(&saga_id))
                 .arg(&token)
                 .arg("NX")
                 .arg("PX")
@@ -306,7 +315,7 @@ impl SagaStore for RedisSagaStore {
     ) -> BoxFuture<'_, Result<bool, SagaError>> {
         let saga_id = saga_id.to_string();
         let claim_token = claim_token.to_string();
-        let ttl_ms = u64::try_from(self.claim_ttl.as_millis().max(1)).unwrap_or(u64::MAX);
+        let ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -314,8 +323,8 @@ impl SagaStore for RedisSagaStore {
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
-            let renewed: i32 = Script::new(RENEW_CLAIM_LUA)
-                .key(Self::claim_key(&saga_id))
+            let renewed: i32 = RENEW_CLAIM
+                .key(self.claim_key(&saga_id))
                 .arg(&claim_token)
                 .arg(ttl_ms)
                 .invoke_async(&mut conn)
@@ -344,8 +353,8 @@ impl SagaStore for RedisSagaStore {
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
-            let _: i32 = Script::new(RELEASE_CLAIM_LUA)
-                .key(Self::claim_key(&saga_id))
+            let _: i32 = RELEASE_CLAIM
+                .key(self.claim_key(&saga_id))
                 .arg(&claim_token)
                 .invoke_async(&mut conn)
                 .await

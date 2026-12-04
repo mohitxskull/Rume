@@ -5865,7 +5865,6 @@ dependencies = [
  "axum",
  "bergshamra",
  "chrono",
- "deadpool-redis",
  "futures-util",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5947,7 +5946,6 @@ name = "rume-http"
 version = "0.1.0"
 dependencies = [
  "axum",
- "deadpool-redis",
  "futures-util",
  "garde",
  "hex",
@@ -6014,7 +6012,6 @@ dependencies = [
  "async-nats",
  "chrono",
  "croner",
- "deadpool-redis",
  "futures-util",
  "hex",
  "hmac 0.13.0",
@@ -6067,7 +6064,6 @@ name = "rume-realtime"
 version = "0.1.0"
 dependencies = [
  "axum",
- "deadpool-redis",
  "futures-util",
  "parking_lot 0.13.0",
  "redis",
@@ -6093,7 +6089,6 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.23.1",
- "deadpool-redis",
  "ecdsa",
  "hex",
  "hmac 0.13.0",

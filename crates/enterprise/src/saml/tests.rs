@@ -1540,9 +1540,8 @@ mod xmldsig_and_async_replay_tests {
     #[cfg(feature = "redis")]
     #[tokio::test]
     async fn redis_saml_replay_cache_key_formatting_and_expired_assertion_rejection() {
-        let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:6399")
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("create deadpool redis pool");
+        let pool = rume_data::redis::RedisPool::from_url("redis://127.0.0.1:6399")
+            .expect("create redis pool");
         let default_cache = RedisSamlReplayCache::new(pool.clone());
         assert_eq!(default_cache.format_key("_a1"), "rume:saml:replay:_a1");
         assert_eq!(default_cache.max_clock_skew_secs(), 300);

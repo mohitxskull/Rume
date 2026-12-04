@@ -1,9 +1,8 @@
 //! Redis-backed leader election.
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::cache::redis::RedisCacheBackend;
 use crate::coordination::error::CoordinationError;
@@ -11,6 +10,64 @@ use crate::coordination::leader::{LeaderElector, LeaderLease};
 use crate::coordination::lock::{
     CoordinationFuture, checked_lease_deadline, conservative_lease_deadline,
 };
+use crate::redis::{HashTagMode, RedisNamespace, RedisPool};
+
+static TRY_ACQUIRE_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local current = redis.call('GET', KEYS[1])
+        if not current then
+            local term = redis.call('INCR', KEYS[2])
+            local val = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':' .. tostring(term)
+            redis.call('SET', KEYS[1], val, 'PX', ARGV[2])
+            return term
+        else
+            return nil
+        end
+        "#,
+    )
+});
+
+static RENEW_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local current = redis.call('GET', KEYS[1])
+        if current then
+            local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
+            if string.sub(current, 1, string.len(prefix)) == prefix then
+                local requested_ttl = tonumber(ARGV[2])
+                local remaining_ttl = redis.call('PTTL', KEYS[1])
+                local effective_ttl = requested_ttl
+                if remaining_ttl < 0 or remaining_ttl < requested_ttl then
+                    redis.call('PEXPIRE', KEYS[1], requested_ttl)
+                else
+                    effective_ttl = remaining_ttl
+                end
+                local term = string.sub(current, string.len(prefix) + 1)
+                return {tonumber(term), effective_ttl}
+            end
+        end
+        return nil
+        "#,
+    )
+});
+
+static RESIGN_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local current = redis.call('GET', KEYS[1])
+        if current then
+            local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
+            if string.sub(current, 1, string.len(prefix)) == prefix then
+                redis.call('DEL', KEYS[1])
+                return 1
+            end
+        end
+        return 0
+        "#,
+    )
+});
 
 /// Redis-backed implementation of [`LeaderElector`].
 ///
@@ -20,24 +77,25 @@ use crate::coordination::lock::{
 /// - Automatic leader lease expiration and failover.
 #[derive(Clone)]
 pub struct RedisLeaderElector {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisLeaderElector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisLeaderElector")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
 impl RedisLeaderElector {
-    /// Creates a new leader election service from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new leader election service from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "rume:leader:".to_string(),
+            namespace: RedisNamespace::new("rume:leader")
+                .expect("the built-in leader namespace is valid"),
         }
     }
 
@@ -45,38 +103,26 @@ impl RedisLeaderElector {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            prefix: "rume:leader:".to_string(),
+            namespace: RedisNamespace::new("rume:leader")
+                .expect("the built-in leader namespace is valid"),
         }
     }
 
     /// Configures a custom key prefix for leader election namespace isolation.
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
+        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
+            self.namespace = namespace;
+        }
         self
     }
 
-    fn key_base(&self, role: &str) -> String {
-        // Why: length-prefixing both `prefix` and `role` inside a shared `{...}`
-        // hash tag prevents cross-prefix/role collisions (e.g. `app:` + `r` vs
-        // `app:term:` + `r`), guarantees a non-empty hash tag even when `role == ""`
-        // (preventing Redis Cluster `CROSSSLOT` errors), and keeps each leader/term
-        // pair on the same hash slot (`RC-06`). Distinct `:leader` / `:term` suffixes
-        // ensure leader keys and term counters can never alias.
-        format!(
-            "{{{}:{}:{}:{}}}",
-            self.prefix.len(),
-            self.prefix,
-            role.len(),
-            role
-        )
-    }
-
     fn leader_key(&self, role: &str) -> String {
-        format!("{}:leader", self.key_base(role))
+        self.namespace
+            .key(HashTagMode::EntityScoped, role, "leader")
     }
 
     fn term_key(&self, role: &str) -> String {
-        format!("{}:term", self.key_base(role))
+        self.namespace.key(HashTagMode::EntityScoped, role, "term")
     }
 }
 
@@ -104,21 +150,7 @@ impl LeaderElector for RedisLeaderElector {
             let term_key = self.term_key(&r);
 
             // Lua script: if leader key is not set, increment term and set length-prefixed candidate_id:term
-            let script = redis::Script::new(
-                r#"
-                local current = redis.call('GET', KEYS[1])
-                if not current then
-                    local term = redis.call('INCR', KEYS[2])
-                    local val = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':' .. tostring(term)
-                    redis.call('SET', KEYS[1], val, 'PX', ARGV[2])
-                    return term
-                else
-                    return nil
-                end
-                "#,
-            );
-
-            let result: Option<i64> = script
+            let result: Option<i64> = TRY_ACQUIRE_LEADER_SCRIPT
                 .key(&leader_key)
                 .key(&term_key)
                 .arg(&c)
@@ -164,30 +196,7 @@ impl LeaderElector for RedisLeaderElector {
 
             let leader_key = self.leader_key(&r);
 
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local current = redis.call('GET', KEYS[1])
-                if current then
-                    local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
-                    if string.sub(current, 1, string.len(prefix)) == prefix then
-                        local requested_ttl = tonumber(ARGV[2])
-                        local remaining_ttl = redis.call('PTTL', KEYS[1])
-                        local effective_ttl = requested_ttl
-                        if remaining_ttl < 0 or remaining_ttl < requested_ttl then
-                            redis.call('PEXPIRE', KEYS[1], requested_ttl)
-                        else
-                            effective_ttl = remaining_ttl
-                        end
-                        local term = string.sub(current, string.len(prefix) + 1)
-                        return {tonumber(term), effective_ttl}
-                    end
-                end
-                return nil
-                "#,
-            );
-
-            let result: Option<(i64, i64)> = script
+            let result: Option<(i64, i64)> = RENEW_LEADER_SCRIPT
                 .key(&leader_key)
                 .arg(&c)
                 .arg(ttl_ms)
@@ -245,21 +254,7 @@ impl LeaderElector for RedisLeaderElector {
 
             let leader_key = self.leader_key(&r);
 
-            let script = redis::Script::new(
-                r#"
-                local current = redis.call('GET', KEYS[1])
-                if current then
-                    local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
-                    if string.sub(current, 1, string.len(prefix)) == prefix then
-                        redis.call('DEL', KEYS[1])
-                        return 1
-                    end
-                end
-                return 0
-                "#,
-            );
-
-            let result: i64 = script
+            let result: i64 = RESIGN_LEADER_SCRIPT
                 .key(&leader_key)
                 .arg(&c)
                 .invoke_async(&mut *conn)
@@ -314,10 +309,7 @@ mod tests {
 
     #[test]
     fn leader_and_term_keys_are_disjoint_across_prefixes_and_non_empty_hash_tag() {
-        let cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:6379");
-        let pool = cfg
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("pool");
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
         let app = RedisLeaderElector::new(pool.clone()).with_prefix("app:");
         let app_term = RedisLeaderElector::new(pool).with_prefix("app:term:");
 

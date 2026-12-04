@@ -1,8 +1,9 @@
 //! Production Redis-backed session storage.
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 
-use deadpool_redis::Pool;
+use rume_data::redis::{RedisNamespace, RedisPool};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore};
@@ -72,63 +73,49 @@ const REGENERATE_ID_SCRIPT: &str = r#"
     return updated
 "#;
 
+static REGENERATE_ID: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(REGENERATE_ID_SCRIPT));
+
 /// Redis-backed implementation of [`SessionStore`].
 ///
 /// Stores JSON-serialized sessions with Redis TTL auto-expiration matching [`Session::expires_at`].
 #[derive(Clone)]
 pub struct RedisSessionStore {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisSessionStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisSessionStore")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
-/// Ensures a Redis key prefix carries a non-empty `{...}` cluster hash tag so multi-key
-/// Lua scripts (`REGENERATE_ID_SCRIPT`) always map `KEYS[1]` and `KEYS[2]` to the same
-/// Redis Cluster hash slot and never fail with `CROSSSLOT` (`RC-04`).
-fn ensure_cluster_hash_tag(prefix: &str) -> String {
-    if let Some(open) = prefix.find('{')
-        && let Some(close_rel) = prefix[open + 1..].find('}')
-        && close_rel > 0
-    {
-        return prefix.to_string();
-    }
-    let trimmed = prefix.trim_end_matches(':');
-    if trimmed.is_empty() {
-        "{rume:session}:".to_string()
-    } else if prefix.ends_with(':') {
-        format!("{{{trimmed}}}:")
-    } else {
-        format!("{{{trimmed}}}")
-    }
-}
-
 impl RedisSessionStore {
-    /// Creates a new session store using a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new session store using a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "{rume:session}:".to_string(),
+            namespace: RedisNamespace::new("rume:session")
+                .expect("the built-in session namespace is valid"),
         }
     }
 
     /// Configures a custom key prefix for session isolation.
     ///
-    /// Automatically wraps untagged prefixes in a Redis Cluster `{...}` hash tag so
-    /// [`SessionStore::regenerate_id`] never triggers `CROSSSLOT`.
+    /// The prefix (or an existing `{...}` Cluster hash tag inside it) becomes the
+    /// namespace so [`SessionStore::regenerate_id`] never triggers `CROSSSLOT`.
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = ensure_cluster_hash_tag(&prefix.into());
+        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
+            self.namespace = namespace;
+        }
         self
     }
 
     fn key(&self, id: &str) -> String {
-        format!("{}{}", self.prefix, id)
+        self.namespace.member(id)
     }
 }
 
@@ -224,14 +211,13 @@ impl SessionStore for RedisSessionStore {
 
             let now = current_timestamp();
 
-            let res: Result<Option<Vec<u8>>, redis::RedisError> =
-                redis::Script::new(REGENERATE_ID_SCRIPT)
-                    .key(&old_key)
-                    .key(&new_key)
-                    .arg(&new_id)
-                    .arg(now)
-                    .invoke_async(&mut *conn)
-                    .await;
+            let res: Result<Option<Vec<u8>>, redis::RedisError> = REGENERATE_ID
+                .key(&old_key)
+                .key(&new_key)
+                .arg(&new_id)
+                .arg(now)
+                .invoke_async(&mut *conn)
+                .await;
 
             let data = match res {
                 Ok(opt) => opt,
@@ -309,9 +295,7 @@ mod tests {
             (end > start).then_some(&key[start..end])
         }
 
-        let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:6379")
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("pool");
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
 
         for store in [
             RedisSessionStore::new(pool.clone()),
