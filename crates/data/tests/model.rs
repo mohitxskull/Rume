@@ -25,6 +25,17 @@ impl Model for Post {
     const TABLE: &'static str = "posts";
     const COLUMNS: &'static [&'static str] = &["id", "title", "views", "published_at"];
     const PRIMARY_KEY: &'static str = "id";
+    type Key = i64;
+
+    fn find_by_key<'a, B>(
+        backend: &'a B,
+        key: Self::Key,
+    ) -> rume_data::model::ModelFuture<'a, Result<Option<Self>, PersistenceError>>
+    where
+        B: rume_data::model::DatabaseBackend + ?Sized,
+    {
+        Box::pin(async move { Post::query().filter(Post::id.eq(key)).first(backend).await })
+    }
 }
 
 #[allow(non_upper_case_globals)]

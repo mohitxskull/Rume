@@ -82,6 +82,9 @@ pub mod prelude;
 /// Optional typed model/query layer with the `Model` derive.
 #[cfg(feature = "model")]
 pub mod model {
+    mod binding;
+
+    pub use binding::ModelPath;
     pub use rume_data::model::*;
     pub use rume_macros::{Fill, Model};
 }

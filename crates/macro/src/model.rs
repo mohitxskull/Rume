@@ -359,6 +359,23 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             const TABLE: &'static str = #table;
             const COLUMNS: &'static [&'static str] = &[#(#columns),*];
             const PRIMARY_KEY: &'static str = #pk_column;
+            type Key = #pk_ty;
+
+            fn find_by_key<'a, B>(
+                backend: &'a B,
+                key: Self::Key,
+            ) -> #crate_path::ModelFuture<
+                'a,
+                ::core::result::Result<
+                    ::core::option::Option<Self>,
+                    #crate_path::PersistenceError,
+                >,
+            >
+            where
+                B: #crate_path::DatabaseBackend + ?Sized,
+            {
+                ::std::boxed::Box::pin(async move { Self::find(backend, key).await })
+            }
         }
 
         impl #crate_path::FromRow for #struct_ident {
