@@ -563,7 +563,15 @@ impl ServiceHttpClient {
 }
 
 fn service_error_from_problem(status: StatusCode, body: &[u8]) -> ServiceClientError {
-    let problem: Option<ProblemBody> = serde_json::from_slice(body).ok();
+    let problem: Option<ProblemBody> = match serde_json::from_slice(body) {
+        Ok(problem) => Some(problem),
+        Err(err) => {
+            // Why: the body is an untrusted upstream error payload; fall back to the
+            // status line but keep the decode cause for diagnostics.
+            tracing::debug!(error = %err, status = %status, "service error body is not a problem document");
+            None
+        }
+    };
     let (code, message) = match problem {
         Some(problem) => (
             problem.code.unwrap_or_else(|| "SERVICE_ERROR".to_string()),

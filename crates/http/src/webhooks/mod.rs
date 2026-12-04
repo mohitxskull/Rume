@@ -136,7 +136,13 @@ fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
     for part in header_val.split(',') {
         let part = part.trim();
         if let Some(ts_str) = part.strip_prefix("t=") {
-            timestamp = ts_str.parse::<u64>().ok();
+            timestamp = match ts_str.parse::<u64>() {
+                Ok(ts) => Some(ts),
+                Err(err) => {
+                    tracing::debug!(error = %err, "invalid webhook signature timestamp");
+                    None
+                }
+            };
         } else if let Some(v1_hex) = part.strip_prefix("v1=") {
             let decoded = hex::decode(v1_hex).ok()?;
             if decoded.len() == 32 {
@@ -207,8 +213,16 @@ where
                 );
             };
 
-            let mut mac = HmacSha256::new_from_slice(secret.expose_secret().as_bytes())
-                .expect("HMAC-SHA256 accepts keys of any length");
+            // Why: HMAC accepts keys of any length, so this cannot fail in practice;
+            // fail closed with a 500 instead of panicking the request task.
+            let Ok(mut mac) = HmacSha256::new_from_slice(secret.expose_secret().as_bytes()) else {
+                tracing::error!("failed to initialize webhook HMAC verifier");
+                return Ok((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "webhook verification failed",
+                )
+                    .into_response());
+            };
             mac.update(ts.to_string().as_bytes());
             mac.update(b".");
             mac.update(&bytes);

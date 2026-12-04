@@ -624,9 +624,14 @@ fn expiry_ms(ttl: Duration) -> i64 {
 }
 
 fn presence_key(tenant_id: &str, channel: &str) -> Result<(String, String), PresenceError> {
-    RealtimeHub::validate_segment("tenant_id", tenant_id)
-        .map_err(|_| PresenceError::InvalidTenant)?;
-    let channel = Channel::parse_wire_name(channel).map_err(|_| PresenceError::InvalidChannel)?;
+    RealtimeHub::validate_segment("tenant_id", tenant_id).map_err(|err| {
+        tracing::debug!(error = %err, "invalid presence tenant id");
+        PresenceError::InvalidTenant
+    })?;
+    let channel = Channel::parse_wire_name(channel).map_err(|err| {
+        tracing::debug!(error = %err, "invalid presence channel name");
+        PresenceError::InvalidChannel
+    })?;
     if channel.kind() != ChannelKind::Presence {
         return Err(PresenceError::InvalidChannel);
     }

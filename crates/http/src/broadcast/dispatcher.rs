@@ -187,8 +187,10 @@ impl BroadcastDispatcher {
         if !event.broadcast_when() {
             return Ok(BroadcastOutcome::Delivered(0));
         }
-        RealtimeHub::validate_segment("tenant_id", tenant_id)
-            .map_err(|_| BroadcastError::InvalidTenant)?;
+        RealtimeHub::validate_segment("tenant_id", tenant_id).map_err(|err| {
+            tracing::debug!(error = %err, "invalid broadcast tenant id");
+            BroadcastError::InvalidTenant
+        })?;
 
         let channels = event.channels();
         if channels.is_empty() {
@@ -270,8 +272,10 @@ impl BroadcastDispatcher {
         payload: Value,
         options: &BroadcastOptions,
     ) -> Result<BroadcastOutcome, BroadcastError> {
-        RealtimeHub::validate_segment("tenant_id", tenant_id)
-            .map_err(|_| BroadcastError::InvalidTenant)?;
+        RealtimeHub::validate_segment("tenant_id", tenant_id).map_err(|err| {
+            tracing::debug!(error = %err, "invalid broadcast tenant id");
+            BroadcastError::InvalidTenant
+        })?;
         channel.validate()?;
         let event_name = event.into();
 
@@ -411,9 +415,10 @@ fn presence_channel(channel: &Channel) -> Result<(), PresenceError> {
     if channel.kind() != ChannelKind::Presence {
         return Err(PresenceError::InvalidChannel);
     }
-    channel
-        .validate()
-        .map_err(|_| PresenceError::InvalidChannel)
+    channel.validate().map_err(|err| {
+        tracing::debug!(error = %err, "invalid presence channel");
+        PresenceError::InvalidChannel
+    })
 }
 
 /// Fluent one-off broadcast to a single channel.
@@ -685,8 +690,10 @@ where
     if !event.broadcast_when() {
         return Ok(0);
     }
-    RealtimeHub::validate_segment("tenant_id", tenant_id)
-        .map_err(|_| BroadcastError::InvalidTenant)?;
+    RealtimeHub::validate_segment("tenant_id", tenant_id).map_err(|err| {
+        tracing::debug!(error = %err, "invalid broadcast tenant id");
+        BroadcastError::InvalidTenant
+    })?;
 
     let channels = event.channels();
     if channels.is_empty() {

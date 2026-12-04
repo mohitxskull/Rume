@@ -117,8 +117,10 @@ impl JobHandler<BroadcastJob> for BroadcastJobHandler {
         Box::pin(async move {
             // Why: the job payload crosses a process boundary, so the tenant is
             // re-validated on delivery rather than trusted from the producer.
-            RealtimeHub::validate_segment("tenant_id", &job.tenant_id)
-                .map_err(|_| JobError::Fatal("invalid broadcast tenant".to_string()))?;
+            RealtimeHub::validate_segment("tenant_id", &job.tenant_id).map_err(|err| {
+                tracing::warn!(error = %err, "broadcast job has an invalid tenant id");
+                JobError::Fatal("invalid broadcast tenant".to_string())
+            })?;
             for channel in &job.channels {
                 channel
                     .validate()

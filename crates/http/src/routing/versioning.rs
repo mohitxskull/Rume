@@ -150,7 +150,9 @@ fn parse_version_from_headers(headers: &HeaderMap) -> Result<Option<ApiVersion>,
         if x_api_versions.next().is_some() {
             return Err(());
         }
-        let s = raw.to_str().map_err(|_| ())?;
+        let s = raw.to_str().map_err(|err| {
+            tracing::debug!(error = %err, "X-API-Version header is not valid ASCII");
+        })?;
         return ApiVersion::from_str(s).map(Some);
     }
 
@@ -158,7 +160,9 @@ fn parse_version_from_headers(headers: &HeaderMap) -> Result<Option<ApiVersion>,
     if let Some(first_accept) = accept_headers.next() {
         let mut found: Option<ApiVersion> = None;
         for accept in std::iter::once(first_accept).chain(accept_headers) {
-            let accept_str = accept.to_str().map_err(|_| ())?;
+            let accept_str = accept.to_str().map_err(|err| {
+                tracing::debug!(error = %err, "Accept header is not valid ASCII");
+            })?;
             for media_range in accept_str.split(',').map(str::trim) {
                 let media_type = media_range.split(';').next().unwrap_or("").trim();
                 if let Some(rest) = media_type.strip_prefix("application/vnd.rume.") {

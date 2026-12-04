@@ -137,8 +137,10 @@ pub async fn leave_presence(
     channel_name: &str,
     member_id: &str,
 ) -> Result<(), PresenceError> {
-    let channel =
-        Channel::parse_wire_name(channel_name).map_err(|_| PresenceError::InvalidChannel)?;
+    let channel = Channel::parse_wire_name(channel_name).map_err(|err| {
+        tracing::debug!(error = %err, "invalid presence channel name");
+        PresenceError::InvalidChannel
+    })?;
     if channel.kind() != ChannelKind::Presence {
         return Err(PresenceError::InvalidChannel);
     }
