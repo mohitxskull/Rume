@@ -5,6 +5,7 @@
 //! visible in the call graph.
 
 use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
 
 use crate::persistence::FromDbValue;
 use crate::persistence::backend::{DatabaseBackend, DbValue};
@@ -18,6 +19,7 @@ use super::Model;
 /// `None` when the key is SQL `NULL`.
 pub struct BelongsTo<T: Model> {
     key: DbValue,
+    loaded: Arc<Mutex<Option<Arc<T>>>>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -34,6 +36,7 @@ impl<T: Model> Clone for BelongsTo<T> {
     fn clone(&self) -> Self {
         Self {
             key: self.key.clone(),
+            loaded: Arc::clone(&self.loaded),
             marker: PhantomData,
         }
     }
@@ -52,8 +55,31 @@ impl<T: Model> BelongsTo<T> {
     pub fn from_value(key: DbValue) -> Self {
         Self {
             key,
+            loaded: Arc::new(Mutex::new(None)),
             marker: PhantomData,
         }
+    }
+
+    /// Replaces the eagerly-loaded row.
+    pub fn set_loaded(&self, row: Option<T>) {
+        self.set_loaded_shared(row.map(Arc::new));
+    }
+
+    /// Replaces the eagerly-loaded row with a shared value.
+    pub fn set_loaded_shared(&self, row: Option<Arc<T>>) {
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = row;
+    }
+
+    /// Reads the eagerly-loaded row without cloning.
+    pub fn with_loaded<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+        let guard = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        f(guard.as_deref())
     }
 
     /// Creates an unset handle (`NULL`).
@@ -95,6 +121,7 @@ struct FkHandle {
 /// A loaded-on-demand `has many` relationship.
 pub struct HasMany<T: Model> {
     handle: FkHandle,
+    loaded: Arc<Mutex<Vec<T>>>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -112,6 +139,7 @@ impl<T: Model> Clone for HasMany<T> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle.clone(),
+            loaded: Arc::clone(&self.loaded),
             marker: PhantomData,
         }
     }
@@ -133,8 +161,26 @@ impl<T: Model> HasMany<T> {
                 foreign_key,
                 parent_key,
             },
+            loaded: Arc::new(Mutex::new(Vec::new())),
             marker: PhantomData,
         }
+    }
+
+    /// Replaces eagerly-loaded children.
+    pub fn set_loaded(&self, rows: Vec<T>) {
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = rows;
+    }
+
+    /// Reads eagerly-loaded children without cloning.
+    pub fn with_loaded<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        let guard = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        f(&guard)
     }
 
     /// An unset handle that loads nothing.
@@ -195,6 +241,7 @@ impl<T: Model> HasMany<T> {
 /// A loaded-on-demand `has one` relationship.
 pub struct HasOne<T: Model> {
     handle: FkHandle,
+    loaded: Arc<Mutex<Option<Arc<T>>>>,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -212,6 +259,7 @@ impl<T: Model> Clone for HasOne<T> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle.clone(),
+            loaded: Arc::clone(&self.loaded),
             marker: PhantomData,
         }
     }
@@ -233,8 +281,31 @@ impl<T: Model> HasOne<T> {
                 foreign_key,
                 parent_key,
             },
+            loaded: Arc::new(Mutex::new(None)),
             marker: PhantomData,
         }
+    }
+
+    /// Replaces the eagerly-loaded child.
+    pub fn set_loaded(&self, row: Option<T>) {
+        self.set_loaded_shared(row.map(Arc::new));
+    }
+
+    /// Replaces the eagerly-loaded child with a shared value.
+    pub fn set_loaded_shared(&self, row: Option<Arc<T>>) {
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = row;
+    }
+
+    /// Reads the eagerly-loaded child without cloning.
+    pub fn with_loaded<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+        let guard = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        f(guard.as_deref())
     }
 
     /// An unset handle that loads nothing.

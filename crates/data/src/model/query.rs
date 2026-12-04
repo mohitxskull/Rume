@@ -53,6 +53,15 @@ impl<M: Model> ModelQuery<M> {
         self
     }
 
+    /// Eagerly loads a relationship after fetching rows.
+    ///
+    /// The returned [`EagerQuery`](super::EagerQuery) batches the child query
+    /// for every parent row instead of loading per parent.
+    #[must_use]
+    pub fn with<R: super::EagerLoad<M>>(self, relationship: R) -> super::EagerQuery<M, R> {
+        super::EagerQuery::new(self, relationship)
+    }
+
     /// Sets the `LIMIT` (replacing any previous limit).
     #[must_use]
     pub fn limit(mut self, limit: u64) -> Self {

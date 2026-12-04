@@ -403,3 +403,215 @@ async fn has_relationships_load_child_rows() {
     assert!(empty.entries.load(&backend).await.expect("none").is_empty());
     assert!(empty.featured.load(&backend).await.expect("none").is_none());
 }
+
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "tenant_blogs", crate = "rume_data::model")]
+struct TenantBlog {
+    #[key]
+    id: i64,
+    #[tenant]
+    tenant_id: String,
+    #[has_many(foreign_key = "blog_id")]
+    comments: rume_data::model::HasMany<TenantComment>,
+}
+
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "tenant_comments", crate = "rume_data::model")]
+struct TenantComment {
+    #[key]
+    id: i64,
+    #[tenant]
+    tenant_id: String,
+    #[column("blog_id")]
+    blog: i64,
+}
+
+#[test]
+fn column_value_reads_regular_columns_only() {
+    use rume_data::model::{HasMany, HasOne, Model};
+
+    let blog = Blog {
+        id: 7,
+        title: "Blog".into(),
+        entries: HasMany::empty(),
+        featured: HasOne::empty(),
+    };
+    assert_eq!(blog.column_value("id"), Some(DbValue::Int(7)));
+    assert_eq!(
+        blog.column_value("title"),
+        Some(DbValue::Text("Blog".into()))
+    );
+    assert_eq!(blog.column_value("blog_id"), None);
+    assert_eq!(blog.column_value("missing"), None);
+}
+
+#[tokio::test]
+async fn eager_loading_batches_relationships() {
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    for schema in [
+        "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        "CREATE TABLE entries (id INTEGER PRIMARY KEY, blog_id INTEGER NOT NULL, body TEXT NOT NULL)",
+        "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL, is_admin INTEGER NOT NULL, views INTEGER NOT NULL, body TEXT)",
+        "CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT NOT NULL, post_id INTEGER)",
+    ] {
+        backend.execute(schema).await.expect("schema");
+    }
+    for (id, title) in [(7_i64, "seven"), (8, "eight")] {
+        backend
+            .execute_params(
+                "INSERT INTO blogs (id, title) VALUES (?, ?)",
+                &[DbValue::Int(id), DbValue::Text(title.into())],
+            )
+            .await
+            .expect("blog");
+    }
+    for (id, blog_id, body) in [(1_i64, 7_i64, "one"), (2, 7, "two"), (3, 8, "three")] {
+        backend
+            .execute_params(
+                "INSERT INTO entries (id, blog_id, body) VALUES (?, ?, ?)",
+                &[
+                    DbValue::Int(id),
+                    DbValue::Int(blog_id),
+                    DbValue::Text(body.into()),
+                ],
+            )
+            .await
+            .expect("entry");
+    }
+    backend
+        .execute_params(
+            "INSERT INTO posts (id, title, is_admin, views, body) VALUES (?, ?, ?, ?, ?)",
+            &[
+                DbValue::Int(7),
+                DbValue::Text("Hello".into()),
+                DbValue::Bool(false),
+                DbValue::Int(3),
+                DbValue::Null,
+            ],
+        )
+        .await
+        .expect("post");
+    for (id, body, post_id) in [
+        (1_i64, "a", DbValue::Int(7)),
+        (2, "b", DbValue::Int(7)),
+        (3, "c", DbValue::Null),
+    ] {
+        backend
+            .execute_params(
+                "INSERT INTO comments (id, body, post_id) VALUES (?, ?, ?)",
+                &[DbValue::Int(id), DbValue::Text(body.into()), post_id],
+            )
+            .await
+            .expect("comment");
+    }
+
+    let blogs = Blog::query()
+        .with(Blog::eager_entries())
+        .with(Blog::eager_featured())
+        .order_by(Blog::id.asc())
+        .get(&backend)
+        .await
+        .expect("blogs");
+    assert_eq!(blogs.len(), 2);
+    blogs[0].entries.with_loaded(|entries| {
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.parent == 7));
+    });
+    blogs[1]
+        .entries
+        .with_loaded(|entries| assert_eq!(entries.len(), 1));
+    blogs[0]
+        .featured
+        .with_loaded(|featured| assert_eq!(featured.expect("featured").id, 1));
+    blogs[1]
+        .featured
+        .with_loaded(|featured| assert_eq!(featured.expect("featured").id, 3));
+
+    let comments = Comment::query()
+        .with(Comment::eager_post())
+        .order_by(Comment::id.asc())
+        .get(&backend)
+        .await
+        .expect("comments");
+    assert_eq!(comments.len(), 3);
+    comments[0]
+        .post
+        .with_loaded(|post| assert_eq!(post.expect("post").id, 7));
+    comments[1]
+        .post
+        .with_loaded(|post| assert_eq!(post.expect("post").id, 7));
+    comments[2].post.with_loaded(|post| assert!(post.is_none()));
+
+    let first = Blog::query()
+        .with(Blog::eager_entries())
+        .order_by(Blog::id.asc())
+        .first(&backend)
+        .await
+        .expect("first")
+        .expect("blog");
+    first
+        .entries
+        .with_loaded(|entries| assert_eq!(entries.len(), 2));
+
+    let none = Blog::query()
+        .filter(Blog::id.eq(999_i64))
+        .with(Blog::eager_entries())
+        .get(&backend)
+        .await
+        .expect("empty");
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn eager_loading_mirrors_the_parent_tenant_scope() {
+    use rume_data::model::TenantScope;
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    backend
+        .execute("CREATE TABLE tenant_blogs (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL)")
+        .await
+        .expect("blogs");
+    backend
+        .execute(
+            "CREATE TABLE tenant_comments (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, blog_id INTEGER NOT NULL)",
+        )
+        .await
+        .expect("comments");
+    backend
+        .execute_params(
+            "INSERT INTO tenant_blogs (id, tenant_id) VALUES (?, ?)",
+            &[DbValue::Int(1), DbValue::Text("acme".into())],
+        )
+        .await
+        .expect("blog");
+    for (id, tenant, blog) in [(1_i64, "acme", 1_i64), (2, "other", 1)] {
+        backend
+            .execute_params(
+                "INSERT INTO tenant_comments (id, tenant_id, blog_id) VALUES (?, ?, ?)",
+                &[
+                    DbValue::Int(id),
+                    DbValue::Text(tenant.into()),
+                    DbValue::Int(blog),
+                ],
+            )
+            .await
+            .expect("comment");
+    }
+
+    let scope = TenantScope::<TenantBlog>::new("acme").expect("scope");
+    let blogs = TenantBlog::query()
+        .for_tenant(&scope)
+        .expect("tenant")
+        .with(TenantBlog::eager_comments())
+        .get(&backend)
+        .await
+        .expect("blogs");
+    assert_eq!(blogs.len(), 1);
+    blogs[0].comments.with_loaded(|comments| {
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].tenant_id, "acme");
+    });
+}

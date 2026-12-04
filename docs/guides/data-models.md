@@ -86,12 +86,75 @@ the query without executing it. Placeholders are `$N` for PostgreSQL and `?` for
 SQLite and MySQL. A filter or order term that references another table fails
 closed instead of rendering.
 
+## Relationships
+
+Relationship fields are explicit handles: nothing loads on field access.
+`#[belongs_to]` stores the foreign key on this table; `#[has_one]` and
+`#[has_many]` point at children by the parent key. The foreign key defaults to
+`<field>_id` for belongs-to and `<parent model>_id` for has relationships, and
+can be overridden with `column = "..."` or `foreign_key = "..."`.
+
+```rust
+#[derive(Model)]
+#[model(table = "blogs")]
+struct Blog {
+    #[key]
+    id: i64,
+    title: String,
+    #[has_many]
+    entries: HasMany<Entry>,
+    #[has_one(foreign_key = "featured_blog_id")]
+    featured: HasOne<Entry>,
+}
+
+#[derive(Model)]
+#[model(table = "entries")]
+struct Entry {
+    #[key]
+    id: i64,
+    #[column("blog_id")]
+    blog: i64,
+    #[belongs_to(column = "author_id")]
+    author: BelongsTo<User>,
+}
+```
+
+`BelongsTo::load`, `HasOne::load`, and `HasMany::load` run one query for one
+parent; `HasMany::first` limits to a single child. Unset handles return
+`None`/an empty list without touching the database.
+
+### Eager loading
+
+`.with(...)` batches a relationship for every parent row: one child query per
+relationship, grouped by foreign key, no N+1 queries.
+
+```rust
+let blogs = Blog::query()
+    .with(Blog::eager_entries())
+    .with(Blog::eager_featured())
+    .order_by(Blog::id.asc())
+    .get(&pool)
+    .await?;
+
+for blog in &blogs {
+    blog.entries.with_loaded(|entries| {
+        // already in memory; no I/O happens here
+    });
+}
+```
+
+`eager_<field>()` is generated for every relationship, loaders chain with
+another `.with(...)`, and `EagerQuery` also supports `first`. Eager loading of a
+tenant-scoped child mirrors the parent's tenant values and fails closed when the
+parent has no tenant column, so it never widens the tenant boundary. `Clone` on
+a handle shares its loaded state.
+
 ## Limits
 
-V1 models are read-only: `ModelQuery` builds `SELECT` and `COUNT` only. There are
-no relation, join, insert, update, or delete builders; use raw SQL or
-`sql_assets!` for writes and complex reads. `find` requires the key type to
-implement `Into<DbValue>`.
+`ModelQuery` builds `SELECT` and `COUNT`; inserts and updates go through the
+generated `create()` and `update()` builders. Joins are not part of the model
+API: use raw SQL or `sql_assets!` for complex reads. `find` requires the key type
+to implement `Into<DbValue>`.
 
 ## Related
 

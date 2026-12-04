@@ -113,6 +113,14 @@ impl Condition {
         }
     }
 
+    /// Builds `table.column IN (values)`.
+    ///
+    /// An empty list renders a valid always-false predicate, matching
+    /// [`Column::is_in`](super::Column::is_in).
+    pub fn column_in(table: &'static str, column: &'static str, values: Vec<DbValue>) -> Self {
+        Self::in_list(table, column, values, false)
+    }
+
     /// Combines two conditions with SQL `AND`.
     pub fn and(self, other: Self) -> Self {
         match self.expr {

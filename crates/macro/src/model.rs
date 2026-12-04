@@ -98,20 +98,23 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         };
         let raw_name = ident.to_string();
         let base_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-        if matches!(
-            base_name,
-            "query"
-                | "find"
-                | "TABLE"
-                | "COLUMNS"
-                | "PRIMARY_KEY"
-                | "create"
-                | "update"
-                | "new"
-                | "execute"
-                | "set_column"
-                | "factory"
-        ) {
+        if base_name.starts_with("eager_")
+            || matches!(
+                base_name,
+                "query"
+                    | "find"
+                    | "TABLE"
+                    | "COLUMNS"
+                    | "PRIMARY_KEY"
+                    | "create"
+                    | "update"
+                    | "new"
+                    | "execute"
+                    | "set_column"
+                    | "column_value"
+                    | "factory"
+            )
+        {
             return Err(syn::Error::new_spanned(
                 ident,
                 format!(
@@ -287,6 +290,28 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     });
 
+    let column_value_arms = fields
+        .iter()
+        .map(|field| {
+            let ident = &field.ident;
+            let column = &field.column;
+            quote! {
+                #column => ::core::option::Option::Some(
+                    #crate_path::DbValue::from(::core::clone::Clone::clone(&self.#ident)),
+                ),
+            }
+        })
+        .chain(relationships.iter().filter_map(|rel| {
+            if rel.kind != RelationshipKind::BelongsTo {
+                return None;
+            }
+            let ident = &rel.ident;
+            let fk = &rel.fk_column;
+            Some(quote! {
+                #fk => ::core::option::Option::Some(self.#ident.key().clone()),
+            })
+        }));
+
     let field_inits = fields.iter().map(|field| {
         let ident = &field.ident;
         let ty = &field.ty;
@@ -326,6 +351,11 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             },
         }
     });
+
+    let eager_loaders: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| expand_eager_loader(crate_path, struct_ident, rel))
+        .collect();
 
     let create_ident = format_ident!("{struct_ident}Create");
     let update_ident = format_ident!("{struct_ident}Update");
@@ -678,6 +708,16 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             #tenant_model
 
+            fn column_value(
+                &self,
+                column: &str,
+            ) -> ::core::option::Option<#crate_path::DbValue> {
+                match column {
+                    #(#column_value_arms)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+
             fn find_by_key<'a, B>(
                 backend: &'a B,
                 key: Self::Key,
@@ -705,6 +745,8 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 })
             }
         }
+
+        #(#eager_loaders)*
     })
 }
 
@@ -844,6 +886,266 @@ fn to_snake_case(value: &str) -> String {
         }
     }
     out
+}
+
+fn to_pascal_case(value: &str) -> String {
+    value
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_ascii_uppercase().to_string();
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// Generates the eager loader for one relationship: a loader struct
+/// implementing [`EagerLoad`] plus `Model::eager_<field>()`.
+///
+/// The loader batches one child query for the whole parent slice and attaches
+/// the grouped rows to each parent handle.
+fn expand_eager_loader(
+    crate_path: &Path,
+    struct_ident: &syn::Ident,
+    rel: &RelationshipField,
+) -> TokenStream2 {
+    let field = &rel.ident;
+    let target = &rel.target;
+    let fk = &rel.fk_column;
+    let raw_name = field.to_string();
+    let base_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_string();
+    let loader_ident = format_ident!("{struct_ident}{}Eager", to_pascal_case(&base_name));
+    let method = format_ident!("eager_{base_name}");
+    let loader_doc = format!("Eager loader for the `{base_name}` relationship.");
+
+    // Tenant-scoped children are filtered by the parents' own tenant values, so
+    // eager loading never widens the tenant boundary established by the parent
+    // query. Without a parent tenant column there is no safe value to mirror and
+    // loading fails closed.
+    let tenant_guard = quote! {
+        if let ::core::option::Option::Some(tenant_column) =
+            <#target as #crate_path::Model>::TENANT_COLUMN
+        {
+            let parent_tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                .ok_or_else(|| {
+                    #crate_path::PersistenceError::QueryFailed(
+                        ::std::format!(
+                            "cannot eagerly load '{}': '{}' is tenant-scoped but '{}' has no tenant column",
+                            #base_name,
+                            <#target as #crate_path::Model>::TABLE,
+                            <#struct_ident as #crate_path::Model>::TABLE,
+                        ),
+                    )
+                })?;
+            let tenants: ::std::vec::Vec<#crate_path::DbValue> = parents
+                .iter()
+                .filter_map(|parent| {
+                    <#struct_ident as #crate_path::Model>::column_value(parent, parent_tenant)
+                })
+                .collect();
+            query = query
+                .filter(#crate_path::Condition::column_in(
+                    <#target as #crate_path::Model>::TABLE,
+                    tenant_column,
+                    tenants,
+                ))
+                .unscoped();
+        }
+    };
+
+    let body = match rel.kind {
+        RelationshipKind::BelongsTo => quote! {
+            let keys: ::std::vec::Vec<#crate_path::DbValue> = parents
+                .iter()
+                .filter_map(|parent| {
+                    <#struct_ident as #crate_path::Model>::column_value(parent, #fk)
+                })
+                .filter(|key| *key != #crate_path::DbValue::Null)
+                .collect();
+            if keys.is_empty() {
+                return ::core::result::Result::Ok(());
+            }
+            let mut query = <#target as #crate_path::Model>::query().filter(
+                #crate_path::Condition::column_in(
+                    <#target as #crate_path::Model>::TABLE,
+                    <#target as #crate_path::Model>::PRIMARY_KEY,
+                    keys,
+                ),
+            );
+            #tenant_guard
+            let children = query.get(backend).await?;
+            let mut grouped: ::std::vec::Vec<(
+                #crate_path::DbValue,
+                ::std::sync::Arc<#target>,
+            )> = ::std::vec::Vec::new();
+            for child in children {
+                if let ::core::option::Option::Some(key) =
+                    <#target as #crate_path::Model>::column_value(
+                        &child,
+                        <#target as #crate_path::Model>::PRIMARY_KEY,
+                    )
+                {
+                    grouped.push((key, ::std::sync::Arc::new(child)));
+                }
+            }
+            for parent in parents.iter_mut() {
+                let ::core::option::Option::Some(key) =
+                    <#struct_ident as #crate_path::Model>::column_value(parent, #fk)
+                else {
+                    continue;
+                };
+                if key == #crate_path::DbValue::Null {
+                    continue;
+                }
+                let row = grouped
+                    .iter()
+                    .find(|entry| entry.0 == key)
+                    .map(|entry| ::std::sync::Arc::clone(&entry.1));
+                parent.#field.set_loaded_shared(row);
+            }
+        },
+        RelationshipKind::HasOne => quote! {
+            let keys: ::std::vec::Vec<#crate_path::DbValue> = parents
+                .iter()
+                .filter_map(|parent| {
+                    <#struct_ident as #crate_path::Model>::column_value(
+                        parent,
+                        <#struct_ident as #crate_path::Model>::PRIMARY_KEY,
+                    )
+                })
+                .collect();
+            if keys.is_empty() {
+                return ::core::result::Result::Ok(());
+            }
+            let mut query = <#target as #crate_path::Model>::query().filter(
+                #crate_path::Condition::column_in(<#target as #crate_path::Model>::TABLE, #fk, keys),
+            );
+            #tenant_guard
+            let children = query.get(backend).await?;
+            let mut grouped: ::std::vec::Vec<(
+                #crate_path::DbValue,
+                ::std::sync::Arc<#target>,
+            )> = ::std::vec::Vec::new();
+            for child in children {
+                let ::core::option::Option::Some(key) =
+                    <#target as #crate_path::Model>::column_value(&child, #fk)
+                else {
+                    continue;
+                };
+                if !grouped.iter().any(|entry| entry.0 == key) {
+                    grouped.push((key, ::std::sync::Arc::new(child)));
+                }
+            }
+            for parent in parents.iter_mut() {
+                let ::core::option::Option::Some(key) =
+                    <#struct_ident as #crate_path::Model>::column_value(
+                        parent,
+                        <#struct_ident as #crate_path::Model>::PRIMARY_KEY,
+                    )
+                else {
+                    continue;
+                };
+                let row = grouped
+                    .iter()
+                    .find(|entry| entry.0 == key)
+                    .map(|entry| ::std::sync::Arc::clone(&entry.1));
+                parent.#field.set_loaded_shared(row);
+            }
+        },
+        RelationshipKind::HasMany => quote! {
+            let keys: ::std::vec::Vec<#crate_path::DbValue> = parents
+                .iter()
+                .filter_map(|parent| {
+                    <#struct_ident as #crate_path::Model>::column_value(
+                        parent,
+                        <#struct_ident as #crate_path::Model>::PRIMARY_KEY,
+                    )
+                })
+                .collect();
+            if keys.is_empty() {
+                return ::core::result::Result::Ok(());
+            }
+            let mut query = <#target as #crate_path::Model>::query().filter(
+                #crate_path::Condition::column_in(<#target as #crate_path::Model>::TABLE, #fk, keys),
+            );
+            #tenant_guard
+            let children = query.get(backend).await?;
+            let mut grouped: ::std::vec::Vec<(
+                #crate_path::DbValue,
+                ::std::vec::Vec<#target>,
+            )> = ::std::vec::Vec::new();
+            for child in children {
+                let ::core::option::Option::Some(key) =
+                    <#target as #crate_path::Model>::column_value(&child, #fk)
+                else {
+                    continue;
+                };
+                match grouped.iter_mut().find(|entry| entry.0 == key) {
+                    ::core::option::Option::Some(entry) => entry.1.push(child),
+                    ::core::option::Option::None => {
+                        grouped.push((key, ::std::vec![child]));
+                    }
+                }
+            }
+            for parent in parents.iter_mut() {
+                let ::core::option::Option::Some(key) =
+                    <#struct_ident as #crate_path::Model>::column_value(
+                        parent,
+                        <#struct_ident as #crate_path::Model>::PRIMARY_KEY,
+                    )
+                else {
+                    continue;
+                };
+                match grouped.iter_mut().find(|entry| entry.0 == key) {
+                    ::core::option::Option::Some(entry) => {
+                        parent.#field.set_loaded(::core::mem::take(&mut entry.1));
+                    }
+                    ::core::option::Option::None => {
+                        parent.#field.set_loaded(::std::vec::Vec::new());
+                    }
+                }
+            }
+        },
+    };
+
+    quote! {
+        #[doc = #loader_doc]
+        pub struct #loader_ident;
+
+        impl #crate_path::EagerLoad<#struct_ident> for #loader_ident
+        where
+            #struct_ident: ::core::marker::Send,
+        {
+            fn load<'a, B>(
+                &'a self,
+                parents: &'a mut [#struct_ident],
+                backend: &'a B,
+            ) -> impl ::core::future::Future<
+                Output = ::core::result::Result<(), #crate_path::PersistenceError>,
+            > + ::core::marker::Send + 'a
+            where
+                B: #crate_path::DatabaseBackend + ?Sized,
+            {
+                async move {
+                    #body
+                    ::core::result::Result::Ok(())
+                }
+            }
+        }
+
+        impl #struct_ident {
+            #[doc = #loader_doc]
+            pub fn #method() -> #loader_ident {
+                #loader_ident
+            }
+        }
+    }
 }
 
 fn validate_sql_identifier(ident: &str, span: Span, kind: &str) -> syn::Result<()> {
