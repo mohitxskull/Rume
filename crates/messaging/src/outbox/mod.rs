@@ -17,15 +17,11 @@
 
 pub mod error;
 pub mod message;
-#[cfg(feature = "mysql")]
-mod mysql;
-#[cfg(feature = "postgres")]
-mod postgres;
 pub mod relay;
 pub mod repository;
 pub mod service;
-#[cfg(feature = "sqlite")]
-mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod sql;
 
 pub use error::OutboxError;
 pub use message::{OutboxMessage, OutboxStatus};
@@ -35,6 +31,8 @@ pub use relay::{
 };
 pub use repository::{BoxFuture, OutboxRepository, TransactionalOutbox};
 pub use service::OutboxRelayService;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub use sql::SqlOutboxRepository;
 
 /// Maximum exponential retry backoff applied to failed outbox messages (1 hour).
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", test))]
