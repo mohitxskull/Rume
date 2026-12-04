@@ -219,3 +219,52 @@ async fn test_simple_api_renders_html_views_and_ui() {
 
     server.shutdown().await.expect("server shuts down cleanly");
 }
+
+#[tokio::test]
+async fn test_simple_api_serves_grpc_items() {
+    use prost::Message;
+    use tower::ServiceExt;
+
+    let backend = SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite connects");
+    let pool = DatabasePool::new(backend, DatabaseConfig::new("memory://test"));
+    migrator()
+        .run_pending(pool.backend())
+        .await
+        .expect("migrations apply");
+    workbench_simple_api::Item::create()
+        .id("item-1")
+        .title("Desk Lamp")
+        .price_cents(2599)
+        .created_at(1)
+        .execute(pool.backend())
+        .await
+        .expect("seed item");
+    let app = build_app(pool).await.expect("app builds");
+
+    let mut payload = Vec::new();
+    workbench_simple_api::items_v1::ListRequest {}
+        .encode(&mut payload)
+        .expect("encode request");
+    let mut framed = vec![0_u8];
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/items.v1.Items/List")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(axum::body::Body::from(framed))
+        .expect("grpc request");
+    let response = app.oneshot(request).await.expect("grpc response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("grpc body");
+    assert!(body.len() > 5, "framed response: {body:?}");
+    let message =
+        workbench_simple_api::items_v1::ListResponse::decode(&body[5..]).expect("decode response");
+    assert_eq!(message.titles, vec!["Desk Lamp".to_string()]);
+}

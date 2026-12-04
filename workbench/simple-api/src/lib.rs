@@ -78,6 +78,33 @@ pub fn migrator() -> Migrator {
     rume::embed_migrations!("migrations").with_rume_core("sqlite")
 }
 
+/// Generated gRPC types for the items service.
+pub mod items_v1 {
+    tonic::include_proto!("items.v1");
+}
+
+/// gRPC implementation backed by the same item model as the REST routes.
+struct ItemsGrpc {
+    pool: DatabasePool<SqliteBackend>,
+}
+
+#[tonic::async_trait]
+impl items_v1::items_server::Items for ItemsGrpc {
+    async fn list(
+        &self,
+        _request: tonic::Request<items_v1::ListRequest>,
+    ) -> Result<tonic::Response<items_v1::ListResponse>, tonic::Status> {
+        let items = Item::query()
+            .order_by(Item::created_at.asc())
+            .get(self.pool.backend())
+            .await
+            .map_err(|_| tonic::Status::internal("failed to list items"))?;
+        Ok(tonic::Response::new(items_v1::ListResponse {
+            titles: items.into_iter().map(|item| item.title).collect(),
+        }))
+    }
+}
+
 /// Shared application state: the database pool, workflow engine, and realtime hub.
 #[derive(Clone)]
 pub struct AppState {
@@ -113,7 +140,11 @@ pub async fn build_app(
         .data(state.pool.clone()),
         GraphQlConfig::default(),
     );
-    Ok(Router::new()
+    let grpc_routes =
+        tonic::service::Routes::new(items_v1::items_server::ItemsServer::new(ItemsGrpc {
+            pool: state.pool.clone(),
+        }));
+    let app = Router::new()
         .route("/", get(index_page))
         .route("/health", get(|| async { "ok" }))
         .route("/items", post(create_item).get(list_items))
@@ -125,7 +156,8 @@ pub async fn build_app(
         .with_state(state)
         .merge(graphql)
         .layer(Extension(hub))
-        .layer(Extension(realtime_signer())))
+        .layer(Extension(realtime_signer()));
+    Ok(rume::grpc::mount_grpc_routes(app, grpc_routes))
 }
 
 /// GraphQL projection of an item.
