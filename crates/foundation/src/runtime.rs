@@ -51,10 +51,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Pinned boxed future used by runtime service contracts.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,7 +67,9 @@ pub const START_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Runtime services, realtime connection drain, and module hooks all draw from
 /// the same budget, including the optional pre-drain delay, so total shutdown
-/// never exceeds the configured total.
+/// never exceeds the configured total. The deadline uses [`tokio::time::Instant`]
+/// so it shares one clock domain with every `tokio::time::{sleep, timeout}` it
+/// bounds and is deterministic under `tokio::time::pause()`.
 #[derive(Debug, Clone, Copy)]
 pub struct ShutdownBudget {
     deadline: Instant,
@@ -184,6 +187,19 @@ impl RuntimeHandle {
     pub fn with_status(mut self, status: watch::Receiver<RuntimeStatus>) -> Self {
         self.status = Some(status);
         self
+    }
+
+    /// Creates a handle with a status receiver (the monitored constructor
+    /// production services should use).
+    pub fn monitored<F>(
+        service: &'static str,
+        shutdown: F,
+        status: watch::Receiver<RuntimeStatus>,
+    ) -> Self
+    where
+        F: FnOnce(Duration) -> BoxFuture<'static, bool> + Send + 'static,
+    {
+        Self::new(service, shutdown).with_status(status)
     }
 
     /// Name of the service this handle controls.
@@ -696,12 +712,32 @@ mod tests {
         let _ = handles.shutdown(Duration::from_secs(1)).await;
     }
 
-    #[test]
-    fn shutdown_budget_counts_down_from_the_configured_total() {
+    #[tokio::test]
+    async fn shutdown_budget_counts_down_from_the_configured_total() {
         let budget = ShutdownBudget::new(Duration::from_secs(5));
         assert!(!budget.is_exhausted());
         assert!(budget.remaining() <= Duration::from_secs(5));
         assert!(ShutdownBudget::new(Duration::ZERO).is_exhausted());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_budget_is_deterministic_under_tokio_pause() {
+        let budget = ShutdownBudget::new(Duration::from_secs(10))
+            .with_pre_drain_delay(Duration::from_secs(2));
+        budget.pre_drain().await;
+
+        // tokio's paused clock auto-advanced exactly the pre-drain delay.
+        assert!(budget.remaining() <= Duration::from_secs(8));
+        assert!(budget.remaining() > Duration::from_secs(7));
+
+        // A future longer than the remaining budget is cut off deterministically.
+        let outcome = budget
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                1
+            })
+            .await;
+        assert_eq!(outcome, None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -15,11 +15,11 @@ use crate::common;
 
 async fn start_redis_pool() -> (
     &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    rume_data::redis::RedisPool,
+    rume::redis::RedisPool,
 ) {
     let node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    (node, rume_data::redis::RedisPool::new(pool))
+    (node, rume::redis::RedisPool::new(pool))
 }
 
 async fn start_postgres_queue() -> (
@@ -142,8 +142,10 @@ async fn idempotency_store_extend_lock_token_validation() {
 #[tokio::test]
 async fn worker_heartbeat_tracking_and_reaping() {
     let (_node, pool) = start_redis_pool().await;
-    let tracker = RedisHeartbeatRegistry::new(pool)
-        .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4()));
+    let tracker = RedisHeartbeatRegistry::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
+            .expect("valid heartbeat namespace"),
+    );
 
     // Worker 1 alive with 100ms TTL
     tracker
@@ -272,8 +274,10 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     let (_pg_node, queue) = start_postgres_queue().await;
     let (_redis_node, redis_pool) = start_redis_pool().await;
     let heartbeats: Arc<dyn HeartbeatRegistry> = Arc::new(
-        RedisHeartbeatRegistry::new(redis_pool)
-            .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4())),
+        RedisHeartbeatRegistry::new(redis_pool).with_namespace(
+            rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
+                .expect("valid heartbeat namespace"),
+        ),
     );
     let mut registry = rume::jobs::JobRegistry::new();
     let executed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));

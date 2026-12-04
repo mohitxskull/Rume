@@ -1764,14 +1764,25 @@ where
         let shutdown_availability = serve_ctx.availability.clone();
         let shutdown_realtime = realtime.clone();
         let drain_check_rx = shutdown_rx.clone();
+        let (budget_tx, budget_rx) =
+            tokio::sync::watch::channel(None::<rume_foundation::runtime::ShutdownBudget>);
 
         let graceful_signal = async move {
             let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
             tracing::info!(
                 "shutdown signal received: transitioning to Terminating / RefusingTraffic"
             );
+            // Readiness flips before the pre-drain delay, but the accept loop is
+            // still serving because this future has not completed yet.
             shutdown_lifecycle.set(LifecycleState::Terminating);
             shutdown_availability.set(AvailabilityState::RefusingTraffic);
+
+            // One budget for the whole shutdown, created on signal receipt.
+            let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
+                .with_pre_drain_delay(shutdown_pre_drain_delay);
+            let _ = budget_tx.send(Some(budget));
+            budget.pre_drain().await;
+
             // Why: initiate_shutdown only broadcasts the shutdown signal so the HTTP/TLS
             // accept loop exits immediately instead of blocking on connection drain.
             if let Some(hub) = shutdown_realtime {
@@ -1816,13 +1827,13 @@ where
             }
         };
 
-        // --- Step 7b: Drain everything from one shutdown budget ---
+        // --- Step 7b: Drain everything from the budget created on signal receipt ---
         // Why: services, realtime connections, and module hooks previously each
         // received a full `shutdown_timeout`, so total shutdown could be a
-        // multiple of it. One budget bounds the whole sequence.
-        let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
-            .with_pre_drain_delay(shutdown_pre_drain_delay);
-        budget.pre_drain().await;
+        // multiple of it. Reusing the signal-time budget (after the pre-drain
+        // already ran while HTTP was still serving) bounds the whole sequence.
+        let budget = (*budget_rx.borrow())
+            .unwrap_or_else(|| rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout));
 
         let runtime_report = runtime_handles.shutdown_with_budget(budget).await;
         if !runtime_report.all_drained() {

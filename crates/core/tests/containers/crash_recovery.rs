@@ -368,7 +368,9 @@ async fn test_process_crash_distributed_leader_takeover() {
 
     // Initialize test-side Rume elector to observe and verify coordination state
     let backend = RedisCacheBackend::new(&redis_url).expect("connect redis");
-    let test_elector = RedisLeaderElector::new(backend.pool().clone()).with_prefix(prefix.clone());
+    let test_elector = RedisLeaderElector::new(backend.pool().clone())
+        .try_with_prefix(prefix.clone())
+        .expect("valid leader prefix");
 
     // 1. Process A acquires leader lease through Rume with 600ms TTL
     let mut child_a = ChildGuard::new(
