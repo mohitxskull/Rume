@@ -911,7 +911,9 @@ async fn into_test_parts_and_on_ready_observe_module_routes_and_health_checks() 
         }
 
         fn register_health_checks(&self, checks: &mut rume_http::routing::HealthChecks) {
-            checks.add(ModDbHealthCheck);
+            checks
+                .add(ModDbHealthCheck)
+                .expect("health check registration should succeed");
         }
     }
 

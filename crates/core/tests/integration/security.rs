@@ -108,8 +108,11 @@ async fn test_default_security_headers() {
 async fn test_custom_security_headers() {
     let config = SecurityHeadersConfig::new()
         .with_csp("default-src 'none'; img-src https:")
+        .expect("valid csp")
         .with_frame_options("SAMEORIGIN")
-        .with_header("x-custom-security", "enforced");
+        .expect("valid frame options")
+        .with_header("x-custom-security", "enforced")
+        .expect("valid custom header");
 
     let app = Router::new()
         .route("/custom", get(|| async { "Custom Headers" }))

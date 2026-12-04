@@ -150,15 +150,33 @@ impl ServiceClientConfig {
     }
 
     /// Sets the contract/API version.
-    pub fn with_api_version(mut self, api_version: impl Into<String>) -> Self {
-        self.api_version = api_version.into();
-        self
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the value is empty or not
+    /// safe as an HTTP header value.
+    pub fn with_api_version(
+        mut self,
+        api_version: impl Into<String>,
+    ) -> Result<Self, ServiceClientError> {
+        let api_version = api_version.into();
+        validate_header_value("api version", &api_version)
+            .map_err(|err| ServiceClientError::Config(err.to_string()))?;
+        self.api_version = api_version;
+        Ok(self)
     }
 
     /// Pins the tenant the target service must match.
-    pub fn with_expected_tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.expected_tenant = Some(tenant.into());
-        self
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::InvalidTenant`] when the tenant is malformed.
+    pub fn with_expected_tenant(
+        mut self,
+        tenant: impl Into<String>,
+    ) -> Result<Self, ServiceClientError> {
+        let tenant = tenant.into();
+        validate_tenant(&tenant)?;
+        self.expected_tenant = Some(tenant);
+        Ok(self)
     }
 
     /// Sets whether a tenant ID is mandatory.
@@ -168,21 +186,48 @@ impl ServiceClientConfig {
     }
 
     /// Sets the overall timeout.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the timeout is zero.
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ServiceClientError> {
+        if timeout.is_zero() {
+            return Err(ServiceClientError::Config(
+                "timeout must be greater than zero".to_string(),
+            ));
+        }
         self.timeout = timeout;
-        self
+        Ok(self)
     }
 
     /// Sets the connect timeout.
-    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the timeout is zero.
+    pub fn with_connect_timeout(
+        mut self,
+        connect_timeout: Duration,
+    ) -> Result<Self, ServiceClientError> {
+        if connect_timeout.is_zero() {
+            return Err(ServiceClientError::Config(
+                "connect timeout must be greater than zero".to_string(),
+            ));
+        }
         self.connect_timeout = connect_timeout;
-        self
+        Ok(self)
     }
 
     /// Sets the retry policy.
-    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when `max_attempts` is zero.
+    pub fn with_retry(mut self, retry: RetryConfig) -> Result<Self, ServiceClientError> {
+        if retry.max_attempts == 0 {
+            return Err(ServiceClientError::Config(
+                "retry max_attempts must be at least 1".to_string(),
+            ));
+        }
         self.retry = retry;
-        self
+        Ok(self)
     }
 
     /// Sets the circuit breaker configuration.
@@ -775,16 +820,16 @@ mod tests {
             assert!(matches!(err, ServiceClientError::Config(_)));
         }
 
-        let config = ServiceClientConfig::try_new("http://example.com", "svc")
+        let err = ServiceClientConfig::try_new("http://example.com", "svc")
             .expect("config")
-            .with_timeout(Duration::ZERO);
-        let err = ServiceHttpClient::new(config).expect_err("zero timeout");
+            .with_timeout(Duration::ZERO)
+            .expect_err("zero timeout");
         assert!(matches!(err, ServiceClientError::Config(_)));
 
-        let config = ServiceClientConfig::try_new("http://example.com", "svc")
+        let err = ServiceClientConfig::try_new("http://example.com", "svc")
             .expect("config")
-            .with_expected_tenant("");
-        let err = ServiceHttpClient::new(config).expect_err("empty tenant");
+            .with_expected_tenant("")
+            .expect_err("empty tenant");
         assert!(matches!(err, ServiceClientError::InvalidTenant(_)));
     }
 
@@ -793,6 +838,7 @@ mod tests {
         let config = ServiceClientConfig::try_new("http://example.com", "svc")
             .expect("config")
             .with_expected_tenant("acme")
+            .expect("tenant")
             .with_tenant_requirement(TenantRequirement::Required);
 
         let err = ServiceCallContext::new()
@@ -825,6 +871,7 @@ mod tests {
             ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
                 .expect("config")
                 .with_expected_tenant("acme")
+                .expect("tenant")
                 .with_tenant_requirement(TenantRequirement::Required),
         )
         .expect("build client");
@@ -898,7 +945,8 @@ mod tests {
         let client = ServiceHttpClient::new(
             ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
                 .expect("config")
-                .with_expected_tenant("other"),
+                .with_expected_tenant("other")
+                .expect("tenant"),
         )
         .expect("build client");
 

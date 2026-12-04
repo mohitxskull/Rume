@@ -179,16 +179,13 @@ impl HealthChecks {
         }
     }
 
-    /// Register a health check.
+    /// Register a health check, returning an error if its name is already taken.
     ///
-    /// # Panics
-    ///
-    /// Panics if a check with the same name is already registered. Health
-    /// check names must be unique because the result cache keys on name —
-    /// a duplicate name would let one check's result overwrite another's.
-    pub fn register(mut self, check: impl HealthCheck + 'static) -> Self {
-        self.add(check);
-        self
+    /// Health check names must be unique because the result cache keys on
+    /// name — a duplicate name would let one check's result overwrite another's.
+    pub fn register(mut self, check: impl HealthCheck + 'static) -> Result<Self, String> {
+        self.try_add(check)?;
+        Ok(self)
     }
 
     /// Add a health check by mutable reference, returning an error if a check
@@ -204,15 +201,9 @@ impl HealthChecks {
         Ok(())
     }
 
-    /// Add a health check by mutable reference.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a check with the same name is already registered.
-    pub fn add(&mut self, check: impl HealthCheck + 'static) {
-        if let Err(msg) = self.try_add(check) {
-            panic!("{msg}");
-        }
+    /// Add a health check by mutable reference, returning an error on a duplicate name.
+    pub fn add(&mut self, check: impl HealthCheck + 'static) -> Result<(), String> {
+        self.try_add(check)
     }
 
     /// Set the per-check timeout. A check that does not complete within this
@@ -535,10 +526,12 @@ mod tests {
 
     #[tokio::test]
     async fn foundation_health_checks_aggregates_worst_status() {
-        let ok_only = HealthChecks::new().register(StaticCheck {
-            name: "db",
-            status: HealthStatus::Ok,
-        });
+        let ok_only = HealthChecks::new()
+            .register(StaticCheck {
+                name: "db",
+                status: HealthStatus::Ok,
+            })
+            .expect("health check registration should succeed");
         let report = ok_only.run().await;
         assert!(report.is_healthy);
         assert_eq!(report.status, "ok");
@@ -548,10 +541,12 @@ mod tests {
                 name: "db",
                 status: HealthStatus::Ok,
             })
+            .expect("health check registration should succeed")
             .register(StaticCheck {
                 name: "cache",
                 status: HealthStatus::Warning,
-            });
+            })
+            .expect("health check registration should succeed");
         let report = warned.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "warning");
@@ -561,10 +556,12 @@ mod tests {
                 name: "db",
                 status: HealthStatus::Warning,
             })
+            .expect("health check registration should succeed")
             .register(StaticCheck {
                 name: "queue",
                 status: HealthStatus::Failed,
-            });
+            })
+            .expect("health check registration should succeed");
         let report = failed.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "error");
@@ -615,7 +612,8 @@ mod tests {
             .register(CountingCheck {
                 name: "db",
                 runs: Arc::clone(&zero_runs),
-            });
+            })
+            .expect("health check registration should succeed");
         let r1 = zero_ttl.run().await;
         let r2 = zero_ttl.run().await;
         assert_eq!(zero_runs.load(Ordering::SeqCst), 2);
@@ -634,7 +632,8 @@ mod tests {
                 .register(CountingCheck {
                     name: "db",
                     runs: Arc::clone(&runs),
-                });
+                })
+                .expect("health check registration should succeed");
             let first = short_ttl.run().await;
             assert!(!first.checks[0].cached);
             assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -710,7 +709,8 @@ mod tests {
                     first_started: Arc::clone(&first_started),
                     second_started: Arc::clone(&second_started),
                     release_second: Arc::clone(&release_second),
-                }),
+                })
+                .expect("health check registration should succeed"),
         );
 
         // Deterministically drive L1, F1, and F2 with explicit single-step polls so both
@@ -814,7 +814,8 @@ mod tests {
                     runs: Arc::clone(&runs),
                     started: Arc::clone(&started),
                     release: Arc::clone(&release),
-                }),
+                })
+                .expect("health check registration should succeed"),
         );
 
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

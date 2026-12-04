@@ -201,6 +201,7 @@ mod tests {
                     }
                 },
             )
+            .expect("private pattern")
             .presence(
                 "teams.{team}",
                 |params, ctx: BroadcastAuthContext| async move {
@@ -214,6 +215,7 @@ mod tests {
                     }
                 },
             )
+            .expect("presence pattern")
     }
 
     fn router_with_user() -> Router {
@@ -383,7 +385,8 @@ mod tests {
         let registry: ChannelRegistry<BroadcastAuthContext> = ChannelRegistry::new()
             .presence("teams.{team}", |_, _| async {
                 ChannelAuthorization::Presence(Member::new("someone-else", json!({})))
-            });
+            })
+            .expect("presence pattern");
         let router = broadcasting_auth_router(registry)
             .layer(Extension(
                 AuthUser::new("user-1").with_tenant_id("tenant-a"),

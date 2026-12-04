@@ -142,6 +142,7 @@ impl ServiceConfig {
                     .with_api_version(
                         optional_string(table, "api_version")?.unwrap_or_else(|| "v1".to_string()),
                     )
+                    .map_err(|err| invalid_config("api_version", err))?
                     .with_tenant_requirement(if tenant_required {
                         TenantRequirement::Required
                     } else {
@@ -150,10 +151,12 @@ impl ServiceConfig {
                     .with_timeout(
                         optional_millis(table, "timeout_ms")?.unwrap_or(Duration::from_secs(5)),
                     )
+                    .map_err(|err| invalid_config("timeout_ms", err))?
                     .with_connect_timeout(
                         optional_millis(table, "connect_timeout_ms")?
                             .unwrap_or(Duration::from_secs(2)),
                     )
+                    .map_err(|err| invalid_config("connect_timeout_ms", err))?
                     .with_retry(rume_http::client::RetryConfig {
                         max_attempts: optional_attempts(table)?.unwrap_or(1),
                         initial_backoff: optional_millis(table, "initial_backoff_ms")?
@@ -162,9 +165,12 @@ impl ServiceConfig {
                             .unwrap_or(Duration::from_secs(5)),
                         retry_non_idempotent: optional_bool(table, "retry_non_idempotent")?
                             .unwrap_or(false),
-                    });
+                    })
+                    .map_err(|err| invalid_config("retry", err))?;
                 if let Some(expected_tenant) = optional_string(table, "expected_tenant")? {
-                    config = config.with_expected_tenant(expected_tenant);
+                    config = config
+                        .with_expected_tenant(expected_tenant)
+                        .map_err(|err| invalid_config("expected_tenant", err))?;
                 }
                 ServiceTransport::Http(config)
             }
@@ -570,5 +576,12 @@ max_attempts = 2
             )
             .expect_err("duplicate");
         assert!(matches!(err, ServiceError::Duplicate { .. }));
+    }
+}
+
+fn invalid_config(key: &str, err: impl std::fmt::Display) -> ServiceConfigError {
+    ServiceConfigError::InvalidValue {
+        key: key.to_string(),
+        message: err.to_string(),
     }
 }

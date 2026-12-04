@@ -248,10 +248,6 @@ where
 pub struct ChannelRegistry<Ctx = BroadcastAuthContext> {
     private: Vec<RegistryEntry<Ctx>>,
     presence: Vec<RegistryEntry<Ctx>>,
-    /// First malformed pattern registered through an infallible convenience
-    /// constructor. Authorization fails closed with this error instead of
-    /// panicking during registration.
-    registration_error: Option<BroadcastError>,
 }
 
 impl<Ctx> Clone for ChannelRegistry<Ctx> {
@@ -259,7 +255,6 @@ impl<Ctx> Clone for ChannelRegistry<Ctx> {
         Self {
             private: self.private.clone(),
             presence: self.presence.clone(),
-            registration_error: self.registration_error,
         }
     }
 }
@@ -269,7 +264,6 @@ impl<Ctx> Default for ChannelRegistry<Ctx> {
         Self {
             private: Vec::new(),
             presence: Vec::new(),
-            registration_error: None,
         }
     }
 }
@@ -293,7 +287,6 @@ impl<Ctx> fmt::Debug for ChannelRegistry<Ctx> {
                     .map(|entry| &entry.pattern)
                     .collect::<Vec<_>>(),
             )
-            .field("registration_error", &self.registration_error)
             .finish()
     }
 }
@@ -307,27 +300,20 @@ where
         Self::default()
     }
 
-    fn record_registration_error(&mut self, err: BroadcastError) {
-        if self.registration_error.is_none() {
-            self.registration_error = Some(err);
-        }
-    }
-
-    /// Registers a private-channel pattern without panicking.
+    /// Registers a private-channel pattern, returning a malformed-pattern error immediately.
     ///
-    /// A malformed pattern is recorded on the registry and surfaced as an
-    /// error from [`Self::authorize`] for private/presence channels (fail
-    /// closed). Use [`Self::try_private`] to receive the error immediately.
-    pub fn private<F, Fut>(mut self, pattern: impl Into<String>, authorize: F) -> Self
+    /// This is the fallible form of the old infallible convenience constructor;
+    /// use [`Self::try_private`] for the equivalent builder style.
+    pub fn private<F, Fut>(
+        self,
+        pattern: impl Into<String>,
+        authorize: F,
+    ) -> Result<Self, BroadcastError>
     where
         F: Fn(ChannelParams, Ctx) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ChannelAuthorization> + Send + 'static,
     {
-        match ChannelPattern::parse(&pattern.into(), ChannelKind::Private) {
-            Ok(pattern) => self.private.push(RegistryEntry::new(pattern, authorize)),
-            Err(err) => self.record_registration_error(err),
-        }
-        self
+        self.try_private(pattern, authorize)
     }
 
     /// Fallible variant of [`Self::private`].
@@ -345,21 +331,20 @@ where
         Ok(self)
     }
 
-    /// Registers a presence-channel pattern without panicking.
+    /// Registers a presence-channel pattern, returning a malformed-pattern error immediately.
     ///
-    /// A malformed pattern is recorded on the registry and surfaced as an
-    /// error from [`Self::authorize`] for private/presence channels (fail
-    /// closed). Use [`Self::try_presence`] to receive the error immediately.
-    pub fn presence<F, Fut>(mut self, pattern: impl Into<String>, authorize: F) -> Self
+    /// This is the fallible form of the old infallible convenience constructor;
+    /// use [`Self::try_presence`] for the equivalent builder style.
+    pub fn presence<F, Fut>(
+        self,
+        pattern: impl Into<String>,
+        authorize: F,
+    ) -> Result<Self, BroadcastError>
     where
         F: Fn(ChannelParams, Ctx) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ChannelAuthorization> + Send + 'static,
     {
-        match ChannelPattern::parse(&pattern.into(), ChannelKind::Presence) {
-            Ok(pattern) => self.presence.push(RegistryEntry::new(pattern, authorize)),
-            Err(err) => self.record_registration_error(err),
-        }
-        self
+        self.try_presence(pattern, authorize)
     }
 
     /// Fallible variant of [`Self::presence`].
@@ -380,10 +365,9 @@ where
     /// Authorizes `channel` with `context`.
     ///
     /// Public channels return [`ChannelAuthorization::Allowed`]. Private and
-    /// presence channels first surface any malformed pattern recorded by the
-    /// infallible [`Self::private`]/[`Self::presence`] constructors (fail
-    /// closed), then run the first matching registered callback; channels with
-    /// no matching pattern return [`ChannelAuthorization::Denied`].
+    /// presence channels run the first matching registered callback; channels
+    /// with no matching pattern return [`ChannelAuthorization::Denied`].
+    /// Malformed patterns are rejected when registered, not deferred here.
     pub async fn authorize(
         &self,
         channel: &Channel,
@@ -395,9 +379,6 @@ where
             ChannelKind::Private => &self.private,
             ChannelKind::Presence => &self.presence,
         };
-        if let Some(err) = self.registration_error {
-            return Err(err);
-        }
 
         let Some((entry, params)) = entries.iter().find_map(|entry| {
             entry
@@ -428,19 +409,21 @@ mod tests {
 
     #[tokio::test]
     async fn private_pattern_captures_params_and_receives_context() {
-        let registry: ChannelRegistry<BroadcastAuthContext> = ChannelRegistry::new().private(
-            "orders.{order}",
-            |params, ctx: BroadcastAuthContext| async move {
-                if params.get("order") == Some("42")
-                    && ctx.subject == "user-1"
-                    && ctx.tenant_id == "acme"
-                {
-                    ChannelAuthorization::Allowed
-                } else {
-                    ChannelAuthorization::Denied
-                }
-            },
-        );
+        let registry: ChannelRegistry<BroadcastAuthContext> = ChannelRegistry::new()
+            .private(
+                "orders.{order}",
+                |params, ctx: BroadcastAuthContext| async move {
+                    if params.get("order") == Some("42")
+                        && ctx.subject == "user-1"
+                        && ctx.tenant_id == "acme"
+                    {
+                        ChannelAuthorization::Allowed
+                    } else {
+                        ChannelAuthorization::Denied
+                    }
+                },
+            )
+            .expect("private pattern");
 
         assert_eq!(
             registry
@@ -460,16 +443,21 @@ mod tests {
 
     #[tokio::test]
     async fn presence_pattern_returns_member() {
-        let registry: ChannelRegistry<BroadcastAuthContext> = ChannelRegistry::new().presence(
-            "teams.{team}",
-            |params, ctx: BroadcastAuthContext| async move {
-                if params.get("team") == Some("7") {
-                    ChannelAuthorization::Presence(Member::new(ctx.subject, json!({ "team": 7 })))
-                } else {
-                    ChannelAuthorization::Denied
-                }
-            },
-        );
+        let registry: ChannelRegistry<BroadcastAuthContext> = ChannelRegistry::new()
+            .presence(
+                "teams.{team}",
+                |params, ctx: BroadcastAuthContext| async move {
+                    if params.get("team") == Some("7") {
+                        ChannelAuthorization::Presence(Member::new(
+                            ctx.subject,
+                            json!({ "team": 7 }),
+                        ))
+                    } else {
+                        ChannelAuthorization::Denied
+                    }
+                },
+            )
+            .expect("presence pattern");
 
         assert_eq!(
             registry
@@ -513,9 +501,11 @@ mod tests {
             .private("teams.{team}", |_, _| async {
                 ChannelAuthorization::Allowed
             })
+            .expect("private pattern")
             .private("orders.{order}", |_, _| async {
                 ChannelAuthorization::Allowed
-            });
+            })
+            .expect("private pattern");
 
         assert_eq!(
             registry
@@ -571,11 +561,11 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_private_pattern_fails_closed_without_panicking() {
-        let registry: ChannelRegistry<()> = ChannelRegistry::new()
+        let err = ChannelRegistry::<()>::new()
             .private("orders.{order", |_, _| async {
                 ChannelAuthorization::Allowed
-            });
-        let result = registry.authorize(&Channel::private("orders.1"), ()).await;
-        assert!(matches!(result, Err(BroadcastError::InvalidPattern { .. })));
+            })
+            .expect_err("malformed pattern must be rejected");
+        assert!(matches!(err, BroadcastError::InvalidPattern { .. }));
     }
 }

@@ -264,13 +264,17 @@ fn contract_client_config(base_url: &str) -> ServiceClientConfig {
     ServiceClientConfig::try_new(base_url, "orders-contract")
         .expect("valid service client config")
         .with_expected_tenant("acme")
+        .expect("valid tenant")
         .with_tenant_requirement(TenantRequirement::Required)
         .with_timeout(Duration::from_secs(5))
+        .expect("valid timeout")
         .with_connect_timeout(Duration::from_secs(2))
+        .expect("valid connect timeout")
         .with_retry(RetryConfig {
             max_attempts: 1,
             ..RetryConfig::default()
         })
+        .expect("valid retry policy")
 }
 
 async fn run_contract_suite(api: &dyn OrdersApi) {
@@ -409,7 +413,9 @@ async fn contract_suite_passes_for_http_transport_and_propagates_context() {
 #[tokio::test]
 async fn http_transport_rejects_tenant_mismatch_before_sending() {
     let peer = TestPeer::spawn().await;
-    let config = contract_client_config(&peer.base_url).with_expected_tenant("other");
+    let config = contract_client_config(&peer.base_url)
+        .with_expected_tenant("other")
+        .expect("valid tenant");
     let client = ServiceHttpClient::new(config).expect("client");
 
     let err = client

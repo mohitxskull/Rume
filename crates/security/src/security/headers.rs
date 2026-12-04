@@ -104,14 +104,38 @@ impl Default for SecurityHeadersConfig {
     }
 }
 
-fn header_value(name: &str, value: &str) -> Option<HeaderValue> {
-    match HeaderValue::from_str(value) {
-        Ok(value) => Some(value),
-        Err(err) => {
-            tracing::warn!(header = name, error = %err, "ignoring invalid security header value");
-            None
+/// Error returned when a security header name or value is invalid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityHeaderError {
+    /// The header name is not a valid HTTP token.
+    InvalidName(String),
+    /// The header value contains invalid bytes (for example CR/LF).
+    InvalidValue {
+        /// Header name being configured.
+        header: String,
+        /// Parser diagnostics.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for SecurityHeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(name) => write!(f, "invalid security header name '{name}'"),
+            Self::InvalidValue { header, detail } => {
+                write!(f, "invalid value for security header '{header}': {detail}")
+            }
         }
     }
+}
+
+impl std::error::Error for SecurityHeaderError {}
+
+fn header_value(name: &str, value: &str) -> Result<HeaderValue, SecurityHeaderError> {
+    HeaderValue::from_str(value).map_err(|err| SecurityHeaderError::InvalidValue {
+        header: name.to_string(),
+        detail: err.to_string(),
+    })
 }
 
 fn apply_named(headers: &mut axum::http::HeaderMap, name: &'static str, opt: &Option<HeaderValue>) {
@@ -130,24 +154,27 @@ impl SecurityHeadersConfig {
     }
 
     /// Sets Content-Security-Policy.
-    pub fn with_csp(mut self, csp: impl Into<String>) -> Self {
+    pub fn with_csp(mut self, csp: impl Into<String>) -> Result<Self, SecurityHeaderError> {
         let csp: String = csp.into();
-        self.content_security_policy = header_value("content-security-policy", &csp);
-        self
+        self.content_security_policy = Some(header_value("content-security-policy", &csp)?);
+        Ok(self)
     }
 
     /// Sets X-Frame-Options.
-    pub fn with_frame_options(mut self, opt: impl Into<String>) -> Self {
+    pub fn with_frame_options(
+        mut self,
+        opt: impl Into<String>,
+    ) -> Result<Self, SecurityHeaderError> {
         let opt: String = opt.into();
-        self.x_frame_options = header_value("x-frame-options", &opt);
-        self
+        self.x_frame_options = Some(header_value("x-frame-options", &opt)?);
+        Ok(self)
     }
 
     /// Sets Strict-Transport-Security.
-    pub fn with_hsts(mut self, hsts: impl Into<String>) -> Self {
+    pub fn with_hsts(mut self, hsts: impl Into<String>) -> Result<Self, SecurityHeaderError> {
         let hsts: String = hsts.into();
-        self.strict_transport_security = header_value("strict-transport-security", &hsts);
-        self
+        self.strict_transport_security = Some(header_value("strict-transport-security", &hsts)?);
+        Ok(self)
     }
 
     /// Configures whether HSTS injection requires HTTPS (default: `true`).
@@ -212,18 +239,18 @@ impl SecurityHeadersConfig {
     }
 
     /// Adds a custom header.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, SecurityHeaderError> {
         let name = name.into();
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            tracing::warn!(header = %name, "ignoring invalid custom security header name");
-            return self;
-        };
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| SecurityHeaderError::InvalidName(name.clone()))?;
         let value: String = value.into();
-        let Some(header_value) = header_value(&name, &value) else {
-            return self;
-        };
+        let header_value = header_value(&name, &value)?;
         self.custom_headers.push((header_name, header_value));
-        self
+        Ok(self)
     }
 }
 
