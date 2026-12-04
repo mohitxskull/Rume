@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ? AND lease_token = ? AND leased_until > ?

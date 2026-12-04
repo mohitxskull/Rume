@@ -244,6 +244,19 @@ pub trait Store: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>>;
 
+    /// Extends the lease held by `token` until `now + lease`.
+    ///
+    /// Returns `false` when the run is gone, `token` no longer matches, or the
+    /// lease already expired at `now` (another advance may have reclaimed it).
+    /// A `false` result means in-flight work must be cancelled.
+    fn renew_lease(
+        &self,
+        id: &RunId,
+        token: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>>;
+
     /// Atomically appends entries and applies the resulting status/output.
     ///
     /// Rejects a stale lease token (or a missing token while the run is
@@ -404,6 +417,33 @@ impl Store for InMemoryStore {
             run.lease_token = Some(uuid::Uuid::new_v4().to_string());
             run.leased_until = Some(lease_deadline(now, lease));
             Ok(Some(run.clone()))
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &RunId,
+        token: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(run) = runs.get_mut(&id) else {
+                return Ok(false);
+            };
+            if run.lease_token.as_deref() != Some(token.as_str())
+                || !run.leased_until.is_some_and(|until| until > now)
+            {
+                return Ok(false);
+            }
+            run.leased_until = Some(lease_deadline(now, lease));
+            Ok(true)
         })
     }
 

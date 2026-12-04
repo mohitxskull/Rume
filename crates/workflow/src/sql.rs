@@ -48,6 +48,8 @@ const SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
     include_str!("../sql/sqlite/workflow_runs_select_commit_state_for_update.sql");
 const PG_WORKFLOW_UPDATE: &str = include_str!("../sql/postgres/workflow_runs_update.sql");
 const WORKFLOW_UPDATE: &str = include_str!("../sql/common/workflow_runs_update.sql");
+const PG_WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/postgres/workflow_runs_renew_lease.sql");
+const WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/common/workflow_runs_renew_lease.sql");
 const PG_WORKFLOW_CANCEL: &str = include_str!("../sql/postgres/workflow_runs_cancel.sql");
 const WORKFLOW_CANCEL: &str = include_str!("../sql/common/workflow_runs_cancel.sql");
 const PG_WORKFLOW_RETRY: &str = include_str!("../sql/postgres/workflow_runs_retry.sql");
@@ -148,6 +150,13 @@ fn update_sql(dialect: &str) -> &'static str {
     match dialect {
         "postgres" => PG_WORKFLOW_UPDATE,
         _ => WORKFLOW_UPDATE,
+    }
+}
+
+fn renew_lease_sql(dialect: &str) -> &'static str {
+    match dialect {
+        "postgres" => PG_WORKFLOW_RENEW_LEASE,
+        _ => WORKFLOW_RENEW_LEASE,
     }
 }
 
@@ -446,6 +455,34 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             record.lease_token = Some(token);
             record.leased_until = Some(leased_until);
             Ok(Some(record))
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &RunId,
+        token: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move {
+            let leased_until = lease_deadline(now, lease).timestamp_millis();
+            let affected = self
+                .backend
+                .execute_params(
+                    renew_lease_sql(self.backend.dialect()),
+                    &[
+                        DbValue::Int(leased_until),
+                        DbValue::Text(id.as_str().to_string()),
+                        DbValue::Text(token),
+                        DbValue::Int(now.timestamp_millis()),
+                    ],
+                )
+                .await
+                .map_err(persistence_error)?;
+            Ok(affected > 0)
         })
     }
 

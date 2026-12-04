@@ -1,22 +1,53 @@
 //! The replay engine.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
 use crate::entry::Entry;
 use crate::error::Error;
+use crate::lease::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
 use crate::run::Run;
 use crate::store::{Commit, NewRun, RunId, RunStatus, Store, StoreError};
 use crate::workflow::Workflow;
 
 /// Default lease held by one advance before another worker may reclaim it.
 ///
-/// The lease is not renewed in this engine yet, so a step that runs longer
-/// than this can be reclaimed by recovery. Keep it comfortably above the
-/// longest expected step, or make steps idempotent (they are at-least-once).
+/// The lease is renewed by [`Engine::advance`] at one third of this duration,
+/// and the in-flight step is cancelled if renewal reports the lease lost. Steps
+/// are still at-least-once (a crashed worker's step can run again), so make
+/// them idempotent.
 pub const DEFAULT_ADVANCE_LEASE: Duration = Duration::from_secs(300);
+
+/// Renews an advance's lease through its [`Store`].
+struct StoreLeaseRenewer<S> {
+    store: S,
+    id: RunId,
+    token: String,
+    lease: Duration,
+}
+
+impl<S: Store + Clone> LeaseRenewer for StoreLeaseRenewer<S> {
+    type Error = StoreError;
+
+    fn lease_ttl(&self) -> Duration {
+        self.lease
+    }
+
+    fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        let store = self.store.clone();
+        let id = self.id.clone();
+        let token = self.token.clone();
+        let lease = self.lease;
+        async move {
+            store
+                .renew_lease(&id, &token, lease, rume_foundation::time::now())
+                .await
+        }
+    }
+}
 
 /// Result of one advance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +114,16 @@ impl<S: Store> Engine<S> {
     /// one store operation.
     ///
     /// The advance claims the run lease first. If another advance already holds
-    /// it, [`Advance::Busy`] is returned and no workflow code runs. A panic or a
-    /// failed commit leaves the lease in place until it expires, so recovery can
-    /// reclaim the run; no fire-and-forget cleanup is spawned.
-    pub async fn advance<W: Workflow>(&self, id: &RunId) -> Result<Advance<W::Output>, Error> {
+    /// it, [`Advance::Busy`] is returned and no workflow code runs. While the
+    /// workflow executes, the lease is renewed at one third of
+    /// [`DEFAULT_ADVANCE_LEASE`]; if renewal reports the lease lost, the
+    /// in-flight step is dropped and an [`Error::Store`] lease-lost error is
+    /// returned without committing. A panic or a failed commit leaves the lease
+    /// in place until it expires, so recovery can reclaim the run.
+    pub async fn advance<W: Workflow>(&self, id: &RunId) -> Result<Advance<W::Output>, Error>
+    where
+        S: Clone,
+    {
         let now = rume_foundation::time::now();
         let Some(record) = self
             .store
@@ -114,8 +151,26 @@ impl<S: Store> Engine<S> {
         let recorded = index_entries(&record.entries)?;
         let run = Run::new(id.clone(), now, recorded);
 
-        let outcome = workflow.run(&run).await;
+        // Why: hold the advance lease with a heartbeat while the workflow runs;
+        // a long step must not be reclaimed by recovery mid-flight. The guard
+        // aborts its renewal task when dropped.
+        let lease_guard = LeaseHeartbeatGuard::spawn(StoreLeaseRenewer {
+            store: self.store.clone(),
+            id: id.clone(),
+            token: lease_token.clone(),
+            lease: DEFAULT_ADVANCE_LEASE,
+        });
+        let lost = lease_guard.lost();
+
+        let outcome = run_cancellable(workflow.run(&run), Some(&lost)).await;
         let entries = run.take_new_entries();
+        let Some(outcome) = outcome else {
+            drop(lease_guard);
+            return Err(Error::Store(format!(
+                "workflow run '{id}' lease lost during advance; in-flight step cancelled"
+            )));
+        };
+        drop(lease_guard);
 
         match outcome {
             Ok(output) => {
@@ -180,7 +235,10 @@ impl<S: Store> Engine<S> {
     pub async fn start_and_advance<W: Workflow>(
         &self,
         workflow: W,
-    ) -> Result<Advance<W::Output>, Error> {
+    ) -> Result<Advance<W::Output>, Error>
+    where
+        S: Clone,
+    {
         let id = self.start(&workflow).await?;
         self.advance::<W>(&id).await
     }

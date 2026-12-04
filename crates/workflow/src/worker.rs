@@ -117,7 +117,7 @@ trait ErasedWorkflow<S: Store>: Send + Sync {
 
 struct TypedWorkflow<W>(PhantomData<W>);
 
-impl<W: crate::workflow::Workflow, S: Store> ErasedWorkflow<S> for TypedWorkflow<W> {
+impl<W: crate::workflow::Workflow, S: Store + Clone> ErasedWorkflow<S> for TypedWorkflow<W> {
     fn advance<'a>(
         &'a self,
         engine: &'a Engine<S>,
@@ -140,7 +140,7 @@ impl<S: Store> Default for WorkflowRegistry<S> {
     }
 }
 
-impl<S: Store> WorkflowRegistry<S> {
+impl<S: Store + Clone> WorkflowRegistry<S> {
     /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
@@ -187,7 +187,7 @@ pub struct WorkflowWorker<S: Store> {
     scheduler: Arc<dyn WorkflowScheduler>,
 }
 
-impl<S: Store> WorkflowWorker<S> {
+impl<S: Store + Clone> WorkflowWorker<S> {
     /// Creates a worker.
     pub fn new(
         engine: Arc<Engine<S>>,
@@ -202,7 +202,7 @@ impl<S: Store> WorkflowWorker<S> {
     }
 }
 
-impl<S: Store> JobHandler<AdvanceJob> for WorkflowWorker<S> {
+impl<S: Store + Clone> JobHandler<AdvanceJob> for WorkflowWorker<S> {
     fn handle<'a>(
         &'a self,
         _ctx: &'a JobContext,
