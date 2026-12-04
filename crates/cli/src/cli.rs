@@ -192,25 +192,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: DbCommands,
     },
-    /// Shortcut for `rume db status`.
-    #[command(name = "db:status", alias = "db-status", hide = true)]
-    DbStatus,
-    /// Shortcut for `rume db migrate`.
-    #[command(name = "db:migrate", alias = "db-migrate", hide = true)]
-    DbMigrate,
-    /// Shortcut for `rume db rollback`.
-    #[command(name = "db:rollback", alias = "db-rollback", hide = true)]
-    DbRollback,
-    /// Shortcut for `rume db seed`.
-    #[command(name = "db:seed", alias = "db-seed", hide = true)]
-    DbSeed {
-        /// Directory containing `.sql` seed files (defaults to `seeds`).
-        #[arg(long)]
-        path: Option<String>,
-        /// Comma-separated list of seed names to run.
-        #[arg(long, value_delimiter = ',')]
-        only: Option<Vec<String>>,
-    },
     /// Validate SQL files in the project for syntax and non-empty queries.
     #[command(name = "sql:check", alias = "sql-check")]
     SqlCheck {

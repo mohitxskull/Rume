@@ -155,22 +155,6 @@ pub async fn run(cli: Cli) {
             require_rume_project();
             db::run(command).await;
         }
-        Some(Commands::DbStatus) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Status).await;
-        }
-        Some(Commands::DbMigrate) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Migrate).await;
-        }
-        Some(Commands::DbRollback) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Rollback).await;
-        }
-        Some(Commands::DbSeed { path, only }) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Seed { path, only }).await;
-        }
         Some(Commands::SqlCheck {
             path,
             migrations,

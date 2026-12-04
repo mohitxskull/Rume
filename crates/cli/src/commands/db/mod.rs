@@ -798,17 +798,6 @@ mod tests {
             }
             _ => panic!("expected DbCommands::Seed"),
         }
-
-        let alias_parsed =
-            Cli::try_parse_from(["rume", "db:seed", "--path", "seeds", "--only", "users"])
-                .expect("rume db:seed alias should parse --path and --only");
-        match alias_parsed.command {
-            Some(Commands::DbSeed { path, only }) => {
-                assert_eq!(path.as_deref(), Some("seeds"));
-                assert_eq!(only, Some(vec!["users".to_string()]));
-            }
-            _ => panic!("expected Commands::DbSeed"),
-        }
     }
 
     #[test]

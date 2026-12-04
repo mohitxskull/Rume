@@ -114,9 +114,17 @@ where
 /// `TenantMembershipLayer::strict()`), `require_tenant_id` is `true`, so an authenticated user
 /// without any tenant attribute is also rejected with 403 Forbidden. Callers that explicitly
 /// support global tenantless identities can opt in via [`TenantMembershipLayer::allow_unassigned`].
+///
+/// Requests that reach the layer without a resolved [`Tenant`](crate::tenant::model::Tenant)
+/// extension or without an [`AuthUser`](crate::auth::identity::AuthUser) extension also fail
+/// closed by default: a missing user is rejected with 401 Unauthorized and a missing tenant
+/// with 403 Forbidden. Callers that intentionally stack the layer where those extensions may
+/// be absent can opt into the previous pass-through behavior with
+/// [`TenantMembershipLayer::allow_missing_extensions`].
 #[derive(Clone, Debug)]
 pub struct TenantMembershipLayer {
     require_tenant_id: bool,
+    require_extensions: bool,
 }
 
 impl Default for TenantMembershipLayer {
@@ -135,6 +143,7 @@ impl TenantMembershipLayer {
         // explicitly desired.
         Self {
             require_tenant_id: true,
+            require_extensions: true,
         }
     }
 
@@ -142,6 +151,7 @@ impl TenantMembershipLayer {
     pub fn strict() -> Self {
         Self {
             require_tenant_id: true,
+            require_extensions: true,
         }
     }
 
@@ -151,7 +161,20 @@ impl TenantMembershipLayer {
     pub fn allow_unassigned() -> Self {
         Self {
             require_tenant_id: false,
+            require_extensions: true,
         }
+    }
+
+    /// Opts out of the fail-closed extension checks.
+    ///
+    /// By default a request without an [`AuthUser`](crate::auth::identity::AuthUser) is
+    /// rejected with 401 Unauthorized and one without a resolved
+    /// [`Tenant`](crate::tenant::model::Tenant) with 403 Forbidden. With this opt-in the
+    /// layer passes such requests through unchanged, which is only appropriate when the
+    /// layer is stacked somewhere those extensions are intentionally absent.
+    pub fn allow_missing_extensions(mut self) -> Self {
+        self.require_extensions = false;
+        self
     }
 }
 
@@ -162,6 +185,7 @@ impl<S> Layer<S> for TenantMembershipLayer {
         TenantMembershipService {
             inner,
             require_tenant_id: self.require_tenant_id,
+            require_extensions: self.require_extensions,
         }
     }
 }
@@ -171,6 +195,7 @@ impl<S> Layer<S> for TenantMembershipLayer {
 pub struct TenantMembershipService<S> {
     inner: S,
     require_tenant_id: bool,
+    require_extensions: bool,
 }
 
 impl<S> Service<Request<Body>> for TenantMembershipService<S>
@@ -190,12 +215,28 @@ where
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let require_tenant_id = self.require_tenant_id;
+        let require_extensions = self.require_extensions;
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
             let tenant = req.extensions().get::<crate::tenant::model::Tenant>();
             let user = req.extensions().get::<crate::auth::identity::AuthUser>();
+
+            if require_extensions {
+                if user.is_none() {
+                    tracing::warn!(
+                        "Tenant membership authorization rejected: authenticated user missing"
+                    );
+                    return Ok(AppError::Unauthorized.into_response());
+                }
+                if tenant.is_none() {
+                    tracing::warn!(
+                        "Tenant membership authorization rejected: resolved tenant missing"
+                    );
+                    return Ok(AppError::Forbidden.into_response());
+                }
+            }
 
             if let (Some(tenant), Some(user)) = (tenant, user) {
                 let user_tenant = user
@@ -566,6 +607,42 @@ mod tests {
         req.extensions_mut().insert(Tenant::new("acme", "acme"));
         req.extensions_mut().insert(AuthUser::new("user-no-tenant"));
         let res = app_unassigned.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_tenant_membership_missing_extensions_fail_closed() {
+        let app = Router::new()
+            .route("/test", get(ok_handler))
+            .layer(TenantMembershipLayer::new());
+
+        // Neither extension: the unauthenticated user check wins.
+        let req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Tenant resolved but no authenticated user.
+        let mut req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(Tenant::new("acme", "acme"));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated user but no resolved tenant.
+        let mut req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(AuthUser::new("user-1").with_tenant_id("acme"));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_tenant_membership_allow_missing_extensions_passes_through() {
+        let app = Router::new()
+            .route("/test", get(ok_handler))
+            .layer(TenantMembershipLayer::new().allow_missing_extensions());
+
+        let req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
 

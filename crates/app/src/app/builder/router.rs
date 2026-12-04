@@ -2,7 +2,7 @@ use axum::routing::{MethodRouter, Router};
 
 #[cfg(feature = "static-embed")]
 use super::PackageAssetMount;
-use super::middleware::validate_middleware_config;
+use super::middleware::{apply_middleware_pipeline, validate_middleware_config};
 use super::{BuildError, RumeBuilder};
 use crate::app::context::AppContext;
 use crate::package::{PackageContext, PackageError};
@@ -194,6 +194,7 @@ where
     {
         self.layers
             .push(Box::new(move |router| router.layer(layer)));
+        self.record_layer_step();
         self
     }
 
@@ -490,17 +491,12 @@ where
 
         // --- Step 3: Application phase: all references are now known valid ---
         //
-        // Middleware execution follows the standard onion model:
-        // 1. Group middleware members execute on entry in declaration order.
-        // 2. Individual middleware execute outside of groups, in registration order.
+        // Every `.layer()`, `.use_middleware()`, and `.use_group()` call recorded
+        // its position in one ordered pipeline. Tower layers wrap inner-to-outer,
+        // so `apply_middleware_pipeline` applies the log in reverse: request entry
+        // then follows the exact declaration order (group members expand at the
+        // group's position, in listed order).
         //
-        // In Tower / Axum, layers wrap around the inner router, so the layer
-        // applied LAST wraps on the OUTSIDE and runs FIRST on request entry.
-        // To achieve:
-        //   Request Entry: Individual (first -> last) -> Group (first -> last) -> Handler
-        //   Response Exit: Handler -> Group (last -> first) -> Individual (last -> first)
-        // we wrap the inner router with group members in reverse order, then wrap
-        // with individual middleware in reverse order.
         // Capture and record MatchedPath on the active tracing span if routes are present
         let router = if !ctx.route_registry.is_empty() {
             router.route_layer(axum::middleware::from_fn(
@@ -535,110 +531,71 @@ where
             router = router.layer(cache_layer);
         }
 
-        // 0b. Apply deferred `.layer()` closures in reverse registration order so
-        // `.layer(A).layer(B)` executes `A` outside `B` on request entry, matching
-        // `.middleware(A).middleware(B)` top-to-bottom ordering.
-        // Why: Tower/Axum's `Router::layer` wraps inner-to-outer, so reversing `layers`
-        // establishes one unified top-to-bottom ordering contract across `.layer()` and
-        // `.middleware()`.
-        for layer_fn in layers.into_iter().rev() {
-            router = layer_fn(router);
-        }
-
-        // 1. Apply group middleware (innermost middleware layers)
-        for name in groups_order.iter().rev() {
-            if applied_groups.contains(name) {
-                let members = groups.get(name).ok_or_else(|| {
-                    BuildError::from(super::MiddlewareConfigError::UnknownGroup {
-                        name: name.clone(),
-                    })
-                })?;
-                for member in members.iter().rev() {
-                    let mw = middleware.get(member).ok_or_else(|| {
-                        BuildError::from(super::MiddlewareConfigError::UnknownGroupMember {
-                            group: name.clone(),
-                            member: member.clone(),
-                        })
-                    })?;
-                    router = mw(router);
-                }
-            }
-        }
-
-        // 2. Apply individual middleware (outermost user middleware layers)
-        for name in middleware_order.iter().rev() {
-            if applied_middleware.contains(name)
-                && let Some(mw) = middleware.get(name)
-            {
-                router = mw(router);
-            }
-        }
+        // 0b. Apply the unified user pipeline (`.layer()`, `.use_middleware()`,
+        // `.use_group()`) in reverse declaration order so request entry matches
+        // declaration order exactly.
+        router =
+            apply_middleware_pipeline(router, &middleware_order, layers, &middleware, &groups)?;
 
         // 2b. Mount protected ops and dev instrumentation outside user middleware but
         // inside the framework transport layers. Both have their own authentication and
         // must not be gated by tenant/auth middleware.
-        let inspection_manifest = if ops.is_some() || dev.is_some() {
+        if ops.is_some() || dev.is_some() {
             let modules = super::inspect::module_entries(startup_modules);
-            Some(
-                super::inspect::assemble(
-                    &ctx.paths,
-                    &modules,
-                    &packages,
-                    &[],
-                    ctx.route_registry.routes(),
-                )
-                .map_err(|err| BuildError::Ops(err.to_string()))?,
+            let manifest = super::inspect::assemble(
+                &ctx.paths,
+                &modules,
+                &packages,
+                &[],
+                ctx.route_registry.routes(),
             )
-        } else {
-            None
-        };
+            .map_err(|err| BuildError::Ops(err.to_string()))?;
 
-        if let Some(ops) = ops {
-            let base = ops.path().to_string();
-            ensure_reserved_path_free(&ctx, &base, "ops")?;
+            if let Some(ops) = ops {
+                let base = ops.path().to_string();
+                ensure_reserved_path_free(&ctx, &base, "ops")?;
 
-            let manifest = inspection_manifest.clone().expect("built for ops");
-            let state = crate::app::ops::OpsState::new(
-                manifest,
-                ctx.availability.clone(),
-                ctx.lifecycle.clone(),
-                ctx.health_checks.clone(),
-            );
-            let ops_router = crate::app::ops::router(ops, state)
-                .map_err(|err| BuildError::Ops(err.to_string()))?;
-            router = router.merge(ops_router);
-        }
-
-        if let Some(dev) = dev {
-            let base = dev.path().to_string();
-            ensure_reserved_path_free(&ctx, &base, "dev")?;
-
-            let mut probes = std::collections::BTreeMap::new();
-            for probe in dev_probes {
-                let name = probe.name();
-                if probes.insert(name, probe).is_some() {
-                    return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
-                }
+                let state = crate::app::ops::OpsState::new(
+                    manifest.clone(),
+                    ctx.availability.clone(),
+                    ctx.lifecycle.clone(),
+                    ctx.health_checks.clone(),
+                );
+                let ops_router = crate::app::ops::router(ops, state)
+                    .map_err(|err| BuildError::Ops(err.to_string()))?;
+                router = router.merge(ops_router);
             }
 
-            let manifest = inspection_manifest.expect("built for dev");
-            let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
-                .with_capacity(dev.capacity())
-                .with_probes(probes);
-            let state = crate::app::dev::DevState::new(
-                manifest,
-                ctx.availability.clone(),
-                ctx.lifecycle.clone(),
-                ctx.health_checks.clone(),
-                surface,
-            );
-            let dev_router = crate::app::dev::router(dev, state.clone())
-                .map_err(|err| BuildError::Dev(err.to_string()))?;
-            router = router.merge(dev_router);
-            router = router.layer(axum::middleware::from_fn_with_state(
-                state,
-                crate::app::dev::record_request,
-            ));
+            if let Some(dev) = dev {
+                let base = dev.path().to_string();
+                ensure_reserved_path_free(&ctx, &base, "dev")?;
+
+                let mut probes = std::collections::BTreeMap::new();
+                for probe in dev_probes {
+                    let name = probe.name();
+                    if probes.insert(name, probe).is_some() {
+                        return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
+                    }
+                }
+
+                let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
+                    .with_capacity(dev.capacity())
+                    .with_probes(probes);
+                let state = crate::app::dev::DevState::new(
+                    manifest,
+                    ctx.availability.clone(),
+                    ctx.lifecycle.clone(),
+                    ctx.health_checks.clone(),
+                    surface,
+                );
+                let dev_router = crate::app::dev::router(dev, state.clone())
+                    .map_err(|err| BuildError::Dev(err.to_string()))?;
+                router = router.merge(dev_router);
+                router = router.layer(axum::middleware::from_fn_with_state(
+                    state,
+                    crate::app::dev::record_request,
+                ));
+            }
         }
 
         // 3. Apply the 4-layer framework transport & observability onion.

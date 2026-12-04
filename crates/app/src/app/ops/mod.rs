@@ -333,8 +333,16 @@ where
 {
     config.validate()?;
 
-    let base = config.path.trim_end_matches('/').to_string();
-    let path = |suffix: &str| {
+    // Why: destructure the validated config so `auth` is proven present by
+    // `validate` (and still checked here) instead of `.expect()`-ing it.
+    let OpsConfig {
+        path,
+        auth,
+        capabilities,
+    } = config;
+    let auth = auth.ok_or(OpsConfigError::MissingAuth)?;
+    let base = path.trim_end_matches('/').to_string();
+    let route_path = |suffix: &str| {
         if suffix.is_empty() {
             base.clone()
         } else {
@@ -344,24 +352,23 @@ where
 
     let mut routes: Router<S> = Router::new().route(&base, get(index));
 
-    if config.capabilities.contains(&OpsCapability::Health) {
-        routes = routes.route(&path("/health"), get(health));
+    if capabilities.contains(&OpsCapability::Health) {
+        routes = routes.route(&route_path("/health"), get(health));
     }
-    if config.capabilities.contains(&OpsCapability::Info) {
-        routes = routes.route(&path("/info"), get(info));
+    if capabilities.contains(&OpsCapability::Info) {
+        routes = routes.route(&route_path("/info"), get(info));
     }
-    if config.capabilities.contains(&OpsCapability::Modules) {
-        routes = routes.route(&path("/modules"), get(modules));
+    if capabilities.contains(&OpsCapability::Modules) {
+        routes = routes.route(&route_path("/modules"), get(modules));
     }
-    if config.capabilities.contains(&OpsCapability::Routes) {
-        routes = routes.route(&path("/routes"), get(routes_handler));
+    if capabilities.contains(&OpsCapability::Routes) {
+        routes = routes.route(&route_path("/routes"), get(routes_handler));
     }
-    if config.capabilities.contains(&OpsCapability::Config) {
-        routes = routes.route(&path("/config"), get(config_handler));
+    if capabilities.contains(&OpsCapability::Config) {
+        routes = routes.route(&route_path("/config"), get(config_handler));
     }
 
-    let auth = config.auth.expect("validated above");
-    let capabilities = config.capabilities.iter().copied().collect::<Vec<_>>();
+    let capabilities = capabilities.iter().copied().collect::<Vec<_>>();
     let state = state.with_surface(base.clone(), capabilities);
     Ok(routes
         .layer(Extension(state))
