@@ -285,15 +285,54 @@ impl RateLimiter {
     }
 
     /// Spawns a background task that periodically prunes expired client entries at the given interval.
-    pub fn spawn_background_eviction(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+    ///
+    /// The returned [`EvictionTask`] supervises the loop: dropping it (or calling
+    /// [`EvictionTask::shutdown`]) stops the task, so it cannot outlive its owner.
+    pub fn spawn_background_eviction(&self, interval: Duration) -> EvictionTask {
         let limiter = self.clone();
-        tokio::spawn(async move {
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
             let mut timer = tokio::time::interval(interval);
             loop {
-                timer.tick().await;
-                limiter.prune_expired();
+                tokio::select! {
+                    _ = timer.tick() => limiter.prune_expired(),
+                    _ = shutdown_rx.changed() => break,
+                }
             }
-        })
+        });
+        EvictionTask {
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+/// Supervised handle for [`RateLimiter::spawn_background_eviction`].
+///
+/// Dropping the handle signals the loop to stop and aborts it; use
+/// [`shutdown`](Self::shutdown) to await a clean exit.
+#[derive(Debug)]
+pub struct EvictionTask {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EvictionTask {
+    /// Signals the loop to stop and waits for it to finish.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for EvictionTask {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
