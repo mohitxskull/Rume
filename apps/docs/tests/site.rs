@@ -591,3 +591,14 @@ async fn mcp_traversal_is_rejected() {
     assert_eq!(response["error"]["code"], -32010);
     assert!(response["error"]["data"]["help"].is_string());
 }
+
+#[tokio::test]
+async fn ui_showcase_renders_the_component_primitives() {
+    let (status, _, body) = get(router(site()), "/ui").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<h1>UI primitives</h1>"));
+    assert!(body.contains("<button type=\"submit\">Submit</button>"));
+    assert!(body.contains("aria-describedby=\"email-hint\""));
+    assert!(body.contains("<th scope=\"col\">Title</th>"));
+    assert!(body.contains("aria-labelledby=\"example-title\""));
+}

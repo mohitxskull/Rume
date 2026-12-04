@@ -184,6 +184,7 @@ where
 pub fn router(site: DocsSite) -> Router {
     Router::new()
         .route("/", get(landing))
+        .route("/ui", get(ui_showcase))
         .route("/docs", get(docs_index_page))
         .route("/docs/mcp", get(mcp_get).post(mcp_post))
         .route("/docs/{*path}", get(doc_page))
@@ -217,6 +218,81 @@ async fn landing(Extension(site): Extension<DocsSite>) -> Html<String> {
 
 async fn docs_index_page(Extension(site): Extension<DocsSite>) -> Html<String> {
     Html(docs_index_html(&site, &site.default_version, None))
+}
+
+/// Renders every `rume-ui` primitive in the docs theme.
+async fn ui_showcase(Extension(site): Extension<DocsSite>) -> Html<String> {
+    use rume::ui::{
+        Alert, Badge, Breadcrumb, Button, ButtonKind, Card, Crumb, Dialog, Field, InputKind,
+        SkipLink, Spinner, Table, Tone, VisuallyHidden,
+    };
+
+    let table = Table::new(["Title", "Price"])
+        .caption("Components")
+        .row(["Desk Lamp", "25.99"]);
+    let body = html! {
+        <h1>"UI primitives"</h1>
+        <p class="lede">"rume-ui components rendered with the paper/black theme."</p>
+
+        <h2>"Buttons"</h2>
+        <p>
+            { Button::new("Default").render() }
+            { Button::new("Submit").kind(ButtonKind::Submit).render() }
+            { Button::new("Disabled").disabled(true).render() }
+            { Button::new("Busy").busy(true).render() }
+        </p>
+
+        <h2>"Feedback"</h2>
+        { Alert::new("Neutral information.").tone(Tone::Info).render() }
+        { Alert::new("Saved successfully.").tone(Tone::Success).title("Success").render() }
+        { Alert::new("Something needs attention.").tone(Tone::Warning).render() }
+        { Alert::new("Upload failed.").tone(Tone::Danger).render() }
+        <p>
+            { Badge::new("New").tone(Tone::Success).render() }
+            { Badge::new("Beta").tone(Tone::Info).render() }
+            { Badge::new("Blocked").tone(Tone::Danger).render() }
+            { Spinner::new("Loading").render() }
+        </p>
+
+        <h2>"Form fields"</h2>
+        { Field::new("email", "Email")
+            .input(|input| input.kind(InputKind::Email).placeholder("you@example.com"))
+            .required(true)
+            .hint("We never share it.")
+            .render() }
+        { Field::new("password", "Password")
+            .input(|input| input.kind(InputKind::Password))
+            .error("Enter at least 12 characters.")
+            .render() }
+
+        <h2>"Navigation"</h2>
+        { Breadcrumb::new([
+            Crumb::link("Home", "/"),
+            Crumb::link("Docs", "/docs"),
+            Crumb::current("UI primitives"),
+        ])
+        .render() }
+        { SkipLink::new("main", "Skip to content").render() }
+
+        <h2>"Table"</h2>
+        { table.empty("Nothing yet.").render() }
+
+        <h2>"Card and dialog"</h2>
+        { Card::new("Card title", "Cards group related content.").render() }
+        { Dialog::new("example", "Example dialog")
+            .body("Dialogs are labelled and closable.")
+            .render() }
+
+        <p>{ VisuallyHidden::new("Screen-reader only text").render() }</p>
+    };
+    Html(layout(
+        &site,
+        "UI primitives",
+        Some("rume-ui component showcase."),
+        body.as_str(),
+        &site.default_version,
+        "",
+    ))
 }
 
 fn docs_index_html(site: &DocsSite, current: &str, link_version: Option<&str>) -> String {
@@ -297,9 +373,11 @@ fn html_page(site: &DocsSite, page: &DocPage, version: &str, headers: &HeaderMap
     let description = page.frontmatter.description.as_deref();
 
     let toc = render_toc(page);
-    let toc = (!toc.is_empty())
-        .then(|| html! { <nav class="toc" aria-label="On this page">{ ViewHtml::raw(toc) }</nav> })
-        .unwrap_or_default();
+    let toc = if toc.is_empty() {
+        ViewHtml::empty()
+    } else {
+        html! { <nav class="toc" aria-label="On this page">{ ViewHtml::raw(toc) }</nav> }
+    };
     let body = html! {
         <article class="doc">
             { toc }
@@ -476,12 +554,16 @@ async fn search(
                 } else {
                     format!("/docs/{slug}#{anchor}")
                 };
-                let heading = (!heading.is_empty() && heading != title)
-                    .then(|| html! { <span class="heading">{ heading }</span> })
-                    .unwrap_or_default();
-                let snippet = (!snippet.is_empty())
-                    .then(|| html! { <p class="snippet">{ snippet }</p> })
-                    .unwrap_or_default();
+                let heading = if !heading.is_empty() && heading != title {
+                    html! { <span class="heading">{ heading }</span> }
+                } else {
+                    ViewHtml::empty()
+                };
+                let snippet = if snippet.is_empty() {
+                    ViewHtml::empty()
+                } else {
+                    html! { <p class="snippet">{ snippet }</p> }
+                };
                 results.push(html! {
                     <li>
                         <a href=(&href)><strong>{ title }</strong>{ heading }</a>
@@ -980,6 +1062,7 @@ fn layout(
                     <a class="brand" href="/">"Rume"</a>
                     <nav aria-label="Site">
                         <a href="/docs">"Docs"</a>
+                        <a href="/ui">"UI"</a>
                         <a href="/search">"Search"</a>
                     </nav>
                     { versions }

@@ -1,6 +1,7 @@
 html:apps/docs/src/markdown.rs=30
 html:apps/docs/src/site.rs=4
 html:crates/http/src/routing/versioning.rs=1
+html:crates/http/src/upload/tests.rs=2
 html:crates/macro/src/views.rs=2
 html:crates/ui/src/table.rs=2
 html:crates/views/src/component.rs=1
