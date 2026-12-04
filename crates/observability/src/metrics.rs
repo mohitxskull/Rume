@@ -236,68 +236,120 @@ impl Drop for Inner {
     }
 }
 
-impl MetricsRegistry {
-    /// Creates a new metrics registry backed by an OpenTelemetry `SdkMeterProvider`.
+/// Configuration for a standalone [`MetricsRegistry`].
+#[derive(Debug, Clone, Default)]
+pub struct MetricsRegistryConfig {
+    /// OTLP metrics endpoint.
     ///
-    /// When [`crate::otel::init_tracing`] / [`crate::otel::try_init_tracing`] has installed a
-    /// live global [`crate::otel::ObservabilityGuard`], this registry reuses its unified
-    /// `SdkMeterProvider` and [`ManualReader`] (with `owns_provider: false`) instead of
-    /// constructing a duplicate provider (`RC-06`). Otherwise it builds a standalone
-    /// `SdkMeterProvider` (attaching an OTLP periodic exporter when `feature = "otel"` is
-    /// enabled and `OTEL_EXPORTER_OTLP_ENDPOINT` is set).
-    pub fn new() -> Self {
-        let (manual_reader, meter_provider, owns_provider, has_otlp_exporter) = if let Some(guard) =
-            crate::otel::global_observability_guard().filter(|g| !g.is_shut_down())
-        {
-            (
-                guard.manual_reader(),
-                guard.meter_provider().clone(),
-                false,
-                false,
-            )
-        } else {
-            let manual_reader = Arc::new(ManualReader::builder().build());
-            let builder = configure_meter_provider_builder(
-                SdkMeterProvider::builder(),
-                Arc::clone(&manual_reader),
-            );
+    /// When `None`, `OTEL_EXPORTER_OTLP_ENDPOINT` is consulted under the
+    /// `otel` feature.
+    pub otlp_endpoint: Option<String>,
+}
 
-            #[cfg(feature = "otel")]
-            let (builder, has_otlp_exporter) = {
-                use opentelemetry_otlp::{Protocol, WithExportConfig};
-                let mut builder = builder;
-                let mut attached = false;
-                if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    && !endpoint.trim().is_empty()
+impl MetricsRegistryConfig {
+    /// Creates a configuration with default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the OTLP metrics endpoint. Blank values disable OTLP export.
+    pub fn with_otlp_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        self.otlp_endpoint = if endpoint.trim().is_empty() {
+            None
+        } else {
+            Some(endpoint)
+        };
+        self
+    }
+}
+
+impl MetricsRegistry {
+    /// Creates a standalone metrics registry backed by its own
+    /// OpenTelemetry `SdkMeterProvider`.
+    ///
+    /// This never consults process-global observability state. Use
+    /// [`Self::from_guard`] to share an [`crate::otel::ObservabilityGuard`]'s
+    /// provider instead of creating a second one.
+    pub fn new() -> Self {
+        Self::standalone(MetricsRegistryConfig::default())
+    }
+
+    /// Creates a registry that shares the `SdkMeterProvider` and
+    /// [`ManualReader`] owned by `guard`.
+    ///
+    /// The registry does not own the provider: dropping it (or calling
+    /// [`Self::shutdown`]) never shuts down the guard's providers.
+    pub fn from_guard(guard: &crate::otel::ObservabilityGuard) -> Self {
+        Self::from_parts(
+            guard.manual_reader(),
+            guard.meter_provider().clone(),
+            false,
+            false,
+        )
+    }
+
+    /// Creates a standalone registry backed by a new `SdkMeterProvider`.
+    ///
+    /// When `feature = "otel"` is enabled and an OTLP endpoint is configured
+    /// (explicitly or via `OTEL_EXPORTER_OTLP_ENDPOINT`), a periodic OTLP
+    /// metric exporter is attached.
+    pub fn standalone(config: MetricsRegistryConfig) -> Self {
+        let manual_reader = Arc::new(ManualReader::builder().build());
+        let builder = configure_meter_provider_builder(
+            SdkMeterProvider::builder(),
+            Arc::clone(&manual_reader),
+        );
+
+        #[cfg(feature = "otel")]
+        let (builder, has_otlp_exporter) = {
+            use opentelemetry_otlp::{Protocol, WithExportConfig};
+            let mut builder = builder;
+            let mut attached = false;
+            let endpoint = config.otlp_endpoint.or_else(|| {
+                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
+            if let Some(endpoint) = endpoint {
+                let normalized =
+                    crate::otel::normalize_otlp_http_endpoint(&endpoint, "/v1/metrics");
+                match opentelemetry_otlp::MetricExporter::builder()
+                    .with_http()
+                    .with_protocol(Protocol::HttpBinary)
+                    .with_endpoint(normalized.clone())
+                    .build()
                 {
-                    let normalized =
-                        crate::otel::normalize_otlp_http_endpoint(&endpoint, "/v1/metrics");
-                    match opentelemetry_otlp::MetricExporter::builder()
-                        .with_http()
-                        .with_protocol(Protocol::HttpBinary)
-                        .with_endpoint(normalized.clone())
-                        .build()
-                    {
-                        Ok(otlp_exporter) => {
-                            builder = builder.with_periodic_exporter(otlp_exporter);
-                            attached = true;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                endpoint = %normalized,
-                                error = %err,
-                                "failed to build OTLP metric exporter for standalone MetricsRegistry; continuing with ManualReader only"
-                            );
-                        }
+                    Ok(otlp_exporter) => {
+                        builder = builder.with_periodic_exporter(otlp_exporter);
+                        attached = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            endpoint = %normalized,
+                            error = %err,
+                            "failed to build OTLP metric exporter for standalone MetricsRegistry; continuing with ManualReader only"
+                        );
                     }
                 }
-                (builder, attached)
-            };
-            #[cfg(not(feature = "otel"))]
-            let has_otlp_exporter = false;
-
-            (manual_reader, builder.build(), true, has_otlp_exporter)
+            }
+            (builder, attached)
         };
+        #[cfg(not(feature = "otel"))]
+        let has_otlp_exporter = {
+            let _ = config;
+            false
+        };
+
+        Self::from_parts(manual_reader, builder.build(), true, has_otlp_exporter)
+    }
+
+    fn from_parts(
+        manual_reader: Arc<ManualReader>,
+        meter_provider: SdkMeterProvider,
+        owns_provider: bool,
+        has_otlp_exporter: bool,
+    ) -> Self {
         #[cfg(not(feature = "otel"))]
         let _ = has_otlp_exporter;
 
@@ -392,9 +444,9 @@ impl MetricsRegistry {
     /// before runtime teardown cannot deadlock a `current_thread` Tokio runtime
     /// and ensures final OTLP exports complete before process exit.
     ///
-    /// When this registry shares the global provider installed by [`crate::otel::init_tracing`],
-    /// shutdown is managed by [`crate::otel::shutdown_global_observability_async`] and this
-    /// method is a no-op. Subsequent calls (including [`Drop`]) are no-ops.
+    /// When this registry was built with [`Self::from_guard`], it does not own
+    /// the guard's provider: shutdown is the guard owner's responsibility and
+    /// this method is a no-op. Subsequent calls (including [`Drop`]) are no-ops.
     pub async fn shutdown(&self) -> OTelSdkResult {
         if !self.inner.owns_provider {
             return Ok(());
@@ -1065,6 +1117,28 @@ mod tests {
             .shutdown()
             .await
             .expect("second shutdown must be a no-op");
+        drop(registry);
+    }
+
+    #[tokio::test]
+    async fn standalone_registry_owns_its_provider_and_shuts_down_cleanly() {
+        let registry = MetricsRegistry::standalone(MetricsRegistryConfig::new());
+        assert!(registry.inner.owns_provider);
+        registry.record_http_request("GET", 200, Duration::from_millis(5));
+        assert!(
+            registry
+                .snapshot()
+                .counter_u64(
+                    "http_requests_total",
+                    &[("method", "GET"), ("status", "200")]
+                )
+                .unwrap_or(0)
+                >= 1
+        );
+        registry
+            .shutdown()
+            .await
+            .expect("standalone shutdown must succeed");
         drop(registry);
     }
 

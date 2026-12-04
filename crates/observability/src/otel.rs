@@ -362,10 +362,6 @@ pub(crate) fn normalize_otlp_http_endpoint(base: &str, signal_path: &str) -> Str
 static GLOBAL_OBSERVABILITY_GUARD: std::sync::OnceLock<ObservabilityGuard> =
     std::sync::OnceLock::new();
 
-pub(crate) fn global_observability_guard() -> Option<&'static ObservabilityGuard> {
-    GLOBAL_OBSERVABILITY_GUARD.get()
-}
-
 /// Flushes and shuts down the global observability providers installed by [`try_init_tracing`].
 ///
 /// Safe to call multiple times or when [`try_init_tracing`] was never called.
@@ -467,13 +463,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_registry_shares_global_provider_and_async_shutdown_is_idempotent() {
+    async fn metrics_registry_from_guard_shares_provider_without_shutting_it_down() {
         let _global_guard = test_global_otel_lock().lock().await;
-        init_tracing();
+        let resource = Resource::builder().with_service_name("test").build();
+        let (tracer_provider, meter_provider, logger_provider, manual_reader) =
+            ObservabilityBuilder::new()
+                .build_providers(resource)
+                .expect("build providers");
+        let guard = ObservabilityGuard {
+            tracer_provider,
+            meter_provider,
+            logger_provider,
+            manual_reader,
+            shut_down: AtomicBool::new(false),
+        };
 
-        // MetricsRegistry::new() works seamlessly with init_tracing(), records HTTP metrics,
-        // and dropping it does not shut down the global provider.
-        let registry = crate::metrics::MetricsRegistry::new();
+        // A registry built from the guard shares its provider and records metrics,
+        // but dropping it must not shut the guard's providers down.
+        let registry = crate::metrics::MetricsRegistry::from_guard(&guard);
         registry.record_http_request("GET", 200, std::time::Duration::from_millis(15));
         let snap = registry.snapshot();
         assert!(
@@ -485,10 +492,12 @@ mod tests {
                 >= 1
         );
         drop(registry);
+        assert!(!guard.is_shut_down());
 
-        // Async global shutdown is safe and idempotent.
-        shutdown_global_observability_async().await;
-        shutdown_global_observability_async().await;
+        // Guard shutdown is explicit and idempotent.
+        guard.shutdown_async().await;
+        guard.shutdown_async().await;
+        assert!(guard.is_shut_down());
     }
 
     #[cfg(feature = "otel")]

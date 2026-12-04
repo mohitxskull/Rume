@@ -374,6 +374,12 @@ where
     compression: Option<rume_http::transport::CompressionConfig>,
     /// Optional HTTP header & JSON PII redaction configuration for `ObservabilityLayer`.
     redaction: Option<rume_observability::RedactionConfig>,
+    /// Observability guard explicitly transferred to this application.
+    ///
+    /// When present, the application owns the OpenTelemetry providers and shuts
+    /// them down during its own shutdown. When absent, Rume never shuts down
+    /// process-global observability state it does not own.
+    observability_guard: Option<rume_observability::ObservabilityGuard>,
     /// Optional native TLS configuration (feature-gated under `tls`).
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
@@ -442,6 +448,7 @@ where
             cors: None,
             compression: None,
             redaction: None,
+            observability_guard: None,
             #[cfg(feature = "tls")]
             tls: None,
             realtime: None,
@@ -893,6 +900,17 @@ where
         self
     }
 
+    /// Transfers ownership of an initialized [`rume_observability::ObservabilityGuard`].
+    ///
+    /// Rume only shuts down OpenTelemetry providers it owns. Passing a guard
+    /// here makes this application responsible for flushing and shutting them
+    /// down during graceful shutdown; without it, global observability state
+    /// is left untouched.
+    pub fn observability_guard(mut self, guard: rume_observability::ObservabilityGuard) -> Self {
+        self.observability_guard = Some(guard);
+        self
+    }
+
     /// Enable native TLS (HTTP/1.1 + HTTP/2 ALPN, and optional ACME) with the given [`rume_http::tls::TlsConfig`].
     #[cfg(feature = "tls")]
     pub fn tls(mut self, config: rume_http::tls::TlsConfig) -> Self {
@@ -1176,6 +1194,7 @@ where
         let on_ready = std::mem::take(&mut self.on_ready);
         let shutdown_timeout = self.shutdown_timeout;
         let ctx = self.ctx.clone();
+        let observability_guard = self.observability_guard.take();
 
         let (_router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1223,6 +1242,7 @@ where
         )
         .await;
 
+        shutdown_observability_guard(observability_guard).await;
         result
     }
 
@@ -1237,6 +1257,7 @@ where
         let tls = self.tls.take();
         let realtime = self.realtime.clone();
         let ctx = self.ctx.clone();
+        let observability_guard = self.observability_guard.take();
 
         let (router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1253,6 +1274,7 @@ where
             #[cfg(feature = "tls")]
             tls,
             realtime,
+            observability_guard,
         })
     }
 
@@ -1349,7 +1371,7 @@ where
         )
         .await
         {
-            crate::app::observability::shutdown_global_observability_async().await;
+            shutdown_observability_guard(self.observability_guard.take()).await;
             return Err(std::io::Error::other(err.to_string()));
         }
 
@@ -1376,7 +1398,7 @@ where
                     shutdown_timeout,
                 )
                 .await;
-                crate::app::observability::shutdown_global_observability_async().await;
+                shutdown_observability_guard(self.observability_guard.take()).await;
                 return Err(std::io::Error::other(err.to_string()));
             }
         };
@@ -1393,7 +1415,7 @@ where
 
         crate::app::lifecycle::run_shutdown(&ctx, on_shutdown, resolved.shutdown, shutdown_timeout)
             .await;
-        crate::app::observability::shutdown_global_observability_async().await;
+        shutdown_observability_guard(self.observability_guard.take()).await;
         Ok(())
     }
 
@@ -1418,6 +1440,7 @@ where
             #[cfg(feature = "tls")]
             tls,
             realtime,
+            observability_guard,
         } = prepared;
 
         let addr = listener.local_addr()?;
@@ -1476,7 +1499,7 @@ where
                     shutdown_timeout,
                 )
                 .await;
-                crate::app::observability::shutdown_global_observability_async().await;
+                shutdown_observability_guard(observability_guard).await;
                 return Err(std::io::Error::other(err));
             }
         };
@@ -1564,12 +1587,19 @@ where
         )
         .await;
 
-        // --- Step 9: Flush and shut down global OpenTelemetry providers after drain/hooks (`RC-06`) ---
-        crate::app::observability::shutdown_global_observability_async().await;
+        // --- Step 9: Flush and shut down the OpenTelemetry guard this app owns, if any (`RC-06`) ---
+        shutdown_observability_guard(observability_guard).await;
 
         result.map_err(|err| {
             std::io::Error::new(err.kind(), format!("server error on {addr}: {err}"))
         })
+    }
+}
+
+/// Shuts down an observability guard only when this application owns one.
+async fn shutdown_observability_guard(guard: Option<rume_observability::ObservabilityGuard>) {
+    if let Some(guard) = guard {
+        guard.shutdown_async().await;
     }
 }
 
@@ -1591,6 +1621,7 @@ where
     #[cfg(feature = "tls")]
     tls: Option<rume_http::tls::TlsConfig>,
     realtime: Option<rume_realtime::realtime::RealtimeHub>,
+    observability_guard: Option<rume_observability::ObservabilityGuard>,
 }
 
 async fn serve_plain_http<F>(
@@ -1637,3 +1668,20 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn builder_does_not_own_an_observability_guard_by_default() {
+        // Rume must never shut down process-global OTel state it was not given.
+        let builder = Rume::new();
+        assert!(builder.observability_guard.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutting_down_without_an_owned_guard_is_a_noop() {
+        shutdown_observability_guard(None).await;
+    }
+}

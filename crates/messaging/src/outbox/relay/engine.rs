@@ -650,14 +650,189 @@ impl<R: OutboxRepository> OutboxRelay<R> {
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.
     ///
-    /// Returns `true` if all pending messages were drained, or `false` on timeout or repository error.
+    /// Returns `true` only when fully drained. Fatal errors are logged and
+    /// collapsed to `false`; use [`Self::drain_outcome`] to receive them.
     pub async fn drain(&self, timeout: Duration) -> bool {
+        self.drain_outcome(timeout).await.is_drained()
+    }
+
+    /// Requests shutdown and drains within `timeout`, preserving the outcome.
+    ///
+    /// Unlike [`Self::drain`], a fatal repository or dispatch error is returned
+    /// as [`DrainOutcome::Failed`] instead of being collapsed into `false`, and
+    /// a timeout is distinguished from a completed drain.
+    pub async fn drain_outcome(&self, timeout: Duration) -> DrainOutcome {
         match self.try_drain(timeout).await {
-            Ok(drained) => drained,
+            Ok(true) => DrainOutcome::Drained,
+            Ok(false) => DrainOutcome::TimedOut,
             Err(err) => {
                 tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
-                false
+                DrainOutcome::Failed(err)
             }
         }
+    }
+
+    /// Requests shutdown and drains within `timeout`, returning the typed
+    /// outcome or the fatal error itself.
+    pub async fn try_drain_outcome(&self, timeout: Duration) -> Result<DrainOutcome, OutboxError> {
+        self.try_drain(timeout).await.map(|drained| {
+            if drained {
+                DrainOutcome::Drained
+            } else {
+                DrainOutcome::TimedOut
+            }
+        })
+    }
+}
+
+/// Outcome of [`OutboxRelay::drain_outcome`] / [`OutboxRelay::try_drain_outcome`].
+#[derive(Debug)]
+pub enum DrainOutcome {
+    /// Every pending message was dispatched.
+    Drained,
+    /// The timeout elapsed before the outbox was empty; messages may remain.
+    TimedOut,
+    /// A fatal repository or dispatch error occurred.
+    Failed(OutboxError),
+}
+
+impl DrainOutcome {
+    /// Returns `true` only when the relay fully drained.
+    pub fn is_drained(&self) -> bool {
+        matches!(self, Self::Drained)
+    }
+
+    /// Returns the fatal error, if any, without discarding it.
+    pub fn into_error(self) -> Option<OutboxError> {
+        match self {
+            Self::Failed(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbox::message::OutboxMessage;
+    use crate::outbox::repository::{BoxFuture, OutboxRepository};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Repository whose pending count always fails, standing in for a fatal DB error.
+    #[derive(Debug)]
+    struct FailingRepo;
+
+    impl OutboxRepository for FailingRepo {
+        fn save(&self, _msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fetch_pending(
+            &self,
+            _limit: usize,
+        ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn claim_pending_with_lease(
+            &self,
+            _limit: usize,
+            _lease_duration_secs: u64,
+        ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn mark_published(
+            &self,
+            _id: &str,
+            _lease_token: &str,
+        ) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn mark_failed_with_max_retries(
+            &self,
+            _id: &str,
+            _lease_token: &str,
+            _error: String,
+            _max_retries: u32,
+        ) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn pending_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+            Box::pin(async { Err(OutboxError::Repository("connection lost".into())) })
+        }
+
+        fn published_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_preserves_fatal_repository_error() {
+        let relay = OutboxRelay::new(Arc::new(FailingRepo), |_msg| async { Ok(()) });
+        let outcome = relay.drain_outcome(Duration::from_millis(50)).await;
+        assert!(!outcome.is_drained());
+        match outcome.into_error() {
+            Some(OutboxError::Repository(message)) => {
+                assert!(message.contains("connection lost"));
+            }
+            other => panic!("fatal repository error must be preserved, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_reports_drained_for_empty_outbox() {
+        #[derive(Debug)]
+        struct EmptyRepo;
+        impl OutboxRepository for EmptyRepo {
+            fn save(&self, _msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn fetch_pending(
+                &self,
+                _limit: usize,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn claim_pending_with_lease(
+                &self,
+                _limit: usize,
+                _lease_duration_secs: u64,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn mark_published(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn mark_failed_with_max_retries(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+                _error: String,
+                _max_retries: u32,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pending_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn published_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+        }
+
+        let relay = OutboxRelay::new(Arc::new(EmptyRepo), |_msg| async { Ok(()) });
+        let outcome = relay.drain_outcome(Duration::from_millis(50)).await;
+        assert!(outcome.is_drained());
+        assert!(outcome.into_error().is_none());
+        // The bool-compatibility wrapper still reports success.
+        assert!(relay.drain(Duration::from_millis(50)).await);
     }
 }

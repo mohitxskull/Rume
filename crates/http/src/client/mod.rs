@@ -38,6 +38,12 @@ pub enum OutboundHttpError {
     /// Service discovery failed to resolve any endpoints.
     #[error("service discovery error: {0}")]
     Discovery(String),
+    /// Internal retry state was inconsistent.
+    ///
+    /// This is defensive: the retry loop only continues after re-arming the
+    /// pending request, so it should be unreachable.
+    #[error("outbound http retry state error")]
+    RetryState,
 }
 
 /// Retry configuration for [`RumeClient`] with exponential backoff and full jitter.
@@ -310,7 +316,11 @@ impl RumeClient {
         let mut pending = Some(request);
 
         for attempt in 1..=max_attempts {
-            let current_request = pending.take().expect("request must be present for attempt");
+            let Some(current_request) = pending.take() else {
+                // Why: the loop only continues after re-arming `pending`; this
+                // preserves that invariant without a panic if it ever changes.
+                return Err(OutboundHttpError::RetryState);
+            };
             let want_retry = attempt < max_attempts && can_retry_method;
             let (attempt_request, can_retry_after) = if want_retry {
                 match current_request.try_clone() {
@@ -344,7 +354,9 @@ impl RumeClient {
             }
         }
 
-        unreachable!("loop always returns on the final attempt")
+        // Why: the final attempt always returns; keep this defensive path
+        // non-panicking in case the loop bounds change.
+        Err(OutboundHttpError::RetryState)
     }
 
     async fn execute_single_attempt(
