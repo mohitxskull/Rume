@@ -144,11 +144,11 @@ fn ident_from_validated(name: &str, span: proc_macro2::Span) -> Ident {
 /// Maps a dialect directory name to the canonical `SqlDialect` variant path.
 fn sql_dialect_tokens(dialect: &str) -> Option<proc_macro2::TokenStream> {
     match dialect {
-        "postgres" | "postgresql" | "pg" => {
+        "postgres" | "postgresql" => {
             Some(quote! { ::rume::persistence::SqlDialect::Postgres })
         }
         "mysql" | "mariadb" => Some(quote! { ::rume::persistence::SqlDialect::MySql }),
-        "sqlite" | "sqlite3" => Some(quote! { ::rume::persistence::SqlDialect::Sqlite }),
+        "sqlite" => Some(quote! { ::rume::persistence::SqlDialect::Sqlite }),
         _ => None,
     }
 }

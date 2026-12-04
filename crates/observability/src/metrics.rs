@@ -158,8 +158,8 @@ where
 ///
 /// Metrics are collected on demand via [`ManualReader`] for inspection through
 /// [`MetricsRegistry::export_metrics`] and [`MetricsRegistry::snapshot`], and
-/// optionally exported over OTLP when `feature = "otel"` is enabled and
-/// `OTEL_EXPORTER_OTLP_ENDPOINT` is configured.
+/// optionally exported over OTLP when `feature = "otel"` is enabled and an
+/// OTLP endpoint is configured in [`MetricsRegistryConfig`].
 ///
 /// ```
 /// use rume_observability::MetricsRegistry;
@@ -241,8 +241,9 @@ impl Drop for Inner {
 pub struct MetricsRegistryConfig {
     /// OTLP metrics endpoint.
     ///
-    /// When `None`, `OTEL_EXPORTER_OTLP_ENDPOINT` is consulted under the
-    /// `otel` feature.
+    /// [`MetricsRegistryConfig::from_env`] fills this from
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`; the registry itself never reads the
+    /// process environment.
     pub otlp_endpoint: Option<String>,
 }
 
@@ -303,9 +304,8 @@ impl MetricsRegistry {
 
     /// Creates a standalone registry backed by a new `SdkMeterProvider`.
     ///
-    /// When `feature = "otel"` is enabled and an OTLP endpoint is configured
-    /// (explicitly or via `OTEL_EXPORTER_OTLP_ENDPOINT`), a periodic OTLP
-    /// metric exporter is attached.
+    /// When `feature = "otel"` is enabled and `config.otlp_endpoint` is set, a
+    /// periodic OTLP metric exporter is attached.
     pub fn standalone(config: MetricsRegistryConfig) -> Self {
         let manual_reader = Arc::new(ManualReader::builder().build());
         let builder = configure_meter_provider_builder(
