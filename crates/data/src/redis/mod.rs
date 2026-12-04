@@ -149,10 +149,12 @@ pub enum HashTagMode {
 
 /// Validated Redis key namespace that produces collision-free, Cluster-safe keys.
 ///
-/// The namespace becomes the Redis Cluster hash tag, so every key produced by one
-/// namespace is guaranteed to map to the same slot. Segments placed inside a hash
-/// tag are length-prefixed (or escaped) so distinct inputs can never produce the
-/// same key.
+/// Hash-tagged helpers ([`RedisNamespace::member`], [`RedisNamespace::namespace_scoped`],
+/// [`RedisNamespace::entity_scoped`], [`RedisNamespace::tagged`]) place the namespace (or
+/// a length-prefixed namespace/entity pair) inside `{...}`, so multi-key scripts stay on
+/// one Redis Cluster slot. Segments placed inside a hash tag are length-prefixed or
+/// escaped so distinct inputs can never produce the same key. [`RedisNamespace::plain`]
+/// preserves untagged historical key formats for single-key commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisNamespace {
     prefix: String,
@@ -219,6 +221,22 @@ impl RedisNamespace {
     /// Formats a plain member key: `{ns}:id`.
     pub fn member(&self, id: &str) -> String {
         format!("{{{}}}:{}", self.prefix, id)
+    }
+
+    /// Formats an untagged key: `{ns}:{suffix}`.
+    ///
+    /// Use for single-key commands whose historical key format must be preserved;
+    /// the namespace still validates the prefix but no Cluster hash tag is emitted.
+    pub fn plain(&self, suffix: &str) -> String {
+        format!("{}:{}", self.prefix, suffix)
+    }
+
+    /// Formats a key whose member is itself the Cluster hash tag: `{ns}:{member}`.
+    ///
+    /// `member` is escaped so `{`, `}` and `%` cannot terminate the hash tag early,
+    /// while ordinary members keep their exact historical key.
+    pub fn tagged(&self, member: &str) -> String {
+        format!("{}:{{{}}}", self.prefix, escape_tag_segment(member))
     }
 
     /// Formats a namespace-scoped key: `{ns}:sub:id`.
@@ -352,7 +370,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn format_preserving_helpers_keep_historical_keys() {
+        let namespace = RedisNamespace::new("rume:presence:").unwrap();
+        assert_eq!(
+            namespace.plain("acme:presence-teams.7"),
+            "rume:presence:acme:presence-teams.7"
+        );
+
+        let namespace = RedisNamespace::new("rume:idempotency:").unwrap();
+        assert_eq!(namespace.tagged("job-1"), "rume:idempotency:{job-1}");
+        assert_eq!(namespace.tagged("a}b"), "rume:idempotency:{a%7Db}");
+    }
+
     proptest! {
+        #[test]
+        fn invalid_prefixes_always_error(prefix in ".*") {
+            let trimmed = prefix.trim_end_matches(':');
+            let expected_ok = !trimmed.is_empty()
+                && !trimmed.contains('{')
+                && !trimmed.contains('}');
+            prop_assert_eq!(RedisNamespace::new(prefix).is_ok(), expected_ok);
+        }
+
+        #[test]
+        fn tagged_keys_are_injective_and_share_hash_tag(k1 in ".*", k2 in ".*") {
+            let namespace = RedisNamespace::new("rume:idempotency").unwrap();
+            let a = namespace.tagged(&k1);
+            let b = namespace.tagged(&k2);
+            prop_assert_eq!(a == b, k1 == k2);
+            let tag_a = extract_hash_tag(&a);
+            if !k1.is_empty() {
+                prop_assert!(tag_a.is_some());
+            }
+            if k1 == k2 {
+                prop_assert_eq!(tag_a, extract_hash_tag(&b));
+            }
+        }
+
         #[test]
         fn namespace_scoped_keys_are_injective(
             ns in "[a-z:]{1,12}",

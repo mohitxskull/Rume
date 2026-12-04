@@ -1546,11 +1546,21 @@ mod xmldsig_and_async_replay_tests {
         assert_eq!(default_cache.format_key("_a1"), "rume:saml:replay:_a1");
         assert_eq!(default_cache.max_clock_skew_secs(), 300);
 
-        let custom_cache = RedisSamlReplayCache::new(pool)
-            .with_key_prefix("custom:saml:")
+        let custom_cache = RedisSamlReplayCache::new(pool.clone())
+            .try_with_prefix("custom:saml:")
+            .expect("valid prefix")
             .with_max_clock_skew_secs(120);
         assert_eq!(custom_cache.format_key("_a1"), "custom:saml:_a1");
         assert_eq!(custom_cache.max_clock_skew_secs(), 120);
+
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                RedisSamlReplayCache::new(pool.clone())
+                    .try_with_prefix(bad)
+                    .is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
 
         // Expired assertion (now >= expires_at) must return Expired before touching Redis.
         let eq_err = custom_cache

@@ -108,12 +108,20 @@ impl RedisLeaderElector {
         }
     }
 
-    /// Configures a custom key prefix for leader election namespace isolation.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-            self.namespace = namespace;
-        }
+    /// Configures a custom key namespace for leader election isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for leader election namespace isolation.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default
+    /// namespace.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, CoordinationError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
+        Ok(self)
     }
 
     fn leader_key(&self, role: &str) -> String {
@@ -310,8 +318,12 @@ mod tests {
     #[test]
     fn leader_and_term_keys_are_disjoint_across_prefixes_and_non_empty_hash_tag() {
         let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
-        let app = RedisLeaderElector::new(pool.clone()).with_prefix("app:");
-        let app_term = RedisLeaderElector::new(pool).with_prefix("app:term:");
+        let app = RedisLeaderElector::new(pool.clone())
+            .try_with_prefix("app:")
+            .expect("valid prefix");
+        let app_term = RedisLeaderElector::new(pool)
+            .try_with_prefix("app:term:")
+            .expect("valid prefix");
 
         assert_ne!(
             app.term_key("r"),

@@ -103,15 +103,21 @@ impl RedisSessionStore {
         }
     }
 
+    /// Configures a custom key namespace for session isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
+        self
+    }
+
     /// Configures a custom key prefix for session isolation.
     ///
     /// The prefix (or an existing `{...}` Cluster hash tag inside it) becomes the
     /// namespace so [`SessionStore::regenerate_id`] never triggers `CROSSSLOT`.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-            self.namespace = namespace;
-        }
-        self
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, AuthError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+        Ok(self)
     }
 
     fn key(&self, id: &str) -> String {
@@ -299,8 +305,12 @@ mod tests {
 
         for store in [
             RedisSessionStore::new(pool.clone()),
-            RedisSessionStore::new(pool.clone()).with_prefix("myapp:sess:"),
-            RedisSessionStore::new(pool).with_prefix("ns:{custom-slot}:sess:"),
+            RedisSessionStore::new(pool.clone())
+                .try_with_prefix("myapp:sess:")
+                .expect("valid prefix"),
+            RedisSessionStore::new(pool)
+                .try_with_prefix("ns:{custom-slot}:sess:")
+                .expect("valid prefix"),
         ] {
             let k1 = store.key("old-session-id-1");
             let k2 = store.key("new-session-id-2");

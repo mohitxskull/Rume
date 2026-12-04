@@ -213,5 +213,6 @@ pub async fn create_isolated_redis_backend() -> rume::cache::redis::RedisCacheBa
     let prefix = format!("rume:cache:{}:", uuid::Uuid::new_v4().simple());
     rume::cache::redis::RedisCacheBackend::new(&url)
         .expect("create redis backend")
-        .with_prefix(prefix)
+        .try_with_prefix(prefix)
+        .expect("valid cache prefix")
 }

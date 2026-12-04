@@ -73,12 +73,19 @@ impl RedisRateLimiter {
         }
     }
 
-    /// Configures a custom key prefix.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-            self.namespace = namespace;
-        }
+    /// Configures a custom key namespace.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, ResilienceError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| ResilienceError::Backend(e.to_string()))?;
+        Ok(self)
     }
 
     /// Returns a reference to the configuration.

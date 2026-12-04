@@ -497,12 +497,19 @@ mod redis_store {
             }
         }
 
-        /// Configures a custom key prefix.
-        pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-            if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-                self.namespace = namespace;
-            }
+        /// Configures a custom key namespace.
+        pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+            self.namespace = namespace;
             self
+        }
+
+        /// Configures a custom key prefix.
+        ///
+        /// Invalid prefixes return an error instead of silently keeping the default.
+        pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, CacheError> {
+            self.namespace = RedisNamespace::from_prefixed(prefix)
+                .map_err(|e| CacheError::Backend(e.to_string()))?;
+            Ok(self)
         }
 
         // Why: the entity-scoped format keeps every key for a tenant on one Redis
@@ -802,7 +809,9 @@ mod tests {
         let store = RedisTenantQuotaStore::new(pool.clone());
         assert_eq!(store.key("t1"), "{10:rume:quota:2:t1}:keys");
 
-        let custom = RedisTenantQuotaStore::new(pool).with_prefix("custom:quota:");
+        let custom = RedisTenantQuotaStore::new(pool)
+            .try_with_prefix("custom:quota:")
+            .expect("valid prefix");
         assert_eq!(custom.key("t1"), "{12:custom:quota:2:t1}:keys");
 
         let script = redis_store::REDIS_RECORD_KEY_SCRIPT;

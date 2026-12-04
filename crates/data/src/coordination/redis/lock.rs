@@ -111,12 +111,20 @@ impl RedisDistributedLock {
         }
     }
 
-    /// Configures a custom key prefix for lock namespace isolation.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-            self.namespace = namespace;
-        }
+    /// Configures a custom key namespace for lock isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for lock namespace isolation.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default
+    /// namespace.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, CoordinationError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
+        Ok(self)
     }
 
     fn lock_key(&self, resource: &str) -> String {
@@ -247,10 +255,27 @@ mod tests {
     }
 
     #[test]
+    fn try_with_prefix_rejects_invalid_prefixes_instead_of_falling_back() {
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                RedisDistributedLock::new(pool.clone())
+                    .try_with_prefix(bad)
+                    .is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn lock_and_fence_keys_are_disjoint_across_prefixes_and_share_hash_tag() {
         let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
-        let tenant = RedisDistributedLock::new(pool.clone()).with_prefix("tenant:");
-        let tenant_fence = RedisDistributedLock::new(pool).with_prefix("tenant:fence:");
+        let tenant = RedisDistributedLock::new(pool.clone())
+            .try_with_prefix("tenant:")
+            .expect("valid prefix");
+        let tenant_fence = RedisDistributedLock::new(pool)
+            .try_with_prefix("tenant:fence:")
+            .expect("valid prefix");
 
         let keys = [
             tenant.lock_key("report"),

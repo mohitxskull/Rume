@@ -111,16 +111,21 @@ impl RedisCacheBackend {
         Self { pool, namespace }
     }
 
+    /// Configures a custom key namespace for cache isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
+        self
+    }
+
     /// Configures a custom key prefix for cache namespace isolation.
     ///
     /// If the prefix already carries a `{...}` Cluster hash tag, that tag becomes the
-    /// namespace; otherwise the trimmed prefix is used. Invalid prefixes fall back to
-    /// the default `rume:cache` namespace.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        if let Ok(namespace) = RedisNamespace::from_prefixed(prefix) {
-            self.namespace = namespace;
-        }
-        self
+    /// namespace; otherwise the trimmed prefix is used. Invalid prefixes return an error
+    /// instead of silently keeping the default namespace.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, CacheError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| CacheError::Backend(e.to_string()))?;
+        Ok(self)
     }
 
     /// Returns a reference to the underlying connection pool.
@@ -544,7 +549,8 @@ mod tests {
 
         let backend = RedisCacheBackend::new("redis://127.0.0.1:6379")
             .expect("pool")
-            .with_prefix("rume:cache:");
+            .try_with_prefix("rume:cache:")
+            .expect("valid namespace");
         assert_ne!(
             backend.prefixed_key("tag:users"),
             backend.tag_set_key("users"),
@@ -585,12 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn try_with_prefix_rejects_invalid_prefixes_without_falling_back() {
+        let backend = RedisCacheBackend::new("redis://127.0.0.1:6379").expect("pool");
+        let default = backend.namespace().clone();
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                backend.clone().try_with_prefix(bad).is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(backend.namespace(), &default);
+        assert_eq!(
+            backend
+                .try_with_prefix("app:")
+                .expect("valid prefix")
+                .namespace()
+                .prefix(),
+            "app"
+        );
+    }
+
+    #[test]
     fn glob_metacharacters_are_escaped_in_scan_patterns() {
         assert_eq!(escape_redis_glob(r"a*b?c[0]d\e"), r"a\*b\?c\[0\]d\\e");
 
         let backend = RedisCacheBackend::new("redis://127.0.0.1:6379")
             .expect("pool")
-            .with_prefix("app[1]*:");
+            .try_with_prefix("app[1]*:")
+            .expect("valid namespace");
         assert_eq!(backend.clear_pattern(), r"{app\[1\]\*}:*");
         assert_eq!(
             backend.clear_prefix_patterns(r"t?a[0]\b:"),

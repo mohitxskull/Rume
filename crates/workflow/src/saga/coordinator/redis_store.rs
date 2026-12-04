@@ -85,6 +85,7 @@ pub struct RedisSagaStore {
 impl Debug for RedisSagaStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisSagaStore")
+            .field("namespace", &self.namespace)
             .field("claim_ttl", &self.claim_ttl)
             .field("terminal_ttl", &self.terminal_ttl)
             .finish_non_exhaustive()
@@ -101,6 +102,12 @@ impl RedisSagaStore {
             claim_ttl: Duration::from_secs(60),
             terminal_ttl: None,
         }
+    }
+
+    /// Configures a custom key namespace.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     /// Sets the execution claim lease TTL.
@@ -395,6 +402,19 @@ fn parse_incomplete_batch(ids: &[String], values: Vec<Option<String>>) -> Vec<Sa
 mod tests {
     use super::*;
     use crate::saga::coordinator::store::SagaStatus;
+
+    #[test]
+    fn namespace_controls_record_claim_and_incomplete_keys() {
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        let store = RedisSagaStore::new(pool.clone());
+        assert_eq!(store.record_key("s1"), "{rume:saga}:record:s1");
+        assert_eq!(store.claim_key("s1"), "{rume:saga}:claim:s1");
+        assert_eq!(store.incomplete_set_key(), "{rume:saga}:incomplete");
+
+        let custom = RedisSagaStore::new(pool)
+            .with_namespace(RedisNamespace::new("app:saga").expect("namespace"));
+        assert_eq!(custom.record_key("s1"), "{app:saga}:record:s1");
+    }
 
     #[test]
     fn parse_incomplete_batch_skips_corrupt_json_and_terminal_records() {

@@ -27,7 +27,7 @@ use thiserror::Error;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "redis")]
-use rume_data::redis::{RedisConnection, RedisPool};
+use rume_data::redis::{RedisConnection, RedisNamespace, RedisPool};
 
 use crate::broadcast::channel::{Channel, ChannelKind};
 use crate::broadcast::registry::Member;
@@ -306,7 +306,7 @@ pub const REDIS_PRESENCE_KEY_PREFIX: &str = "rume:presence:";
 #[derive(Clone)]
 pub struct RedisPresenceStore {
     pool: RedisPool,
-    prefix: String,
+    namespace: RedisNamespace,
     default_ttl: Duration,
 }
 
@@ -314,7 +314,7 @@ pub struct RedisPresenceStore {
 impl std::fmt::Debug for RedisPresenceStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisPresenceStore")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .field("default_ttl", &self.default_ttl)
             .finish_non_exhaustive()
     }
@@ -326,7 +326,8 @@ impl RedisPresenceStore {
     pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: REDIS_PRESENCE_KEY_PREFIX.to_string(),
+            namespace: RedisNamespace::new(REDIS_PRESENCE_KEY_PREFIX)
+                .expect("the built-in presence namespace is valid"),
             default_ttl: DEFAULT_PRESENCE_TTL,
         }
     }
@@ -337,10 +338,21 @@ impl RedisPresenceStore {
         self
     }
 
-    /// Configures a custom key prefix (a trailing `:` is added when missing).
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = normalize_presence_prefix(prefix);
+    /// Configures a custom key namespace.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, PresenceError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix).map_err(|err| {
+            tracing::error!(error = %err, "invalid presence redis prefix");
+            PresenceError::Backend
+        })?;
+        Ok(self)
     }
 
     /// Returns the TTL applied by [`PresenceStore::join`].
@@ -348,13 +360,13 @@ impl RedisPresenceStore {
         self.default_ttl
     }
 
-    /// Returns the key prefix used by this store.
-    pub fn prefix(&self) -> &str {
-        &self.prefix
+    /// Returns the key namespace used by this store.
+    pub fn namespace(&self) -> &RedisNamespace {
+        &self.namespace
     }
 
     fn key(&self, tenant_id: &str, channel: &str) -> Result<String, PresenceError> {
-        redis_presence_key(&self.prefix, tenant_id, channel)
+        redis_presence_key(&self.namespace, tenant_id, channel)
     }
 
     async fn connection(&self) -> Result<RedisConnection, PresenceError> {
@@ -517,25 +529,13 @@ impl PresenceStore for RedisPresenceStore {
 }
 
 #[cfg(feature = "redis")]
-fn normalize_presence_prefix(prefix: impl Into<String>) -> String {
-    let prefix = prefix.into();
-    if prefix.is_empty() {
-        REDIS_PRESENCE_KEY_PREFIX.to_string()
-    } else if prefix.ends_with(':') {
-        prefix
-    } else {
-        format!("{prefix}:")
-    }
-}
-
-#[cfg(feature = "redis")]
 fn redis_presence_key(
-    prefix: &str,
+    namespace: &RedisNamespace,
     tenant_id: &str,
     channel: &str,
 ) -> Result<String, PresenceError> {
     let (tenant, channel) = presence_key(tenant_id, channel)?;
-    Ok(format!("{prefix}{tenant}:{channel}"))
+    Ok(namespace.plain(&format!("{tenant}:{channel}")))
 }
 
 #[cfg(feature = "redis")]
@@ -859,19 +859,23 @@ mod redis_tests {
 
     use super::*;
 
+    fn default_namespace() -> RedisNamespace {
+        RedisNamespace::new(REDIS_PRESENCE_KEY_PREFIX).expect("default namespace")
+    }
+
     #[test]
     fn keys_are_scoped_by_tenant_and_channel() {
-        let key = redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "presence-teams.7")
+        let key = redis_presence_key(&default_namespace(), "acme", "presence-teams.7")
             .expect("valid key");
         assert_eq!(key, "rume:presence:acme:presence-teams.7");
         assert_ne!(
             key,
-            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "other", "presence-teams.7")
+            redis_presence_key(&default_namespace(), "other", "presence-teams.7")
                 .expect("other tenant")
         );
         assert_ne!(
             key,
-            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "presence-teams.8")
+            redis_presence_key(&default_namespace(), "acme", "presence-teams.8")
                 .expect("other channel")
         );
     }
@@ -879,26 +883,30 @@ mod redis_tests {
     #[test]
     fn keys_reject_invalid_tenants_and_non_presence_channels() {
         assert_eq!(
-            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "bad:tenant", "presence-teams.7"),
+            redis_presence_key(&default_namespace(), "bad:tenant", "presence-teams.7"),
             Err(PresenceError::InvalidTenant)
         );
         assert_eq!(
-            redis_presence_key(REDIS_PRESENCE_KEY_PREFIX, "acme", "private-teams.7"),
+            redis_presence_key(&default_namespace(), "acme", "private-teams.7"),
             Err(PresenceError::InvalidChannel)
         );
     }
 
     #[test]
-    fn prefixes_are_normalized_to_a_single_separator() {
-        assert_eq!(normalize_presence_prefix(""), REDIS_PRESENCE_KEY_PREFIX);
-        assert_eq!(
-            normalize_presence_prefix("custom:presence"),
-            "custom:presence:"
-        );
-        assert_eq!(
-            normalize_presence_prefix("custom:presence:"),
-            "custom:presence:"
-        );
+    fn try_with_prefix_rejects_invalid_prefixes_instead_of_falling_back() {
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                RedisPresenceStore::new(pool.clone())
+                    .try_with_prefix(bad)
+                    .is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+        let custom = RedisPresenceStore::new(pool)
+            .try_with_prefix("custom:presence:")
+            .expect("valid prefix");
+        assert_eq!(custom.namespace().prefix(), "custom:presence");
     }
 
     #[test]

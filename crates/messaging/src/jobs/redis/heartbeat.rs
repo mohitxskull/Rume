@@ -6,8 +6,7 @@ use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::HeartbeatRegistry;
 use rume_data::cache::redis::RedisCacheBackend;
-use rume_data::coordination::lock::conservative_lease_deadline;
-use rume_data::redis::RedisPool;
+use rume_data::redis::{LeaseTtl, RedisNamespace, RedisPool};
 
 static RECORD_HEARTBEAT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
@@ -56,13 +55,13 @@ static REAP_DEAD_WORKERS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
 #[derive(Clone)]
 pub struct RedisHeartbeatRegistry {
     pool: RedisPool,
-    set_key: String,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisHeartbeatRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisHeartbeatRegistry")
-            .field("set_key", &self.set_key)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
@@ -72,7 +71,8 @@ impl RedisHeartbeatRegistry {
     pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            set_key: "rume:jobs:heartbeats".to_string(),
+            namespace: RedisNamespace::new("rume:jobs")
+                .expect("the built-in heartbeat namespace is valid"),
         }
     }
 
@@ -80,26 +80,38 @@ impl RedisHeartbeatRegistry {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            set_key: "rume:jobs:heartbeats".to_string(),
+            namespace: RedisNamespace::new("rume:jobs")
+                .expect("the built-in heartbeat namespace is valid"),
         }
     }
 
-    /// Configures a custom key for heartbeat tracking.
-    pub fn with_set_key(mut self, key: impl Into<String>) -> Self {
-        self.set_key = key.into();
+    /// Configures a custom key namespace for heartbeat tracking.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for heartbeat tracking.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, JobError> {
+        self.namespace =
+            RedisNamespace::from_prefixed(prefix).map_err(|e| JobError::Fatal(e.to_string()))?;
+        Ok(self)
+    }
+
+    /// The sorted-set key holding worker heartbeats.
+    fn set_key(&self) -> String {
+        self.namespace.plain("heartbeats")
     }
 }
 
 /// Converts a heartbeat `Duration` into a positive millisecond count safe for Redis scores,
-/// rejecting `Duration::ZERO` and saturating instead of wrapping on huge durations (`P2-14`).
+/// rejecting `Duration::ZERO` and clamping huge durations to a Lua-safe lease bound (`P2-14`).
 fn heartbeat_ttl_ms(ttl: Duration) -> Result<i64, JobError> {
-    if ttl.is_zero() {
-        return Err(JobError::Fatal(
-            "heartbeat TTL must be greater than zero".into(),
-        ));
-    }
-    Ok(conservative_lease_deadline(ttl).0 as i64)
+    LeaseTtl::try_from(ttl)
+        .map(LeaseTtl::as_i64)
+        .map_err(|_| JobError::Fatal("heartbeat TTL must be greater than zero".into()))
 }
 
 impl HeartbeatRegistry for RedisHeartbeatRegistry {
@@ -119,8 +131,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compute expires_at using Redis server TIME to eliminate host clock skew
+            let set_key = self.set_key();
             let _: () = RECORD_HEARTBEAT_SCRIPT
-                .key(&self.set_key)
+                .key(&set_key)
                 .arg(&wid)
                 .arg(ttl_ms)
                 .invoke_async(&mut *conn)
@@ -141,8 +154,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compare score against Redis server TIME to eliminate host clock skew
+            let set_key = self.set_key();
             let alive: i64 = IS_ALIVE_SCRIPT
-                .key(&self.set_key)
+                .key(&set_key)
                 .arg(&wid)
                 .invoke_async(&mut *conn)
                 .await
@@ -161,8 +175,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Query dead worker IDs with score <= Redis server TIME, remove them atomically, and return list
+            let set_key = self.set_key();
             let dead_workers: Vec<String> = REAP_DEAD_WORKERS_SCRIPT
-                .key(&self.set_key)
+                .key(&set_key)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| JobError::Fatal(e.to_string()))?;

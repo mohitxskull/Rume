@@ -6020,6 +6020,7 @@ dependencies = [
  "minijinja",
  "opentelemetry",
  "opentelemetry_sdk",
+ "proptest",
  "redis",
  "reqwest",
  "rume-data",

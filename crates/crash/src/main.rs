@@ -223,8 +223,8 @@ async fn handle_leader(
         .parse()?;
     let ttl = Duration::from_millis(ttl_ms);
 
-    let elector =
-        rume::coordination::RedisLeaderElector::new(backend.pool().clone()).with_prefix(prefix);
+    let elector = rume::coordination::RedisLeaderElector::new(backend.pool().clone())
+        .try_with_prefix(prefix)?;
 
     match action {
         "acquire-and-hold" => {

@@ -6,8 +6,7 @@ use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::{IdempotencyStatus, IdempotencyStore};
 use rume_data::cache::redis::RedisCacheBackend;
-use rume_data::coordination::lock::conservative_lease_deadline;
-use rume_data::redis::RedisPool;
+use rume_data::redis::{LeaseTtl, RedisNamespace, RedisPool};
 
 const COMPLETE_WITH_TOKEN_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -98,13 +97,13 @@ static EXTEND_LOCK_WITH_TOKEN: LazyLock<redis::Script> =
 #[derive(Clone)]
 pub struct RedisIdempotencyStore {
     pool: RedisPool,
-    prefix: String,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisIdempotencyStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisIdempotencyStore")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
@@ -114,7 +113,8 @@ impl RedisIdempotencyStore {
     pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "rume:idempotency:".to_string(),
+            namespace: RedisNamespace::new("rume:idempotency")
+                .expect("the built-in idempotency namespace is valid"),
         }
     }
 
@@ -122,14 +122,24 @@ impl RedisIdempotencyStore {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            prefix: "rume:idempotency:".to_string(),
+            namespace: RedisNamespace::new("rume:idempotency")
+                .expect("the built-in idempotency namespace is valid"),
         }
     }
 
-    /// Configures a custom key prefix for idempotency key isolation.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
+    /// Configures a custom key namespace for idempotency key isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for idempotency key isolation.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, JobError> {
+        self.namespace =
+            RedisNamespace::from_prefixed(prefix).map_err(|e| JobError::Fatal(e.to_string()))?;
+        Ok(self)
     }
 
     /// Formats an idempotency key with length-prefixed tenant isolation to prevent collisions.
@@ -138,19 +148,17 @@ impl RedisIdempotencyStore {
     }
 
     fn key(&self, key: &str) -> String {
-        format!("{}{{{}}}", self.prefix, key)
+        self.namespace.tagged(key)
     }
 }
 
 /// Converts an idempotency TTL `Duration` into a positive millisecond count safe for Redis
-/// `PX`/`PEXPIRE` (capped at `i64::MAX as u64`), rejecting `Duration::ZERO` (`P2-14`).
+/// `PX`/`PEXPIRE`, rejecting `Duration::ZERO` and clamping huge durations to a Lua-safe
+/// lease bound (`P2-14`).
 fn idempotency_ttl_ms(ttl: Duration) -> Result<u64, JobError> {
-    if ttl.is_zero() {
-        return Err(JobError::Fatal(
-            "idempotency TTL must be greater than zero".into(),
-        ));
-    }
-    Ok(conservative_lease_deadline(ttl).0)
+    LeaseTtl::try_from(ttl)
+        .map(LeaseTtl::as_millis)
+        .map_err(|_| JobError::Fatal("idempotency TTL must be greater than zero".into()))
 }
 
 impl IdempotencyStore for RedisIdempotencyStore {
@@ -363,7 +371,52 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    fn extract_hash_tag(key: &str) -> Option<&str> {
+        let start = key.find('{')? + 1;
+        let end = start + key[start..].find('}')?;
+        (end > start).then_some(&key[start..end])
+    }
+
+    fn store() -> RedisIdempotencyStore {
+        RedisIdempotencyStore::new(RedisPool::from_url("redis://127.0.0.1:6379").expect("pool"))
+    }
+
+    proptest! {
+        #[test]
+        fn keys_with_braces_and_colons_stay_collision_free(k1 in ".*", k2 in ".*") {
+            let store = store();
+            let a = store.key(&k1);
+            let b = store.key(&k2);
+            prop_assert_eq!(a == b, k1 == k2);
+            if !k1.is_empty() {
+                prop_assert!(extract_hash_tag(&a).is_some());
+            }
+            if k1 == k2 {
+                prop_assert_eq!(extract_hash_tag(&a), extract_hash_tag(&b));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_prefixes_are_rejected_without_falling_back() {
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                store().try_with_prefix(bad).is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            store()
+                .try_with_prefix("app:")
+                .expect("valid prefix")
+                .key("k"),
+            "app:{k}"
+        );
+    }
 
     #[test]
     fn lua_scripts_fence_bare_in_progress_entries_with_empty_token_guard() {

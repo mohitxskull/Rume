@@ -460,8 +460,10 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
     let (_container, backend) = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
-    let registry = RedisHeartbeatRegistry::new(pool)
-        .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4()));
+    let registry = RedisHeartbeatRegistry::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
+            .expect("valid heartbeat namespace"),
+    );
 
     // Record worker-1 with short TTL (100ms) and worker-2 with long TTL (10s)
     registry
@@ -918,10 +920,11 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool))
-        .with_prefix(format!(
+        .try_with_prefix(format!(
             "rume:test:presence:{}:",
             uuid::Uuid::new_v4().simple()
         ))
+        .expect("valid presence prefix")
         .with_default_ttl(Duration::from_secs(600));
 
     // Why: scope a frozen TestClock (starting at wall-clock now so the Redis key
