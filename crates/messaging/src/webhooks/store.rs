@@ -136,7 +136,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let mut guard = self
                 .records
                 .write()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             guard.insert(record.id.clone(), record);
             Ok(())
         })
@@ -148,7 +148,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let guard = self
                 .records
                 .read()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             Ok(guard.get(&id).cloned())
         })
     }
@@ -162,7 +162,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let guard = self
                 .records
                 .read()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             let mut items: Vec<WebhookDeliveryRecord> = guard
                 .values()
                 .filter(|r| r.endpoint_id == endpoint_id)
@@ -182,7 +182,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let guard = self
                 .records
                 .read()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             let mut items: Vec<WebhookDeliveryRecord> = guard
                 .values()
                 .filter(|r| {
@@ -207,7 +207,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let mut guard = self
                 .records
                 .write()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             let mut due_ids: Vec<(DateTime<Utc>, String)> = guard
                 .values()
                 .filter(|r| {
@@ -245,7 +245,7 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let mut guard = self
                 .records
                 .write()
-                .map_err(|_| WebhookError::Store("webhook store lock poisoned".into()))?;
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
             match guard.get_mut(&record.id) {
                 Some(existing)
                     if existing.status == WebhookDeliveryStatus::InFlight

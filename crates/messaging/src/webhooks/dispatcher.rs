@@ -294,8 +294,12 @@ impl WebhookDispatcher {
         tenant_id: Option<&str>,
         event_type: &str,
     ) -> Vec<WebhookEndpoint> {
-        let Ok(guard) = self.endpoints.read() else {
-            return Vec::new();
+        let guard = match self.endpoints.read() {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::error!(error = %error, "webhook endpoint registry lock poisoned");
+                return Vec::new();
+            }
         };
         guard
             .values()
@@ -305,7 +309,14 @@ impl WebhookDispatcher {
     }
 
     fn endpoint_by_id(&self, id: &str) -> Option<WebhookEndpoint> {
-        self.endpoints.read().ok()?.get(id).cloned()
+        let endpoints = match self.endpoints.read() {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                tracing::error!(error = %error, "webhook endpoint registry lock poisoned");
+                return None;
+            }
+        };
+        endpoints.get(id).cloned()
     }
 
     /// Dispatches `event_type` with `payload` to all active matching endpoints scoped to `tenant_id`

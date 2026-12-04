@@ -10,6 +10,8 @@ pub mod jobs;
 pub mod mailer;
 pub mod outbox;
 pub mod pubsub;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod sql_row;
 pub mod webhooks;
 
 #[cfg(test)]
