@@ -94,7 +94,9 @@ async fn test_workbench_deployment_validation_multi_instance_concurrent_tenants_
     let redis_pool = redis_cfg
         .create_pool(Some(deadpool_redis::Runtime::Tokio1))
         .expect("create redis pool");
-    let idempotency_store = Arc::new(RedisIdempotencyStore::new(redis_pool));
+    let idempotency_store = Arc::new(RedisIdempotencyStore::new(rume::redis::RedisPool::new(
+        redis_pool,
+    )));
 
     let job_queue1 = Arc::new(PostgresJobQueue::new(pool1.backend().pool().clone()));
     let job_queue2 = Arc::new(PostgresJobQueue::new(pool2.backend().pool().clone()));
