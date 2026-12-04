@@ -40,12 +40,15 @@ macro_rules! map_batch_row {
         let status_str: String = $row
             .try_get(6)
             .map_err(|e| JobError::Fatal(e.to_string()))?;
-        let then_job_name: Option<String> = crate::sql_row::optional_at($row, 7);
-        let then_job_payload: Option<Vec<u8>> = crate::sql_row::optional_at($row, 8);
-        let finally_job_name: Option<String> = crate::sql_row::optional_at($row, 9);
-        let finally_job_payload: Option<Vec<u8>> = crate::sql_row::optional_at($row, 10);
-        let then_dispatched: bool = $row.try_get(11).unwrap_or(false);
-        let finally_dispatched: bool = $row.try_get(12).unwrap_or(false);
+        // Why: look these up by name so `sql_row::optional` stays the shared
+        // optional-decoding choke point (every SELECT/RETURNING projects these columns).
+        let then_job_name: Option<String> = crate::sql_row::optional($row, "then_job_name");
+        let then_job_payload: Option<Vec<u8>> = crate::sql_row::optional($row, "then_job_payload");
+        let finally_job_name: Option<String> = crate::sql_row::optional($row, "finally_job_name");
+        let finally_job_payload: Option<Vec<u8>> =
+            crate::sql_row::optional($row, "finally_job_payload");
+        let then_dispatched: bool = crate::sql_row::optional_at($row, 11).unwrap_or(false);
+        let finally_dispatched: bool = crate::sql_row::optional_at($row, 12).unwrap_or(false);
 
         Ok::<JobBatch, JobError>(JobBatch {
             id: BatchId(id),

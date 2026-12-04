@@ -12,9 +12,14 @@ pub mod queue;
 pub mod redis;
 pub mod reliability;
 pub mod retry;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod sql;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod worker;
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub use sql::SqlJobQueue;
 
 #[cfg(feature = "redis")]
 pub use self::redis::{RedisHeartbeatRegistry, RedisIdempotencyStore};
