@@ -7,6 +7,13 @@ use crate::persistence::backend::{BoxFuture, DatabaseBackend, DatabaseTransactio
 use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 
+// Seeder bookkeeping SQL, externalized from inline string literals.
+const SEEDS_LIST_APPLIED_SQL: &str = include_str!("../../sql/common/seeds_list_applied.sql");
+const SEEDS_SCHEMA_MYSQL: &str = include_str!("../../sql/mysql/seeds_schema.sql");
+const SEEDS_SCHEMA_SQL: &str = include_str!("../../sql/common/seeds_schema.sql");
+const SEEDS_INSERT_POSTGRES: &str = include_str!("../../sql/postgres/seed_insert.sql");
+const SEEDS_INSERT_SQL: &str = include_str!("../../sql/common/seeds_insert.sql");
+
 /// A single idempotent or one-shot database seeder.
 pub trait Seeder: Send + Sync {
     /// Unique identifier for this seeder (stored in `_rume_seeds` and used by `dependencies`).
@@ -241,7 +248,7 @@ impl SeedRegistry {
         let dialect = pool.backend().dialect();
         pool.execute(create_seeds_table_ddl(dialect)).await?;
 
-        let rows = pool.fetch_all("SELECT name FROM _rume_seeds", &[]).await?;
+        let rows = pool.fetch_all(SEEDS_LIST_APPLIED_SQL, &[]).await?;
         let mut applied_set = HashSet::with_capacity(rows.len());
         for row in rows {
             applied_set.insert(row.get::<String>("name")?);
@@ -280,19 +287,15 @@ impl SeedRegistry {
 
 fn create_seeds_table_ddl(dialect: &str) -> &'static str {
     match dialect {
-        "mysql" => {
-            "CREATE TABLE IF NOT EXISTS _rume_seeds (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(64) NOT NULL) ENGINE=InnoDB"
-        }
-        _ => {
-            "CREATE TABLE IF NOT EXISTS _rume_seeds (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
-        }
+        "mysql" => SEEDS_SCHEMA_MYSQL,
+        _ => SEEDS_SCHEMA_SQL,
     }
 }
 
 fn insert_seed_query(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => "INSERT INTO _rume_seeds (name, applied_at) VALUES ($1, $2)",
-        _ => "INSERT INTO _rume_seeds (name, applied_at) VALUES (?, ?)",
+        "postgres" => SEEDS_INSERT_POSTGRES,
+        _ => SEEDS_INSERT_SQL,
     }
 }
 

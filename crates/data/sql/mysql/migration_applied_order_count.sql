@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rume_migrations' AND COLUMN_NAME = 'applied_order'

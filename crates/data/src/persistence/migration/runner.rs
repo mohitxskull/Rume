@@ -1,6 +1,12 @@
 //! Migration registry and execution runner: the [`Migrator`] type plus the run/rollback
 //! loops over the dialect-specific backends and the MySQL session-locking helpers.
 
+#[cfg(feature = "mysql")]
+use super::preflight::{
+    COMMIT_SQL, MYSQL_CLOCK, MYSQL_MIGRATION_LOCK, MYSQL_MIGRATION_UNLOCK, MYSQL_START_TRANSACTION,
+    ROLLBACK_SQL, ensure_applied_order_column_mysql, fetch_applied_order_rows_mysql,
+    next_applied_order_mysql,
+};
 use super::preflight::{
     LIST_APPLIED_MIGRATIONS_SQL, MYSQL_AUDIT, MYSQL_AUTH_DOWN, MYSQL_AUTH_SCHEMA, MYSQL_CORE_DOWN,
     MYSQL_OUTBOX, PG_ADVISORY_LOCK, PG_AUDIT, PG_AUTH_DOWN, PG_AUTH_SCHEMA, PG_CLOCK, PG_CORE_DOWN,
@@ -9,11 +15,6 @@ use super::preflight::{
     ensure_applied_order_column_backend, ensure_applied_order_column_tx,
     fetch_applied_order_rows_tx, find_checksum_query, insert_migration_query,
     migrations_schema_ddl, next_applied_order_tx, parse_clock_or_now, select_rollback_target,
-};
-#[cfg(feature = "mysql")]
-use super::preflight::{
-    MYSQL_CLOCK, MYSQL_MIGRATION_LOCK, MYSQL_MIGRATION_UNLOCK, ensure_applied_order_column_mysql,
-    fetch_applied_order_rows_mysql, next_applied_order_mysql,
 };
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use crate::persistence::error::PersistenceError;
@@ -393,7 +394,7 @@ impl Migrator {
                                 None => true,
                             };
                             if is_transactional_dml {
-                                mysql_conn_execute_raw(conn, "START TRANSACTION").await?;
+                                mysql_conn_execute_raw(conn, MYSQL_START_TRANSACTION).await?;
                                 let dml_res: Result<(), PersistenceError> = async {
                                     if let Some(sql) = &migration.up_sql {
                                         mysql_conn_execute_raw(conn, sql).await.map_err(|err| {
@@ -421,10 +422,10 @@ impl Migrator {
                                 .await;
                                 match dml_res {
                                     Ok(()) => {
-                                        mysql_conn_execute_raw(conn, "COMMIT").await?;
+                                        mysql_conn_execute_raw(conn, COMMIT_SQL).await?;
                                     }
                                     Err(err) => {
-                                        let _ = mysql_conn_execute_raw(conn, "ROLLBACK").await;
+                                        let _ = mysql_conn_execute_raw(conn, ROLLBACK_SQL).await;
                                         return Err(err);
                                     }
                                 }
@@ -635,7 +636,7 @@ impl Migrator {
                                 down_sql,
                             )?;
                         if is_transactional_dml {
-                            mysql_conn_execute_raw(conn, "START TRANSACTION").await?;
+                            mysql_conn_execute_raw(conn, MYSQL_START_TRANSACTION).await?;
                             let dml_res: Result<(), PersistenceError> = async {
                                 mysql_conn_execute_raw(conn, down_sql)
                                     .await
@@ -649,10 +650,10 @@ impl Migrator {
                             .await;
                             match dml_res {
                                 Ok(()) => {
-                                    mysql_conn_execute_raw(conn, "COMMIT").await?;
+                                    mysql_conn_execute_raw(conn, COMMIT_SQL).await?;
                                 }
                                 Err(err) => {
-                                    let _ = mysql_conn_execute_raw(conn, "ROLLBACK").await;
+                                    let _ = mysql_conn_execute_raw(conn, ROLLBACK_SQL).await;
                                     return Err(err);
                                 }
                             }
@@ -872,7 +873,7 @@ pub(super) async fn mysql_conn_query_scalar_params(
 async fn mysql_rollback_then_unlock(
     conn: &mut sqlx::MySqlConnection,
 ) -> Result<Option<String>, PersistenceError> {
-    mysql_conn_execute_raw(conn, "ROLLBACK").await?;
+    mysql_conn_execute_raw(conn, ROLLBACK_SQL).await?;
     mysql_conn_query_scalar_params(conn, MYSQL_MIGRATION_UNLOCK, &[]).await
 }
 

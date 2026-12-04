@@ -17,6 +17,9 @@ use crate::persistence::error::PersistenceError;
 use super::Model;
 use super::condition::quote_ident;
 
+/// MySQL query returning the auto-increment key of the last inserted row.
+const MYSQL_LAST_INSERT_ID: &str = include_str!("../../sql/mysql/last_insert_id.sql");
+
 fn push_placeholder(sql: &mut String, dialect: SqlDialect, bound: usize) {
     match dialect {
         SqlDialect::Postgres => {
@@ -154,7 +157,7 @@ impl<M: Model> ModelCreate<M> {
             Some(value) => value.clone(),
             None => {
                 let generated = backend
-                    .query_scalar("SELECT LAST_INSERT_ID()")
+                    .query_scalar(MYSQL_LAST_INSERT_ID)
                     .await?
                     .ok_or_else(|| {
                         PersistenceError::QueryFailed(

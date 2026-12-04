@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS _rume_seeds (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)

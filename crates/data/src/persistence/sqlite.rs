@@ -21,6 +21,11 @@ const MIGRATIONS_SCHEMA: &str = include_str!("../../sql/sqlite/migrations_schema
 // Per-operation SQLite SQL, externalized from inline string literals.
 const SQLITE_PING_SQL: &str = include_str!("../../sql/common/ping.sql");
 const SQLITE_AUDIT_INSERT_SQL: &str = include_str!("../../sql/sqlite/audit_insert.sql");
+const SQLITE_BUSY_TIMEOUT_RESET: &str =
+    include_str!("../../sql/sqlite/sqlite_busy_timeout_5000.sql");
+const SQLITE_BUSY_TIMEOUT_MIGRATION: &str =
+    include_str!("../../sql/sqlite/sqlite_busy_timeout_60000.sql");
+const SQLITE_BEGIN_IMMEDIATE: &str = include_str!("../../sql/sqlite/sqlite_begin_immediate.sql");
 
 /// Embedded SQLite database backend backed by an asynchronous SQLx connection pool.
 #[derive(Clone)]
@@ -52,9 +57,7 @@ impl SqliteBackend {
             // back into the pool.
             .after_release(|conn, _meta| {
                 Box::pin(async move {
-                    sqlx::query("PRAGMA busy_timeout = 5000")
-                        .execute(conn)
-                        .await?;
+                    sqlx::query(SQLITE_BUSY_TIMEOUT_RESET).execute(conn).await?;
                     Ok(true)
                 })
             })
@@ -98,9 +101,7 @@ impl SqliteBackend {
                 // `busy_timeout = 60000` back into the pool.
                 .after_release(|conn, _meta| {
                     Box::pin(async move {
-                        sqlx::query("PRAGMA busy_timeout = 5000")
-                            .execute(conn)
-                            .await?;
+                        sqlx::query(SQLITE_BUSY_TIMEOUT_RESET).execute(conn).await?;
                         Ok(true)
                     })
                 });
@@ -327,14 +328,16 @@ impl DatabaseBackend for SqliteBackend {
             // with `SQLITE_BUSY_SNAPSHOT` regardless of `busy_timeout`; `BEGIN IMMEDIATE`
             // acquires the RESERVED write lock up front so `busy_timeout` serializes callers.
             let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
-            sqlx::query("PRAGMA busy_timeout = 60000")
+            sqlx::query(SQLITE_BUSY_TIMEOUT_MIGRATION)
                 .execute(&mut *conn)
                 .await
                 .map_err(map_sqlx_error)?;
-            let tx =
-                sqlx::Transaction::begin(conn, Some(sqlx::SqlStr::from_static("BEGIN IMMEDIATE")))
-                    .await
-                    .map_err(map_sqlx_error)?;
+            let tx = sqlx::Transaction::begin(
+                conn,
+                Some(sqlx::SqlStr::from_static(SQLITE_BEGIN_IMMEDIATE)),
+            )
+            .await
+            .map_err(map_sqlx_error)?;
             Ok(SqliteTransaction {
                 tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
                 restore_busy_timeout: true,
@@ -532,7 +535,7 @@ impl DatabaseTransaction for SqliteTransaction {
                 PersistenceError::TransactionError("transaction already resolved".into())
             })?;
             if restore {
-                let _ = sqlx::query("PRAGMA busy_timeout = 5000")
+                let _ = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
                     .execute(&mut *tx)
                     .await;
             }
@@ -552,7 +555,7 @@ impl DatabaseTransaction for SqliteTransaction {
                 PersistenceError::TransactionError("transaction already resolved".into())
             })?;
             if restore {
-                let _ = sqlx::query("PRAGMA busy_timeout = 5000")
+                let _ = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
                     .execute(&mut *tx)
                     .await;
             }
