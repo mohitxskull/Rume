@@ -14,11 +14,15 @@ pub enum SagaStatus {
     /// Initial pending state before execution begins.
     Pending,
     /// Currently executing a forward step.
-    Running { current_step: String },
+    Running {
+        /// Step currently executing.
+        current_step: String,
+    },
     /// All steps succeeded without errors.
     Success,
     /// Currently executing a compensation action.
     Compensating {
+        /// Step being compensated.
         current_step: String,
         /// Original forward error that triggered compensation, if known.
         // Why: Persisting the trigger error inside `Compensating` (with `#[serde(default)]`
@@ -28,10 +32,15 @@ pub enum SagaStatus {
         error: Option<SagaError>,
     },
     /// A step failed and all previously executed steps were successfully compensated.
-    Compensated { error: SagaError },
+    Compensated {
+        /// Forward error that triggered compensation.
+        error: SagaError,
+    },
     /// A step failed and at least one compensation action also failed.
     CompensationFailed {
+        /// Forward error that triggered compensation.
         error: SagaError,
+        /// First compensation error.
         compensation_error: SagaError,
         /// All compensation errors encountered during rollback, in execution order.
         #[serde(default)]

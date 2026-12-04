@@ -12,38 +12,60 @@ pub const DEFAULT_MAX_FILTER_DEPTH: usize = 32;
 /// Comparison operators defined by RFC 7644 §3.4.2.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScimFilterOp {
+    /// Equal.
     Eq,
+    /// Not equal.
     Ne,
+    /// Contains.
     Co,
+    /// Starts with.
     Sw,
+    /// Ends with.
     Ew,
+    /// Greater than.
     Gt,
+    /// Greater than or equal.
     Ge,
+    /// Less than.
     Lt,
+    /// Less than or equal.
     Le,
 }
 
 /// Literal comparison values in a SCIM filter expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScimFilterValue {
+    /// String literal.
     String(String),
+    /// Boolean literal.
     Bool(bool),
+    /// Numeric literal.
     Number(f64),
+    /// `null` literal.
     Null,
 }
 
 /// Parsed RFC 7644 SCIM filter AST.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScimFilter {
+    /// Logical AND.
     And(Box<ScimFilter>, Box<ScimFilter>),
+    /// Logical OR.
     Or(Box<ScimFilter>, Box<ScimFilter>),
+    /// Logical NOT.
     Not(Box<ScimFilter>),
+    /// Attribute presence (`attr pr`).
     Presence {
+        /// Attribute path.
         attr: String,
     },
+    /// Attribute comparison.
     Compare {
+        /// Attribute path.
         attr: String,
+        /// Comparison operator.
         op: ScimFilterOp,
+        /// Comparison value.
         value: ScimFilterValue,
     },
 }
@@ -51,10 +73,21 @@ pub enum ScimFilter {
 /// Errors produced when parsing a SCIM filter string.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScimFilterError {
+    /// The filter exceeds the configured length limit.
     #[error("filter length {len} exceeds maximum {max_len}")]
-    FilterTooLong { len: usize, max_len: usize },
+    FilterTooLong {
+        /// Actual length.
+        len: usize,
+        /// Configured maximum.
+        max_len: usize,
+    },
+    /// The filter exceeds the configured nesting limit.
     #[error("filter nesting depth exceeds maximum {max_depth}")]
-    MaxDepthExceeded { max_depth: usize },
+    MaxDepthExceeded {
+        /// Configured maximum depth.
+        max_depth: usize,
+    },
+    /// The filter could not be parsed.
     #[error("invalid SCIM filter syntax: {0}")]
     InvalidSyntax(String),
 }

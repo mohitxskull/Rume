@@ -18,8 +18,11 @@ const DEFAULT_LIST_COUNT: usize = 100;
 /// Pagination and filtering query parameters for SCIM list endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScimListQuery {
+    /// Optional SCIM filter expression.
     pub filter: Option<String>,
+    /// 1-based index of the first resource.
     pub start_index: usize,
+    /// Maximum resources to return.
     pub count: Option<usize>,
 }
 
@@ -37,9 +40,12 @@ impl Default for ScimListQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimPatchOp {
+    /// Patch operation (`add`, `remove`, or `replace`).
     pub op: String,
+    /// Optional attribute path.
     #[serde(default)]
     pub path: Option<String>,
+    /// Operation value.
     #[serde(default)]
     pub value: Option<serde_json::Value>,
 }
@@ -48,8 +54,10 @@ pub struct ScimPatchOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScimPatchRequest {
+    /// Schema URNs.
     #[serde(default = "default_patch_schemas")]
     pub schemas: Vec<String>,
+    /// Patch operations to apply.
     #[serde(rename = "Operations")]
     pub operations: Vec<ScimPatchOp>,
 }
@@ -61,20 +69,35 @@ fn default_patch_schemas() -> Vec<String> {
 /// Errors returned by [`ScimStore`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScimStoreError {
+    /// The requested resource does not exist.
     #[error("{resource_type} '{id}' not found")]
     NotFound {
+        /// Resource type (`User` or `Group`).
         resource_type: &'static str,
+        /// Resource identifier.
         id: String,
     },
+    /// The write conflicts with the current resource state.
     #[error("conflict: {detail}")]
-    Conflict { detail: String },
-    #[error("precondition failed: {detail}")]
-    PreconditionFailed { detail: String },
-    #[error("bad request: {detail}")]
-    BadRequest {
-        scim_type: Option<&'static str>,
+    Conflict {
+        /// Conflict details.
         detail: String,
     },
+    /// An `If-Match` precondition failed.
+    #[error("precondition failed: {detail}")]
+    PreconditionFailed {
+        /// Precondition details.
+        detail: String,
+    },
+    /// The request is malformed.
+    #[error("bad request: {detail}")]
+    BadRequest {
+        /// Optional SCIM error type.
+        scim_type: Option<&'static str>,
+        /// Error details.
+        detail: String,
+    },
+    /// An internal store error occurred.
     #[error("internal store error: {0}")]
     Internal(String),
 }
@@ -168,49 +191,61 @@ fn check_expected_version(
 
 /// Asynchronous SCIM 2.0 User and Group persistence interface.
 pub trait ScimStore: Send + Sync {
+    /// Creates a user.
     fn create_user(&self, user: ScimUser) -> BoxFuture<'_, Result<ScimUser, ScimStoreError>>;
+    /// Fetches a user by ID.
     fn get_user(&self, id: &str) -> BoxFuture<'_, Result<ScimUser, ScimStoreError>>;
+    /// Replaces a user, optionally checking its ETag version.
     fn replace_user<'a>(
         &'a self,
         id: &'a str,
         user: ScimUser,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>>;
+    /// Applies a PATCH to a user, optionally checking its ETag version.
     fn patch_user<'a>(
         &'a self,
         id: &'a str,
         patch: ScimPatchRequest,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>>;
+    /// Deletes a user, optionally checking its ETag version.
     fn delete_user<'a>(
         &'a self,
         id: &'a str,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ScimStoreError>>;
+    /// Lists users matching the query.
     fn list_users(
         &self,
         query: ScimListQuery,
     ) -> BoxFuture<'_, Result<ScimListResponse<ScimUser>, ScimStoreError>>;
 
+    /// Creates a group.
     fn create_group(&self, group: ScimGroup) -> BoxFuture<'_, Result<ScimGroup, ScimStoreError>>;
+    /// Fetches a group by ID.
     fn get_group(&self, id: &str) -> BoxFuture<'_, Result<ScimGroup, ScimStoreError>>;
+    /// Replaces a group, optionally checking its ETag version.
     fn replace_group<'a>(
         &'a self,
         id: &'a str,
         group: ScimGroup,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>>;
+    /// Applies a PATCH to a group, optionally checking its ETag version.
     fn patch_group<'a>(
         &'a self,
         id: &'a str,
         patch: ScimPatchRequest,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>>;
+    /// Deletes a group, optionally checking its ETag version.
     fn delete_group<'a>(
         &'a self,
         id: &'a str,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ScimStoreError>>;
+    /// Lists groups matching the query.
     fn list_groups(
         &self,
         query: ScimListQuery,

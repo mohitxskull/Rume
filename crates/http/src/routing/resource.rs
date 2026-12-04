@@ -9,10 +9,15 @@ use axum::routing::MethodRouter;
 
 /// A single route within a REST resource.
 pub struct ResourceRoute<S> {
+    /// HTTP method.
     pub method: Method,
+    /// Route path.
     pub path: String,
+    /// Route name.
     pub name: String,
+    /// Path parameter names.
     pub params: Vec<String>,
+    /// Method router for the route.
     pub router: MethodRouter<S>,
 }
 

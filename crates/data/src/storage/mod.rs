@@ -107,42 +107,58 @@ impl TryFrom<&str> for ObjectKey {
 /// Metadata describing a stored object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
+    /// Object key.
     pub key: String,
+    /// Object size in bytes.
     pub size: u64,
+    /// Content type, when known.
     pub content_type: Option<String>,
+    /// Entity tag, when known.
     pub etag: Option<String>,
+    /// Last modification time in Unix epoch seconds, when known.
     pub last_modified_epoch_secs: Option<i64>,
 }
 
 /// Options applied when writing an object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutObjectOptions {
+    /// Content type to store with the object.
     pub content_type: Option<String>,
 }
 
 /// Presigned URL returned by [`ObjectStore::presign_get`] or [`ObjectStore::presign_put`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresignedUrl {
+    /// The presigned URL.
     pub url: String,
+    /// HTTP method the URL authorizes.
     pub method: &'static str,
+    /// URL lifetime in seconds.
     pub expires_in_secs: u64,
 }
 
 /// Errors returned by [`ObjectStore`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectStoreError {
+    /// The object does not exist.
     #[error("object not found: {0}")]
     NotFound(String),
+    /// The object key is invalid.
     #[error("invalid object key: {0}")]
     InvalidKey(String),
+    /// The caller is not allowed to perform the operation.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    /// An I/O error occurred.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The remote service returned an HTTP error.
     #[error("HTTP error: {0}")]
     Http(String),
+    /// The backend does not support the operation.
     #[error("operation unsupported: {0}")]
     Unsupported(String),
+    /// The storage configuration is invalid.
     #[error("storage configuration error: {0}")]
     Configuration(String),
 }

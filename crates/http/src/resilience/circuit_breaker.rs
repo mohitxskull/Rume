@@ -319,6 +319,7 @@ pub struct CircuitBreakerService<S> {
 }
 
 impl<S> CircuitBreakerService<S> {
+    /// Wraps `inner` with `breaker`.
     pub fn new(inner: S, breaker: CircuitBreaker) -> Self {
         Self { inner, breaker }
     }

@@ -11,7 +11,12 @@ pub enum PersistenceError {
 
     /// Connection pool is exhausted and cannot serve the request within timeout.
     #[error("connection pool exhausted: active={active}, max={max}")]
-    PoolExhausted { active: u32, max: u32 },
+    PoolExhausted {
+        /// Currently active connections.
+        active: u32,
+        /// Configured maximum.
+        max: u32,
+    },
 
     /// An explicit transaction failed during execution.
     #[error("transaction error: {0}")]
@@ -23,13 +28,21 @@ pub enum PersistenceError {
 
     /// A database migration failed.
     #[error("migration '{migration}' failed: {message}")]
-    MigrationError { migration: String, message: String },
+    MigrationError {
+        /// Migration identifier.
+        migration: String,
+        /// Failure message.
+        message: String,
+    },
 
     /// Stored checksum for an applied migration does not match the current definition.
     #[error("migration '{migration}' checksum mismatch: expected {expected}, found {actual}")]
     MigrationChecksumMismatch {
+        /// Migration identifier.
         migration: String,
+        /// Stored checksum.
         expected: String,
+        /// Current checksum.
         actual: String,
     },
 
@@ -58,8 +71,11 @@ pub enum PersistenceError {
         "SQL dialect mismatch for query '{query}': expected '{expected}', active backend is '{actual}'"
     )]
     DialectMismatch {
+        /// Query asset name.
         query: String,
+        /// Dialect the asset targets.
         expected: String,
+        /// Active backend dialect.
         actual: String,
     },
 
@@ -69,15 +85,23 @@ pub enum PersistenceError {
 
     /// A column or value could not be decoded into the requested Rust type.
     #[error("failed to decode column '{column}': {message}")]
-    DecodeError { column: String, message: String },
+    DecodeError {
+        /// Column that failed to decode.
+        column: String,
+        /// Decode failure message.
+        message: String,
+    },
 
     /// Optimistic lock version conflict detected during update or delete.
     #[error(
         "optimistic lock version conflict on '{entity}': expected {expected}, actual {actual:?}"
     )]
     VersionConflict {
+        /// Entity or table name.
         entity: String,
+        /// Expected version.
         expected: i64,
+        /// Actual stored version.
         actual: Option<i64>,
     },
 }

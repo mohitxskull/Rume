@@ -13,11 +13,19 @@ pub enum ResilienceError {
 
     /// Rate limit exceeded.
     #[error("rate limit exceeded (retry after {retry_after_secs}s)")]
-    RateLimited { retry_after_secs: u64 },
+    RateLimited {
+        /// Seconds to wait before retrying.
+        retry_after_secs: u64,
+    },
 
     /// Concurrency limit reached; load shed to prevent resource exhaustion.
     #[error("concurrency limit exceeded: {current}/{max}")]
-    LoadShed { current: usize, max: usize },
+    LoadShed {
+        /// Current in-flight requests.
+        current: usize,
+        /// Configured maximum.
+        max: usize,
+    },
 
     /// Request execution timed out.
     #[error("request timed out")]

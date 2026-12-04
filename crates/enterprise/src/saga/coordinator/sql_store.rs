@@ -20,19 +20,25 @@ pub enum SqlSagaStore {
     /// SQLite-backed saga store.
     #[cfg(feature = "sqlite")]
     Sqlite {
+        /// SQLite connection pool.
         pool: sqlx::SqlitePool,
+        /// Claim lease duration.
         claim_ttl: Duration,
     },
     /// PostgreSQL-backed saga store.
     #[cfg(feature = "postgres")]
     Postgres {
+        /// PostgreSQL connection pool.
         pool: sqlx::PgPool,
+        /// Claim lease duration.
         claim_ttl: Duration,
     },
     /// MySQL-backed saga store.
     #[cfg(feature = "mysql")]
     Mysql {
+        /// MySQL connection pool.
         pool: sqlx::MySqlPool,
+        /// Claim lease duration.
         claim_ttl: Duration,
     },
 }

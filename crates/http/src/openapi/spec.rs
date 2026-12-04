@@ -6,8 +6,11 @@ use std::collections::BTreeMap;
 /// Parameter constraint kind used to infer OpenAPI parameter schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenApiParamKind {
+    /// Integer or floating-point parameter.
     Number,
+    /// UUID string parameter.
     Uuid,
+    /// URL slug parameter.
     Slug,
 }
 
@@ -29,6 +32,7 @@ pub trait OpenApiRoute {
 
 /// Source of route metadata for [`generate_openapi`].
 pub trait OpenApiRouteSource {
+    /// Concrete route metadata type.
     type Route: OpenApiRoute;
 
     /// Returns all routes to include in the OpenAPI document.
@@ -84,37 +88,52 @@ impl OpenApiInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpenApiParameterIn {
+    /// Path parameter.
     Path,
+    /// Query parameter.
     Query,
+    /// Header parameter.
     Header,
+    /// Cookie parameter.
     Cookie,
 }
 
 /// JSON Schema representation for parameter types and request/response payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OpenApiSchema {
+    /// JSON Schema type (`string`, `integer`, `object`, ...).
     pub r#type: String,
+    /// Optional format hint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Optional regular expression pattern.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Optional minimum string length.
     #[serde(skip_serializing_if = "Option::is_none", rename = "minLength")]
     pub min_length: Option<usize>,
+    /// Optional maximum string length.
     #[serde(skip_serializing_if = "Option::is_none", rename = "maxLength")]
     pub max_length: Option<usize>,
+    /// Optional numeric minimum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum: Option<i64>,
+    /// Optional numeric maximum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximum: Option<i64>,
+    /// Object properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<BTreeMap<String, OpenApiSchema>>,
+    /// Names of required properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
+    /// Item schema for arrays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<OpenApiSchema>>,
 }
 
 impl OpenApiSchema {
+    /// A string schema.
     pub fn string() -> Self {
         Self {
             r#type: "string".into(),
@@ -122,6 +141,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// An integer schema (`int64`).
     pub fn integer() -> Self {
         Self {
             r#type: "integer".into(),
@@ -130,6 +150,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// A number schema.
     pub fn number() -> Self {
         Self {
             r#type: "number".into(),
@@ -137,6 +158,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// A boolean schema.
     pub fn boolean() -> Self {
         Self {
             r#type: "boolean".into(),
@@ -144,6 +166,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// An object schema.
     pub fn object() -> Self {
         Self {
             r#type: "object".into(),
@@ -151,6 +174,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// A UUID string schema.
     pub fn uuid() -> Self {
         Self {
             r#type: "string".into(),
@@ -159,6 +183,7 @@ impl OpenApiSchema {
         }
     }
 
+    /// An array schema with the given item schema.
     pub fn array(items: OpenApiSchema) -> Self {
         Self {
             r#type: "array".into(),
@@ -167,42 +192,50 @@ impl OpenApiSchema {
         }
     }
 
+    /// Sets the minimum length.
     pub fn with_min_length(mut self, min: usize) -> Self {
         self.min_length = Some(min);
         self
     }
 
+    /// Sets the maximum length.
     pub fn with_max_length(mut self, max: usize) -> Self {
         self.max_length = Some(max);
         self
     }
 
+    /// Sets both length bounds.
     pub fn with_range(mut self, min: usize, max: usize) -> Self {
         self.min_length = Some(min);
         self.max_length = Some(max);
         self
     }
 
+    /// Sets the numeric minimum.
     pub fn with_minimum(mut self, min: i64) -> Self {
         self.minimum = Some(min);
         self
     }
 
+    /// Sets the numeric maximum.
     pub fn with_maximum(mut self, max: i64) -> Self {
         self.maximum = Some(max);
         self
     }
 
+    /// Sets the format hint.
     pub fn with_format(mut self, format: impl Into<String>) -> Self {
         self.format = Some(format.into());
         self
     }
 
+    /// Sets the regular expression pattern.
     pub fn with_pattern(mut self, pattern: impl Into<String>) -> Self {
         self.pattern = Some(pattern.into());
         self
     }
 
+    /// Adds one object property.
     pub fn with_property(mut self, name: impl Into<String>, schema: OpenApiSchema) -> Self {
         let mut props = self.properties.unwrap_or_default();
         props.insert(name.into(), schema);
@@ -210,6 +243,7 @@ impl OpenApiSchema {
         self
     }
 
+    /// Adds one required object property.
     pub fn with_required_property(
         mut self,
         name: impl Into<String>,
@@ -330,48 +364,65 @@ impl<T: HasOpenApiSchema> HasOpenApiSchema for Option<T> {
 /// An OpenAPI parameter definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenApiParameter {
+    /// Parameter name.
     pub name: String,
+    /// Parameter location.
     pub r#in: OpenApiParameterIn,
+    /// Whether the parameter is required.
     pub required: bool,
+    /// Optional description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Parameter schema.
     pub schema: OpenApiSchema,
 }
 
 /// Standard response definitions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenApiResponse {
+    /// Response description.
     pub description: String,
 }
 
+/// Response map keyed by HTTP status code.
 pub type OpenApiResponses = BTreeMap<String, OpenApiResponse>;
 
 /// Operation object describing an endpoint and method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenApiOperation {
+    /// Unique operation identifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Short summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Operation parameters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<OpenApiParameter>,
+    /// Optional request body schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<serde_json::Value>,
+    /// Responses by status code.
     pub responses: OpenApiResponses,
 }
 
 /// Path item object describing the operations on a single path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OpenApiPathItem {
+    /// `GET` operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub get: Option<OpenApiOperation>,
+    /// `POST` operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post: Option<OpenApiOperation>,
+    /// `PUT` operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub put: Option<OpenApiOperation>,
+    /// `DELETE` operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete: Option<OpenApiOperation>,
+    /// `PATCH` operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<OpenApiOperation>,
 }
@@ -379,8 +430,10 @@ pub struct OpenApiPathItem {
 /// OpenAPI Components object for schemas and security schemes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OpenApiComponents {
+    /// Reusable schemas by name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub schemas: BTreeMap<String, serde_json::Value>,
+    /// Security schemes by name.
     #[serde(
         rename = "securitySchemes",
         skip_serializing_if = "BTreeMap::is_empty",
@@ -392,9 +445,13 @@ pub struct OpenApiComponents {
 /// Root OpenAPI v3.1 specification document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenApiSpec {
+    /// OpenAPI version string.
     pub openapi: String,
+    /// API metadata.
     pub info: OpenApiInfo,
+    /// Path items by path template.
     pub paths: BTreeMap<String, OpenApiPathItem>,
+    /// Optional reusable components.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub components: Option<OpenApiComponents>,
 }

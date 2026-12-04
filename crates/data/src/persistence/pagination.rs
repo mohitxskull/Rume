@@ -171,7 +171,10 @@ pub enum CursorCodec {
     /// HMAC-SHA256 signed URL-safe base64url JSON payload (`<payload_b64>.<sig_b64>`).
     ///
     /// Why: wrapped in [`Zeroizing`] so key material is scrubbed from memory on drop (`RC-42`).
-    HmacSha256 { key: Zeroizing<Vec<u8>> },
+    HmacSha256 {
+        /// HMAC signing key, zeroized on drop.
+        key: Zeroizing<Vec<u8>>,
+    },
 }
 
 impl std::fmt::Debug for CursorCodec {

@@ -103,11 +103,17 @@ fn lookup_dotted_value(root: &toml::Value, key: &str) -> Option<toml::Value> {
     Some(current.clone())
 }
 
+/// Errors returned while locating or validating configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// No configuration file was found in the given directory.
     #[error("no configuration file found in {dir}")]
-    NotFound { dir: PathBuf },
+    NotFound {
+        /// Directory that was searched.
+        dir: PathBuf,
+    },
 
+    /// The configuration failed validation.
     #[error("failed to validate configuration: {0}")]
     Validation(String),
 }

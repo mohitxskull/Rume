@@ -47,7 +47,12 @@ pub enum BuildError {
     /// Application or module startup hook failure.
     Startup(String),
     /// Duplicate route collision across modules or application routes.
-    DuplicateRoute { method: String, path: String },
+    DuplicateRoute {
+        /// HTTP method.
+        method: String,
+        /// Route path.
+        path: String,
+    },
     /// Manifest assembly error.
     Manifest(String),
     /// Ops surface configuration or mounting error.
@@ -122,6 +127,7 @@ impl From<BuildError> for std::io::Error {
 
 /// Types that can be converted into an address string for server binding.
 pub trait IntoBindAddr {
+    /// Converts this value into a `host:port` bind string.
     fn into_bind_string(self) -> String;
 }
 
@@ -181,6 +187,7 @@ impl IntoBindAddr for ([u8; 4], u16) {
 ///
 /// Implemented for `()` (infallible hooks) and `Result<(), E>` (fallible hooks).
 pub trait IntoHookResult: Send {
+    /// Converts the hook return value into the shared result type.
     fn into_hook_result(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
@@ -267,13 +274,21 @@ where
     C: Clone + Send + Sync + 'static,
     S: Clone + Send + Sync + 'static,
 {
+    /// Application context.
     pub ctx: AppContext<E, C, S>,
+    /// Router with state applied.
     pub router: axum::Router<()>,
+    /// Registered modules.
     pub modules: Vec<Arc<dyn crate::module::Module>>,
+    /// Modules resolved into dependency order.
     pub resolved_modules: crate::app::lifecycle::ResolvedModules,
+    /// Startup mode.
     pub mode: ApplicationMode,
+    /// Registered ready hooks.
     pub on_ready: Vec<ReadyHook<E, C, S>>,
+    /// Registered shutdown hooks.
     pub on_shutdown: Vec<ShutdownHook<E, C, S>>,
+    /// Graceful shutdown timeout.
     pub shutdown_timeout: Duration,
 }
 
@@ -458,6 +473,7 @@ where
             .register(info);
     }
 
+    /// Registers one module.
     pub fn module(mut self, module: impl crate::module::Module) -> Self {
         self.push_module(module);
         self
@@ -664,6 +680,7 @@ where
         &self.ctx.services
     }
 
+    /// Alias for [`Self::module`].
     pub fn register_module(self, module: impl crate::module::Module) -> Self {
         self.module(module)
     }
@@ -716,6 +733,7 @@ where
         RuntimeRole::All
     }
 
+    /// Decomposes the builder into the parts a test application needs.
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
         let modules = self.modules.clone();
         let resolved_modules = crate::app::lifecycle::resolve_modules(&modules)?;
@@ -758,6 +776,7 @@ where
             .map_err(|err| BuildError::Manifest(err.to_string()))
     }
 
+    /// Replaces the router under test together with its route registry.
     pub fn router(
         mut self,
         router: impl Into<rume_http::routing::Router<AppContext<E, C, S>>>,
@@ -771,26 +790,31 @@ where
         self
     }
 
+    /// Sets the bind address.
     pub fn bind(mut self, addr: impl IntoBindAddr) -> Self {
         self.bind = addr.into_bind_string();
         self
     }
 
+    /// Sets the startup mode.
     pub fn mode(mut self, mode: ApplicationMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Sets the application state.
     pub fn state(mut self, state: S) -> Self {
         self.ctx.state = state;
         self
     }
 
+    /// Sets the project directory layout.
     pub fn paths(mut self, paths: ProjectPaths) -> Self {
         self.ctx.paths = paths;
         self
     }
 
+    /// Registers a hook that runs once the application is ready.
     pub fn on_ready<F, Fut, R>(mut self, f: F) -> Self
     where
         F: FnOnce(AppContext<E, C, S>) -> Fut + Send + 'static,
@@ -803,6 +827,7 @@ where
         self
     }
 
+    /// Registers a hook that runs during graceful shutdown.
     pub fn on_shutdown<F, Fut>(mut self, f: F) -> Self
     where
         F: FnOnce(AppContext<E, C, S>) -> Fut + Send + 'static,
@@ -812,22 +837,27 @@ where
         self
     }
 
+    /// The shared lifecycle handle.
     pub fn lifecycle(&self) -> crate::app::state::Lifecycle {
         self.ctx.lifecycle.clone()
     }
 
+    /// The shared availability handle.
     pub fn availability(&self) -> crate::app::state::Availability {
         self.ctx.availability.clone()
     }
 
+    /// The project directory layout.
     pub fn paths_ref(&self) -> &ProjectPaths {
         &self.ctx.paths
     }
 
+    /// The registered health checks.
     pub fn health_checks(&self) -> rume_http::routing::HealthChecks {
         self.ctx.health_checks.clone()
     }
 
+    /// Sets the graceful shutdown timeout.
     pub fn shutdown_timeout(mut self, duration: Duration) -> Self {
         self.shutdown_timeout = duration;
         self
@@ -1226,11 +1256,13 @@ where
         })
     }
 
+    /// Runs the application until it shuts down.
     pub async fn run(self) -> Result<(), std::io::Error> {
         self.run_with_signal(crate::app::shutdown::shutdown_signal())
             .await
     }
 
+    /// Runs the application with a custom shutdown signal.
     pub async fn run_with_signal<F>(self, signal: F) -> Result<(), std::io::Error>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -1261,6 +1293,7 @@ where
         Self::run_with_bound_listener(prepared, listener, signal).await
     }
 
+    /// Runs the application on an already-bound listener with a custom signal.
     pub async fn run_with_listener_and_signal<F>(
         self,
         listener: TcpListener,

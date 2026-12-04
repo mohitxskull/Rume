@@ -19,7 +19,9 @@ use crate::module::Module;
 /// An architectural violation detected during verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchitectureViolation {
+    /// Name of the architectural rule that was violated.
     pub rule: String,
+    /// Human-readable details.
     pub details: String,
 }
 

@@ -129,7 +129,12 @@ impl RealtimeEvent {
 pub enum RealtimeError {
     /// Invalid tenant or room identifier (e.g. empty or containing `:`).
     #[error("invalid {kind} identifier: {value:?}")]
-    InvalidIdentifier { kind: &'static str, value: String },
+    InvalidIdentifier {
+        /// Identifier kind (`tenant_id` or `room`).
+        kind: &'static str,
+        /// Rejected value.
+        value: String,
+    },
     /// Backplane pub/sub error.
     #[error("realtime pubsub error: {0}")]
     PubSub(String),

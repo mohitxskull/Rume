@@ -19,13 +19,17 @@ const DEFAULT_MAX_FIELDS: usize = 64;
 /// Configuration governing [`ValidatedMultipart`] and [`extract_multipart_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultipartUploadConfig {
+    /// Maximum bytes accepted per file.
     pub max_file_size_bytes: usize,
+    /// Maximum number of files accepted per request.
     pub max_files: usize,
     /// Maximum cumulative bytes accepted across all multipart fields (file and non-file).
     pub max_total_bytes: usize,
     /// Maximum number of multipart fields (both file and non-file) accepted per request.
     pub max_fields: usize,
+    /// Allowed MIME types; empty accepts any.
     pub allowed_mime_types: Vec<String>,
+    /// Allowed file extensions; empty accepts any.
     pub allowed_extensions: Vec<String>,
 }
 
@@ -45,10 +49,15 @@ impl Default for MultipartUploadConfig {
 /// A validated uploaded file extracted from a multipart request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadedFile {
+    /// Multipart field name.
     pub field_name: String,
+    /// Original client-supplied file name.
     pub file_name: String,
+    /// File name sanitized for safe storage.
     pub sanitized_file_name: String,
+    /// Declared content type, when present.
     pub content_type: Option<String>,
+    /// File contents.
     pub bytes: Vec<u8>,
 }
 
@@ -58,6 +67,7 @@ pub struct UploadedFile {
 /// back to [`MultipartUploadConfig::default()`].
 #[derive(Debug, Clone)]
 pub struct ValidatedMultipart {
+    /// Validated uploaded files.
     pub files: Vec<UploadedFile>,
 }
 

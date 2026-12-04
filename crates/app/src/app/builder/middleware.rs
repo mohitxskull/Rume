@@ -14,15 +14,32 @@ use crate::app::context::AppContext;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MiddlewareConfigError {
     /// The same middleware name was registered more than once.
-    DuplicateMiddleware { name: String },
+    DuplicateMiddleware {
+        /// Duplicated middleware name.
+        name: String,
+    },
     /// The same group name was defined more than once.
-    DuplicateGroup { name: String },
+    DuplicateGroup {
+        /// Duplicated group name.
+        name: String,
+    },
     /// `use_middleware` was called with a name that was never registered.
-    UnknownMiddleware { name: String },
+    UnknownMiddleware {
+        /// Unknown middleware name.
+        name: String,
+    },
     /// `use_group` was called with a name that was never defined.
-    UnknownGroup { name: String },
+    UnknownGroup {
+        /// Unknown group name.
+        name: String,
+    },
     /// A group lists a member that was never registered as middleware.
-    UnknownGroupMember { group: String, member: String },
+    UnknownGroupMember {
+        /// Group containing the unknown member.
+        group: String,
+        /// Unknown middleware member.
+        member: String,
+    },
 }
 
 impl std::fmt::Display for MiddlewareConfigError {
@@ -94,6 +111,7 @@ where
         self.applied_middleware.insert(name.to_string());
     }
 
+    /// Marks a registered middleware as applied to the router.
     pub fn use_middleware(mut self, name: &str) -> Self {
         self.apply_middleware(name);
         self
@@ -118,6 +136,7 @@ where
         self
     }
 
+    /// Activates a previously defined middleware group.
     pub fn use_group(mut self, name: &str) -> Self {
         self.applied_groups.insert(name.to_string());
         self

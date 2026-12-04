@@ -63,9 +63,15 @@ pub type ServiceFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     /// No implementation was bound for the requested API trait.
-    Missing { service: &'static str },
+    Missing {
+        /// API trait name.
+        service: &'static str,
+    },
     /// The same API trait was bound more than once.
-    Duplicate { service: &'static str },
+    Duplicate {
+        /// API trait name.
+        service: &'static str,
+    },
     /// No implementation exists for the requested transport.
     UnsupportedTransport {
         /// API trait.

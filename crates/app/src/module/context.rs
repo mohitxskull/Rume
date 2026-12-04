@@ -6,9 +6,13 @@ use crate::app::state::{Availability, Lifecycle};
 /// Scoped context provided to a [`super::Module`] during initialization and shutdown.
 #[derive(Clone, Debug)]
 pub struct ModuleContext {
+    /// Name of the module receiving this context.
     pub module_name: String,
+    /// Project directory layout.
     pub paths: ProjectPaths,
+    /// Shared availability handle.
     pub availability: Availability,
+    /// Shared lifecycle handle.
     pub lifecycle: Lifecycle,
 }
 

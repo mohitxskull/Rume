@@ -21,7 +21,12 @@ pub enum CorsConfigError {
     LiteralWildcardNotAllowed(&'static str),
     /// A configured origin, header name/value, or HTTP method failed validation.
     #[error("invalid CORS {field}: {reason}")]
-    InvalidValue { field: &'static str, reason: String },
+    InvalidValue {
+        /// CORS dimension that failed validation.
+        field: &'static str,
+        /// Why it was rejected.
+        reason: String,
+    },
 }
 
 /// Allowed values for a CORS header dimension (origins, methods, headers, or exposed headers).

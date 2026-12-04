@@ -31,12 +31,19 @@ const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
 /// Configuration for [`S3ObjectStore`].
 #[derive(Clone, Default)]
 pub struct S3Config {
+    /// S3-compatible endpoint URL.
     pub endpoint: String,
+    /// AWS region.
     pub region: String,
+    /// Bucket name.
     pub bucket: String,
+    /// Access key ID.
     pub access_key_id: String,
+    /// Secret access key.
     pub secret_access_key: SecretString,
+    /// Optional session token for temporary credentials.
     pub session_token: Option<SecretString>,
+    /// Whether to address the bucket path-style instead of virtual-hosted.
     pub path_style: bool,
     /// Optional TCP connect timeout (defaults to [`DEFAULT_S3_CONNECT_TIMEOUT`]).
     pub connect_timeout: Option<Duration>,

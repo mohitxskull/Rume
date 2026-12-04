@@ -75,8 +75,11 @@ impl RateLimitConfig {
 /// Metadata describing rate limit status for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitStatus {
+    /// Configured limit for the window.
     pub limit: u32,
+    /// Remaining requests in the window.
     pub remaining: u32,
+    /// Seconds until the window resets.
     pub reset_after_secs: u64,
 }
 
@@ -466,6 +469,8 @@ fn canonicalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
     }
 }
 
+/// Resolves the client IP from the socket address and a forwarded header,
+/// trusting `Forwarded`/`X-Forwarded-For` only from `trusted_proxies`.
 pub fn resolve_forwarded_client_ip(
     socket_ip: Option<std::net::IpAddr>,
     forwarded_header: Option<&str>,

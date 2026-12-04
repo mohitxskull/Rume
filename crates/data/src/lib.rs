@@ -1,6 +1,7 @@
 //! Database persistence, caching, and distributed coordination primitives for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod cache;
 pub mod coordination;

@@ -38,4 +38,5 @@ pub use secret_provider::{
 };
 pub use secrets::{is_secret_key, redact_value, value_looks_sensitive};
 
+/// Result alias for environment loading and interpolation.
 pub type Result<T> = std::result::Result<T, EnvError>;

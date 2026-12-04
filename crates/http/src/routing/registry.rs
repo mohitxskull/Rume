@@ -31,13 +31,19 @@ mod method_serde {
 /// Information about a registered route (for `rume list:routes`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteInfo {
+    /// HTTP method.
     #[serde(with = "method_serde")]
     pub method: Method,
+    /// Route path template.
     pub path: String,
+    /// Optional route name.
     pub name: Option<String>,
+    /// Path parameter names.
     pub params: Vec<String>,
+    /// Parameter matchers.
     #[serde(default)]
     pub matchers: Vec<(String, Matcher)>,
+    /// Optional request body schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_schema: Option<crate::openapi::spec::OpenApiSchema>,
 }

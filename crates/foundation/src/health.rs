@@ -17,20 +17,29 @@ use tokio::time::timeout;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HealthStatus {
+    /// The check passed.
     Ok,
+    /// The check passed with a warning.
     Warning,
+    /// The check failed.
     Failed,
 }
 
 /// A single health check result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthCheckResult {
+    /// Name of the check.
     pub name: String,
+    /// Outcome status.
     pub status: HealthStatus,
+    /// Human-readable message.
     pub message: String,
+    /// Structured metadata attached to the result.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, serde_json::Value>,
+    /// Whether the result came from the cache.
     pub cached: bool,
+    /// Execution duration in milliseconds, when measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -91,7 +100,9 @@ impl HealthCheckResult {
 
 /// A health check that can be registered.
 pub trait HealthCheck: Send + Sync + std::fmt::Debug {
+    /// Name of the check.
     fn name(&self) -> &str;
+    /// Runs the check.
     fn run(&self) -> Pin<Box<dyn Future<Output = HealthCheckResult> + Send>>;
 }
 
@@ -100,16 +111,22 @@ pub trait HealthCheck: Send + Sync + std::fmt::Debug {
 /// Why: Keeps `rume-foundation` independent of `rume-observability` while
 /// allowing metrics registries to record health check latency and status.
 pub trait HealthCheckObserver: Send + Sync + std::fmt::Debug {
+    /// Records one health check execution.
     fn record_health_check(&self, name: &str, status: HealthStatus, duration: Duration);
 }
 
 /// A full health report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthReport {
+    /// Whether every check passed.
     pub is_healthy: bool,
+    /// Aggregate status string.
     pub status: String,
+    /// RFC 3339 timestamp of completion.
     pub finished_at: String,
+    /// Debug information attached to the report.
     pub debug_info: BTreeMap<String, serde_json::Value>,
+    /// Individual check results.
     pub checks: Vec<HealthCheckResult>,
 }
 

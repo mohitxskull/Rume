@@ -6,32 +6,60 @@ use thiserror::Error;
 /// Errors that can occur while loading and resolving the environment.
 #[derive(Debug, Error)]
 pub enum EnvError {
+    /// An I/O error occurred while reading a file.
     #[error("I/O error while reading {path}: {source}")]
     Io {
+        /// File being read.
         path: PathBuf,
+        /// Underlying I/O error.
         #[source]
         source: std::io::Error,
     },
 
+    /// A `.env` file could not be parsed.
     #[error("failed to parse environment file {path} at line {line}: {message}")]
     Dotenv {
+        /// File being parsed.
         path: PathBuf,
+        /// Line number of the failure.
         line: usize,
+        /// Parse failure message.
         message: String,
     },
 
+    /// A referenced variable was not found during interpolation.
     #[error("failed to interpolate ${{{variable}}}: variable not found")]
-    Interpolation { variable: String },
+    Interpolation {
+        /// Variable that could not be resolved.
+        variable: String,
+    },
 
+    /// Interpolation detected a circular reference.
     #[error("circular reference detected while interpolating ${{{variable}}}")]
-    CircularReference { variable: String },
+    CircularReference {
+        /// Variable involved in the cycle.
+        variable: String,
+    },
 
+    /// Interpolation exceeded its depth limit.
     #[error("maximum interpolation depth ({depth}) exceeded while interpolating ${{{variable}}}")]
-    MaxDepthExceeded { variable: String, depth: usize },
+    MaxDepthExceeded {
+        /// Variable being interpolated.
+        variable: String,
+        /// Configured depth limit.
+        depth: usize,
+    },
 
+    /// Interpolation exceeded its work budget.
     #[error("interpolation budget exceeded while interpolating ${{{variable}}}: {reason}")]
-    BudgetExceeded { variable: String, reason: String },
+    BudgetExceeded {
+        /// Variable being interpolated.
+        variable: String,
+        /// Why the budget was exceeded.
+        reason: String,
+    },
 
+    /// The environment failed validation.
     #[error("failed to validate environment: {0}")]
     Validation(String),
 }

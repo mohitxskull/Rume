@@ -1,6 +1,7 @@
 //! Application builder, lifecycle management, and modular composition for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod app;
 pub mod module;
