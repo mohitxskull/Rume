@@ -505,18 +505,21 @@ async fn search(
 }
 
 fn search_form(value: Option<&str>) -> String {
-    let mut form = String::from(
-        "<form class=\"search\" action=\"/search\" method=\"get\" role=\"search\">\
-         <label for=\"q\">Search the docs</label>\
-         <input id=\"q\" name=\"q\" type=\"search\" placeholder=\"routing, migrations, errors\u{2026}\" required",
-    );
-    if let Some(value) = value {
-        form.push_str(" value=\"");
-        form.push_str(&escape_html(value));
-        form.push('"');
+    html! {
+        <form class="search" action="/search" method="get" role="search">
+            <label for="q">"Search the docs"</label>
+            <input
+                id="q"
+                name="q"
+                type="search"
+                placeholder="routing, migrations, errors…"
+                required
+                @if (let Some(value) = value) { value=(value) }
+            >
+            <button type="submit">"Search"</button>
+        </form>
     }
-    form.push_str("><button type=\"submit\">Search</button></form>");
-    form
+    .into_string()
 }
 
 fn render_groups(site: &DocsSite, link_version: Option<&str>, with_descriptions: bool) -> String {
@@ -535,27 +538,34 @@ fn render_groups(site: &DocsSite, link_version: Option<&str>, with_descriptions:
         None => "/docs/".to_string(),
     };
 
-    let mut out = String::new();
+    let mut out = ViewHtml::empty();
     for (group, pages) in groups {
-        out.push_str("<section class=\"group\"><h2>");
-        out.push_str(&escape_html(group_label(group)));
-        out.push_str("</h2><ul class=\"pages\">");
+        let mut entries = ViewHtml::empty();
         for page in pages {
-            out.push_str("<li><a href=\"");
-            out.push_str(&escape_html(&format!("{prefix}{}", page.slug)));
-            out.push_str("\">");
-            out.push_str(&escape_html(&page.title));
-            out.push_str("</a>");
-            if with_descriptions && let Some(description) = &page.frontmatter.description {
-                out.push_str("<p>");
-                out.push_str(&escape_html(description));
-                out.push_str("</p>");
-            }
-            out.push_str("</li>");
+            let href = format!("{prefix}{}", page.slug);
+            let description = if with_descriptions {
+                page.frontmatter.description.as_deref()
+            } else {
+                None
+            };
+            let description = description
+                .map(|description| html! { <p>{ description }</p> })
+                .unwrap_or_default();
+            entries.push(html! {
+                <li>
+                    <a href=(&href)>{ &page.title }</a>
+                    { description }
+                </li>
+            });
         }
-        out.push_str("</ul></section>");
+        out.push(html! {
+            <section class="group">
+                <h2>{ group_label(group) }</h2>
+                <ul class="pages">{ entries }</ul>
+            </section>
+        });
     }
-    out
+    out.into_string()
 }
 
 fn group_label(group: &str) -> &str {
@@ -914,35 +924,32 @@ fn not_found(site: &DocsSite, status: StatusCode, heading: &str, message: &str) 
 }
 
 fn version_selector(site: &DocsSite, current: &str, slug: &str) -> String {
-    let mut out = String::from(
-        "<nav class=\"versions\" aria-label=\"Documentation version\">\
-         <span class=\"label\">Version</span><ul>",
-    );
+    let mut links = ViewHtml::empty();
     for version in site.versions.iter() {
         let href = if slug.is_empty() {
             format!("/docs/{version}")
         } else {
             format!("/docs/{version}/{slug}")
         };
-        out.push_str("<li><a href=\"");
-        out.push_str(&escape_html(&href));
-        out.push('"');
-        if version == current {
-            out.push_str(" aria-current=\"page\"");
-        }
-        out.push('>');
-        out.push_str(&escape_html(version));
-        out.push_str("</a></li>");
+        links.push(html! {
+            <li>
+                <a href=(&href) @if (version == current) { aria-current="page" }>{ version }</a>
+            </li>
+        });
     }
     let latest = if slug.is_empty() {
         "/docs/latest".to_string()
     } else {
         format!("/docs/latest/{slug}")
     };
-    out.push_str("<li><a href=\"");
-    out.push_str(&escape_html(&latest));
-    out.push_str("\">latest</a></li></ul></nav>");
-    out
+    links.push(html! { <li><a href=(&latest)>"latest"</a></li> });
+    html! {
+        <nav class="versions" aria-label="Documentation version">
+            <span class="label">"Version"</span>
+            <ul>{ links }</ul>
+        </nav>
+    }
+    .into_string()
 }
 
 fn layout(
