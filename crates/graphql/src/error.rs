@@ -7,7 +7,7 @@ use rume_foundation::state::Environment;
 /// Maps a [`rume_foundation::error::AppError`] to an [`async_graphql::Error`] with
 /// structured `code` and `status` extensions.
 pub fn app_error_to_graphql(err: &AppError) -> async_graphql::Error {
-    app_error_to_graphql_in_env(err, &rume_foundation::error::fail_closed_environment())
+    app_error_to_graphql_in_env(err, &Environment::for_error_rendering())
 }
 
 /// Maps an [`AppError`] to an [`async_graphql::Error`] using explicit
@@ -155,5 +155,18 @@ mod tests {
         );
         let expected = serde_json::to_value(&details).expect("details serialize");
         assert_eq!(extension(&graphql, "details"), expected);
+    }
+}
+
+#[cfg(test)]
+mod environment_redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_mapper_uses_the_scoped_environment() {
+        let err = Environment::new("production")
+            .scope(async { app_error_to_graphql(&AppError::internal("secret detail")) })
+            .await;
+        assert!(!err.message.contains("secret detail"));
     }
 }

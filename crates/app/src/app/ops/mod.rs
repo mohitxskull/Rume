@@ -31,6 +31,7 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rume_foundation::error::{ExposeSecret, SecretString};
 use rume_foundation::health::{HealthChecks, HealthReport};
 use rume_foundation::state::{Availability, Environment, Lifecycle};
 use rume_foundation::util::safe_equal;
@@ -83,32 +84,26 @@ enum OpsAuthSource {
     Custom(std::sync::Arc<dyn OpsAuthorizer>),
 }
 
-/// Ops bearer token that redacts itself in `Debug` and zeroizes on drop.
+/// Ops bearer token that redacts itself in `Debug`.
 ///
-/// Why: `rume-app` has no direct `secrecy`/`zeroize` dependency, so this is
-/// the minimal in-crate equivalent of `SecretString`/`Zeroizing`.
+/// `SecretString` zeroizes the backing allocation on drop and never exposes the
+/// value through `Debug` or `Display`.
 #[derive(Clone)]
-struct OpsToken(Vec<u8>);
+struct OpsToken(SecretString);
 
 impl OpsToken {
     fn new(token: impl Into<String>) -> Self {
-        Self(token.into().into_bytes())
+        Self(SecretString::from(token.into()))
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.expose_secret().as_bytes()
     }
 }
 
 impl std::fmt::Debug for OpsToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
-    }
-}
-
-impl Drop for OpsToken {
-    fn drop(&mut self) {
-        self.0.fill(0);
     }
 }
 
@@ -275,6 +270,7 @@ impl OpsState {
         availability: Availability,
         lifecycle: Lifecycle,
         health_checks: HealthChecks,
+        environment: Environment,
     ) -> Self {
         Self {
             manifest,
@@ -282,7 +278,7 @@ impl OpsState {
             lifecycle,
             health_checks,
             started: Instant::now(),
-            environment: Environment::from_env().name().to_string(),
+            environment: environment.name().to_string(),
             path: String::new(),
             capabilities: Vec::new(),
         }
@@ -470,6 +466,7 @@ mod tests {
             Availability::new(),
             Lifecycle::new(),
             HealthChecks::new(),
+            Environment::new("test"),
         )
     }
 

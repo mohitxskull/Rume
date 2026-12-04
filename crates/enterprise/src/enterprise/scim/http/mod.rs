@@ -85,7 +85,17 @@ fn scim_json<T: Serialize>(
 fn scim_error(err: ScimStoreError) -> Response {
     let status =
         StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = err.to_scim_error();
+    let body = match &err {
+        // Why: internal store details can name tables, queries, or row data; log
+        // them server-side and expose an opaque message outside development.
+        ScimStoreError::Internal(detail)
+            if !rume_foundation::state::Environment::for_error_rendering().in_development() =>
+        {
+            tracing::error!(error = %detail, "SCIM store internal error");
+            ScimErrorResponse::new(500, None, Some("An unexpected error occurred."))
+        }
+        _ => err.to_scim_error(),
+    };
     scim_json(status, &body, None, None)
 }
 
@@ -1017,5 +1027,34 @@ mod tests {
         );
         assert_eq!(res_bad_etag.status(), StatusCode::OK);
         assert!(res_bad_etag.headers().get(header::ETAG).is_none());
+    }
+}
+
+#[cfg(test)]
+mod environment_redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_errors_are_redacted_outside_development() {
+        let response = rume_foundation::state::Environment::new("production")
+            .scope(async { scim_error(ScimStoreError::Internal("db password leaked".into())) })
+            .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("db password leaked"), "{text}");
+        assert!(text.contains("unexpected error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn internal_errors_keep_detail_in_development() {
+        let response = rume_foundation::state::Environment::new("development")
+            .scope(async { scim_error(ScimStoreError::Internal("db password leaked".into())) })
+            .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("db password leaked"));
     }
 }

@@ -24,6 +24,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use futures_util::stream::{self, StreamExt};
+use rume_foundation::error::{ExposeSecret, SecretString};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -37,20 +38,9 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Interval between SSE keep-alive comments.
 pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// A bearer token that never appears in `Debug` output and is scrubbed on drop.
+/// A bearer token that never appears in `Debug` output and is zeroized on drop.
 #[derive(Clone)]
-pub struct McpToken(String);
-
-impl Drop for McpToken {
-    fn drop(&mut self) {
-        // Why: `secrecy`/`zeroize` are not dependencies of this crate, so zero the
-        // token's heap buffer in place before it is freed. `black_box` prevents the
-        // compiler from eliding the stores to memory that is about to be released.
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        std::hint::black_box(&bytes);
-    }
-}
+pub struct McpToken(SecretString);
 
 impl McpToken {
     /// Validates and wraps an HTTP bearer token.
@@ -68,12 +58,16 @@ impl McpToken {
                     .to_string(),
             );
         }
-        Ok(Self(token))
+        Ok(Self(SecretString::from(token)))
     }
 
     /// Constant-time comparison against a presented token.
     fn matches(&self, candidate: &str) -> bool {
-        self.0.as_bytes().ct_eq(candidate.as_bytes()).into()
+        self.0
+            .expose_secret()
+            .as_bytes()
+            .ct_eq(candidate.as_bytes())
+            .into()
     }
 }
 

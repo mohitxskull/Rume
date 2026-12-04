@@ -15,6 +15,9 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+// Why: downstream crates (rume-app, rume-ai) keep bearer tokens in secret types
+// but do not depend on `secrecy` directly; re-export the two names they need.
+pub use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use tracing::{error, warn};
 
@@ -292,9 +295,10 @@ impl AppError {
     /// Diagnostic details for [`Self::NotFoundWithDetail`],
     /// [`Self::BadRequest`], [`Self::Conflict`], and [`Self::Internal`] are
     /// only surfaced when `env` is a development environment; any unknown or
-    /// empty environment name fails closed to the production message. Code
-    /// resolving the ambient environment should use [`fail_closed_environment`]
-    /// so an unset environment does not default to development.
+    /// empty environment name fails closed to the production message. Runtime
+    /// code should pass the request-scoped
+    /// [`Environment::for_error_rendering`](crate::state::Environment::for_error_rendering);
+    /// only explicit process-boundary code should use [`fail_closed_environment`].
     pub fn public_message(&self, env: &Environment) -> Cow<'_, str> {
         let development = env.in_development();
         match self {

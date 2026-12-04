@@ -550,6 +550,7 @@ where
                     ctx.availability.clone(),
                     ctx.lifecycle.clone(),
                     ctx.health_checks.clone(),
+                    resolved_environment.clone(),
                 );
                 let ops_router = crate::app::ops::router(ops, state)
                     .map_err(|err| BuildError::Ops(err.to_string()))?;
@@ -577,6 +578,7 @@ where
                     ctx.lifecycle.clone(),
                     ctx.health_checks.clone(),
                     surface,
+                    resolved_environment.clone(),
                 );
                 let dev_router = crate::app::dev::router(dev, state.clone(), &resolved_environment)
                     .map_err(|err| BuildError::Dev(err.to_string()))?;

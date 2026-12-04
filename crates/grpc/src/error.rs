@@ -114,7 +114,10 @@ fn with_metadata(mut status: Status, err: &AppError) -> Status {
 /// placed in the status message in an explicitly configured development
 /// environment.
 pub fn app_error_to_status(err: &AppError) -> Status {
-    app_error_to_status_in_env(err, &rume_foundation::error::fail_closed_environment())
+    app_error_to_status_in_env(
+        err,
+        &rume_foundation::state::Environment::for_error_rendering(),
+    )
 }
 
 /// Maps an [`AppError`] to a canonical [`tonic::Status`] using explicit
@@ -496,5 +499,18 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod environment_redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_mapper_uses_the_scoped_environment() {
+        let status = rume_foundation::state::Environment::new("production")
+            .scope(async { app_error_to_status(&AppError::internal("secret detail")) })
+            .await;
+        assert!(!status.message().contains("secret detail"));
     }
 }

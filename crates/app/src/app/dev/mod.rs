@@ -247,6 +247,7 @@ impl DevState {
         lifecycle: Lifecycle,
         health_checks: HealthChecks,
         surface: DevSurfaceConfig,
+        environment: Environment,
     ) -> Self {
         let DevSurfaceConfig {
             role,
@@ -262,7 +263,7 @@ impl DevState {
                 health_checks,
                 started: Instant::now(),
                 role,
-                environment: Environment::from_env().name().to_string(),
+                environment: environment.name().to_string(),
                 path,
                 traces: Mutex::new(VecDeque::with_capacity(capacity)),
                 capacity: capacity.max(1),
@@ -572,6 +573,7 @@ mod tests {
             Lifecycle::new(),
             HealthChecks::new(),
             DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_capacity(2),
+            Environment::new("test"),
         )
     }
 
@@ -610,6 +612,7 @@ mod tests {
             Lifecycle::new(),
             HealthChecks::new(),
             DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_probes(registry),
+            Environment::new("test"),
         )
     }
 
