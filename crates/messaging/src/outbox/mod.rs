@@ -26,8 +26,8 @@ mod sql;
 pub use error::OutboxError;
 pub use message::{OutboxMessage, OutboxStatus};
 pub use relay::{
-    OutboxRelay, OutboxRelayConfig, OutboxSweeperConfig, RelayHealthCheck, RelayPollResult,
-    RelayStatus,
+    DrainOutcome, OutboxRelay, OutboxRelayConfig, OutboxSweeperConfig, RelayHealthCheck,
+    RelayPollResult, RelayStatus,
 };
 pub use repository::{BoxFuture, OutboxRepository, TransactionalOutbox};
 pub use service::OutboxRelayService;

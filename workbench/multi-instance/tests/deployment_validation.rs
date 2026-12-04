@@ -329,7 +329,7 @@ async fn test_workbench_deployment_validation_multi_instance_concurrent_tenants_
 
     let d_r1 = relay1.drain(Duration::from_secs(5)).await;
     let d_r2 = relay2.drain(Duration::from_secs(5)).await;
-    assert!(d_r1 && d_r2);
+    assert!(d_r1.is_drained() && d_r2.is_drained());
 
     let d_pool1 = pool1.close_and_drain(Duration::from_secs(5)).await;
     let d_pool2 = pool2.close_and_drain(Duration::from_secs(5)).await;

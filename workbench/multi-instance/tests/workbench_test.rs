@@ -397,7 +397,10 @@ async fn test_workbench_full_lifecycle_multitenant_outbox_jobs_and_drain() {
     assert!(drained_worker, "worker must drain cleanly within timeout");
 
     let drained_relay = relay.drain(Duration::from_secs(5)).await;
-    assert!(drained_relay, "relay must drain cleanly within timeout");
+    assert!(
+        drained_relay.is_drained(),
+        "relay must drain cleanly within timeout"
+    );
 
     let drained_pool = pool.close_and_drain(Duration::from_secs(5)).await;
     assert!(

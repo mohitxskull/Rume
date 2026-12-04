@@ -672,21 +672,14 @@ impl<R: OutboxRepository> OutboxRelay<R> {
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.
     ///
-    /// Returns `true` only when fully drained. Fatal errors are logged and
-    /// collapsed to `false`; use [`Self::drain_outcome`] to receive them.
-    pub async fn drain(&self, timeout: Duration) -> bool {
-        self.drain_outcome(timeout).await.is_drained()
-    }
-
-    /// Requests shutdown and drains within `timeout`, preserving the outcome.
-    ///
-    /// Unlike [`Self::drain`], a fatal repository or dispatch error is returned
-    /// as [`DrainOutcome::Failed`] instead of being collapsed into `false`, and
-    /// a timeout is distinguished from a completed drain.
-    pub async fn drain_outcome(&self, timeout: Duration) -> DrainOutcome {
-        match self.try_drain(timeout).await {
-            Ok(true) => DrainOutcome::Drained,
-            Ok(false) => DrainOutcome::TimedOut,
+    /// Returns the typed [`DrainOutcome`] so a timeout is never confused with a
+    /// fatal failure: [`DrainOutcome::Drained`] on success,
+    /// [`DrainOutcome::TimedOut`] when the budget elapsed, or
+    /// [`DrainOutcome::Failed`] carrying the repository/dispatch error (which is
+    /// also logged). Use [`DrainOutcome::into_error`] to recover the error.
+    pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
+        match self.try_drain_outcome(timeout).await {
+            Ok(outcome) => outcome,
             Err(err) => {
                 tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
                 DrainOutcome::Failed(err)
@@ -707,8 +700,8 @@ impl<R: OutboxRepository> OutboxRelay<R> {
     }
 }
 
-/// Outcome of [`OutboxRelay::drain_outcome`] / [`OutboxRelay::try_drain_outcome`].
-#[derive(Debug)]
+/// Outcome of [`OutboxRelay::drain`] / [`OutboxRelay::try_drain_outcome`].
+#[derive(Debug, PartialEq, Eq)]
 pub enum DrainOutcome {
     /// Every pending message was dispatched.
     Drained,
@@ -795,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn drain_preserves_fatal_repository_error() {
         let relay = OutboxRelay::new(Arc::new(FailingRepo), |_msg| async { Ok(()) });
-        let outcome = relay.drain_outcome(Duration::from_millis(50)).await;
+        let outcome = relay.drain(Duration::from_millis(50)).await;
         assert!(!outcome.is_drained());
         match outcome.into_error() {
             Some(OutboxError::Repository(message)) => {
@@ -851,10 +844,9 @@ mod tests {
         }
 
         let relay = OutboxRelay::new(Arc::new(EmptyRepo), |_msg| async { Ok(()) });
-        let outcome = relay.drain_outcome(Duration::from_millis(50)).await;
+        let outcome = relay.drain(Duration::from_millis(50)).await;
+        assert_eq!(outcome, DrainOutcome::Drained);
         assert!(outcome.is_drained());
         assert!(outcome.into_error().is_none());
-        // The bool-compatibility wrapper still reports success.
-        assert!(relay.drain(Duration::from_millis(50)).await);
     }
 }

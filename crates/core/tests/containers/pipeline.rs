@@ -1085,7 +1085,10 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
         worker_ok,
         "worker must drain cleanly under active in-flight work"
     );
-    assert!(relay_ok, "relay must drain cleanly during shutdown");
+    assert!(
+        relay_ok.is_drained(),
+        "relay must drain cleanly during shutdown"
+    );
     assert!(
         pool_ok,
         "pool must cleanly drain connections during shutdown"

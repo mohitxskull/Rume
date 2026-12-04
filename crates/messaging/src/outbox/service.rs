@@ -6,7 +6,7 @@ use rume_foundation::runtime::{
     BoxFuture, RuntimeError, RuntimeHandle, RuntimeService, RuntimeStatus,
 };
 
-use super::relay::OutboxRelay;
+use super::relay::{DrainOutcome, OutboxRelay};
 use super::repository::OutboxRepository;
 
 /// Supervised wrapper around an [`OutboxRelay`] polling loop.
@@ -49,7 +49,19 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
             // applying `timeout` to each step separately could take up to `2 * timeout`.
             let handle = relay.start_owned(interval);
             Ok(RuntimeHandle::new("outbox-relay", move |timeout| {
-                Box::pin(async move { handle.shutdown(timeout).await })
+                Box::pin(async move {
+                    match handle.shutdown_outcome(timeout).await {
+                        DrainOutcome::Drained => true,
+                        DrainOutcome::TimedOut => false,
+                        // Why: `RuntimeHandle` can only report `bool`, so surface a
+                        // fatal drain error in the logs instead of silently returning
+                        // `false` indistinguishable from a timeout.
+                        DrainOutcome::Failed(err) => {
+                            tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
+                            false
+                        }
+                    }
+                })
             }))
         })
     }

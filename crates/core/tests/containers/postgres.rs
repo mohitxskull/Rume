@@ -527,7 +527,7 @@ async fn test_postgres_outbox_relay_pipeline_with_event_bus() {
 
     // Drain outbox relay
     let drained = relay.drain(Duration::from_secs(5)).await;
-    assert!(drained, "relay should drain all messages");
+    assert!(drained.is_drained(), "relay should drain all messages");
 
     // Verify subscriber received all 3 events
     assert_eq!(events_received.load(Ordering::SeqCst), 3);
