@@ -44,6 +44,15 @@ impl Default for GraphQlConfig {
 
 impl GraphQlConfig {
     /// Creates a new [`GraphQlConfig`] with default limits at the given endpoint path.
+    ///
+    /// ```
+    /// use rume_graphql::GraphQlConfig;
+    ///
+    /// let config = GraphQlConfig::new("/api/graphql")
+    ///     .with_graphiql(true)
+    ///     .with_max_depth(Some(8));
+    /// assert_eq!(config.path, "/api/graphql");
+    /// ```
     pub fn new(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),

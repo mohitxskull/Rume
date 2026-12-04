@@ -17,6 +17,17 @@ use tower::{Layer, Service};
 ///
 /// For async task-local [`TraceContext::current()`] scoping inside gRPC handlers, wrap your
 /// gRPC server/router with [`RumeGrpcTraceLayer`].
+///
+/// ```
+/// use rume_grpc::RumeTraceInterceptor;
+/// use tonic::service::Interceptor;
+///
+/// let mut interceptor = RumeTraceInterceptor;
+/// let request = interceptor
+///     .call(tonic::Request::new(()))
+///     .expect("valid metadata");
+/// drop(request);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct RumeTraceInterceptor;
 
