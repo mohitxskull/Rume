@@ -395,6 +395,7 @@ where
             realtime,
             ops,
             dev,
+            dev_probes,
             service_error,
             package_error,
             packages,
@@ -612,15 +613,24 @@ where
             let base = dev.path().to_string();
             ensure_reserved_path_free(&ctx, &base, "dev")?;
 
+            let mut probes = std::collections::BTreeMap::new();
+            for probe in dev_probes {
+                let name = probe.name();
+                if probes.insert(name, probe).is_some() {
+                    return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
+                }
+            }
+
             let manifest = inspection_manifest.expect("built for dev");
+            let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
+                .with_capacity(dev.capacity())
+                .with_probes(probes);
             let state = crate::app::dev::DevState::new(
                 manifest,
                 ctx.availability.clone(),
                 ctx.lifecycle.clone(),
                 ctx.health_checks.clone(),
-                effective_role,
-                base,
-                dev.capacity(),
+                surface,
             );
             let dev_router = crate::app::dev::router(dev, state.clone())
                 .map_err(|err| BuildError::Dev(err.to_string()))?;

@@ -91,6 +91,7 @@
   <button role="tab" data-tab="traces" aria-selected="false">Traces</button>
   <button role="tab" data-tab="health" aria-selected="false">Health</button>
   <button role="tab" data-tab="logs" aria-selected="false">Logs</button>
+  <button role="tab" data-tab="probes" aria-selected="false">Probes</button>
 </nav>
 <main id="main">
   <div id="error"></div>
@@ -122,13 +123,17 @@
     <h1>Process logs</h1>
     <div id="logs" class="logs" aria-live="polite"></div>
   </section>
+  <section data-panel="probes">
+    <h1>Runtime probes</h1>
+    <div id="probes" class="grid"></div>
+  </section>
 </main>
 <script>
 (() => {
   "use strict";
 
   const REFRESH_MS = 2000;
-  const state = { manifest: null, info: null, health: null, traces: [], logs: [], error: null };
+  const state = { manifest: null, info: null, health: null, traces: [], logs: [], probes: {}, error: null };
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -245,6 +250,18 @@
     if (atBottom) node.scrollTop = node.scrollHeight;
   }
 
+  function renderProbes() {
+    const entries = Object.entries(state.probes ?? {});
+    $("#probes").innerHTML = entries.length
+      ? entries
+          .map(
+            ([name, value]) =>
+              `<div class="card"><div class="k">${esc(name)}</div><pre>${esc(JSON.stringify(value, null, 2))}</pre></div>`,
+          )
+          .join("")
+      : `<p class="empty">No probes registered.</p>`;
+  }
+
   function renderStatus() {
     const node = $("#status");
     if (state.error) {
@@ -267,6 +284,7 @@
     renderTraces();
     renderHealth();
     renderLogs();
+    renderProbes();
   }
 
   async function refresh() {
@@ -279,6 +297,15 @@
     if (health.status === "fulfilled") state.health = health.value;
     if (traces.status === "fulfilled") state.traces = traces.value;
     if (logs.status === "fulfilled") state.logs = logs.value.lines ?? [];
+    try {
+      const names = await get("probes");
+      const values = await Promise.all(
+        names.map(async (name) => [name, await get(`probes/${name}`)]),
+      );
+      state.probes = Object.fromEntries(values);
+    } catch {
+      state.probes = {};
+    }
     state.error = results
       .filter((result) => result.status === "rejected")
       .map((result) => String(result.reason))

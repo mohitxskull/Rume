@@ -186,6 +186,51 @@ struct DevInner {
     traces: Mutex<VecDeque<RequestTrace>>,
     capacity: usize,
     next_id: AtomicU64,
+    probes: std::collections::BTreeMap<&'static str, Arc<dyn rume_foundation::runtime::DevProbe>>,
+}
+
+/// Settings for the dev instrumentation surface.
+#[derive(Debug, Clone)]
+pub struct DevSurfaceConfig {
+    /// Runtime role reported by the dashboard.
+    pub role: RuntimeRole,
+    /// Base path of the dev endpoints.
+    pub path: String,
+    /// Number of retained request traces.
+    pub capacity: usize,
+    /// Registered diagnostic probes.
+    pub probes:
+        std::collections::BTreeMap<&'static str, Arc<dyn rume_foundation::runtime::DevProbe>>,
+}
+
+impl DevSurfaceConfig {
+    /// Creates a surface config with the default trace capacity and no probes.
+    pub fn new(role: RuntimeRole, path: impl Into<String>) -> Self {
+        Self {
+            role,
+            path: path.into(),
+            capacity: DEFAULT_TRACE_CAPACITY,
+            probes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Sets the trace ring capacity.
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = capacity.max(1);
+        self
+    }
+
+    /// Attaches registered probes.
+    pub fn with_probes(
+        mut self,
+        probes: std::collections::BTreeMap<
+            &'static str,
+            Arc<dyn rume_foundation::runtime::DevProbe>,
+        >,
+    ) -> Self {
+        self.probes = probes;
+        self
+    }
 }
 
 /// Shared state for the dev endpoints and the request recorder.
@@ -195,16 +240,20 @@ pub struct DevState {
 }
 
 impl DevState {
-    /// Creates dev state from the application registries.
+    /// Creates dev state from the application registries and surface settings.
     pub fn new(
         manifest: Manifest,
         availability: Availability,
         lifecycle: Lifecycle,
         health_checks: HealthChecks,
-        role: RuntimeRole,
-        path: impl Into<String>,
-        capacity: usize,
+        surface: DevSurfaceConfig,
     ) -> Self {
+        let DevSurfaceConfig {
+            role,
+            path,
+            capacity,
+            probes,
+        } = surface;
         Self {
             inner: Arc::new(DevInner {
                 manifest,
@@ -214,10 +263,11 @@ impl DevState {
                 started: Instant::now(),
                 role,
                 environment: Environment::from_env().name().to_string(),
-                path: path.into(),
+                path,
                 traces: Mutex::new(VecDeque::with_capacity(capacity)),
                 capacity: capacity.max(1),
                 next_id: AtomicU64::new(1),
+                probes,
             }),
         }
     }
@@ -340,6 +390,8 @@ where
         .route(&path("/info"), get(info))
         .route(&path("/health"), get(health))
         .route(&path("/traces"), get(traces))
+        .route(&path("/probes"), get(probes_index))
+        .route(&path("/probes/{name}"), get(probe))
         .layer(Extension(state))
         .layer(axum::middleware::from_fn_with_state(auth, require_auth)))
 }
@@ -429,6 +481,69 @@ async fn traces(
     axum::Json(state.traces(limit).await)
 }
 
+/// Maximum serialized size of one probe snapshot.
+pub const MAX_PROBE_BYTES: usize = 256 * 1024;
+
+async fn probes_index(Extension(state): Extension<DevState>) -> impl IntoResponse {
+    axum::Json(
+        state
+            .inner
+            .probes
+            .keys()
+            .copied()
+            .collect::<Vec<&'static str>>(),
+    )
+}
+
+async fn probe(
+    Extension(state): Extension<DevState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let Some(probe) = state.inner.probes.get(name.as_str()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "unknown probe" })),
+        )
+            .into_response();
+    };
+
+    let value = probe.snapshot().await;
+    let body = match serde_json::to_vec(&value) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::error!(probe = probe.name(), error = %err, "failed to serialize dev probe");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": "failed to serialize probe" })),
+            )
+                .into_response();
+        }
+    };
+
+    if body.len() > MAX_PROBE_BYTES {
+        tracing::warn!(
+            probe = probe.name(),
+            bytes = body.len(),
+            "dev probe snapshot exceeds the response bound"
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(serde_json::json!({
+                "error": "probe snapshot exceeds the response bound",
+                "probe": probe.name(),
+                "limit": MAX_PROBE_BYTES,
+            })),
+        )
+            .into_response();
+    }
+
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -449,14 +564,46 @@ mod tests {
             Availability::new(),
             Lifecycle::new(),
             HealthChecks::new(),
-            RuntimeRole::Server,
-            DEFAULT_PATH,
-            2,
+            DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_capacity(2),
         )
     }
 
     fn app(config: DevConfig, state: DevState) -> Router<()> {
         router::<()>(config, state).expect("dev router")
+    }
+
+    #[derive(Debug)]
+    struct TestProbe {
+        name: &'static str,
+        value: serde_json::Value,
+    }
+
+    impl rume_foundation::runtime::DevProbe for TestProbe {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn snapshot(&self) -> rume_foundation::runtime::BoxFuture<'_, serde_json::Value> {
+            let value = self.value.clone();
+            Box::pin(async move { value })
+        }
+    }
+
+    fn state_with_probes(probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>) -> DevState {
+        let mut registry = std::collections::BTreeMap::new();
+        for probe in probes {
+            registry.insert(probe.name(), probe);
+        }
+        let manifest = ManifestBuilder::new(ProjectInfo::new("test-app"))
+            .build()
+            .expect("manifest");
+        DevState::new(
+            manifest,
+            Availability::new(),
+            Lifecycle::new(),
+            HealthChecks::new(),
+            DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_probes(registry),
+        )
     }
 
     fn authorized(uri: &str) -> Request<Body> {
@@ -534,6 +681,43 @@ mod tests {
                 .expect("response");
             assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn serves_registered_probes_and_rejects_unknown_names() {
+        let state = state_with_probes(vec![Arc::new(TestProbe {
+            name: "demo",
+            value: serde_json::json!({ "ok": true }),
+        })]);
+        let app = app(DevConfig::at(DEFAULT_PATH).token("dev-token"), state);
+
+        let response = app
+            .clone()
+            .oneshot(authorized("/_rume/dev/probes"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(String::from_utf8_lossy(&body), r#"["demo"]"#);
+
+        let response = app
+            .clone()
+            .oneshot(authorized("/_rume/dev/probes/demo"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(String::from_utf8_lossy(&body), r#"{"ok":true}"#);
+
+        let response = app
+            .oneshot(authorized("/_rume/dev/probes/missing"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

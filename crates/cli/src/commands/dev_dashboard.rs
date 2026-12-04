@@ -318,6 +318,9 @@ mod tests {
         let (status, html) = raw_get(dashboard.addr, "/").await;
         assert_eq!(status, 200);
         assert!(html.contains("Rume <span class=\"muted\">dev</span>"));
+        assert!(html.contains("data-tab=\"probes\""));
+        assert!(html.contains("data-panel=\"probes\""));
+        assert!(html.contains("get(\"probes\")"));
         assert!(
             !html.contains("dev-token"),
             "token must never reach the page"

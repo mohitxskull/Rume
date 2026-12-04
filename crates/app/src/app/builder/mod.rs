@@ -368,6 +368,8 @@ where
     ops: Option<crate::app::ops::OpsConfig>,
     /// Optional development instrumentation surface.
     dev: Option<crate::app::dev::DevConfig>,
+    /// Development probes registered by the application.
+    dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
     /// Registered one-off application tasks.
     tasks: crate::app::task::TaskRegistry<E, C, S>,
     /// Deferred duplicate-task registration error surfaced during task execution.
@@ -433,6 +435,7 @@ where
             // dashboard works without app boilerplate. The dev router still
             // refuses to mount in production and still requires the token.
             dev: crate::app::dev::DevConfig::from_env(),
+            dev_probes: Vec::new(),
             tasks: crate::app::task::TaskRegistry::new(),
             task_error: None,
             service_error: None,
@@ -862,6 +865,14 @@ where
     /// a bounded ring of request traces for the `rume dev` dashboard.
     pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
         self.dev = Some(config);
+        self
+    }
+
+    /// Registers a read-only diagnostic probe for the dev dashboard.
+    ///
+    /// Probe names must be unique; a duplicate fails the build.
+    pub fn dev_probe(mut self, probe: impl rume_foundation::runtime::DevProbe) -> Self {
+        self.dev_probes.push(Arc::new(probe));
         self
     }
 

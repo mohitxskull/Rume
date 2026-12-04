@@ -1826,6 +1826,33 @@ async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
     assert!(matches!(err, BuildError::Ops(_)));
 }
 
+#[derive(Debug)]
+struct NamedDevProbe(&'static str);
+
+impl rume_foundation::runtime::DevProbe for NamedDevProbe {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn snapshot(&self) -> rume_foundation::runtime::BoxFuture<'_, serde_json::Value> {
+        Box::pin(async { serde_json::json!({ "probe": self.0 }) })
+    }
+}
+
+#[tokio::test]
+async fn duplicate_dev_probes_fail_the_build() {
+    use crate::app::dev::DevConfig;
+
+    let err = RumeBuilder::new(test_ctx())
+        .dev(DevConfig::at("/_rume/dev").token("token"))
+        .dev_probe(NamedDevProbe("same"))
+        .dev_probe(NamedDevProbe("same"))
+        .into_test_parts()
+        .map(|_| ())
+        .expect_err("duplicate dev probe must fail");
+    assert!(matches!(err, BuildError::Dev(_)));
+}
+
 #[tokio::test]
 async fn dev_surface_mounts_with_token_and_records_request_traces() {
     use crate::app::dev::DevConfig;

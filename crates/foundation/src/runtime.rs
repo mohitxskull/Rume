@@ -205,6 +205,18 @@ pub trait RuntimeService: fmt::Debug + Send + Sync + 'static {
     }
 }
 
+/// A named, read-only diagnostic snapshot exposed by the dev dashboard.
+///
+/// Probes are values registered on the application builder; there is no
+/// global registry. Implementations must redact secrets and bound their output.
+pub trait DevProbe: fmt::Debug + Send + Sync + 'static {
+    /// Stable probe name used as the URL segment and dashboard label.
+    fn name(&self) -> &'static str;
+
+    /// Current snapshot. Must not include secrets or raw backend errors.
+    fn snapshot(&self) -> BoxFuture<'_, serde_json::Value>;
+}
+
 /// Owns a set of runtime services and starts them in registration order.
 #[derive(Default, Clone)]
 pub struct RuntimeSupervisor {
