@@ -83,7 +83,7 @@ pub mod prelude;
 #[cfg(feature = "model")]
 pub mod model {
     pub use rume_data::model::*;
-    pub use rume_macros::Model;
+    pub use rume_macros::{Fill, Model};
 }
 
 /// OpenAPI v3.1 specification, docs UI, and `HasOpenApiSchema` derive.

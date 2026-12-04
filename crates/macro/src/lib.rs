@@ -11,6 +11,7 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token, Visibility, parse_macro_input};
 
+mod fill;
 mod from_row;
 mod live;
 mod model;
@@ -806,6 +807,12 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Model, attributes(model, key, column, default))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     model::expand(input)
+}
+
+/// Derives a `<Model>Create::fill` method from an input struct.
+#[proc_macro_derive(Fill, attributes(fills, fill))]
+pub fn derive_fill(input: TokenStream) -> TokenStream {
+    fill::expand(input)
 }
 
 #[cfg(test)]

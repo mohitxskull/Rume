@@ -208,4 +208,55 @@ mod sqlite {
             vec![1, 4]
         );
     }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn write_builders_round_trip_on_sqlite() {
+        use rume_data::model::{ModelCreate, ModelUpdate, fetch_by_key};
+        use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        backend
+            .execute(
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, \
+                 views INTEGER NOT NULL DEFAULT 0, published_at TEXT)",
+            )
+            .await
+            .expect("schema");
+
+        let created = ModelCreate::<Post>::new(["title"])
+            .set("title", "Hello")
+            .execute(&backend)
+            .await
+            .expect("insert");
+        assert_eq!(created.id, 1);
+        assert_eq!(created.title, "Hello");
+        assert_eq!(created.views, 0);
+        assert_eq!(created.published_at, None);
+
+        let missing = ModelCreate::<Post>::new(["title"])
+            .execute(&backend)
+            .await
+            .expect_err("missing required column");
+        assert!(
+            missing.to_string().contains("missing required column"),
+            "{missing}"
+        );
+
+        let unknown = ModelCreate::<Post>::new(["title"]).set("nope", "x");
+        assert!(unknown.build_insert(SqlDialect::Sqlite).is_err());
+
+        let updated = ModelUpdate::<Post>::new("id", created.id)
+            .set("title", "Updated")
+            .execute(&backend)
+            .await
+            .expect("update");
+        assert_eq!(updated.title, "Updated");
+
+        let fetched = fetch_by_key::<Post, _>(&backend, DbValue::Int(created.id))
+            .await
+            .expect("fetch")
+            .expect("exists");
+        assert_eq!(fetched.title, "Updated");
+    }
 }

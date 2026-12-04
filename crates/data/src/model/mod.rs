@@ -32,17 +32,21 @@
 mod column;
 mod condition;
 mod query;
+mod write;
 
 pub use column::{Column, Order, OrderDirection};
 pub use condition::Condition;
 pub use query::ModelQuery;
+pub use write::{ModelCreate, ModelUpdate, fetch_by_key};
 
 // Re-exported so derive-generated code and downstream models can reference the
 // runtime surface through one stable path (e.g. `rume::model::DbRow`).
+pub use crate::persistence::builder::BuiltQuery;
 pub use crate::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, FromDbValue, FromRow, PersistenceError,
     SqlDialect,
 };
+pub use rume_foundation::error::AppError;
 
 /// A struct-backed database row with a table, columns, and a primary key.
 ///

@@ -74,7 +74,7 @@ pub use crate::tls::AcmeConfig;
 pub use crate::tls::TlsConfig;
 pub use crate::upload::ValidatedMultipart;
 pub use crate::validation::{
-    Validated, ValidatedForm, ValidatedJson, ValidatedPath, ValidatedQuery,
+    Valid, Validated, ValidatedForm, ValidatedJson, ValidatedPath, ValidatedQuery,
 };
 pub use crate::webhooks::{
     VerifyWebhookSignatureLayer, WebhookDispatcher, WebhookEndpoint, WebhookSignatureConfig,

@@ -1,5 +1,5 @@
 use rume_data::model::{DbRow, DbValue, FromRow, SqlDialect};
-use rume_macros::Model;
+use rume_macros::{Fill, Model};
 
 #[derive(Debug, PartialEq, Model)]
 #[model(table = "posts", crate = "rume_data::model")]
@@ -12,6 +12,17 @@ struct Post {
     #[default]
     views: i64,
     body: Option<String>,
+}
+
+#[derive(Fill)]
+#[fills(Post)]
+struct NewPost {
+    title: String,
+    #[fill(column = "is_admin")]
+    admin: bool,
+    #[fill(skip)]
+    #[allow(dead_code)]
+    tags: Vec<String>,
 }
 
 #[test]
@@ -62,5 +73,71 @@ fn model_derive_hydrates_rows_and_defaults_missing_columns() {
             views: 0,
             body: None,
         }
+    );
+}
+
+#[test]
+fn model_derive_generates_typed_insert_and_update_builders() {
+    let create = Post::create().id(1).title("Hello").admin(true);
+    assert!(create.missing().is_empty());
+    let insert = create.build_insert(SqlDialect::Postgres).expect("insert");
+    assert_eq!(
+        insert.sql,
+        "INSERT INTO \"posts\" (\"id\", \"is_admin\", \"title\") VALUES ($1, $2, $3)"
+    );
+    assert_eq!(
+        insert.params,
+        vec![
+            DbValue::Int(1),
+            DbValue::Bool(true),
+            DbValue::Text("Hello".into())
+        ]
+    );
+
+    let missing = Post::create().title("only title").missing();
+    assert_eq!(missing, ["id", "is_admin"]);
+
+    let post = Post {
+        id: 7,
+        title: "old".into(),
+        admin: false,
+        views: 3,
+        body: None,
+    };
+    let update = post
+        .update()
+        .title("new")
+        .build_update(SqlDialect::Sqlite)
+        .expect("update");
+    assert_eq!(
+        update.sql,
+        "UPDATE \"posts\" SET \"title\" = ? WHERE \"id\" = ?"
+    );
+    assert_eq!(
+        update.params,
+        vec![DbValue::Text("new".into()), DbValue::Int(7)]
+    );
+}
+
+#[test]
+fn fill_derive_sets_matching_and_renamed_columns() {
+    let create = Post::create().id(1).fill(NewPost {
+        title: "Filled".into(),
+        admin: true,
+        tags: vec!["ignored".into()],
+    });
+
+    let insert = create.build_insert(SqlDialect::Sqlite).expect("insert");
+    assert_eq!(
+        insert.sql,
+        "INSERT INTO \"posts\" (\"id\", \"is_admin\", \"title\") VALUES (?, ?, ?)"
+    );
+    assert_eq!(
+        insert.params,
+        vec![
+            DbValue::Int(1),
+            DbValue::Bool(true),
+            DbValue::Text("Filled".into())
+        ]
     );
 }

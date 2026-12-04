@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 use axum::extract::rejection::{FormRejection, JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
-use garde::Validate;
+pub use garde::Validate;
 
 use crate::openapi::spec::{HasOpenApiSchema, OpenApiSchema};
 use rume_foundation::error::{AppError, ValidationErrorDetail};
@@ -108,6 +108,12 @@ where
 pub struct Validated<T>(pub T);
 
 impl_wrapper_traits!(Validated);
+
+/// Alias for [`Validated`] used by model/input documentation.
+///
+/// Validates a JSON body with `#[derive(Validate)]` from
+/// [`garde`](https://docs.rs/garde) before the handler runs.
+pub type Valid<T> = Validated<T>;
 
 impl<T, S> FromRequest<S> for Validated<T>
 where
