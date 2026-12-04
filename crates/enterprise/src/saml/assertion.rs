@@ -1,4 +1,5 @@
 use super::verify::{SamlError, SamlSignatureVerifier};
+use chrono::{DateTime, Utc};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
@@ -21,7 +22,6 @@ enum XmlNs {
 #[derive(Default)]
 struct AssertionFields {
     subject: Option<String>,
-    audiences: Vec<String>,
     audience_restrictions: Vec<Vec<String>>,
     attributes: BTreeMap<String, Vec<String>>,
 }
@@ -63,10 +63,9 @@ fn resolve_general_ref(raw_ref: &quick_xml::events::BytesRef<'_>) -> Result<Stri
 pub struct SamlSubjectConfirmationData {
     /// ACS recipient URL (`Recipient` attribute).
     pub recipient: Option<String>,
-    /// Confirmation expiration timestamp (`NotOnOrAfter` attribute, epoch seconds).
-    pub not_on_or_after: Option<u64>,
-    /// Subsecond nanoseconds (`0..1_000_000_000`) for `not_on_or_after`.
-    pub not_on_or_after_subsec_nanos: u32,
+    /// Confirmation expiration timestamp (`NotOnOrAfter` attribute), with
+    /// subsecond precision preserved.
+    pub not_on_or_after: Option<DateTime<Utc>>,
     /// Correlated AuthnRequest ID (`InResponseTo` attribute).
     pub in_response_to: Option<String>,
 }
@@ -79,10 +78,10 @@ pub struct SamlAssertion {
     pub issuer: String,
     /// Authenticated subject (e.g. NameID email).
     pub subject: String,
-    /// Flattened audience URIs across all `<AudienceRestriction>` elements.
-    pub audiences: Vec<String>,
     /// Grouped `<AudienceRestriction>` elements (SAML 2.0 Core §2.5.1.4:
     /// OR within each restriction group, AND across all restriction groups).
+    ///
+    /// Flatten with [`Self::audiences`].
     pub audience_restrictions: Vec<Vec<String>>,
     /// Destination endpoint URI.
     pub destination: Option<String>,
@@ -96,29 +95,58 @@ pub struct SamlAssertion {
     /// Parsed bearer `<saml:SubjectConfirmationData>` alternatives (SAML 2.0 Web Browser SSO
     /// permits multiple bearer confirmations and succeeds if at least one satisfies all checks).
     pub subject_confirmations: Vec<SamlSubjectConfirmationData>,
-    /// NotBefore epoch seconds condition.
-    pub not_before: Option<u64>,
-    /// Subsecond nanoseconds (`0..1_000_000_000`) for `not_before`.
-    pub not_before_subsec_nanos: u32,
-    /// NotOnOrAfter epoch seconds condition.
-    pub not_on_or_after: Option<u64>,
-    /// Subsecond nanoseconds (`0..1_000_000_000`) for `not_on_or_after`.
-    pub not_on_or_after_subsec_nanos: u32,
+    /// NotBefore condition, with subsecond precision preserved.
+    pub not_before: Option<DateTime<Utc>>,
+    /// NotOnOrAfter condition, with subsecond precision preserved.
+    pub not_on_or_after: Option<DateTime<Utc>>,
     /// Extracted user claims and attributes.
     pub attributes: BTreeMap<String, Vec<String>>,
-    /// Whether this assertion was produced after cryptographic signature verification.
-    ///
-    /// Kept private so callers cannot forge verified status on an assertion parsed via
-    /// [`SamlParser::parse_unverified`].
-    signature_verified: bool,
 }
 
 impl SamlAssertion {
-    /// Returns `true` if this assertion was produced by a signature-verified parse
-    /// ([`SamlParser::parse_signed`] or [`SamlParser::parse_with_verifier`]).
-    pub fn is_signature_verified(&self) -> bool {
-        self.signature_verified
+    /// Flattened audience URIs across all `<AudienceRestriction>` elements.
+    pub fn audiences(&self) -> impl Iterator<Item = &str> {
+        self.audience_restrictions
+            .iter()
+            .flatten()
+            .map(String::as_str)
     }
+}
+
+/// A SAML assertion whose XML signature has been verified.
+///
+/// Only [`SamlParser::parse_signed`] and [`SamlParser::parse_with_verifier`] can
+/// construct this type, and every validation API requires it, so an unverified
+/// [`SamlAssertion`] cannot be validated by mistake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSamlAssertion(SamlAssertion);
+
+impl VerifiedSamlAssertion {
+    /// Returns the underlying parsed assertion.
+    pub fn into_inner(self) -> SamlAssertion {
+        self.0
+    }
+
+    /// Returns `true`: this type exists only after signature verification.
+    pub fn is_signature_verified(&self) -> bool {
+        true
+    }
+}
+
+impl std::ops::Deref for VerifiedSamlAssertion {
+    type Target = SamlAssertion;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Converts parsed epoch `(seconds, nanos)` into a UTC timestamp.
+pub(crate) fn epoch_datetime(secs: u64, nanos: u32) -> Result<DateTime<Utc>, SamlError> {
+    let secs = i64::try_from(secs)
+        .map_err(|_| SamlError::Malformed("timestamp exceeds the supported range".to_string()))?;
+    DateTime::from_timestamp(secs, nanos)
+        .ok_or_else(|| SamlError::Malformed("timestamp is out of range".to_string()))
 }
 /// Parses an ISO 8601 / RFC 3339 timestamp strictly, returning `(epoch_secs, subsec_nanos)`.
 pub(crate) fn parse_iso8601_strict_parts(s: &str) -> Result<(u64, u32), SamlError> {
@@ -175,8 +203,8 @@ impl SamlParser {
     pub fn parse_signed(
         xml: &str,
         verifier: &dyn SamlSignatureVerifier,
-    ) -> Result<SamlAssertion, SamlError> {
-        Self::parse_internal(xml, Some(verifier), false)
+    ) -> Result<VerifiedSamlAssertion, SamlError> {
+        Self::parse_internal(xml, Some(verifier), false).map(VerifiedSamlAssertion)
     }
 
     /// Parses an XML string containing a SAML 2.0 Assertion using a namespace-aware XML parser
@@ -184,9 +212,9 @@ impl SamlParser {
     pub fn parse_with_verifier(
         xml: &str,
         verifier: Option<&dyn SamlSignatureVerifier>,
-    ) -> Result<SamlAssertion, SamlError> {
+    ) -> Result<VerifiedSamlAssertion, SamlError> {
         match verifier {
-            Some(v) => Self::parse_internal(xml, Some(v), false),
+            Some(v) => Self::parse_internal(xml, Some(v), false).map(VerifiedSamlAssertion),
             None => Err(SamlError::MissingSignatureVerifier),
         }
     }
@@ -218,10 +246,8 @@ impl SamlParser {
         let mut active_capture: Option<ActiveTextCapture> = None;
         let mut fields = AssertionFields::default();
         let mut has_conditions = false;
-        let mut not_before: Option<u64> = None;
-        let mut not_before_subsec_nanos: u32 = 0;
-        let mut not_on_or_after: Option<u64> = None;
-        let mut not_on_or_after_subsec_nanos: u32 = 0;
+        let mut not_before: Option<DateTime<Utc>> = None;
+        let mut not_on_or_after: Option<DateTime<Utc>> = None;
         let mut has_authn_statement = false;
         let mut current_authn_stmt_has_instant = false;
 
@@ -469,12 +495,10 @@ impl SamlParser {
                             for (k, v) in &parsed_attrs {
                                 if k == "NotBefore" {
                                     let (secs, nanos) = parse_iso8601_strict_parts(v)?;
-                                    not_before = Some(secs);
-                                    not_before_subsec_nanos = nanos;
+                                    not_before = Some(epoch_datetime(secs, nanos)?);
                                 } else if k == "NotOnOrAfter" {
                                     let (secs, nanos) = parse_iso8601_strict_parts(v)?;
-                                    not_on_or_after = Some(secs);
-                                    not_on_or_after_subsec_nanos = nanos;
+                                    not_on_or_after = Some(epoch_datetime(secs, nanos)?);
                                 }
                             }
                         } else if local_name == "AudienceRestriction"
@@ -524,8 +548,7 @@ impl SamlParser {
                                         scd.recipient = Some(v.clone());
                                     } else if k == "NotOnOrAfter" {
                                         let (secs, nanos) = parse_iso8601_strict_parts(v)?;
-                                        scd.not_on_or_after = Some(secs);
-                                        scd.not_on_or_after_subsec_nanos = nanos;
+                                        scd.not_on_or_after = Some(epoch_datetime(secs, nanos)?);
                                     } else if k == "InResponseTo" {
                                         scd.in_response_to = Some(v.clone());
                                     }
@@ -644,7 +667,6 @@ impl SamlParser {
                                     } else {
                                         fields.audience_restrictions.push(vec![text.clone()]);
                                     }
-                                    fields.audiences.push(text);
                                 }
                                 TextTarget::AttributeValue => {
                                     if let Some(attr_name) = capture.attr_name {
@@ -831,7 +853,6 @@ impl SamlParser {
             id,
             issuer,
             subject,
-            audiences: fields.audiences,
             audience_restrictions: fields.audience_restrictions,
             destination,
             has_response_envelope,
@@ -839,11 +860,8 @@ impl SamlParser {
             has_authn_statement,
             subject_confirmations,
             not_before,
-            not_before_subsec_nanos,
             not_on_or_after,
-            not_on_or_after_subsec_nanos,
             attributes: fields.attributes,
-            signature_verified: signed_mode,
         })
     }
 }

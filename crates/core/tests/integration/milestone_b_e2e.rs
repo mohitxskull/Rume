@@ -706,17 +706,17 @@ async fn e2e_saml_xmldsig_rsa_sha256_and_async_replay_protection() {
     assert!(assertion.is_signature_verified());
     assert_eq!(assertion.subject, "alice@rume.test");
 
-    let cfg = SamlValidationConfig {
-        expected_audience: Some("https://sp.rume.test"),
-        expected_issuer: Some("https://idp.rume.test"),
-        expected_destination: Some("https://sp.rume.test/acs"),
-        expected_recipient: Some("https://sp.rume.test/acs"),
-        expected_in_response_to: Some("_req_e2e"),
-        clock_skew_secs: 10,
-        ..Default::default()
-    };
-    let async_cache =
-        SyncReplayCacheAdapter::new(Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30)));
+    let replay_cache = Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30));
+    let cfg = SamlValidationConfig::new(
+        "https://sp.rume.test",
+        "https://idp.rume.test",
+        "https://sp.rume.test/acs",
+        replay_cache.as_ref(),
+    )
+    .with_destination("https://sp.rume.test/acs")
+    .with_in_response_to("_req_e2e")
+    .with_clock_skew(10);
+    let async_cache = SyncReplayCacheAdapter::new(replay_cache.clone());
 
     // First validation succeeds.
     SamlParser::validate_browser_sso_async(&assertion, 500, &cfg, &async_cache)

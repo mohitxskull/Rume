@@ -62,8 +62,8 @@ mod saml_tests {
         assert_eq!(assertion.issuer, "https://idp.enterprise.com/saml");
         assert_eq!(assertion.subject, "bob@enterprise.com");
         assert_eq!(
-            assertion.audiences,
-            vec!["https://sp.myapp.io/saml/metadata".to_string()]
+            assertion.audiences().collect::<Vec<_>>(),
+            vec!["https://sp.myapp.io/saml/metadata"]
         );
 
         let dept = assertion.attributes.get("department").unwrap();
@@ -108,8 +108,8 @@ mod saml_tests {
         assert!(assertion.not_before.is_some());
         assert!(assertion.not_on_or_after.is_some());
 
-        let nb = assertion.not_before.unwrap();
-        let noa = assertion.not_on_or_after.unwrap();
+        let nb = assertion.not_before.unwrap().timestamp() as u64;
+        let noa = assertion.not_on_or_after.unwrap().timestamp() as u64;
         assert!(nb < noa);
 
         // Before NotBefore: returns NotYetValid
@@ -353,11 +353,13 @@ mod saml_tests {
         let expected_utc_noa = parse_iso8601_strict("2026-11-02T14:00:00Z").unwrap();
 
         assert_eq!(
-            nb, expected_utc_nb,
+            nb.timestamp() as u64,
+            expected_utc_nb,
             "timezone offset must be converted to UTC"
         );
         assert_eq!(
-            noa, expected_utc_noa,
+            noa.timestamp() as u64,
+            expected_utc_noa,
             "timezone offset must be converted to UTC"
         );
     }

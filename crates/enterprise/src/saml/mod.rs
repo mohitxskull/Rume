@@ -20,7 +20,10 @@ pub mod redis_replay;
 mod verify;
 pub mod xmldsig;
 
-pub use assertion::{SamlAssertion, SamlParser, SamlSubjectConfirmationData, parse_iso8601_strict};
+pub use assertion::{
+    SamlAssertion, SamlParser, SamlSubjectConfirmationData, VerifiedSamlAssertion,
+    parse_iso8601_strict,
+};
 #[cfg(feature = "redis")]
 pub use redis_replay::RedisSamlReplayCache;
 pub use redis_replay::{AsyncSamlReplayCache, SyncReplayCacheAdapter};
