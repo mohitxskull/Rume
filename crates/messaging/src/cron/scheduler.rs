@@ -78,12 +78,14 @@ impl<J: Job> Job for CronIdempotentJob<J> {
     }
 }
 
+#[derive(Clone)]
 struct RegisteredCronJob {
     spec: CronJobSpec,
     handler: CronHandler,
 }
 
 /// Leader-elected cron scheduler ensuring each recurring job runs once per cluster.
+#[derive(Clone)]
 pub struct CronScheduler {
     elector: Arc<dyn LeaderElector>,
     role: String,
@@ -541,6 +543,34 @@ impl Drop for CronSchedulerHandle {
         let _ = self.election_shutdown_tx.send(true);
         self.job_tasks.abort_all();
         self.election_task.abort();
+    }
+}
+
+impl rume_foundation::runtime::RuntimeService for CronScheduler {
+    fn name(&self) -> &'static str {
+        "cron"
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        rume_foundation::runtime::RuntimeRole::Scheduler
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        // Why: `CronScheduler::start` consumes the scheduler, so the supervised
+        // service starts a clone and hands its shutdown handle to the runtime.
+        let scheduler = self.clone();
+        Box::pin(async move {
+            let handle = scheduler.start();
+            Ok(rume_foundation::runtime::RuntimeHandle::new(
+                "cron",
+                move |timeout| Box::pin(async move { handle.shutdown(timeout).await.is_ok() }),
+            ))
+        })
     }
 }
 

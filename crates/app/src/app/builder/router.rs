@@ -5,7 +5,7 @@ use super::PackageAssetMount;
 use super::middleware::{apply_middleware_pipeline, validate_middleware_config};
 use super::{BuildError, RumeBuilder};
 use crate::app::context::AppContext;
-use crate::package::{PackageContext, PackageError};
+use crate::package::PackageError;
 use rume_http::routing::RouteRegistry;
 use std::sync::Arc;
 
@@ -363,10 +363,15 @@ where
     /// Build the router and return the finalized [`AppContext`] carrying all
     /// module-registered routes and health checks.
     fn build_router_with_ctx(
-        self,
+        mut self,
         ctx: AppContext<E, C, S>,
     ) -> Result<BuiltRouterWithCtx<E, C, S>, BuildError> {
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        // Why: config defaults and health-check registration mutate the context
+        // that will be bound as state, so run the shared preflight against the
+        // caller-provided context rather than the builder's original clone.
+        self.ctx = ctx;
+        let resolved = self.prepare_application(false)?;
+        let ctx = self.ctx.clone();
         self.build_router_with_resolved(ctx, &resolved.startup)
     }
 
@@ -397,61 +402,22 @@ where
             ops,
             dev,
             dev_probes,
-            service_error,
-            package_error,
             packages,
-            package_boots,
             #[cfg(feature = "static-embed")]
             package_assets,
-            config_defaults,
+            tasks,
             ..
         } = self;
 
-        if let Some(err) = service_error {
-            return Err(BuildError::Service(err));
-        }
-        if let Some(err) = package_error {
-            return Err(BuildError::Package(err));
-        }
-
-        // Package config defaults run before the application's values are
-        // considered: each closure only fills missing entries, so application
-        // configuration always wins.
-        for default in config_defaults {
-            if !(default.apply)(&mut ctx.config as &mut dyn std::any::Any) {
-                return Err(BuildError::Package(PackageError::ConfigDefault {
-                    package: default.package,
-                    expected_type: default.expected_type,
-                    message: "application config type does not match this package default"
-                        .to_string(),
-                }));
-            }
-        }
-
         // --- Step 1: Module preflight & route mounting ---
+        // Service/package validation, config defaults, health-check registration,
+        // and package boot hooks already ran in `prepare_application`.
         let app_routes = route_registry
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
         let (module_axum, module_routes) =
             collect_and_validate_routes(startup_modules, &app_routes)?;
-        for m in startup_modules {
-            m.register_health_checks(&mut ctx.health_checks);
-        }
-
-        // Package boot hooks run once, after every package has registered and
-        // the module graph/health checks are known, but before serving traffic.
-        for (package, version, boot) in package_boots {
-            let package_ctx = PackageContext {
-                package,
-                version,
-                paths: ctx.paths.clone(),
-                availability: ctx.availability.clone(),
-                lifecycle: ctx.lifecycle.clone(),
-                services: ctx.services.clone(),
-            };
-            boot(package_ctx).map_err(BuildError::Package)?;
-        }
 
         let router = merge_module_router(router, module_axum)?;
         {
@@ -541,11 +507,12 @@ where
         // must not be gated by tenant/auth middleware.
         if ops.is_some() || dev.is_some() {
             let modules = super::inspect::module_entries(startup_modules);
+            let tasks = super::inspect::task_entries(&tasks.list());
             let manifest = super::inspect::assemble(
                 &ctx.paths,
                 &modules,
                 &packages,
-                &[],
+                &tasks,
                 ctx.route_registry.routes(),
             )
             .map_err(|err| BuildError::Ops(err.to_string()))?;

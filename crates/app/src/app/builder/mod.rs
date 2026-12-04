@@ -25,7 +25,7 @@ use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
 use crate::package::{
-    PackageBoot, PackageConfigDefault, PackageError, RUME_VERSION, RumePackage,
+    PackageBoot, PackageConfigDefault, PackageContext, PackageError, RUME_VERSION, RumePackage,
     rume_version_matches,
 };
 use crate::service::ServiceError;
@@ -468,6 +468,8 @@ where
     http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
     /// Maximum time to wait for all shutdown hooks before force-terminating.
     shutdown_timeout: Duration,
+    /// Optional delay before draining anything during shutdown.
+    shutdown_pre_drain_delay: Duration,
     /// Transport-level maximum request body size in bytes (default: 2 MiB; `None` disables the cap).
     body_limit: Option<usize>,
     /// Optional fail-closed CORS configuration (opt-in; `None` by default).
@@ -548,6 +550,7 @@ where
             layers: Vec::new(),
             http_cache: None,
             shutdown_timeout: Duration::from_secs(30),
+            shutdown_pre_drain_delay: Duration::ZERO,
             body_limit: Some(rume_http::transport::DEFAULT_BODY_LIMIT_BYTES),
             cors: None,
             compression: None,
@@ -854,7 +857,7 @@ where
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
         self.apply_process_overrides();
         let modules = self.modules.clone();
-        let resolved_modules = crate::app::lifecycle::resolve_modules(&modules)?;
+        let resolved_modules = self.prepare_application(false)?;
         let on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
         let shutdown_timeout = self.shutdown_timeout;
@@ -978,6 +981,15 @@ where
     /// Sets the graceful shutdown timeout.
     pub fn shutdown_timeout(mut self, duration: Duration) -> Self {
         self.shutdown_timeout = duration;
+        self
+    }
+
+    /// Sets an optional delay before draining during shutdown.
+    ///
+    /// The delay is charged against the shutdown budget, so total shutdown
+    /// still never exceeds `shutdown_timeout`.
+    pub fn shutdown_pre_drain_delay(mut self, delay: Duration) -> Self {
+        self.shutdown_pre_drain_delay = delay;
         self
     }
 
@@ -1139,13 +1151,63 @@ where
         self.process.mode.unwrap_or(self.mode)
     }
 
-    fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
+    /// One preflight pipeline shared by every entry point.
+    ///
+    /// Surfaces deferred service/package errors, resolves the module DAG, and
+    /// (unless `side_effect_free`) applies package config defaults, registers
+    /// module health checks, and runs package boot hooks. Inspection passes
+    /// `true` so it stays free of startup side effects.
+    fn prepare_application(
+        &mut self,
+        side_effect_free: bool,
+    ) -> Result<crate::app::lifecycle::ResolvedModules, BuildError> {
         if let Some(err) = self.service_error.clone() {
-            return Err(BuildError::Service(err).into());
+            return Err(BuildError::Service(err));
         }
         if let Some(err) = self.package_error.clone() {
-            return Err(BuildError::Package(err).into());
+            return Err(BuildError::Package(err));
         }
+
+        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+
+        if !side_effect_free {
+            // Package config defaults run before the application's values are
+            // considered: each closure only fills missing entries, so application
+            // configuration always wins.
+            for default in std::mem::take(&mut self.config_defaults) {
+                if !(default.apply)(&mut self.ctx.config as &mut dyn std::any::Any) {
+                    return Err(BuildError::Package(PackageError::ConfigDefault {
+                        package: default.package,
+                        expected_type: default.expected_type,
+                        message: "application config type does not match this package default"
+                            .to_string(),
+                    }));
+                }
+            }
+
+            for module in &resolved.startup {
+                module.register_health_checks(&mut self.ctx.health_checks);
+            }
+
+            // Package boot hooks run once, after every package has registered and
+            // the module graph/health checks are known, but before serving traffic.
+            for (package, version, boot) in std::mem::take(&mut self.package_boots) {
+                let package_ctx = PackageContext {
+                    package,
+                    version,
+                    paths: self.ctx.paths.clone(),
+                    availability: self.ctx.availability.clone(),
+                    lifecycle: self.ctx.lifecycle.clone(),
+                    services: self.ctx.services.clone(),
+                };
+                boot(package_ctx).map_err(BuildError::Package)?;
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
         // Why: `Inspect` and `OpenApi` modes run `ModuleRegistry` DAG validation,
         // middleware validation, CORS config validation, `collect_and_validate_routes`,
         // and the actual Axum router merge so module cycles, misconfigured
@@ -1155,7 +1217,7 @@ where
         // `rume openapi export` remain side-effect-free, and also skip
         // `Module::register_health_checks` (so duplicate health-check names are
         // detected by the serving build rather than inspection).
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let resolved = self.prepare_application(true)?;
         validate_middleware_config(
             &self.middleware,
             &self.middleware_order,
@@ -1257,7 +1319,7 @@ where
         let list_mode = self.process.task_list;
         let selected_task = self.resolve_cli_task_name();
 
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let resolved = self.prepare_application(false)?;
         let mut tasks = std::mem::take(&mut self.tasks);
         let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
@@ -1317,11 +1379,12 @@ where
 
     fn prepare_serve(mut self) -> Result<PreparedServe<E, C, S>, std::io::Error> {
         let role = self.effective_role();
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let resolved = self.prepare_application(false)?;
         let on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
         let runtime_services = std::mem::take(&mut self.runtime_services);
         let shutdown_timeout = self.shutdown_timeout;
+        let shutdown_pre_drain_delay = self.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
         let tls = self.tls.take();
         let realtime = self.realtime.clone();
@@ -1338,6 +1401,7 @@ where
             on_ready,
             on_shutdown,
             shutdown_timeout,
+            shutdown_pre_drain_delay,
             runtime_services,
             role,
             #[cfg(feature = "tls")]
@@ -1425,24 +1489,47 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let resolved = self.prepare_application(false)?;
         let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
         let on_ready = std::mem::take(&mut self.on_ready);
         let runtime_services = std::mem::take(&mut self.runtime_services);
         let shutdown_timeout = self.shutdown_timeout;
+        let shutdown_pre_drain_delay = self.shutdown_pre_drain_delay;
+        let observability_guard = self.observability_guard.take();
+
+        // Why: background roles must run the same preflight the serving path runs
+        // (service/package validation, package config defaults and boot hooks,
+        // module health-check registration). Building the router is the shared
+        // pipeline; the router itself is discarded because this role never binds.
         let ctx = self.ctx.clone();
+        let (_router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
+
+        // Latched shutdown signal shared with startup hooks (`RC-01`).
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let signal_tx = shutdown_tx.clone();
+        let signal_handle = tokio::spawn(async move {
+            signal.await;
+            let _ = signal_tx.send(true);
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _signal_guard = AbortOnDrop(signal_handle);
 
         if let Err(err) = crate::app::lifecycle::run_startup(
-            &ctx,
+            &serve_ctx,
             &resolved.startup,
             on_ready,
             &mut on_shutdown,
             shutdown_timeout,
-            None,
+            Some(shutdown_rx.clone()),
         )
         .await
         {
-            shutdown_observability_guard(self.observability_guard.take()).await;
+            shutdown_observability_guard(observability_guard).await;
             return Err(std::io::Error::other(err.to_string()));
         }
 
@@ -1463,30 +1550,39 @@ where
             Ok(handles) => handles,
             Err(err) => {
                 crate::app::lifecycle::run_shutdown(
-                    &ctx,
+                    &serve_ctx,
                     on_shutdown,
                     resolved.shutdown,
                     shutdown_timeout,
                 )
                 .await;
-                shutdown_observability_guard(self.observability_guard.take()).await;
+                shutdown_observability_guard(observability_guard).await;
                 return Err(std::io::Error::other(err.to_string()));
             }
         };
 
-        signal.await;
+        let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
 
-        let report = handles.shutdown(shutdown_timeout).await;
+        let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
+            .with_pre_drain_delay(shutdown_pre_drain_delay);
+        budget.pre_drain().await;
+
+        let report = handles.shutdown_with_budget(budget).await;
         if !report.all_drained() {
             tracing::error!(
                 failed = ?report.failed().collect::<Vec<_>>(),
-                "runtime services failed to drain within the shutdown timeout"
+                "runtime services failed to drain within the shutdown budget"
             );
         }
 
-        crate::app::lifecycle::run_shutdown(&ctx, on_shutdown, resolved.shutdown, shutdown_timeout)
-            .await;
-        shutdown_observability_guard(self.observability_guard.take()).await;
+        crate::app::lifecycle::run_shutdown(
+            &serve_ctx,
+            on_shutdown,
+            resolved.shutdown,
+            budget.remaining(),
+        )
+        .await;
+        shutdown_observability_guard(observability_guard).await;
         Ok(())
     }
 
@@ -1506,6 +1602,7 @@ where
             on_ready,
             mut on_shutdown,
             shutdown_timeout,
+            shutdown_pre_drain_delay,
             runtime_services,
             role,
             #[cfg(feature = "tls")]
@@ -1538,18 +1635,9 @@ where
         }
         let _signal_guard = AbortOnDrop(signal_handle);
 
-        // --- Step 3–6: Boot, module on_start, application on_ready, and Ready transition ---
-        crate::app::lifecycle::run_startup(
-            &serve_ctx,
-            &startup_modules,
-            on_ready,
-            &mut on_shutdown,
-            shutdown_timeout,
-            Some(shutdown_rx.clone()),
-        )
-        .await?;
-
-        // --- Step 6b: Start supervised runtime services (workers, relays, schedulers) ---
+        // --- Step 6: Start supervised runtime services before publishing Ready ---
+        // Why: readiness must not be advertised until every owned background service
+        // has started, so a failed start never serves traffic as ready.
         let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
         for service in runtime_services {
             if role.includes(service.role()) {
@@ -1574,6 +1662,30 @@ where
                 return Err(std::io::Error::other(err));
             }
         };
+
+        // --- Step 3–6b: Boot, module on_start, application on_ready, and Ready transition ---
+        if let Err(err) = crate::app::lifecycle::run_startup(
+            &serve_ctx,
+            &startup_modules,
+            on_ready,
+            &mut on_shutdown,
+            shutdown_timeout,
+            Some(shutdown_rx.clone()),
+        )
+        .await
+        {
+            let report = runtime_handles.shutdown(shutdown_timeout).await;
+            if !report.all_drained() {
+                tracing::error!(
+                    failed = ?report.failed().collect::<Vec<_>>(),
+                    "runtime services failed to drain after startup failure"
+                );
+            }
+            // Why: `run_startup` already rolled back the started modules and their
+            // hooks; running the full shutdown here would shut them down twice.
+            shutdown_observability_guard(observability_guard).await;
+            return Err(err.into());
+        }
 
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();
@@ -1632,20 +1744,27 @@ where
             }
         };
 
-        // --- Step 7b: Drain runtime services in reverse start order before modules ---
-        let runtime_report = runtime_handles.shutdown(shutdown_timeout).await;
+        // --- Step 7b: Drain everything from one shutdown budget ---
+        // Why: services, realtime connections, and module hooks previously each
+        // received a full `shutdown_timeout`, so total shutdown could be a
+        // multiple of it. One budget bounds the whole sequence.
+        let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
+            .with_pre_drain_delay(shutdown_pre_drain_delay);
+        budget.pre_drain().await;
+
+        let runtime_report = runtime_handles.shutdown_with_budget(budget).await;
         if !runtime_report.all_drained() {
             tracing::error!(
                 failed = ?runtime_report.failed().collect::<Vec<_>>(),
-                "runtime services failed to drain within the shutdown timeout"
+                "runtime services failed to drain within the shutdown budget"
             );
         }
 
         if let Some(hub) = realtime {
             if *drain_check_rx.borrow() {
-                hub.wait_drained().await;
+                let _ = budget.run(hub.wait_drained()).await;
             } else {
-                hub.shutdown().await;
+                let _ = budget.run(hub.shutdown()).await;
             }
         }
 
@@ -1654,7 +1773,7 @@ where
             &serve_ctx,
             on_shutdown,
             shutdown_modules,
-            shutdown_timeout,
+            budget.remaining(),
         )
         .await;
 
@@ -1687,6 +1806,7 @@ where
     on_ready: Vec<ReadyHook<E, C, S>>,
     on_shutdown: Vec<ShutdownHook<E, C, S>>,
     shutdown_timeout: Duration,
+    shutdown_pre_drain_delay: Duration,
     runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
     role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]

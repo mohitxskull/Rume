@@ -61,6 +61,60 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Default budget used to drain already-started services when a later start fails.
 pub const START_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One deadline shared by every phase of application shutdown.
+///
+/// Runtime services, realtime connection drain, and module hooks all draw from
+/// the same budget, including the optional pre-drain delay, so total shutdown
+/// never exceeds the configured total.
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownBudget {
+    deadline: Instant,
+    pre_drain_delay: Duration,
+}
+
+impl ShutdownBudget {
+    /// Creates a budget of `total` starting now.
+    pub fn new(total: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + total,
+            pre_drain_delay: Duration::ZERO,
+        }
+    }
+
+    /// Sets an optional delay applied before any draining starts.
+    pub fn with_pre_drain_delay(mut self, delay: Duration) -> Self {
+        self.pre_drain_delay = delay;
+        self
+    }
+
+    /// Time left before the deadline.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Whether the budget is exhausted.
+    pub fn is_exhausted(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Waits for the configured pre-drain delay, bounded by the remaining budget.
+    pub async fn pre_drain(&self) {
+        let delay = self.pre_drain_delay.min(self.remaining());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Runs `future` with whatever remains of the budget.
+    pub async fn run<F: Future>(&self, future: F) -> Option<F::Output> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::timeout(remaining, future).await.ok()
+    }
+}
+
 /// Observable state of a runtime service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeStatus {
@@ -315,16 +369,24 @@ impl RuntimeHandles {
     ///
     /// Each service gets the time remaining before the deadline, so the whole
     /// drain is bounded by `timeout` rather than `timeout × services`.
-    pub async fn shutdown(mut self, timeout: Duration) -> RuntimeShutdownReport {
-        // Why: this deadline bounds `tokio::time::timeout`, so it deliberately stays on
+    pub async fn shutdown(self, timeout: Duration) -> RuntimeShutdownReport {
+        self.shutdown_with_budget(ShutdownBudget::new(timeout))
+            .await
+    }
+
+    /// Drains every service in reverse start order from one shared [`ShutdownBudget`].
+    ///
+    /// Each service receives the time remaining before the budget deadline, so
+    /// callers can also spend the same budget on realtime drain and module hooks.
+    pub async fn shutdown_with_budget(mut self, budget: ShutdownBudget) -> RuntimeShutdownReport {
+        // Why: the budget bounds `tokio::time::timeout`, so it deliberately stays on
         // real monotonic time instead of the injectable `Clock` (which tokio timers
         // do not observe); mixing the two would desynchronize the shared budget.
-        let deadline = Instant::now() + timeout;
         let mut outcomes = Vec::with_capacity(self.handles.len());
 
         while let Some(handle) = self.handles.pop() {
             let service = handle.service();
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = budget.remaining();
 
             let drained = if remaining.is_zero() {
                 false
@@ -515,6 +577,30 @@ mod tests {
             *log.lock().unwrap(),
             vec!["start:a".to_string(), "drain:a".to_string()]
         );
+    }
+
+    #[test]
+    fn shutdown_budget_counts_down_from_the_configured_total() {
+        let budget = ShutdownBudget::new(Duration::from_secs(5));
+        assert!(!budget.is_exhausted());
+        assert!(budget.remaining() <= Duration::from_secs(5));
+        assert!(ShutdownBudget::new(Duration::ZERO).is_exhausted());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_budget_bounds_drain_and_honors_pre_drain_delay() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = RuntimeSupervisor::new()
+            .with_service(RecordingService::hanging("slow", Arc::clone(&log)));
+        let handles = supervisor.start().await.expect("starts");
+
+        let budget = ShutdownBudget::new(Duration::from_secs(10))
+            .with_pre_drain_delay(Duration::from_secs(2));
+        budget.pre_drain().await;
+        let report = handles.shutdown_with_budget(budget).await;
+
+        assert!(!report.all_drained());
+        assert_eq!(report.failed().collect::<Vec<_>>(), ["slow"]);
     }
 
     #[tokio::test(start_paused = true)]
