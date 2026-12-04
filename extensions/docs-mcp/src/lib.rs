@@ -27,7 +27,7 @@ mod tools;
 
 pub use error::DocsError;
 pub use index::{
-    CrateNode, DEFAULT_SEARCH_LIMIT, DocPage, DocSection, DocsIndex, Frontmatter,
+    CrateNode, DEFAULT_SEARCH_LIMIT, DocPage, DocSection, DocsIndex, Frontmatter, IndexConfig,
     MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, MAX_SOURCE_FILE_BYTES,
     SOURCE_ALLOWLIST, SourceFile, VersionIndex, VersionSource, doc_slug, slugify,
 };

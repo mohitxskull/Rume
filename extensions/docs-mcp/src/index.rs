@@ -24,15 +24,77 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 /// Maximum number of search hits.
 pub const MAX_SEARCH_LIMIT: usize = 50;
 
-/// Top-level paths the source tools may ever read.
+/// Top-level paths the source tools may ever read when no allowlist is given.
 pub const SOURCE_ALLOWLIST: &[&str] = &[
+    "src",
     "crates",
     "workbench",
+    "extensions",
+    "apps",
     "Cargo.toml",
     "README.md",
     "SECURITY.md",
     "docs",
 ];
+
+/// Configuration for building a [`DocsIndex`].
+///
+/// The defaults index docs plus allowlisted source. Projects with a different
+/// layout set their own [`source_allowlist`](Self::source_allowlist), or use
+/// [`docs_only`](Self::docs_only) to skip source indexing entirely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexConfig {
+    include_sources: bool,
+    source_allowlist: Vec<String>,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            include_sources: true,
+            source_allowlist: SOURCE_ALLOWLIST.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+}
+
+impl IndexConfig {
+    /// Indexes documentation only, skipping source files and the crate map.
+    pub fn docs_only() -> Self {
+        Self {
+            include_sources: false,
+            ..Self::default()
+        }
+    }
+
+    /// Includes source files again after [`docs_only`](Self::docs_only).
+    pub fn with_sources(mut self) -> Self {
+        self.include_sources = true;
+        self
+    }
+
+    /// Replaces the top-level source allowlist.
+    ///
+    /// Only these paths (files or directories, relative to the repository
+    /// root) can ever be read by the source tools.
+    pub fn source_allowlist<I, S>(mut self, allowlist: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.source_allowlist = allowlist.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Whether source files and the crate map are indexed.
+    pub fn includes_sources(&self) -> bool {
+        self.include_sources
+    }
+
+    /// The configured top-level source allowlist.
+    pub fn allowlist(&self) -> &[String] {
+        &self.source_allowlist
+    }
+}
 
 const DENIED_NAMES: &[&str] = &[
     ".git",
@@ -177,7 +239,7 @@ impl DocsIndex {
         version: impl Into<String>,
         sha: impl Into<String>,
     ) -> Result<Self, DocsError> {
-        Self::build_inner(root.as_ref(), version, sha, true)
+        Self::build_with_config(root, version, sha, &IndexConfig::default())
     }
 
     /// Builds a documentation-only single-version index, skipping source files
@@ -190,17 +252,18 @@ impl DocsIndex {
         version: impl Into<String>,
         sha: impl Into<String>,
     ) -> Result<Self, DocsError> {
-        Self::build_inner(root.as_ref(), version, sha, false)
+        Self::build_with_config(root, version, sha, &IndexConfig::docs_only())
     }
 
-    fn build_inner(
-        root: &Path,
+    /// Builds a single-version index with an explicit [`IndexConfig`].
+    pub fn build_with_config(
+        root: impl AsRef<Path>,
         version: impl Into<String>,
         sha: impl Into<String>,
-        include_sources: bool,
+        config: &IndexConfig,
     ) -> Result<Self, DocsError> {
         let label = version.into();
-        let index = VersionIndex::build_inner(root, label.clone(), sha.into(), include_sources)?;
+        let index = VersionIndex::build_inner(root.as_ref(), label.clone(), sha.into(), config)?;
         Ok(Self {
             versions: BTreeMap::from([(label.clone(), index)]),
             default_version: label,
@@ -213,6 +276,18 @@ impl DocsIndex {
     /// Every version is indexed eagerly; duplicate or empty labels are
     /// rejected, and `default_label` must name one of `sources`.
     pub fn from_versions<I>(sources: I, default_label: impl Into<String>) -> Result<Self, DocsError>
+    where
+        I: IntoIterator<Item = VersionSource>,
+    {
+        Self::from_versions_with_config(sources, default_label, &IndexConfig::default())
+    }
+
+    /// Builds one index per version source with an explicit [`IndexConfig`].
+    pub fn from_versions_with_config<I>(
+        sources: I,
+        default_label: impl Into<String>,
+        config: &IndexConfig,
+    ) -> Result<Self, DocsError>
     where
         I: IntoIterator<Item = VersionSource>,
     {
@@ -234,7 +309,7 @@ impl DocsIndex {
                 &source.root,
                 label.clone(),
                 "unknown".to_string(),
-                true,
+                config,
             )?;
             versions.insert(label, index);
         }
@@ -303,7 +378,7 @@ impl VersionIndex {
         raw_root: &Path,
         version: String,
         sha: String,
-        include_sources: bool,
+        config: &IndexConfig,
     ) -> Result<Self, DocsError> {
         let root = raw_root.canonicalize().map_err(|error| {
             DocsError::Internal(format!(
@@ -318,14 +393,14 @@ impl VersionIndex {
             )));
         }
 
-        let crates = if include_sources {
+        let crates = if config.includes_sources() {
             load_crates(&root)
         } else {
             Vec::new()
         };
         let docs = load_docs(&root)?;
-        let sources = if include_sources {
-            load_sources(&root, &crates)
+        let sources = if config.includes_sources() {
+            load_sources(&root, &crates, config.allowlist())
         } else {
             Vec::new()
         };
@@ -883,9 +958,9 @@ fn load_docs(root: &Path) -> Result<Vec<DocPage>, DocsError> {
     Ok(pages)
 }
 
-fn load_sources(root: &Path, crates: &[CrateNode]) -> Vec<SourceFile> {
+fn load_sources(root: &Path, crates: &[CrateNode], allowlist: &[String]) -> Vec<SourceFile> {
     let mut sources = Vec::new();
-    for allowed in SOURCE_ALLOWLIST {
+    for allowed in allowlist {
         let path = root.join(allowed);
         if path.is_file() {
             if let Some(text) = read_text_file(&path) {
@@ -1578,6 +1653,28 @@ mod tests {
         assert!(index.sources.is_empty());
         assert!(index.crates.is_empty());
         assert!(!index.search_docs("RouteSpec", 10).is_empty());
+    }
+
+    #[test]
+    fn index_config_customizes_the_source_allowlist() {
+        let (dir, _) = fixture();
+        let config = IndexConfig::default().source_allowlist(["crates"]);
+        let index =
+            DocsIndex::build_with_config(dir.path(), "0.1.0", "sha", &config).expect("index");
+        assert!(!index.docs.is_empty());
+        assert!(!index.sources.is_empty());
+        assert!(
+            index
+                .sources
+                .iter()
+                .all(|source| source.path.starts_with("crates/")),
+            "only the configured allowlist is read: {:?}",
+            index
+                .sources
+                .iter()
+                .map(|source| &source.path)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

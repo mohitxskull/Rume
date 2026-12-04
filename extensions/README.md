@@ -25,7 +25,7 @@ An extension:
 
 | Crate | Purpose |
 | --- | --- |
-| `rume-docs-mcp` | Documentation/source MCP server usable by any Rume docs tree. |
+| `rume-docs-mcp` | Documentation/source MCP server usable by any docs tree. |
 
 Planned: `rume-inertia`, `rume-ui-shadcn`, `rume-ui-mantine`, `rume-vite`,
 `rume-nextjs`.

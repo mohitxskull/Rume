@@ -29,7 +29,7 @@ on Rume through its public facade.
 
 | Extension | What it does | Docs |
 | --- | --- | --- |
-| `rume-docs-mcp` | Serves a documentation/source tree over MCP (stdio or HTTP) so agents can search and fetch docs. Usable by any Rume docs tree. | [Docs MCP](docs-mcp.md) |
+| `rume-docs-mcp` | Serves a documentation/source tree over MCP (stdio or HTTP) so agents can search and fetch docs. Usable by any docs tree. | [Docs MCP](docs-mcp.md) |
 
 Planned: `rume-inertia`, `rume-ui-shadcn`, `rume-ui-mantine`, `rume-vite`,
 `rume-nextjs`.

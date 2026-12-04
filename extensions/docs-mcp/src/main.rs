@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rume_docs_mcp::{DocsIndex, DocsMcpServer, VersionSource};
+use rume_docs_mcp::{DocsIndex, DocsMcpServer, IndexConfig, VersionSource};
 
 #[tokio::main]
 async fn main() {
@@ -11,6 +11,8 @@ async fn main() {
     let mut sha = std::env::var("RUME_DOCS_SHA").ok();
     let versions_env = std::env::var("RUME_DOCS_VERSIONS").ok();
     let mut json_output = false;
+    let mut no_source = false;
+    let mut allow_sources: Vec<String> = Vec::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0;
@@ -26,6 +28,17 @@ async fn main() {
                     }
                 }
             }
+            "--allow-source" => {
+                index += 1;
+                match args.get(index) {
+                    Some(path) => allow_sources.push(path.clone()),
+                    None => {
+                        eprintln!("error: --allow-source needs a path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--no-source" => no_source = true,
             "--version" => {
                 index += 1;
                 version = args.get(index).cloned();
@@ -45,6 +58,15 @@ async fn main() {
             }
         }
         index += 1;
+    }
+
+    let mut config = if no_source {
+        IndexConfig::docs_only()
+    } else {
+        IndexConfig::default()
+    };
+    if !allow_sources.is_empty() {
+        config = config.source_allowlist(allow_sources);
     }
 
     let sha = sha.unwrap_or_else(|| "unknown".to_string());
@@ -72,7 +94,7 @@ async fn main() {
                     }
                     None => sources[0].label.clone(),
                 };
-                match DocsIndex::from_versions(sources, default) {
+                match DocsIndex::from_versions_with_config(sources, default, &config) {
                     Ok(mut index) => {
                         index.set_sha(sha);
                         index
@@ -90,7 +112,7 @@ async fn main() {
         },
         None => {
             let version = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-            match DocsIndex::build(&source, version, sha) {
+            match DocsIndex::build_with_config(&source, version, sha, &config) {
                 Ok(index) => index,
                 Err(error) => {
                     eprintln!("error: {error}");
@@ -114,13 +136,18 @@ async fn main() {
 
 fn print_help() {
     println!(
-        "rume-docs-mcp: read-only docs and source MCP server for Rume\n\n\
-         Usage: rume-docs-mcp [--source <path>] [--version <version>] [--sha <sha>] [--json]\n\n\
+        "rume-docs-mcp: read-only docs and source MCP server\n\n\
+         Usage: rume-docs-mcp [--source <path>] [--version <version>] [--sha <sha>]\n\
+                              [--allow-source <path>]... [--no-source] [--json]\n\n\
          Options:\n\
            -s, --source <path>   Repository root for the single-version index (default: .)\n\
-               --version <v>     Default Rume version (default: RUME_DOCS_VERSION, the first\n\
+               --version <v>     Default version (default: RUME_DOCS_VERSION, the first\n\
                                  RUME_DOCS_VERSIONS entry, or the crate version)\n\
                --sha <sha>       Source identifier applied to every version (default: RUME_DOCS_SHA or \"unknown\")\n\
+               --allow-source <path>\n\
+                                 Top-level path the source tools may read (repeatable;\n\
+                                 replaces the default allowlist)\n\
+               --no-source       Index documentation only\n\
                --json            Print the tool catalog and exit\n\
            -h, --help            Print this help\n\n\
          Environment:\n\

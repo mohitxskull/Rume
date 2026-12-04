@@ -26,7 +26,13 @@ rume-docs-mcp --source <repo-root> --version <label> --sha <git-sha>
 | `-s, --source <path>` | Repository root to index (default `.`). |
 | `--version <label>` | Version label used in responses. |
 | `--sha <sha>` | Source SHA used in responses. |
+| `--allow-source <path>` | Top-level path the source tools may read (repeatable; replaces the default allowlist). |
+| `--no-source` | Index documentation only. |
 | `--json` | Print the tool catalog and exit instead of serving. |
+
+The same knobs are available when embedding the library through
+`IndexConfig` (`docs_only`, `with_sources`, `source_allowlist`) and
+`DocsIndex::build_with_config` / `DocsIndex::from_versions_with_config`.
 
 ## Multi-version docs
 
