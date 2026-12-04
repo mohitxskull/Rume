@@ -45,7 +45,7 @@ pub use crate::persistence::{OffsetPage, OffsetPageRequest};
 pub use column::{Aggregate, AggregateKind, Column, Order, OrderDirection};
 pub use condition::Condition;
 pub use query::ModelQuery;
-pub use relationship::BelongsTo;
+pub use relationship::{BelongsTo, HasMany, HasOne};
 pub use write::{ModelCreate, ModelUpdate, fetch_by_key};
 
 // Re-exported so derive-generated code and downstream models can reference the

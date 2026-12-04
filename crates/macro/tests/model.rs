@@ -57,6 +57,28 @@ struct Comment {
     post: rume_data::model::BelongsTo<Post>,
 }
 
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "blogs", crate = "rume_data::model")]
+struct Blog {
+    #[key]
+    id: i64,
+    title: String,
+    #[has_many]
+    entries: rume_data::model::HasMany<Entry>,
+    #[has_one(foreign_key = "blog_id")]
+    featured: rume_data::model::HasOne<Entry>,
+}
+
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "entries", crate = "rume_data::model")]
+struct Entry {
+    #[key]
+    id: i64,
+    #[column("blog_id")]
+    parent: i64,
+    body: String,
+}
+
 #[test]
 fn model_derive_generates_metadata_columns_and_typed_query() {
     assert_eq!(Post::TABLE, "posts");
@@ -312,4 +334,72 @@ async fn belongs_to_loads_the_related_row() {
         post: rume_data::model::BelongsTo::unset(),
     };
     assert!(unset.post.load(&backend).await.expect("unset").is_none());
+}
+
+#[test]
+fn has_relationships_hydrate_from_the_parent_key() {
+    let row = DbRow::new(
+        vec!["id".into(), "title".into()],
+        vec![DbValue::Int(7), DbValue::Text("Blog".into())],
+    );
+
+    let blog = <Blog as FromRow>::from_row(&row).expect("hydrate blog");
+    assert_eq!(blog.entries.foreign_key(), "blog_id");
+    assert_eq!(blog.entries.parent_key(), &DbValue::Int(7));
+    assert_eq!(blog.featured.foreign_key(), "blog_id");
+    assert_eq!(blog.featured.parent_key(), &DbValue::Int(7));
+    assert_eq!(Blog::COLUMNS, &["id", "title"]);
+}
+
+#[tokio::test]
+async fn has_relationships_load_child_rows() {
+    use rume_data::model::{HasMany, HasOne};
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    backend
+        .execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, blog_id INTEGER NOT NULL, body TEXT NOT NULL)")
+        .await
+        .expect("schema");
+    for (id, blog_id, body) in [(1_i64, 7_i64, "one"), (2, 7, "two"), (3, 8, "other")] {
+        backend
+            .execute_params(
+                "INSERT INTO entries (id, blog_id, body) VALUES (?, ?, ?)",
+                &[
+                    DbValue::Int(id),
+                    DbValue::Int(blog_id),
+                    DbValue::Text(body.into()),
+                ],
+            )
+            .await
+            .expect("insert");
+    }
+
+    let blog = Blog {
+        id: 7,
+        title: "Blog".into(),
+        entries: HasMany::new("blog_id", DbValue::Int(7)),
+        featured: HasOne::new("blog_id", DbValue::Int(7)),
+    };
+
+    let entries = blog.entries.load(&backend).await.expect("entries");
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry.parent == 7));
+
+    let featured = blog
+        .featured
+        .load(&backend)
+        .await
+        .expect("featured")
+        .expect("one entry");
+    assert_eq!(featured.parent, 7);
+
+    let empty = Blog {
+        id: 9,
+        title: "Empty".into(),
+        entries: HasMany::empty(),
+        featured: HasOne::empty(),
+    };
+    assert!(empty.entries.load(&backend).await.expect("none").is_empty());
+    assert!(empty.featured.load(&backend).await.expect("none").is_none());
 }

@@ -86,6 +86,195 @@ impl<T: Model> BelongsTo<T> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct FkHandle {
+    foreign_key: &'static str,
+    parent_key: DbValue,
+}
+
+/// A loaded-on-demand `has many` relationship.
+pub struct HasMany<T: Model> {
+    handle: FkHandle,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Model> std::fmt::Debug for HasMany<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HasMany")
+            .field("target", &std::any::type_name::<T>())
+            .field("foreign_key", &self.handle.foreign_key)
+            .field("parent_key", &self.handle.parent_key)
+            .finish()
+    }
+}
+
+impl<T: Model> Clone for HasMany<T> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Model> PartialEq for HasMany<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+
+impl<T: Model> Eq for HasMany<T> {}
+
+impl<T: Model> HasMany<T> {
+    /// Creates a handle for `foreign_key = parent_key`.
+    pub fn new(foreign_key: &'static str, parent_key: DbValue) -> Self {
+        Self {
+            handle: FkHandle {
+                foreign_key,
+                parent_key,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// An unset handle that loads nothing.
+    pub fn empty() -> Self {
+        Self::new("", DbValue::Null)
+    }
+
+    /// The child foreign key column.
+    pub fn foreign_key(&self) -> &'static str {
+        self.handle.foreign_key
+    }
+
+    /// The parent key value.
+    pub fn parent_key(&self) -> &DbValue {
+        &self.handle.parent_key
+    }
+
+    /// Whether this handle can query.
+    pub fn is_set(&self) -> bool {
+        self.handle.parent_key != DbValue::Null && !self.handle.foreign_key.is_empty()
+    }
+
+    /// Loads every child row.
+    pub async fn load<B>(&self, backend: &B) -> Result<Vec<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(Vec::new());
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query().filter(condition).get(backend).await
+    }
+
+    /// Loads the first child row.
+    pub async fn first<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query().filter(condition).first(backend).await
+    }
+}
+
+/// A loaded-on-demand `has one` relationship.
+pub struct HasOne<T: Model> {
+    handle: FkHandle,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Model> std::fmt::Debug for HasOne<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HasOne")
+            .field("target", &std::any::type_name::<T>())
+            .field("foreign_key", &self.handle.foreign_key)
+            .field("parent_key", &self.handle.parent_key)
+            .finish()
+    }
+}
+
+impl<T: Model> Clone for HasOne<T> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Model> PartialEq for HasOne<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+
+impl<T: Model> Eq for HasOne<T> {}
+
+impl<T: Model> HasOne<T> {
+    /// Creates a handle for `foreign_key = parent_key`.
+    pub fn new(foreign_key: &'static str, parent_key: DbValue) -> Self {
+        Self {
+            handle: FkHandle {
+                foreign_key,
+                parent_key,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// An unset handle that loads nothing.
+    pub fn empty() -> Self {
+        Self::new("", DbValue::Null)
+    }
+
+    /// The child foreign key column.
+    pub fn foreign_key(&self) -> &'static str {
+        self.handle.foreign_key
+    }
+
+    /// The parent key value.
+    pub fn parent_key(&self) -> &DbValue {
+        &self.handle.parent_key
+    }
+
+    /// Whether this handle can query.
+    pub fn is_set(&self) -> bool {
+        self.handle.parent_key != DbValue::Null && !self.handle.foreign_key.is_empty()
+    }
+
+    /// Loads the child row.
+    pub async fn load<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query().filter(condition).first(backend).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +327,17 @@ mod tests {
         let handle = BelongsTo::<User>::from_value(DbValue::Int(7));
         assert!(handle.is_set());
         assert_eq!(handle.key(), &DbValue::Int(7));
+    }
+
+    #[test]
+    fn has_handles_are_empty_until_set() {
+        let many = HasMany::<User>::empty();
+        assert!(!many.is_set());
+        assert_eq!(many.foreign_key(), "");
+
+        let one = HasOne::<User>::new("user_id", DbValue::Int(1));
+        assert!(one.is_set());
+        assert_eq!(one.foreign_key(), "user_id");
+        assert_eq!(one.parent_key(), &DbValue::Int(1));
     }
 }

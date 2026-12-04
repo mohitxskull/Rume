@@ -27,12 +27,23 @@ struct FieldAttrs {
     tenant: bool,
     belongs_to: bool,
     belongs_to_column: Option<String>,
+    has_one: bool,
+    has_many: bool,
+    has_column: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationshipKind {
+    BelongsTo,
+    HasOne,
+    HasMany,
 }
 
 struct RelationshipField {
     ident: syn::Ident,
     target: Type,
     fk_column: String,
+    kind: RelationshipKind,
 }
 
 struct ModelField {
@@ -111,13 +122,43 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
 
         let field_attrs = parse_field_attrs(&field.attrs)?;
 
-        if field_attrs.belongs_to {
-            let target = belongs_to_target(&field.ty)?;
+        let kind = match (
+            field_attrs.belongs_to,
+            field_attrs.has_one,
+            field_attrs.has_many,
+        ) {
+            (true, false, false) => Some(RelationshipKind::BelongsTo),
+            (false, true, false) => Some(RelationshipKind::HasOne),
+            (false, false, true) => Some(RelationshipKind::HasMany),
+            (false, false, false) => None,
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    "a Model field may be at most one of #[belongs_to], #[has_one], or #[has_many]",
+                ));
+            }
+        };
+
+        if let Some(kind) = kind {
+            let expected = match kind {
+                RelationshipKind::BelongsTo => "BelongsTo",
+                RelationshipKind::HasOne => "HasOne",
+                RelationshipKind::HasMany => "HasMany",
+            };
+            let target = relationship_target(&field.ty, expected)?;
             let fk_column = field_attrs
                 .belongs_to_column
-                .unwrap_or_else(|| format!("{base_name}_id"));
+                .or(field_attrs.has_column)
+                .unwrap_or_else(|| match kind {
+                    RelationshipKind::BelongsTo => format!("{base_name}_id"),
+                    RelationshipKind::HasOne | RelationshipKind::HasMany => {
+                        format!("{}_id", to_snake_case(&input.ident.to_string()))
+                    }
+                });
             validate_sql_identifier(&fk_column, ident.span(), "column")?;
-            if !seen_columns.insert(fk_column.clone()) {
+            // A belongs-to FK lives on this table, so it is one of our columns.
+            // Has-one/has-many FKs live on the child table.
+            if kind == RelationshipKind::BelongsTo && !seen_columns.insert(fk_column.clone()) {
                 return Err(syn::Error::new_spanned(
                     ident,
                     format!("duplicate Model column '{fk_column}'"),
@@ -127,6 +168,7 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 ident: ident.clone(),
                 target,
                 fk_column,
+                kind,
             });
             continue;
         }
@@ -190,7 +232,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     let columns: Vec<&str> = fields
         .iter()
         .map(|field| field.column.as_str())
-        .chain(relationships.iter().map(|rel| rel.fk_column.as_str()))
+        .chain(
+            relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::BelongsTo)
+                .map(|rel| rel.fk_column.as_str()),
+        )
         .collect();
     let pk_ident = &primary_key.ident;
     let pk_column = &primary_key.column;
@@ -267,8 +314,16 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     let relationship_inits = relationships.iter().map(|rel| {
         let ident = &rel.ident;
         let fk = &rel.fk_column;
-        quote! {
-            #ident: #crate_path::BelongsTo::from_value(row.get_value(#fk)?.clone()),
+        match rel.kind {
+            RelationshipKind::BelongsTo => quote! {
+                #ident: #crate_path::BelongsTo::from_value(row.get_value(#fk)?.clone()),
+            },
+            RelationshipKind::HasOne => quote! {
+                #ident: #crate_path::HasOne::new(#fk, row.get_value(#pk_column)?.clone()),
+            },
+            RelationshipKind::HasMany => quote! {
+                #ident: #crate_path::HasMany::new(#fk, row.get_value(#pk_column)?.clone()),
+            },
         }
     });
 
@@ -351,8 +406,13 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     let factory_rel_fields = relationships.iter().map(|rel| {
         let ident = &rel.ident;
         let target = &rel.target;
+        let ty = match rel.kind {
+            RelationshipKind::BelongsTo => quote!(#crate_path::BelongsTo<#target>),
+            RelationshipKind::HasOne => quote!(#crate_path::HasOne<#target>),
+            RelationshipKind::HasMany => quote!(#crate_path::HasMany<#target>),
+        };
         quote! {
-            #ident: ::core::option::Option<#crate_path::BelongsTo<#target>>,
+            #ident: ::core::option::Option<#ty>,
         }
     });
     let factory_rel_inits = relationships.iter().map(|rel| {
@@ -365,9 +425,14 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         let ident = &rel.ident;
         let target = &rel.target;
         let setter = format_ident!("with_{ident}");
+        let ty = match rel.kind {
+            RelationshipKind::BelongsTo => quote!(#crate_path::BelongsTo<#target>),
+            RelationshipKind::HasOne => quote!(#crate_path::HasOne<#target>),
+            RelationshipKind::HasMany => quote!(#crate_path::HasMany<#target>),
+        };
         quote! {
             /// Overrides this relationship.
-            pub fn #setter(mut self, value: #crate_path::BelongsTo<#target>) -> Self {
+            pub fn #setter(mut self, value: #ty) -> Self {
                 self.#ident = ::core::option::Option::Some(value);
                 self
             }
@@ -375,18 +440,26 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     });
     let factory_rel_build = relationships.iter().map(|rel| {
         let ident = &rel.ident;
+        let default = match rel.kind {
+            RelationshipKind::BelongsTo => quote!(#crate_path::BelongsTo::unset),
+            RelationshipKind::HasOne => quote!(#crate_path::HasOne::empty),
+            RelationshipKind::HasMany => quote!(#crate_path::HasMany::empty),
+        };
         quote! {
-            #ident: self.#ident.unwrap_or_else(#crate_path::BelongsTo::unset),
+            #ident: self.#ident.unwrap_or_else(#default),
         }
     });
-    let factory_rel_create = relationships.iter().map(|rel| {
+    let factory_rel_create = relationships.iter().filter_map(|rel| {
+        if rel.kind != RelationshipKind::BelongsTo {
+            return None;
+        }
         let ident = &rel.ident;
         let fk = &rel.fk_column;
-        quote! {
+        Some(quote! {
             if let ::core::option::Option::Some(value) = self.#ident {
                 builder = builder.set_column(#fk, value.key().clone());
             }
-        }
+        })
     });
 
     Ok(quote! {
@@ -683,19 +756,13 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
             parsed.tenant = true;
         } else if attr.path().is_ident("belongs_to") {
             parsed.belongs_to = true;
-            if !matches!(attr.meta, syn::Meta::Path(_)) {
-                attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("column") {
-                        let lit: LitStr = meta.value()?.parse()?;
-                        parsed.belongs_to_column = Some(lit.value());
-                        Ok(())
-                    } else {
-                        Err(meta.error(
-                            "unknown #[belongs_to(...)] option; expected `column = \"...\"`",
-                        ))
-                    }
-                })?;
-            }
+            parse_relationship_column(attr, &mut parsed.belongs_to_column)?;
+        } else if attr.path().is_ident("has_one") {
+            parsed.has_one = true;
+            parse_relationship_column(attr, &mut parsed.has_column)?;
+        } else if attr.path().is_ident("has_many") {
+            parsed.has_many = true;
+            parse_relationship_column(attr, &mut parsed.has_column)?;
         } else if attr.path().is_ident("column") {
             let lit: LitStr = attr.parse_args()?;
             parsed.column = Some(lit.value());
@@ -730,10 +797,10 @@ fn is_string(ty: &Type) -> bool {
     )
 }
 
-fn belongs_to_target(ty: &Type) -> syn::Result<Type> {
+fn relationship_target(ty: &Type, expected: &str) -> syn::Result<Type> {
     if let Type::Path(path) = ty
         && let Some(segment) = path.path.segments.last()
-        && segment.ident == "BelongsTo"
+        && segment.ident == expected
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
         && args.args.len() == 1
         && let Some(syn::GenericArgument::Type(target)) = args.args.first()
@@ -743,8 +810,40 @@ fn belongs_to_target(ty: &Type) -> syn::Result<Type> {
 
     Err(syn::Error::new_spanned(
         ty,
-        "#[belongs_to] fields must have type BelongsTo<T>",
+        format!("relationship fields must have type {expected}<T>"),
     ))
+}
+
+fn parse_relationship_column(attr: &Attribute, slot: &mut Option<String>) -> syn::Result<()> {
+    if matches!(attr.meta, syn::Meta::Path(_)) {
+        return Ok(());
+    }
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("column") || meta.path.is_ident("foreign_key") {
+            let lit: LitStr = meta.value()?.parse()?;
+            *slot = Some(lit.value());
+            Ok(())
+        } else {
+            Err(meta.error(
+                "unknown relationship option; expected `column = \"...\"` or `foreign_key = \"...\"`",
+            ))
+        }
+    })
+}
+
+fn to_snake_case(value: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in value.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn validate_sql_identifier(ident: &str, span: Span, kind: &str) -> syn::Result<()> {
