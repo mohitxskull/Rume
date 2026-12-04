@@ -9,8 +9,6 @@ pub mod openapi;
 pub mod pagination;
 pub mod resilience;
 pub mod routing;
-#[cfg(feature = "scim")]
-pub mod scim;
 pub mod static_files;
 #[cfg(feature = "tls")]
 pub mod tls;

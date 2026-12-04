@@ -59,9 +59,9 @@ pub mod realtime {
     pub use rume_realtime::broadcast::presence::{RUME_PRESENCE_MIGRATION_ID, presence_migration};
     pub use rume_realtime::realtime::*;
 }
-pub use rume_http::resilience;
 #[cfg(feature = "scim")]
-pub use rume_http::scim;
+pub use rume_enterprise::enterprise::scim::http as scim;
+pub use rume_http::resilience;
 pub use rume_http::static_files;
 #[cfg(feature = "tls")]
 pub use rume_http::tls;

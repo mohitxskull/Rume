@@ -17,6 +17,10 @@ serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
+axum = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+secrecy = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 saml-rs = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
@@ -34,6 +38,7 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
+scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
 redis = ["dep:deadpool-redis", "dep:redis"]
 sqlite = ["rume-data/sqlite", "dep:sqlx", "sqlx/sqlite"]

@@ -6,16 +6,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use super::{
+    ScimErrorResponse, ScimGroup, ScimListQuery, ScimPatchRequest, ScimStore, ScimStoreError,
+    ScimUser,
+};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{Route, get};
-use rume_enterprise::enterprise::scim::{
-    ScimErrorResponse, ScimGroup, ScimListQuery, ScimPatchRequest, ScimStore, ScimStoreError,
-    ScimUser,
-};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -556,12 +556,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode, header};
-    use rume_enterprise::enterprise::scim::{
+    use crate::enterprise::scim::{
         InMemoryScimStore, SCIM_GROUP_SCHEMA, SCIM_USER_SCHEMA, ScimGroup, ScimListResponse,
         ScimUser,
     };
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
     use tower::ServiceExt;
 
     use super::*;
