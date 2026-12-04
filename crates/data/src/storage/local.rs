@@ -239,10 +239,19 @@ impl ObjectStore for LocalFsObjectStore {
             self.write_sidecar(key.as_str(), options.content_type.as_deref(), &etag)
                 .await?;
 
-            let last_modified_epoch_secs = tokio::fs::metadata(&target)
-                .await
-                .ok()
-                .and_then(|m| modified_epoch_secs(&m));
+            let last_modified_epoch_secs = match tokio::fs::metadata(&target).await {
+                Ok(meta) => modified_epoch_secs(&meta),
+                Err(err) => {
+                    // Why: `last_modified` is advisory metadata; the object write already
+                    // succeeded, so keep the cause in the log instead of failing the put.
+                    tracing::debug!(
+                        error = %err,
+                        path = %target.display(),
+                        "failed to read object metadata after put"
+                    );
+                    None
+                }
+            };
 
             Ok(ObjectMeta {
                 key: key.into_inner(),
@@ -347,11 +356,23 @@ impl ObjectStore for LocalFsObjectStore {
                     if meta.is_dir() {
                         stack.push(path);
                     } else if meta.is_file() {
-                        let rel = path.strip_prefix(&self.base_dir).map_err(|_| {
-                            ObjectStoreError::PermissionDenied(
-                                "listed path escapes base directory".to_string(),
-                            )
-                        })?;
+                        let rel = match path.strip_prefix(&self.base_dir) {
+                            Ok(rel) => rel,
+                            Err(err) => {
+                                // Why: listing only walks descendants of `base_dir`, so an
+                                // escape is a filesystem race (or a bug); surface the
+                                // underlying cause instead of a generic denial.
+                                tracing::warn!(
+                                    error = %err,
+                                    path = %path.display(),
+                                    base_dir = %self.base_dir.display(),
+                                    "listed path escapes base directory"
+                                );
+                                return Err(ObjectStoreError::PermissionDenied(format!(
+                                    "listed path escapes base directory: {err}"
+                                )));
+                            }
+                        };
                         let rel_key = rel
                             .components()
                             .map(|c| c.as_os_str().to_string_lossy())
@@ -467,6 +488,11 @@ async fn sha256_file_streaming(path: &Path) -> Result<String, ObjectStoreError> 
     Ok(encode_digest_hex(&hasher.finalize()))
 }
 
+/// Converts a file's modification time to Unix epoch seconds.
+///
+/// Returns `None` when the platform lacks a modification time, the timestamp is
+/// before the Unix epoch, or it does not fit in `i64`; callers treat the value as
+/// advisory metadata, so these cases degrade to "unknown" instead of failing.
 fn modified_epoch_secs(meta: &std::fs::Metadata) -> Option<i64> {
     meta.modified()
         .ok()

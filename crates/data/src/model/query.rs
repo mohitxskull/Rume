@@ -153,8 +153,9 @@ impl<M: Model> ModelQuery<M> {
         self.write_filters(dialect, &mut params, &mut sql)?;
         self.write_orders(dialect, &mut sql)?;
         if let Some(limit) = self.limit {
-            let limit = i64::try_from(limit)
-                .map_err(|_| PersistenceError::QueryFailed("LIMIT exceeds i64::MAX".to_string()))?;
+            let limit = i64::try_from(limit).map_err(|err| {
+                PersistenceError::QueryFailed(format!("LIMIT {limit} exceeds i64::MAX: {err}"))
+            })?;
             sql.push_str(" LIMIT ");
             push_placeholder(&mut sql, dialect, params.len());
             params.push(DbValue::Int(limit));
@@ -166,8 +167,8 @@ impl<M: Model> ModelQuery<M> {
                     "OFFSET requires LIMIT".to_string(),
                 ));
             }
-            let offset = i64::try_from(offset).map_err(|_| {
-                PersistenceError::QueryFailed("OFFSET exceeds i64::MAX".to_string())
+            let offset = i64::try_from(offset).map_err(|err| {
+                PersistenceError::QueryFailed(format!("OFFSET {offset} exceeds i64::MAX: {err}"))
             })?;
             sql.push_str(" OFFSET ");
             push_placeholder(&mut sql, dialect, params.len());
@@ -221,9 +222,9 @@ impl<M: Model> ModelQuery<M> {
         };
         raw.parse::<u64>()
             .or_else(|_| raw.parse::<i64>().map(|value| value.max(0) as u64))
-            .map_err(|_| {
+            .map_err(|err| {
                 PersistenceError::QueryFailed(format!(
-                    "failed to parse COUNT(*) result '{raw}' as an integer"
+                    "failed to parse COUNT(*) result '{raw}' as an integer: {err}"
                 ))
             })
     }

@@ -221,7 +221,9 @@ impl<B: DatabaseBackend> DatabasePool<B> {
                 Ok(value)
             }
             Err(err) => {
-                let _ = tx_handle.rollback().await;
+                if let Err(rollback_err) = tx_handle.rollback().await {
+                    tracing::warn!(error = %rollback_err, "failed to roll back database transaction");
+                }
                 Err(PersistenceError::from(err))
             }
         }
@@ -353,17 +355,26 @@ impl<B: DatabaseBackend> DatabasePool<B> {
             handle.spawn(async move {
                 backend.close().await;
             });
-        } else {
-            let _ = std::thread::Builder::new()
-                .name("rume-db-pool-close".into())
-                .spawn(move || {
-                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        rt.block_on(backend.close());
+        } else if let Err(spawn_err) = std::thread::Builder::new()
+            .name("rume-db-pool-close".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(backend.close()),
+                    Err(err) => {
+                        // Why: `close()` returns `()`; a failed helper runtime leaves driver
+                        // teardown to the backend's own `Drop`, but the cause belongs in the log.
+                        tracing::warn!(
+                            error = %err,
+                            "failed to build runtime for database pool close"
+                        );
                     }
-                });
+                }
+            })
+        {
+            tracing::warn!(error = %spawn_err, "failed to spawn database pool close thread");
         }
     }
 

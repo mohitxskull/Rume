@@ -235,11 +235,16 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
             // only if the probe fails (re-probing after any concurrent `ALTER` race).
             if backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await.is_err() {
                 let alter = backend.execute(ADD_APPLIED_ORDER_SQL).await;
-                if let Err(err) = alter {
-                    backend
-                        .query_scalar(PROBE_APPLIED_ORDER_SQL)
-                        .await
-                        .map_err(|_| err)?;
+                if let Err(err) = alter
+                    && let Err(probe_err) = backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await
+                {
+                    // Why: the ALTER error is what callers act on, but the re-probe
+                    // failure explains why we could not confirm the column exists.
+                    tracing::debug!(
+                        error = %probe_err,
+                        "re-probe of applied_order column after ALTER failure also failed"
+                    );
+                    return Err(err);
                 }
             }
         }

@@ -534,10 +534,14 @@ impl DatabaseTransaction for SqliteTransaction {
             let mut tx = guard.take().ok_or_else(|| {
                 PersistenceError::TransactionError("transaction already resolved".into())
             })?;
-            if restore {
-                let _ = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
+            if restore
+                && let Err(err) = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
                     .execute(&mut *tx)
-                    .await;
+                    .await
+            {
+                // Why: restoring the pool default is best-effort; commit must still run.
+                // The pool's `after_release` hook resets it again on return.
+                tracing::debug!(error = %err, "failed to restore SQLite busy_timeout before commit");
             }
             tx.commit()
                 .await
@@ -554,10 +558,14 @@ impl DatabaseTransaction for SqliteTransaction {
             let mut tx = guard.take().ok_or_else(|| {
                 PersistenceError::TransactionError("transaction already resolved".into())
             })?;
-            if restore {
-                let _ = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
+            if restore
+                && let Err(err) = sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
                     .execute(&mut *tx)
-                    .await;
+                    .await
+            {
+                // Why: restoring the pool default is best-effort; rollback must still run.
+                // The pool's `after_release` hook resets it again on return.
+                tracing::debug!(error = %err, "failed to restore SQLite busy_timeout before rollback");
             }
             tx.rollback()
                 .await
@@ -758,9 +766,9 @@ fn parse_positive_placeholder_index(
             "invalid SQLite positional placeholder '{placeholder}'"
         )));
     }
-    let idx = digits.parse::<usize>().map_err(|_| {
+    let idx = digits.parse::<usize>().map_err(|err| {
         PersistenceError::QueryFailed(format!(
-            "SQLite positional placeholder '{placeholder}' index out of range"
+            "SQLite positional placeholder '{placeholder}' index out of range: {err}"
         ))
     })?;
     if idx == 0 {

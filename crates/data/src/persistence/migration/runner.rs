@@ -425,7 +425,14 @@ impl Migrator {
                                         mysql_conn_execute_raw(conn, COMMIT_SQL).await?;
                                     }
                                     Err(err) => {
-                                        let _ = mysql_conn_execute_raw(conn, ROLLBACK_SQL).await;
+                                        if let Err(rollback_err) =
+                                            mysql_conn_execute_raw(conn, ROLLBACK_SQL).await
+                                        {
+                                            tracing::warn!(
+                                                error = %rollback_err,
+                                                "failed to roll back MySQL migration transaction"
+                                            );
+                                        }
                                         return Err(err);
                                     }
                                 }
@@ -466,7 +473,12 @@ impl Migrator {
                     Err(err) => {
                         // Why: Explicitly release the session-bound lock before returning `Err`
                         // so callers probing `IS_FREE_LOCK` immediately never race with `Drop`.
-                        let _ = guard.release().await;
+                        if let Err(release_err) = guard.release().await {
+                            tracing::warn!(
+                                error = %release_err,
+                                "failed to release MySQL migration lock after migration error"
+                            );
+                        }
                         Err(err)
                     }
                 };
@@ -653,7 +665,14 @@ impl Migrator {
                                     mysql_conn_execute_raw(conn, COMMIT_SQL).await?;
                                 }
                                 Err(err) => {
-                                    let _ = mysql_conn_execute_raw(conn, ROLLBACK_SQL).await;
+                                    if let Err(rollback_err) =
+                                        mysql_conn_execute_raw(conn, ROLLBACK_SQL).await
+                                    {
+                                        tracing::warn!(
+                                            error = %rollback_err,
+                                            "failed to roll back MySQL migration transaction"
+                                        );
+                                    }
                                     return Err(err);
                                 }
                             }
@@ -678,7 +697,12 @@ impl Migrator {
                         Ok(rolled_back)
                     }
                     Err(err) => {
-                        let _ = guard.release().await;
+                        if let Err(release_err) = guard.release().await {
+                            tracing::warn!(
+                                error = %release_err,
+                                "failed to release MySQL migration lock after rollback error"
+                            );
+                        }
                         Err(err)
                     }
                 };

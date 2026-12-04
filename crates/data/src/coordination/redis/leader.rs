@@ -277,8 +277,10 @@ fn parse_leader_value(s: &str, role: String) -> Result<LeaderLease, Coordination
             "malformed leader payload for role '{role}'"
         )));
     };
-    let len = len_str.parse::<usize>().map_err(|_| {
-        CoordinationError::Backend(format!("invalid leader payload length for role '{role}'"))
+    let len = len_str.parse::<usize>().map_err(|err| {
+        CoordinationError::Backend(format!(
+            "invalid leader payload length for role '{role}': {err}"
+        ))
     })?;
     // Why: `len` is a byte length from Lua's `string.len`; check both the `:` separator
     // byte AND `rest.is_char_boundary(len)` before slicing `&rest[..len]` so corrupted
@@ -288,8 +290,8 @@ fn parse_leader_value(s: &str, role: String) -> Result<LeaderLease, Coordination
             "malformed leader payload boundary for role '{role}'"
         )));
     }
-    let term = rest[len + 1..].parse::<u64>().map_err(|_| {
-        CoordinationError::Backend(format!("invalid leader term for role '{role}'"))
+    let term = rest[len + 1..].parse::<u64>().map_err(|err| {
+        CoordinationError::Backend(format!("invalid leader term for role '{role}': {err}"))
     })?;
     Ok(LeaderLease {
         role,
