@@ -28,18 +28,14 @@ pub fn run(all: bool, unredacted: bool, format: &str) {
                 hidden_count: 0,
             };
 
-            // Collect all file-sourced keys (both values and secrets).
-            // Why: do not insert `resolved.secrets.keys()` unconditionally; process-only
-            // secrets belong under `--all` (`process`) and `hidden_count`, not `resolved`.
-            let file_keys: BTreeSet<String> = resolved.file_keys.iter().cloned().collect();
+            // Collect all file-sourced keys (both plain and secret).
+            // Why: process-only secrets belong under `--all` (`process`) and
+            // `hidden_count`, not `resolved`.
+            let file_keys: BTreeSet<String> = resolved.file_keys().map(str::to_string).collect();
 
             for key in file_keys {
-                let value = resolved.get(&key).unwrap_or("");
-                let source = resolved
-                    .sources
-                    .get(&key)
-                    .map(String::as_str)
-                    .unwrap_or("unknown");
+                let value = resolved.expose_value(&key).unwrap_or("");
+                let source = resolved.source(&key).unwrap_or("unknown");
                 let display = if unredacted {
                     value.to_string()
                 } else {
@@ -54,39 +50,27 @@ pub fn run(all: bool, unredacted: bool, format: &str) {
 
             if all {
                 // Show process-env-only variables (not from .env files).
-                let mut process_keys: BTreeSet<String> = BTreeSet::new();
-                for key in resolved.values.keys() {
-                    if !resolved.file_keys.contains(key.as_str()) {
-                        process_keys.insert(key.clone());
+                for (key, entry) in resolved.entries() {
+                    if entry.is_from_file() {
+                        continue;
                     }
-                }
-                for key in resolved.secrets.keys() {
-                    if !resolved.file_keys.contains(key.as_str()) {
-                        process_keys.insert(key.clone());
-                    }
-                }
-                for key in process_keys {
-                    let value = resolved.get(&key).unwrap_or("");
+                    let value = entry.expose_value();
                     let display = if unredacted {
                         value.to_string()
                     } else {
-                        rume::env::redact_value(&key, value)
+                        rume::env::redact_value(key, value)
                     };
                     output.process.push(EnvVarEntry {
-                        key,
+                        key: key.to_string(),
                         value: display,
                         source: "process env".to_string(),
                     });
                 }
             } else {
-                let process_count = resolved
-                    .values
-                    .keys()
-                    .chain(resolved.secrets.keys())
-                    .filter(|k| !resolved.file_keys.contains(k.as_str()))
-                    .collect::<BTreeSet<_>>()
-                    .len();
-                output.hidden_count = process_count;
+                output.hidden_count = resolved
+                    .entries()
+                    .filter(|(_, entry)| !entry.is_from_file())
+                    .count();
             }
 
             match format {

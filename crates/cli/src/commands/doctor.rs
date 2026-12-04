@@ -55,9 +55,8 @@ pub(crate) async fn collect_checks() -> DoctorOutput {
     let env_result = match env::ResolvedEnv::load() {
         Ok(resolved) => {
             let file_vars = resolved
-                .sources
-                .values()
-                .filter(|source| source.as_str() != "process env")
+                .entries()
+                .filter(|(_, entry)| entry.source() != "process env")
                 .count();
             if file_vars == 0 {
                 "no file-defined variables (process env only)".to_string()
@@ -111,11 +110,11 @@ pub(crate) async fn collect_checks() -> DoctorOutput {
     let (port_result, port_ok) = match env::ResolvedEnv::load() {
         Ok(resolved) => {
             let port = resolved
-                .get("PORT")
+                .expose_value("PORT")
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or(3333);
             let host = resolved
-                .get("HOST")
+                .expose_value("HOST")
                 .and_then(|value| value.parse::<std::net::IpAddr>().ok())
                 .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
 
@@ -418,7 +417,7 @@ fn check_redis_connectivity() -> DoctorCheck {
     // process environment via `dotenvy::dotenv()`.
     let redis_url = rume::env::ResolvedEnv::load()
         .ok()
-        .and_then(|env| env.get("REDIS_URL").map(str::to_string))
+        .and_then(|env| env.expose_value("REDIS_URL").map(str::to_string))
         .or_else(|| std::env::var("REDIS_URL").ok());
 
     let Some(url) = redis_url else {

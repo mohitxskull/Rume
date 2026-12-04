@@ -84,7 +84,7 @@ pub async fn run(
             // reuse the migrator's resolution so the plan matches what migrations see.
             let config_database_url = crate::commands::db::resolve_db_url().ok().flatten();
             InfraPlan::from_lookup(|key| {
-                let value = env.get(key).map(str::to_string);
+                let value = env.expose_value(key).map(str::to_string);
                 if key == "DATABASE_URL" {
                     value.or_else(|| config_database_url.clone())
                 } else {

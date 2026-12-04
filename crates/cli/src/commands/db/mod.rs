@@ -352,7 +352,7 @@ where
     let resolved = rume::env::ResolvedEnv::load_for_env_with_vars(dir, env_name, process_vars)
         .map_err(|e| format!("failed to resolve environment: {e}"))?;
 
-    if let Some(url) = resolved.get("DATABASE_URL") {
+    if let Some(url) = resolved.expose_value("DATABASE_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             return Ok(Some(trimmed.to_string()));
