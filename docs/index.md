@@ -73,6 +73,7 @@ async fn main() -> Result<(), std::io::Error> {
 | Page | What it covers |
 |---|---|
 | [CLI](reference/cli.md) | Every `rume` command and its flags. |
+| [Stability and versioning](reference/stability.md) | SemVer policy, per-crate tiers, breaking-change rules. |
 
 ## Design principles
 

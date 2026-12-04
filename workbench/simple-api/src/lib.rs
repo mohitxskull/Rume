@@ -15,6 +15,8 @@ use rume::persistence::migration::Migrator;
 use rume::persistence::pool::DatabasePool;
 use rume::persistence::row::{DbRow, FromRow};
 use rume::persistence::sqlite::SqliteBackend;
+use rume::ui::{Alert, Button, ButtonKind, Field, InputKind, Table, Tone};
+use rume::views::{View, ViewContext, html};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,10 +84,48 @@ pub fn migrator() -> Migrator {
 
 pub fn build_app(pool: DatabasePool<SqliteBackend>) -> Router {
     Router::new()
+        .route("/", get(index_page))
         .route("/health", get(|| async { "ok" }))
         .route("/items", post(create_item).get(list_items))
         .route("/items/{id}", get(get_item).delete(delete_item))
         .with_state(pool)
+}
+
+/// Renders the HTML index with the typed view layer and UI primitives.
+async fn index_page(
+    State(pool): State<DatabasePool<SqliteBackend>>,
+) -> Result<axum::response::Html<String>, rume::error::AppError> {
+    let items: Vec<Item> = pool
+        .fetch_all_as(
+            "SELECT id, title, description, price_cents, created_at FROM items ORDER BY created_at ASC",
+            &[],
+        )
+        .await
+        .map_err(|_| rume::error::AppError::internal("failed to list items"))?;
+
+    let mut table = Table::new(["Title", "Price", "Description"]).caption("Items");
+    for item in &items {
+        table = table.row([
+            item.title.clone(),
+            format!("{:.2}", item.price_cents as f64 / 100.0),
+            item.description.clone().unwrap_or_default(),
+        ]);
+    }
+
+    let body = html! {
+        <h1>"Simple API"</h1>
+        { Alert::new("Rendered with rume-views and rume-ui.").tone(Tone::Info).render() }
+        { table.empty("No items yet.").render() }
+        { Field::new("title", "Title")
+            .input(|input| input.kind(InputKind::Text))
+            .hint("At least 3 characters.")
+            .render() }
+        { Button::new("Create item").kind(ButtonKind::Submit).render() }
+    };
+    let page = View::page("Simple API")
+        .body(body)
+        .render(&ViewContext::new());
+    Ok(axum::response::Html(page.into_string()))
 }
 
 async fn create_item(

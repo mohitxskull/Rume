@@ -26,7 +26,7 @@ documents may change. Paths below are relative to the docs/ directory.
 - [Data models](guides/data-models.md): The optional Model derive, typed columns, composable conditions, and ModelQuery limits.
 - [Workflows](guides/workflows.md): Durable workflows, recorded steps and sleeps, replay, SQL store, worker, leases, recovery, and CLI.
 - [Broadcasting](guides/broadcasting.md): Channel kinds and validation, broadcast events, dispatchers, presence stores, queued delivery, authorization, and the realtime hub.
-- [Views](guides/views.md): Escaped HTML, the html! macro, head metadata, layouts, streaming, suspense, and live fragments.
+- [Views](guides/views.md): Escaped HTML, the html! macro, head metadata, layouts, streaming, suspense, live fragments, UI primitives, and the frontend strategy.
 - [Packages](guides/packages.md): RumePackage, PackageRegistrar contributions, version requirements, migrations, assets, and scaffolding.
 - [Runtime and services](guides/runtime-and-services.md): RuntimeService, RuntimeSupervisor, process roles, service bindings, and the HTTP service client.
 - [Ops surface](guides/ops.md): The protected read-only /_ops endpoints, capabilities, and fail-closed authentication.
@@ -38,6 +38,7 @@ documents may change. Paths below are relative to the docs/ directory.
 ## Reference
 
 - [CLI](reference/cli.md): Every rume command and flag, from scaffolding and packages to migrations, workflows, MCP, and OpenAPI export.
+- [Stability and versioning](reference/stability.md): SemVer policy, per-crate stability tiers, and breaking-change rules.
 
 ## Meta
 

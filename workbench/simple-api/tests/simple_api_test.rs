@@ -113,3 +113,49 @@ async fn test_simple_api_lifecycle_validation_and_crud() {
 
     server.shutdown().await.expect("server shuts down cleanly");
 }
+
+#[tokio::test]
+async fn test_simple_api_renders_html_views_and_ui() {
+    let backend = SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite connects");
+    let pool = DatabasePool::new(backend, DatabaseConfig::new("memory://test"));
+    migrator()
+        .run_pending(pool.backend())
+        .await
+        .expect("migrations apply");
+
+    let server = TestServer::start(build_app(pool))
+        .await
+        .expect("test server starts");
+
+    let created = server
+        .post_json(
+            "/items",
+            json!({ "title": "Desk Lamp", "price_cents": 2599 }).to_string(),
+        )
+        .await
+        .expect("create item")
+        .assert_status(StatusCode::CREATED);
+    let created: Item = created.json();
+    assert_eq!(created.title, "Desk Lamp");
+
+    let page = server
+        .get("/")
+        .await
+        .expect("index page")
+        .assert_status(StatusCode::OK);
+    let html = page.text();
+
+    assert!(html.starts_with("<!DOCTYPE html>"), "full document: {html}");
+    assert!(html.contains("<h1>Simple API</h1>"));
+    assert!(html.contains("<caption>Items</caption>"));
+    assert!(html.contains("Desk Lamp"));
+    assert!(html.contains("25.99"));
+    assert!(html.contains("role=\"status\""));
+    assert!(html.contains("<label for=\"title\">Title</label>"));
+    assert!(html.contains("aria-describedby=\"title-hint\""));
+    assert!(html.contains("<button type=\"submit\">Create item</button>"));
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
