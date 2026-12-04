@@ -414,8 +414,100 @@ where
     pub(crate) router: Router<AppContext<E, C, S>>,
 }
 
-/// Builder for a [`Rume`] application.
+/// HTTP transport and response configuration.
+struct TransportConfig {
+    bind: String,
+    body_limit: Option<usize>,
+    cors: Option<rume_http::transport::CorsConfig>,
+    compression: Option<rume_http::transport::CompressionConfig>,
+    redaction: Option<rume_observability::RedactionConfig>,
+    #[cfg(feature = "tls")]
+    tls: Option<rume_http::tls::TlsConfig>,
+}
+
+/// Named middleware, groups, and the declaration-ordered pipeline.
 #[allow(clippy::type_complexity)]
+struct MiddlewarePipeline<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    middleware: BTreeMap<
+        String,
+        Box<
+            dyn Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    >,
+    middleware_order: Vec<String>,
+    groups: BTreeMap<String, Vec<String>>,
+    groups_order: Vec<String>,
+    applied_middleware: BTreeSet<String>,
+    applied_groups: BTreeSet<String>,
+    layers: Vec<
+        Box<
+            dyn FnOnce(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    >,
+    http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
+}
+
+/// Installed packages, their hooks/assets, and deferred registration errors.
+struct PackageState<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    packages: Vec<PackageEntry>,
+    package_boots: Vec<(String, &'static str, PackageBoot)>,
+    package_migrations: Migrator,
+    #[cfg(feature = "static-embed")]
+    package_assets: Vec<PackageAssetMount<E, C, S>>,
+    config_defaults: Vec<PackageConfigDefault>,
+    service_error: Option<ServiceError>,
+    package_error: Option<PackageError>,
+    _state: std::marker::PhantomData<fn() -> (E, C, S)>,
+}
+
+/// Optional operational, development, realtime, and OpenAPI surfaces.
+struct SurfaceConfig {
+    ops: Option<crate::app::ops::OpsConfig>,
+    dev: Option<crate::app::dev::DevConfig>,
+    dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
+    realtime: Option<rume_realtime::realtime::RealtimeHub>,
+    openapi_info: Option<rume_http::openapi::OpenApiInfo>,
+}
+
+/// Runtime role, lifecycle hooks, shutdown budget, tasks, and process inputs.
+struct RuntimeConfig<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
+    role: Option<rume_foundation::runtime::RuntimeRole>,
+    mode: ApplicationMode,
+    on_ready: Vec<ReadyHook<E, C, S>>,
+    on_shutdown: Vec<ShutdownHook<E, C, S>>,
+    shutdown_timeout: Duration,
+    shutdown_pre_drain_delay: Duration,
+    observability_guard: Option<rume_observability::ObservabilityGuard>,
+    tasks: crate::app::task::TaskRegistry<E, C, S>,
+    task_name: Option<String>,
+    task_error: Option<crate::app::task::TaskError>,
+    process: ProcessOverrides,
+    environment: Option<rume_foundation::state::Environment>,
+}
+
+/// Builder for a [`Rume`] application.
 pub struct RumeBuilder<E, C, S = ()>
 where
     E: Clone + Send + Sync + 'static,
@@ -429,106 +521,11 @@ where
     route_registry: Arc<std::sync::RwLock<RouteRegistry>>,
     /// Registered first-class application modules.
     modules: Vec<Arc<dyn crate::module::Module>>,
-    /// Supervised long-lived services (workers, relays, schedulers) started
-    /// after modules and drained in reverse order during shutdown.
-    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
-    /// Selected runtime role for this process (`RUME_ROLE` / `--rume-role`).
-    role: Option<rume_foundation::runtime::RuntimeRole>,
-    bind: String,
-    mode: ApplicationMode,
-    on_ready: Vec<ReadyHook<E, C, S>>,
-    on_shutdown: Vec<ShutdownHook<E, C, S>>,
-    /// Named middleware registered by alias. The closure wraps the router as a
-    /// Tower layer; it is applied only after `use_middleware` marks it.
-    middleware: BTreeMap<
-        String,
-        Box<
-            dyn Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-    /// Insertion order of registered middleware names — this is the order in
-    /// which applied middleware wraps the router.
-    middleware_order: Vec<String>,
-    /// Named groups of middleware members, by alias (AdonisJS-style groups).
-    groups: BTreeMap<String, Vec<String>>,
-    /// Insertion order of registered group names — application order.
-    groups_order: Vec<String>,
-    /// Middleware names marked for application via `use_middleware`.
-    applied_middleware: BTreeSet<String>,
-    /// Group names marked for application via `use_group`.
-    applied_groups: BTreeSet<String>,
-    /// Deferred Tower layers registered via [`layer`](Self::layer), applied after
-    /// module routes are merged and outside [`http_cache`](Self::http_cache).
-    layers: Vec<
-        Box<
-            dyn FnOnce(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-    /// Optional HTTP response cache layer applied strictly inside all user `.layer()`
-    /// and `.middleware()` layers so tenant/auth layers always execute first.
-    http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
-    /// Maximum time to wait for all shutdown hooks before force-terminating.
-    shutdown_timeout: Duration,
-    /// Optional delay before draining anything during shutdown.
-    shutdown_pre_drain_delay: Duration,
-    /// Transport-level maximum request body size in bytes (default: 2 MiB; `None` disables the cap).
-    body_limit: Option<usize>,
-    /// Optional fail-closed CORS configuration (opt-in; `None` by default).
-    cors: Option<rume_http::transport::CorsConfig>,
-    /// Optional HTTP response compression configuration (opt-in; `None` by default).
-    compression: Option<rume_http::transport::CompressionConfig>,
-    /// Optional HTTP header & JSON PII redaction configuration for `ObservabilityLayer`.
-    redaction: Option<rume_observability::RedactionConfig>,
-    /// Observability guard explicitly transferred to this application.
-    ///
-    /// When present, the application owns the OpenTelemetry providers and shuts
-    /// them down during its own shutdown. When absent, Rume never shuts down
-    /// process-global observability state it does not own.
-    observability_guard: Option<rume_observability::ObservabilityGuard>,
-    /// Optional native TLS configuration (feature-gated under `tls`).
-    #[cfg(feature = "tls")]
-    tls: Option<rume_http::tls::TlsConfig>,
-    /// Optional real-time WebSocket/SSE hub.
-    realtime: Option<rume_realtime::realtime::RealtimeHub>,
-    /// Optional protected operational surface.
-    ops: Option<crate::app::ops::OpsConfig>,
-    /// Optional development instrumentation surface.
-    dev: Option<crate::app::dev::DevConfig>,
-    /// Development probes registered by the application.
-    dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
-    /// Registered one-off application tasks.
-    tasks: crate::app::task::TaskRegistry<E, C, S>,
-    /// Deferred duplicate-task registration error surfaced during task execution.
-    task_error: Option<crate::app::task::TaskError>,
-    /// Deferred service binding error surfaced during preflight.
-    service_error: Option<ServiceError>,
-    /// Deferred package registration error surfaced during preflight.
-    package_error: Option<PackageError>,
-    /// Installed package identities in installation order.
-    packages: Vec<PackageEntry>,
-    /// Package boot hooks in installation order.
-    package_boots: Vec<(String, &'static str, PackageBoot)>,
-    /// Package migrations in installation order.
-    package_migrations: Migrator,
-    /// Embedded package asset mounts, keyed by validated namespace.
-    #[cfg(feature = "static-embed")]
-    package_assets: Vec<PackageAssetMount<E, C, S>>,
-    /// Package config defaults in installation order (applied at router build).
-    config_defaults: Vec<PackageConfigDefault>,
-    /// Selected task name for [`ApplicationMode::Task`].
-    task_name: Option<String>,
-    /// OpenAPI metadata used by [`ApplicationMode::OpenApi`] (populated via `.openapi()` or `.openapi_info()`).
-    openapi_info: Option<rume_http::openapi::OpenApiInfo>,
-    /// Process env/argv overrides, populated once at the run boundary.
-    process: ProcessOverrides,
-    /// Environment used to render error responses for this application.
-    environment: Option<rume_foundation::state::Environment>,
+    transport: TransportConfig,
+    middleware_pipeline: MiddlewarePipeline<E, C, S>,
+    package_state: PackageState<E, C, S>,
+    surface: SurfaceConfig,
+    runtime: RuntimeConfig<E, C, S>,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -544,49 +541,60 @@ where
             router: Router::new(),
             route_registry,
             modules: Vec::new(),
-            runtime_services: Vec::new(),
-            role: None,
-            bind: "127.0.0.1:3000".to_string(),
-            mode: ApplicationMode::Run,
-            on_ready: Vec::new(),
-            on_shutdown: Vec::new(),
-            middleware: BTreeMap::new(),
-            middleware_order: Vec::new(),
-            groups: BTreeMap::new(),
-            groups_order: Vec::new(),
-            applied_middleware: BTreeSet::new(),
-            applied_groups: BTreeSet::new(),
-            layers: Vec::new(),
-            http_cache: None,
-            shutdown_timeout: Duration::from_secs(30),
-            shutdown_pre_drain_delay: Duration::ZERO,
-            body_limit: Some(rume_http::transport::DEFAULT_BODY_LIMIT_BYTES),
-            cors: None,
-            compression: None,
-            redaction: None,
-            observability_guard: None,
-            #[cfg(feature = "tls")]
-            tls: None,
-            realtime: None,
-            ops: None,
-            // Why: process env is read at the run boundary via
-            // `ProcessOverrides`, never in `new()`.
-            dev: None,
-            dev_probes: Vec::new(),
-            tasks: crate::app::task::TaskRegistry::new(),
-            task_error: None,
-            service_error: None,
-            package_error: None,
-            packages: Vec::new(),
-            package_boots: Vec::new(),
-            package_migrations: Migrator::new(),
-            #[cfg(feature = "static-embed")]
-            package_assets: Vec::new(),
-            config_defaults: Vec::new(),
-            task_name: None,
-            openapi_info: None,
-            process: ProcessOverrides::default(),
-            environment: None,
+            transport: TransportConfig {
+                bind: "127.0.0.1:3000".to_string(),
+                body_limit: Some(rume_http::transport::DEFAULT_BODY_LIMIT_BYTES),
+                cors: None,
+                compression: None,
+                redaction: None,
+                #[cfg(feature = "tls")]
+                tls: None,
+            },
+            middleware_pipeline: MiddlewarePipeline {
+                middleware: BTreeMap::new(),
+                middleware_order: Vec::new(),
+                groups: BTreeMap::new(),
+                groups_order: Vec::new(),
+                applied_middleware: BTreeSet::new(),
+                applied_groups: BTreeSet::new(),
+                layers: Vec::new(),
+                http_cache: None,
+            },
+            package_state: PackageState {
+                packages: Vec::new(),
+                package_boots: Vec::new(),
+                package_migrations: Migrator::new(),
+                #[cfg(feature = "static-embed")]
+                package_assets: Vec::new(),
+                config_defaults: Vec::new(),
+                service_error: None,
+                package_error: None,
+                _state: std::marker::PhantomData,
+            },
+            surface: SurfaceConfig {
+                ops: None,
+                // Why: process env is read at the run boundary via
+                // `ProcessOverrides`, never in `new()`.
+                dev: None,
+                dev_probes: Vec::new(),
+                realtime: None,
+                openapi_info: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_services: Vec::new(),
+                role: None,
+                mode: ApplicationMode::Run,
+                on_ready: Vec::new(),
+                on_shutdown: Vec::new(),
+                shutdown_timeout: Duration::from_secs(30),
+                shutdown_pre_drain_delay: Duration::ZERO,
+                observability_guard: None,
+                tasks: crate::app::task::TaskRegistry::new(),
+                task_name: None,
+                task_error: None,
+                process: ProcessOverrides::default(),
+                environment: None,
+            },
         }
     }
 
@@ -638,9 +646,9 @@ where
         A: ?Sized + Send + Sync + 'static,
     {
         if let Err(err) = self.ctx.services.register(service)
-            && self.service_error.is_none()
+            && self.package_state.service_error.is_none()
         {
-            self.service_error = Some(err);
+            self.package_state.service_error = Some(err);
         }
         self
     }
@@ -664,9 +672,9 @@ where
             .ctx
             .services
             .register_from_config::<A, F>(&config, factory)
-            && self.service_error.is_none()
+            && self.package_state.service_error.is_none()
         {
-            self.service_error = Some(err);
+            self.package_state.service_error = Some(err);
         }
         self
     }
@@ -680,12 +688,13 @@ where
         P: RumePackage,
     {
         if self
+            .package_state
             .packages
             .iter()
             .any(|installed| installed.name == package.name())
         {
-            if self.package_error.is_none() {
-                self.package_error = Some(PackageError::DuplicatePackage {
+            if self.package_state.package_error.is_none() {
+                self.package_state.package_error = Some(PackageError::DuplicatePackage {
                     package: package.name().to_string(),
                 });
             }
@@ -695,22 +704,24 @@ where
             match rume_version_matches(requirement, RUME_VERSION) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if self.package_error.is_none() {
-                        self.package_error = Some(PackageError::IncompatibleRumeVersion {
-                            package: package.name().to_string(),
-                            required: requirement.to_string(),
-                            actual: RUME_VERSION,
-                        });
+                    if self.package_state.package_error.is_none() {
+                        self.package_state.package_error =
+                            Some(PackageError::IncompatibleRumeVersion {
+                                package: package.name().to_string(),
+                                required: requirement.to_string(),
+                                actual: RUME_VERSION,
+                            });
                     }
                     return self;
                 }
                 Err(message) => {
-                    if self.package_error.is_none() {
-                        self.package_error = Some(PackageError::InvalidRumeVersionRequirement {
-                            package: package.name().to_string(),
-                            requirement: requirement.to_string(),
-                            message,
-                        });
+                    if self.package_state.package_error.is_none() {
+                        self.package_state.package_error =
+                            Some(PackageError::InvalidRumeVersionRequirement {
+                                package: package.name().to_string(),
+                                requirement: requirement.to_string(),
+                                message,
+                            });
                     }
                     return self;
                 }
@@ -720,18 +731,18 @@ where
         if let Some(requirement) = package.rume_version_req() {
             entry = entry.with_rume_version_req(requirement);
         }
-        self.packages.push(entry);
+        self.package_state.packages.push(entry);
         let registration = {
             let mut registrar =
                 crate::package::PackageRegistrar::new(package.name(), package.version(), &mut self);
             package.register(&mut registrar)
         };
         if let Err(err) = registration
-            && self.package_error.is_none()
+            && self.package_state.package_error.is_none()
         {
-            self.package_error = Some(err);
+            self.package_state.package_error = Some(err);
         }
-        self.package_boots.push((
+        self.package_state.package_boots.push((
             package.name().to_string(),
             package.version(),
             Box::new(move |ctx| package.boot(&ctx)),
@@ -740,12 +751,13 @@ where
     }
 
     pub(crate) fn push_config_default(&mut self, default: PackageConfigDefault) {
-        self.config_defaults.push(default);
+        self.package_state.config_defaults.push(default);
     }
 
     /// Migration identifiers already contributed by installed packages.
     pub(crate) fn package_migration_ids(&self) -> impl Iterator<Item = &str> + '_ {
-        self.package_migrations
+        self.package_state
+            .package_migrations
             .migrations()
             .iter()
             .map(|migration| migration.id.as_str())
@@ -754,8 +766,8 @@ where
     /// Appends package migrations, preserving their declaration order.
     pub(crate) fn extend_package_migrations(&mut self, migrations: Migrator) {
         for migration in migrations.migrations() {
-            let current = std::mem::take(&mut self.package_migrations);
-            self.package_migrations = current.add_migration(migration.clone());
+            let current = std::mem::take(&mut self.package_state.package_migrations);
+            self.package_state.package_migrations = current.add_migration(migration.clone());
         }
     }
 
@@ -764,13 +776,14 @@ where
     /// Rume does not run migrations itself: the application merges this
     /// [`Migrator`] with its own and decides when to call `run_pending`.
     pub fn package_migrations(&self) -> Migrator {
-        self.package_migrations.clone()
+        self.package_state.package_migrations.clone()
     }
 
     /// Package that already owns `namespace`, if any.
     #[cfg(feature = "static-embed")]
     pub(crate) fn package_asset_namespace_owner(&self, namespace: &str) -> Option<&str> {
-        self.package_assets
+        self.package_state
+            .package_assets
             .iter()
             .find(|asset| asset.namespace == namespace)
             .map(|asset| asset.package.as_str())
@@ -786,7 +799,7 @@ where
     ) where
         A: rume_http::static_files::RustEmbed + Send + Sync + 'static,
     {
-        self.package_assets.push(PackageAssetMount {
+        self.package_state.package_assets.push(PackageAssetMount {
             package: package.to_string(),
             namespace: namespace.to_string(),
             router: rume_http::static_files::embedded_assets_router::<A, AppContext<E, C, S>>(
@@ -819,7 +832,7 @@ where
     where
         R: rume_foundation::runtime::RuntimeService,
     {
-        self.runtime_services.push(Arc::new(service));
+        self.runtime.runtime_services.push(Arc::new(service));
         self
     }
 
@@ -830,7 +843,7 @@ where
     /// HTTP only; `Worker`, `Scheduler`, and `Relay` run matching services
     /// without binding a port.
     pub fn role(mut self, role: rume_foundation::runtime::RuntimeRole) -> Self {
-        self.role = Some(role);
+        self.runtime.role = Some(role);
         self
     }
 
@@ -840,20 +853,20 @@ where
     /// environment (the run boundary otherwise calls
     /// [`ProcessOverrides::from_env_and_args`] automatically).
     pub fn process_overrides(mut self, overrides: ProcessOverrides) -> Self {
-        self.process = overrides;
+        self.runtime.process = overrides;
         self
     }
 
     /// Reads process env/argv once at the run boundary.
     fn apply_process_overrides(&mut self) {
-        if self.process.is_empty() {
-            self.process = ProcessOverrides::from_env_and_args();
+        if self.runtime.process.is_empty() {
+            self.runtime.process = ProcessOverrides::from_env_and_args();
         }
-        if self.dev.is_none() {
-            self.dev = self.process.dev.clone();
+        if self.surface.dev.is_none() {
+            self.surface.dev = self.runtime.process.dev.clone();
         }
-        if self.environment.is_none() {
-            self.environment = self.process.environment.clone();
+        if self.runtime.environment.is_none() {
+            self.runtime.environment = self.runtime.process.environment.clone();
         }
     }
 
@@ -862,14 +875,15 @@ where
     /// Defaults to the fail-closed production environment when unset and no
     /// environment is scoped to the request.
     pub fn environment(mut self, environment: rume_foundation::state::Environment) -> Self {
-        self.environment = Some(environment);
+        self.runtime.environment = Some(environment);
         self
     }
 
     /// Resolves the effective role from the builder, `RUME_ROLE`, or `--rume-role`.
     pub fn effective_role(&self) -> rume_foundation::runtime::RuntimeRole {
-        self.role
-            .or(self.process.role)
+        self.runtime
+            .role
+            .or(self.runtime.process.role)
             .unwrap_or(rume_foundation::runtime::RuntimeRole::All)
     }
 
@@ -878,11 +892,11 @@ where
         self.apply_process_overrides();
         let modules = self.modules.clone();
         let resolved_modules = self.prepare_application(false)?;
-        let on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let shutdown_timeout = self.shutdown_timeout;
+        let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
-        let mode = self.mode;
+        let mode = self.runtime.mode;
 
         let (app_router, ctx) = self.build_router_with_resolved(ctx, &resolved_modules.startup)?;
 
@@ -906,8 +920,8 @@ where
     pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
-        let packages = self.packages.clone();
-        let tasks = inspect::task_entries(&self.tasks.list());
+        let packages = self.package_state.packages.clone();
+        let tasks = inspect::task_entries(&self.runtime.tasks.list());
 
         let registry = self
             .inspect_routes_preflight()
@@ -933,13 +947,13 @@ where
 
     /// Sets the bind address.
     pub fn bind(mut self, addr: impl IntoBindAddr) -> Self {
-        self.bind = addr.into_bind_string();
+        self.transport.bind = addr.into_bind_string();
         self
     }
 
     /// Sets the startup mode.
     pub fn mode(mut self, mode: ApplicationMode) -> Self {
-        self.mode = mode;
+        self.runtime.mode = mode;
         self
     }
 
@@ -962,7 +976,7 @@ where
         Fut: Future<Output = R> + Send + 'static,
         R: IntoHookResult + 'static,
     {
-        self.on_ready.push(Box::new(move |ctx| {
+        self.runtime.on_ready.push(Box::new(move |ctx| {
             Box::pin(async move { f(ctx).await.into_hook_result() })
         }));
         self
@@ -974,7 +988,9 @@ where
         F: FnOnce(AppContext<E, C, S>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.on_shutdown.push(Box::new(move |ctx| Box::pin(f(ctx))));
+        self.runtime
+            .on_shutdown
+            .push(Box::new(move |ctx| Box::pin(f(ctx))));
         self
     }
 
@@ -1000,7 +1016,7 @@ where
 
     /// Sets the graceful shutdown timeout.
     pub fn shutdown_timeout(mut self, duration: Duration) -> Self {
-        self.shutdown_timeout = duration;
+        self.runtime.shutdown_timeout = duration;
         self
     }
 
@@ -1009,37 +1025,37 @@ where
     /// The delay is charged against the shutdown budget, so total shutdown
     /// still never exceeds `shutdown_timeout`.
     pub fn shutdown_pre_drain_delay(mut self, delay: Duration) -> Self {
-        self.shutdown_pre_drain_delay = delay;
+        self.runtime.shutdown_pre_drain_delay = delay;
         self
     }
 
     /// Set the transport-level maximum request body size in bytes (default: 2 MiB).
     pub fn body_limit(mut self, max_bytes: usize) -> Self {
-        self.body_limit = Some(max_bytes);
+        self.transport.body_limit = Some(max_bytes);
         self
     }
 
     /// Disable the transport-level request body size limit.
     pub fn without_body_limit(mut self) -> Self {
-        self.body_limit = None;
+        self.transport.body_limit = None;
         self
     }
 
     /// Enable fail-closed CORS middleware with the given [`rume_http::transport::CorsConfig`].
     pub fn cors(mut self, config: rume_http::transport::CorsConfig) -> Self {
-        self.cors = Some(config);
+        self.transport.cors = Some(config);
         self
     }
 
     /// Enable HTTP response compression (gzip, brotli, zstd) with the given [`rume_http::transport::CompressionConfig`].
     pub fn compression(mut self, config: rume_http::transport::CompressionConfig) -> Self {
-        self.compression = Some(config);
+        self.transport.compression = Some(config);
         self
     }
 
     /// Configure structured PII redaction on the framework [`ObservabilityLayer`](crate::app::observability::ObservabilityLayer).
     pub fn redaction(mut self, config: rume_observability::RedactionConfig) -> Self {
-        self.redaction = Some(config);
+        self.transport.redaction = Some(config);
         self
     }
 
@@ -1050,20 +1066,20 @@ where
     /// down during graceful shutdown; without it, global observability state
     /// is left untouched.
     pub fn observability_guard(mut self, guard: rume_observability::ObservabilityGuard) -> Self {
-        self.observability_guard = Some(guard);
+        self.runtime.observability_guard = Some(guard);
         self
     }
 
     /// Enable native TLS (HTTP/1.1 + HTTP/2 ALPN, and optional ACME) with the given [`rume_http::tls::TlsConfig`].
     #[cfg(feature = "tls")]
     pub fn tls(mut self, config: rume_http::tls::TlsConfig) -> Self {
-        self.tls = Some(config);
+        self.transport.tls = Some(config);
         self
     }
 
     /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
     pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
-        self.realtime = Some(hub);
+        self.surface.realtime = Some(hub);
         self
     }
 
@@ -1072,7 +1088,7 @@ where
     /// The surface is disabled by default. [`crate::app::ops::OpsConfig`] must
     /// configure authentication; otherwise the application fails to build.
     pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
-        self.ops = Some(config);
+        self.surface.ops = Some(config);
         self
     }
 
@@ -1081,7 +1097,7 @@ where
     /// Requires a bearer token and refuses to mount in production. It records
     /// a bounded ring of request traces for the `rume dev` dashboard.
     pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
-        self.dev = Some(config);
+        self.surface.dev = Some(config);
         self
     }
 
@@ -1089,7 +1105,7 @@ where
     ///
     /// Probe names must be unique; a duplicate fails the build.
     pub fn dev_probe(mut self, probe: impl rume_foundation::runtime::DevProbe) -> Self {
-        self.dev_probes.push(Arc::new(probe));
+        self.surface.dev_probes.push(Arc::new(probe));
         self
     }
 
@@ -1121,7 +1137,7 @@ where
     /// Apply an [`rume_http::http_cache::HttpCacheLayer`] strictly inside all user
     /// `.layer()` and `.middleware()` layers so tenant/auth extractors always run first.
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
-        self.http_cache = Some(layer);
+        self.middleware_pipeline.http_cache = Some(layer);
         self
     }
 
@@ -1151,24 +1167,24 @@ where
         Fut: Future<Output = R> + Send + 'static,
         R: IntoHookResult + 'static,
     {
-        if let Err(err) = self.tasks.register(
+        if let Err(err) = self.runtime.tasks.register(
             name,
             description,
             Box::new(move |ctx| Box::pin(async move { handler(ctx).await.into_hook_result() })),
-        ) && self.task_error.is_none()
+        ) && self.runtime.task_error.is_none()
         {
-            self.task_error = Some(err);
+            self.runtime.task_error = Some(err);
         }
     }
 
     /// Select the task name to run when executing in [`ApplicationMode::Task`].
     pub fn task_name(mut self, name: impl Into<String>) -> Self {
-        self.task_name = Some(name.into());
+        self.runtime.task_name = Some(name.into());
         self
     }
 
     fn effective_mode(&self) -> ApplicationMode {
-        self.process.mode.unwrap_or(self.mode)
+        self.runtime.process.mode.unwrap_or(self.runtime.mode)
     }
 
     /// One preflight pipeline shared by every entry point.
@@ -1181,10 +1197,10 @@ where
         &mut self,
         side_effect_free: bool,
     ) -> Result<crate::app::lifecycle::ResolvedModules, BuildError> {
-        if let Some(err) = self.service_error.clone() {
+        if let Some(err) = self.package_state.service_error.clone() {
             return Err(BuildError::Service(err));
         }
-        if let Some(err) = self.package_error.clone() {
+        if let Some(err) = self.package_state.package_error.clone() {
             return Err(BuildError::Package(err));
         }
 
@@ -1194,7 +1210,7 @@ where
             // Package config defaults run before the application's values are
             // considered: each closure only fills missing entries, so application
             // configuration always wins.
-            for default in std::mem::take(&mut self.config_defaults) {
+            for default in std::mem::take(&mut self.package_state.config_defaults) {
                 if !(default.apply)(&mut self.ctx.config as &mut dyn std::any::Any) {
                     return Err(BuildError::Package(PackageError::ConfigDefault {
                         package: default.package,
@@ -1211,7 +1227,7 @@ where
 
             // Package boot hooks run once, after every package has registered and
             // the module graph/health checks are known, but before serving traffic.
-            for (package, version, boot) in std::mem::take(&mut self.package_boots) {
+            for (package, version, boot) in std::mem::take(&mut self.package_state.package_boots) {
                 let package_ctx = PackageContext {
                     package,
                     version,
@@ -1239,14 +1255,14 @@ where
         // detected by the serving build rather than inspection).
         let resolved = self.prepare_application(true)?;
         validate_middleware_config(
-            &self.middleware,
-            &self.middleware_order,
-            &self.groups,
-            &self.groups_order,
-            &self.applied_middleware,
-            &self.applied_groups,
+            &self.middleware_pipeline.middleware,
+            &self.middleware_pipeline.middleware_order,
+            &self.middleware_pipeline.groups,
+            &self.middleware_pipeline.groups_order,
+            &self.middleware_pipeline.applied_middleware,
+            &self.middleware_pipeline.applied_groups,
         )?;
-        if let Some(ref cors_cfg) = self.cors {
+        if let Some(ref cors_cfg) = self.transport.cors {
             let _ = cors_cfg.build_layer().map_err(BuildError::from)?;
         }
         let app_routes = self
@@ -1280,8 +1296,8 @@ where
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
-        let packages = self.packages.clone();
-        let tasks = inspect::task_entries(&self.tasks.list());
+        let packages = self.package_state.packages.clone();
+        let tasks = inspect::task_entries(&self.runtime.tasks.list());
 
         let registry = self.inspect_routes_preflight()?;
 
@@ -1311,6 +1327,7 @@ where
 
     pub(crate) fn run_openapi_mode(mut self) -> Result<(), std::io::Error> {
         let info = self
+            .surface
             .openapi_info
             .take()
             .unwrap_or_else(|| rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0"));
@@ -1322,30 +1339,31 @@ where
     }
 
     fn resolve_cli_task_name(&self) -> Option<String> {
-        self.process
+        self.runtime
+            .process
             .task_name
             .clone()
-            .or_else(|| self.task_name.clone())
+            .or_else(|| self.runtime.task_name.clone())
     }
 
     pub(crate) async fn run_task_mode(mut self) -> Result<(), std::io::Error> {
-        if let Some(err) = self.task_error.take() {
+        if let Some(err) = self.runtime.task_error.take() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 err.to_string(),
             ));
         }
 
-        let list_mode = self.process.task_list;
+        let list_mode = self.runtime.process.task_list;
         let selected_task = self.resolve_cli_task_name();
 
         let resolved = self.prepare_application(false)?;
-        let mut tasks = std::mem::take(&mut self.tasks);
-        let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let shutdown_timeout = self.shutdown_timeout;
+        let mut tasks = std::mem::take(&mut self.runtime.tasks);
+        let mut on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
-        let observability_guard = self.observability_guard.take();
+        let observability_guard = self.runtime.observability_guard.take();
 
         let (_router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1400,16 +1418,16 @@ where
     fn prepare_serve(mut self) -> Result<PreparedServe<E, C, S>, std::io::Error> {
         let role = self.effective_role();
         let resolved = self.prepare_application(false)?;
-        let on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let runtime_services = std::mem::take(&mut self.runtime_services);
-        let shutdown_timeout = self.shutdown_timeout;
-        let shutdown_pre_drain_delay = self.shutdown_pre_drain_delay;
+        let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let runtime_services = std::mem::take(&mut self.runtime.runtime_services);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
+        let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
-        let tls = self.tls.take();
-        let realtime = self.realtime.clone();
+        let tls = self.transport.tls.take();
+        let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
-        let observability_guard = self.observability_guard.take();
+        let observability_guard = self.runtime.observability_guard.take();
 
         let (router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1455,7 +1473,7 @@ where
             return self.run_background_role(role, signal).await;
         }
 
-        let bind_addr = self.bind.clone();
+        let bind_addr = self.transport.bind.clone();
         let prepared = self.prepare_serve()?;
 
         // --- Step 2: Bind listener ---
@@ -1510,12 +1528,12 @@ where
         F: Future<Output = ()> + Send + 'static,
     {
         let resolved = self.prepare_application(false)?;
-        let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let runtime_services = std::mem::take(&mut self.runtime_services);
-        let shutdown_timeout = self.shutdown_timeout;
-        let shutdown_pre_drain_delay = self.shutdown_pre_drain_delay;
-        let observability_guard = self.observability_guard.take();
+        let mut on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let runtime_services = std::mem::take(&mut self.runtime.runtime_services);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
+        let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
+        let observability_guard = self.runtime.observability_guard.take();
 
         // Why: background roles must run the same preflight the serving path runs
         // (service/package validation, package config defaults and boot hooks,
@@ -1888,7 +1906,7 @@ mod guard_tests {
     fn builder_does_not_own_an_observability_guard_by_default() {
         // Rume must never shut down process-global OTel state it was not given.
         let builder = Rume::new();
-        assert!(builder.observability_guard.is_none());
+        assert!(builder.runtime.observability_guard.is_none());
     }
 
     #[tokio::test]

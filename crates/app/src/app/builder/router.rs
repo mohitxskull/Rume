@@ -3,7 +3,10 @@ use axum::routing::{MethodRouter, Router};
 #[cfg(feature = "static-embed")]
 use super::PackageAssetMount;
 use super::middleware::{apply_middleware_pipeline, validate_middleware_config};
-use super::{BuildError, RumeBuilder};
+use super::{
+    BuildError, MiddlewarePipeline, PackageState, RumeBuilder, RuntimeConfig, SurfaceConfig,
+    TransportConfig,
+};
 use crate::app::context::AppContext;
 use crate::package::PackageError;
 use rume_http::routing::RouteRegistry;
@@ -192,7 +195,8 @@ where
             Into<std::convert::Infallible> + 'static,
         <L::Service as tower::Service<axum::extract::Request>>::Future: Send + 'static,
     {
-        self.layers
+        self.middleware_pipeline
+            .layers
             .push(Box::new(move |router| router.layer(layer)));
         self.record_layer_step();
         self
@@ -286,7 +290,7 @@ where
     /// [`ApplicationMode::OpenApi`](crate::app::state::ApplicationMode::OpenApi)
     /// when exporting the OpenAPI specification.
     pub fn openapi_info(mut self, info: rume_http::openapi::OpenApiInfo) -> Self {
-        self.openapi_info = Some(info);
+        self.surface.openapi_info = Some(info);
         self
     }
 
@@ -295,7 +299,7 @@ where
     /// The specification is generated lazily when requested from the shared route registry,
     /// guaranteeing that routes registered after `.openapi()` and module routes are included.
     pub fn openapi(mut self, path: &str, info: rume_http::openapi::OpenApiInfo) -> Self {
-        self.openapi_info = Some(info.clone());
+        self.surface.openapi_info = Some(info.clone());
         let registry = Arc::clone(&self.route_registry);
         self.get(path, move || {
             let reg = Arc::clone(&registry);
@@ -385,28 +389,44 @@ where
         let effective_role = self.effective_role();
         let RumeBuilder {
             router,
-            middleware,
-            middleware_order,
-            groups,
-            groups_order,
-            applied_middleware,
-            applied_groups,
-            layers,
-            http_cache,
             route_registry,
-            body_limit,
-            cors,
-            compression,
-            redaction,
-            environment,
-            realtime,
-            ops,
-            dev,
-            dev_probes,
-            packages,
-            #[cfg(feature = "static-embed")]
-            package_assets,
-            tasks,
+            transport:
+                TransportConfig {
+                    body_limit,
+                    cors,
+                    compression,
+                    redaction,
+                    ..
+                },
+            middleware_pipeline:
+                MiddlewarePipeline {
+                    middleware,
+                    middleware_order,
+                    groups,
+                    groups_order,
+                    applied_middleware,
+                    applied_groups,
+                    layers,
+                    http_cache,
+                },
+            package_state:
+                PackageState {
+                    packages,
+                    #[cfg(feature = "static-embed")]
+                    package_assets,
+                    ..
+                },
+            surface:
+                SurfaceConfig {
+                    realtime,
+                    ops,
+                    dev,
+                    dev_probes,
+                    ..
+                },
+            runtime: RuntimeConfig {
+                tasks, environment, ..
+            },
             ..
         } = self;
 

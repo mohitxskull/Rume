@@ -179,13 +179,15 @@ where
         F: Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>> + Send + Sync + 'static,
     {
         if self
+            .middleware_pipeline
             .middleware
             .insert(name.to_string(), Box::new(f))
             .is_some()
         {
             // Why: `.middleware()` cannot return an error, so record the duplicate in
             // the pipeline log and fail closed when the router is built.
-            self.middleware_order
+            self.middleware_pipeline
+                .middleware_order
                 .push(AppliedStep::DuplicateMiddleware(name.to_string()).encode());
         }
     }
@@ -193,15 +195,22 @@ where
     pub(crate) fn apply_middleware(&mut self, name: &str) {
         // Why: the applied sets keep `.use_middleware()`/`.use_group()` idempotent;
         // the pipeline log records their declaration order.
-        if self.applied_middleware.insert(name.to_string()) {
-            self.middleware_order
+        if self
+            .middleware_pipeline
+            .applied_middleware
+            .insert(name.to_string())
+        {
+            self.middleware_pipeline
+                .middleware_order
                 .push(AppliedStep::Middleware(name.to_string()).encode());
         }
     }
 
     /// Records a deferred `.layer()` step in the unified pipeline.
     pub(crate) fn record_layer_step(&mut self) {
-        self.middleware_order.push(AppliedStep::Layer.encode());
+        self.middleware_pipeline
+            .middleware_order
+            .push(AppliedStep::Layer.encode());
     }
 
     /// Marks a registered middleware as applied to the router.
@@ -221,8 +230,8 @@ where
     /// Duplicate group names or references to unknown member aliases fail closed
     /// when the router is built via [`build_router`](Self::build_router).
     pub fn group(mut self, name: &str, members: &[&str]) -> Self {
-        self.groups_order.push(name.to_string());
-        self.groups.insert(
+        self.middleware_pipeline.groups_order.push(name.to_string());
+        self.middleware_pipeline.groups.insert(
             name.to_string(),
             members.iter().map(|member| member.to_string()).collect(),
         );
@@ -231,8 +240,13 @@ where
 
     /// Activates a previously defined middleware group.
     pub fn use_group(mut self, name: &str) -> Self {
-        if self.applied_groups.insert(name.to_string()) {
-            self.middleware_order
+        if self
+            .middleware_pipeline
+            .applied_groups
+            .insert(name.to_string())
+        {
+            self.middleware_pipeline
+                .middleware_order
                 .push(AppliedStep::Group(name.to_string()).encode());
         }
         self
