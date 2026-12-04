@@ -3,11 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod error;
 pub mod router;
 pub mod trace;
 
-pub use error::app_error_to_status;
+pub use client::{
+    DEFAULT_API_VERSION, GrpcCallContext, GrpcCallOptions, GrpcTransport, GrpcTransportConfig,
+    RetryPolicy, TenantRequirement, X_API_VERSION, X_ON_BEHALF_OF, X_SERVICE_IDENTITY, X_TENANT_ID,
+};
+pub use error::{ERROR_CODE_METADATA, app_error_to_status, status_to_app_error};
 pub use router::{GrpcRouterExt, mount_grpc_routes};
 pub use trace::{RumeGrpcTraceLayer, RumeGrpcTraceService, RumeTraceInterceptor};
 
