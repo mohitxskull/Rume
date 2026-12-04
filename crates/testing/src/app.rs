@@ -54,7 +54,12 @@ impl TestApp {
     /// Disarms the default [`Drop`] hook on `self` so that decomposing the test app does not
     /// trigger immediate synchronous teardown before the caller can start their own server or runner.
     pub fn into_parts(mut self) -> (Router<()>, Option<TeardownHook>) {
-        let cleanup = self.cleanup.get_mut().ok().and_then(|c| c.take());
+        // Why: recover the guard on poison so a prior test panic cannot silently skip teardown.
+        let cleanup = self
+            .cleanup
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
         (self.router.clone(), cleanup)
     }
 

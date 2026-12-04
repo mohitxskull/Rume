@@ -564,7 +564,11 @@ impl Store for InMemoryStore {
 
             let mut claimed = Vec::with_capacity(due.len());
             for (_, id) in due {
-                let run = runs.get_mut(&id).expect("claimed run still exists");
+                // Why: `id` came from this same map while holding its write lock, so a
+                // miss is not possible; skip defensively instead of panicking.
+                let Some(run) = runs.get_mut(&id) else {
+                    continue;
+                };
                 run.wake_at = Some(claimed_wake);
                 claimed.push(run.clone());
             }

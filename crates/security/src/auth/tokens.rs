@@ -114,9 +114,10 @@ impl TokenSigner {
             .split_once('.')
             .ok_or_else(|| AuthError::InvalidCredentials("malformed signed token".to_owned()))?;
 
-        let provided_sig = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid token signature".to_owned()))?;
+        let provided_sig = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode signed token signature");
+            AuthError::InvalidCredentials("invalid token signature".to_owned())
+        })?;
 
         if !self.verify_mac(payload_b64.as_bytes(), &provided_sig) {
             return Err(AuthError::InvalidCredentials(
@@ -124,11 +125,14 @@ impl TokenSigner {
             ));
         }
 
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid token payload".to_owned()))?;
-        let claims: SignedTokenClaims = serde_json::from_slice(&payload_bytes)
-            .map_err(|_| AuthError::InvalidCredentials("malformed token claims".to_owned()))?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode signed token payload");
+            AuthError::InvalidCredentials("invalid token payload".to_owned())
+        })?;
+        let claims: SignedTokenClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
+            tracing::debug!(error = %e, "failed to parse signed token claims");
+            AuthError::InvalidCredentials("malformed token claims".to_owned())
+        })?;
 
         if !safe_equal(claims.purpose.as_bytes(), expected_purpose.as_bytes()) {
             return Err(AuthError::InvalidCredentials(
@@ -245,15 +249,22 @@ impl SignedUrl {
         }
 
         let expires_at: u64 = expires_raw
-            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|s| match s.parse::<u64>() {
+                Ok(value) => Some(value),
+                Err(e) => {
+                    tracing::debug!(error = %e, "signed URL has a non-numeric expires parameter");
+                    None
+                }
+            })
             .ok_or_else(|| {
                 AuthError::InvalidCredentials("missing or invalid expires".to_owned())
             })?;
         let sig_b64 = sig_raw
             .ok_or_else(|| AuthError::InvalidCredentials("missing URL signature".to_owned()))?;
-        let provided_sig = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid URL signature".to_owned()))?;
+        let provided_sig = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode signed URL signature");
+            AuthError::InvalidCredentials("invalid URL signature".to_owned())
+        })?;
 
         let canonical = Self::canonical_message(method, url, expires_at);
         if !signer.verify_mac(canonical.as_bytes(), &provided_sig) {

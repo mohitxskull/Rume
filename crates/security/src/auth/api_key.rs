@@ -203,8 +203,11 @@ fn decode_api_key_row(row: &DbRow) -> Result<ApiKeyRecord, AuthError> {
     let key_hash_hex: String = row.get("key_hash").map_err(map_err)?;
     let key_hash_bytes = hex::decode(&key_hash_hex)
         .map_err(|e| AuthError::ProviderError(format!("invalid api key hash hex: {e}")))?;
-    let key_hash: [u8; 32] = key_hash_bytes.try_into().map_err(|_| {
-        AuthError::ProviderError("invalid api key hash length, expected 32 bytes".into())
+    let key_hash: [u8; 32] = key_hash_bytes.try_into().map_err(|e: Vec<u8>| {
+        AuthError::ProviderError(format!(
+            "invalid api key hash length, expected 32 bytes, got {}",
+            e.len()
+        ))
     })?;
 
     let scopes_json: String = row.get("scopes_json").map_err(map_err)?;

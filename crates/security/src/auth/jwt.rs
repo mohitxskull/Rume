@@ -370,10 +370,10 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
                 .ok_or_else(|| "RSA JWK missing 'e'".to_owned())?;
             let n_bytes = URL_SAFE_NO_PAD
                 .decode(n_b64)
-                .map_err(|_| "invalid RSA JWK 'n'".to_owned())?;
+                .map_err(|e| format!("invalid RSA JWK 'n': {e}"))?;
             let e_bytes = URL_SAFE_NO_PAD
                 .decode(e_b64)
-                .map_err(|_| "invalid RSA JWK 'e'".to_owned())?;
+                .map_err(|e| format!("invalid RSA JWK 'e': {e}"))?;
             // Why: strip leading zero bytes before checking the 2048-bit floor so a weak
             // RSA modulus (e.g. 1024-bit) padded with leading zeros cannot bypass
             // `MIN_RSA_MODULUS_BYTES` (`RC-16`).
@@ -389,8 +389,8 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
             }
             let n = BoxedUint::from_be_slice_vartime(&n_bytes);
             let e = BoxedUint::from_be_slice_vartime(&e_bytes);
-            let pk =
-                RsaPublicKey::new(n, e).map_err(|_| "invalid RSA JWK key material".to_owned())?;
+            let pk = RsaPublicKey::new(n, e)
+                .map_err(|err| format!("invalid RSA JWK key material: {err}"))?;
             KeyMaterial::Rsa(pk)
         }
         "EC" => {
@@ -413,10 +413,10 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
                 .ok_or_else(|| "EC JWK missing 'y'".to_owned())?;
             let x = URL_SAFE_NO_PAD
                 .decode(x_b64)
-                .map_err(|_| "invalid EC JWK 'x'".to_owned())?;
+                .map_err(|e| format!("invalid EC JWK 'x': {e}"))?;
             let y = URL_SAFE_NO_PAD
                 .decode(y_b64)
-                .map_err(|_| "invalid EC JWK 'y'".to_owned())?;
+                .map_err(|e| format!("invalid EC JWK 'y': {e}"))?;
             if x.len() != coord_len || y.len() != coord_len {
                 return Err("invalid EC JWK coordinate length".to_owned());
             }
@@ -427,15 +427,15 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
             match crv {
                 "P-256" => {
                     let vk = P256VerifyingKey::from_sec1_bytes(&sec1)
-                        .map_err(|_| "invalid P-256 JWK point".to_owned())?;
+                        .map_err(|e| format!("invalid P-256 JWK point: {e}"))?;
                     KeyMaterial::EcP256(vk)
                 }
                 "P-384" => {
                     let vk = P384VerifyingKey::from_sec1_bytes(&sec1)
-                        .map_err(|_| "invalid P-384 JWK point".to_owned())?;
+                        .map_err(|e| format!("invalid P-384 JWK point: {e}"))?;
                     KeyMaterial::EcP384(vk)
                 }
-                _ => unreachable!(),
+                _ => return Err("unsupported EC JWK curve".to_owned()),
             }
         }
         "oct" => {
@@ -445,7 +445,7 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
                 .ok_or_else(|| "oct JWK missing 'k'".to_owned())?;
             let k = URL_SAFE_NO_PAD
                 .decode(k_b64)
-                .map_err(|_| "invalid oct JWK 'k'".to_owned())?;
+                .map_err(|e| format!("invalid oct JWK 'k': {e}"))?;
             if k.is_empty() {
                 return Err("oct JWK 'k' cannot be empty".to_owned());
             }
@@ -628,11 +628,14 @@ impl JwtVerifier {
             return Err(AuthError::InvalidCredentials("malformed JWT".to_owned()));
         }
 
-        let header_bytes = URL_SAFE_NO_PAD
-            .decode(header_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid JWT header".to_owned()))?;
-        let header: JwtHeader = serde_json::from_slice(&header_bytes)
-            .map_err(|_| AuthError::InvalidCredentials("invalid JWT header JSON".to_owned()))?;
+        let header_bytes = URL_SAFE_NO_PAD.decode(header_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode JWT header");
+            AuthError::InvalidCredentials("invalid JWT header".to_owned())
+        })?;
+        let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|e| {
+            tracing::debug!(error = %e, "failed to parse JWT header JSON");
+            AuthError::InvalidCredentials("invalid JWT header JSON".to_owned())
+        })?;
 
         // RFC 7515 §4.1.11: reject any JWT containing a non-empty `crit` header parameter.
         if let Some(crit) = &header.crit
@@ -653,9 +656,10 @@ impl JwtVerifier {
             )));
         }
 
-        let sig_bytes = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid JWT signature".to_owned()))?;
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode JWT signature");
+            AuthError::InvalidCredentials("invalid JWT signature".to_owned())
+        })?;
         let signing_input = format!("{header_b64}.{payload_b64}");
 
         self.verify_signature(
@@ -666,11 +670,14 @@ impl JwtVerifier {
         )
         .await?;
 
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| AuthError::InvalidCredentials("invalid JWT payload".to_owned()))?;
-        let raw: RawJwtClaims = serde_json::from_slice(&payload_bytes)
-            .map_err(|_| AuthError::InvalidCredentials("invalid JWT claims JSON".to_owned()))?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|e| {
+            tracing::debug!(error = %e, "failed to decode JWT payload");
+            AuthError::InvalidCredentials("invalid JWT payload".to_owned())
+        })?;
+        let raw: RawJwtClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
+            tracing::debug!(error = %e, "failed to parse JWT claims JSON");
+            AuthError::InvalidCredentials("invalid JWT claims JSON".to_owned())
+        })?;
 
         let aud = match raw.aud {
             Some(AudienceClaim::Single(s)) => vec![s],

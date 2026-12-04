@@ -227,10 +227,10 @@ impl TestServer {
             // drain and fails deterministically if a handler hangs.
             tokio::time::timeout(Duration::from_secs(5), task)
                 .await
-                .map_err(|_| {
+                .map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "test server graceful shutdown timed out",
+                        format!("test server graceful shutdown timed out: {e}"),
                     )
                 })?
                 .map_err(std::io::Error::other)?;
