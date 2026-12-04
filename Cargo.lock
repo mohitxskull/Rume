@@ -6106,7 +6106,6 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "signature 3.0.0",
- "sqlx",
  "subtle",
  "thiserror",
  "tokio",

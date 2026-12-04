@@ -11,8 +11,7 @@ rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data.workspace = true
 rume-security.workspace = true
-rume-messaging.workspace = true
-axum = { workspace = true, features = ["multipart", "ws"] }
+axum = { workspace = true, features = ["multipart"] }
 tower.workspace = true
 tower-http = { workspace = true, features = ["fs"] }
 tokio.workspace = true
@@ -42,6 +41,7 @@ rust-embed = { workspace = true, optional = true }
 futures-util.workspace = true
 
 [dev-dependencies]
+rume-messaging.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
 tempfile.workspace = true

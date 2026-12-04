@@ -55,6 +55,7 @@ pub use rume_grpc as grpc;
 pub use rume_http::client;
 pub use rume_http::http_cache;
 pub use rume_http::pagination;
+#[cfg(feature = "workflow")]
 pub use rume_workflow::saga;
 /// Real-time WebSocket/SSE transport plus presence migration registration.
 pub mod realtime {

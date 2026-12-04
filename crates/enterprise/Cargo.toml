@@ -9,7 +9,7 @@ description = "Enterprise SAML/SCIM integrations and Saga workflow orchestration
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
-rume-data.workspace = true
+rume-data = { workspace = true, optional = true }
 tokio.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -38,5 +38,5 @@ tracing-subscriber.workspace = true
 default = []
 scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
-redis = ["rume-data/redis", "dep:redis"]
+redis = ["dep:rume-data", "rume-data/redis", "dep:redis"]
 enterprise = ["saml"]

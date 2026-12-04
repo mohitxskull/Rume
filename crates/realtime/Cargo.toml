@@ -21,10 +21,10 @@ thiserror.workspace = true
 parking_lot.workspace = true
 futures-util.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
-reqwest.workspace = true
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]
+reqwest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 tower.workspace = true
 
