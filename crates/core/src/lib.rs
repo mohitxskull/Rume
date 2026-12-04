@@ -58,7 +58,9 @@ pub use rume_http::pagination;
 pub use rume_workflow::saga;
 /// Real-time WebSocket/SSE transport plus presence migration registration.
 pub mod realtime {
-    pub use rume_realtime::broadcast::presence::{RUME_PRESENCE_MIGRATION_ID, presence_migration};
+    pub use rume_realtime::broadcast::presence::{
+        RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
+    };
     pub use rume_realtime::realtime::*;
 }
 #[cfg(feature = "scim")]
