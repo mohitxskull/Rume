@@ -17,6 +17,7 @@ use super::preflight::{
     migrations_schema_ddl, next_applied_order_tx, parse_clock_or_now, select_rollback_target,
 };
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
+use crate::persistence::builder::SqlDialect;
 use crate::persistence::error::PersistenceError;
 
 /// Canonical migration identifier for Rume core persistence schemas.
@@ -115,7 +116,7 @@ impl Migrator {
     }
 
     /// Registers the Rume core persistence and audit log migrations appropriate for the given dialect.
-    pub fn with_rume_core(mut self, dialect: &str) -> Self {
+    pub fn with_rume_core(mut self, dialect: SqlDialect) -> Self {
         // Why: `20261104_001_rume_core_schemas` `up_sql` must stay byte-for-byte immutable so
         // already-deployed databases do not fail checksum verification with
         // `MigrationChecksumMismatch`; `rume_audit_log` is registered as append-only
@@ -123,15 +124,12 @@ impl Migrator {
         // `core_down.sql` never drops `rume_migrations` or `rume_audit_log` (revisit only on a
         // breaking major-version schema reset with an explicit ledger rewrite).
         let (core_up_sql, core_down_sql, audit_up_sql) = match dialect {
-            "postgres" => {
+            SqlDialect::Postgres => {
                 let up = format!("{}\n{}\n{}\n{}", PG_OUTBOX, PG_JOBS, PG_LOCKS, PG_LEADER);
                 (up, PG_CORE_DOWN, PG_AUDIT)
             }
-            "mysql" => (MYSQL_OUTBOX.to_string(), MYSQL_CORE_DOWN, MYSQL_AUDIT),
-            "sqlite" => (SQLITE_OUTBOX.to_string(), SQLITE_CORE_DOWN, SQLITE_AUDIT),
-            _ => {
-                return self;
-            }
+            SqlDialect::MySql => (MYSQL_OUTBOX.to_string(), MYSQL_CORE_DOWN, MYSQL_AUDIT),
+            SqlDialect::Sqlite => (SQLITE_OUTBOX.to_string(), SQLITE_CORE_DOWN, SQLITE_AUDIT),
         };
 
         self.migrations.insert(
@@ -162,12 +160,11 @@ impl Migrator {
     /// Registers the Rume auth and multi-tenancy migrations appropriate for the given dialect.
     // Why: append-only migration ID separate from `RUME_CORE_MIGRATION_ID` and
     // `RUME_AUDIT_MIGRATION_ID` so existing deployments never hit `MigrationChecksumMismatch`.
-    pub fn with_rume_auth(mut self, dialect: &str) -> Self {
+    pub fn with_rume_auth(mut self, dialect: SqlDialect) -> Self {
         let (up_sql, down_sql) = match dialect {
-            "postgres" => (PG_AUTH_SCHEMA, PG_AUTH_DOWN),
-            "mysql" => (MYSQL_AUTH_SCHEMA, MYSQL_AUTH_DOWN),
-            "sqlite" => (SQLITE_AUTH_SCHEMA, SQLITE_AUTH_DOWN),
-            _ => return self,
+            SqlDialect::Postgres => (PG_AUTH_SCHEMA, PG_AUTH_DOWN),
+            SqlDialect::MySql => (MYSQL_AUTH_SCHEMA, MYSQL_AUTH_DOWN),
+            SqlDialect::Sqlite => (SQLITE_AUTH_SCHEMA, SQLITE_AUTH_DOWN),
         };
 
         self.migrations.push(
@@ -304,7 +301,7 @@ impl Migrator {
         let check_sql = find_checksum_query(dialect);
         let insert_sql = insert_migration_query(dialect);
 
-        if dialect == "postgres" {
+        if dialect == SqlDialect::Postgres {
             let tx = backend.begin_transaction().await?;
             tx.execute(PG_ADVISORY_LOCK).await?;
             tx.execute(ddl).await?;
@@ -349,7 +346,7 @@ impl Migrator {
             return Ok(MigrationSummary { applied });
         }
 
-        if dialect == "mysql" {
+        if dialect == SqlDialect::MySql {
             // Why: Acquire the database-wide `rume_migrations_lock` on a pinned session BEFORE
             // reading or mutating `rume_migrations`. If a MySQL backend (or wrapper) does not
             // expose `mysql_migration_pool()`, fail closed before mutating the database rather
@@ -490,7 +487,7 @@ impl Migrator {
             ));
         }
 
-        if dialect == "sqlite" {
+        if dialect == SqlDialect::Sqlite {
             let tx = backend.begin_immediate_transaction().await?;
             // Set PRAGMA busy_timeout on the exact transaction connection rather than an arbitrary pooled connection.
             tx.execute(SQLITE_BUSY_TIMEOUT).await?;
@@ -562,8 +559,9 @@ impl Migrator {
                             message: err.to_string(),
                         })?;
                 }
-                // Why: `postgres`, `mysql`, and `sqlite` all return early above; this fallback
-                // serves custom `DatabaseBackend` dialects, which record injectable wall-clock time.
+                // Why: every current `SqlDialect` variant returns early above; this fallback
+                // is unreachable today but records injectable wall-clock time if a future
+                // dialect variant is added without its own early-return branch.
                 let now = rume_foundation::time::now().timestamp();
                 let next_order = next_applied_order_tx(&tx).await?;
                 let params = [
@@ -591,7 +589,7 @@ impl Migrator {
         let ddl = migrations_schema_ddl(dialect);
         let delete_sql = delete_migration_query(dialect);
 
-        if dialect == "postgres" {
+        if dialect == SqlDialect::Postgres {
             let tx = backend.begin_transaction().await?;
             tx.execute(PG_ADVISORY_LOCK).await?;
             tx.execute(ddl).await?;
@@ -618,7 +616,7 @@ impl Migrator {
             return Ok(None);
         }
 
-        if dialect == "mysql" {
+        if dialect == SqlDialect::MySql {
             // Why: See `run_pending_backend` MySQL branch — require session-pinned `GET_LOCK`
             // via `mysql_migration_pool()` before reading or mutating `rume_migrations`, wrap
             // pure InnoDB DML `down_sql` + ledger delete in a transaction, and run DDL directly.
@@ -714,7 +712,7 @@ impl Migrator {
             ));
         }
 
-        if dialect == "sqlite" {
+        if dialect == SqlDialect::Sqlite {
             let tx = backend.begin_immediate_transaction().await?;
             // Set PRAGMA busy_timeout on the exact transaction connection rather than an arbitrary pooled connection.
             tx.execute(SQLITE_BUSY_TIMEOUT).await?;

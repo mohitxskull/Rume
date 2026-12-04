@@ -173,16 +173,10 @@ pub async fn run(cli: Cli) {
                     "sql".to_string()
                 }
             });
-            sql_check::run(
-                &path,
-                &format,
-                json,
-                dialect.as_deref(),
-                db,
-                production,
-                strict,
-            )
-            .await;
+            let target_dialect = dialect
+                .as_deref()
+                .and_then(|name| name.parse::<rume::persistence::SqlDialect>().ok());
+            sql_check::run(&path, &format, json, target_dialect, db, production, strict).await;
         }
         Some(Commands::Task { command }) => {
             require_rume_project();

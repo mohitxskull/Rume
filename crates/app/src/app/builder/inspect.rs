@@ -167,7 +167,7 @@ fn project_info(paths: &ProjectPaths) -> ProjectInfo {
 
     let mut project = ProjectInfo::new(name).with_root(display_relative(&paths.root, &cwd()));
     if let Some(dialect) = detect_dialect() {
-        project = project.with_dialect(dialect);
+        project = project.with_dialect(dialect.as_str());
     }
     project
 }
@@ -184,18 +184,9 @@ fn display_relative(path: &Path, base: &Path) -> String {
     }
 }
 
-fn detect_dialect() -> Option<String> {
+fn detect_dialect() -> Option<rume_foundation::SqlDialect> {
     let url = std::env::var("DATABASE_URL").ok()?;
-    let dialect = if url.starts_with("postgres") {
-        "postgres"
-    } else if url.starts_with("mysql") || url.starts_with("mariadb") {
-        "mysql"
-    } else if url.starts_with("sqlite") || url.ends_with(".db") || url.ends_with(".sqlite") {
-        "sqlite"
-    } else {
-        return None;
-    };
-    Some(dialect.to_string())
+    rume_foundation::SqlDialect::from_database_url(&url).ok()
 }
 
 fn config_entries(paths: &ProjectPaths) -> Vec<ConfigEntry> {

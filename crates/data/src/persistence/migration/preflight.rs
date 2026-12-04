@@ -4,6 +4,7 @@
 
 use super::runner::Migration;
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction};
+use crate::persistence::builder::SqlDialect;
 use crate::persistence::error::PersistenceError;
 
 #[cfg(feature = "mysql")]
@@ -42,12 +43,11 @@ pub(super) const SQLITE_MIGRATIONS_SCHEMA: &str =
 pub const CREATE_MIGRATIONS_TABLE_DDL: &str = PG_MIGRATIONS_SCHEMA;
 
 /// Returns the dialect-specific DDL for creating the `rume_migrations` table.
-pub fn migrations_schema_ddl(dialect: &str) -> &'static str {
+pub fn migrations_schema_ddl(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_MIGRATIONS_SCHEMA,
-        "mysql" => MYSQL_MIGRATIONS_SCHEMA,
-        "sqlite" => SQLITE_MIGRATIONS_SCHEMA,
-        _ => CREATE_MIGRATIONS_TABLE_DDL,
+        SqlDialect::Postgres => PG_MIGRATIONS_SCHEMA,
+        SqlDialect::MySql => MYSQL_MIGRATIONS_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_MIGRATIONS_SCHEMA,
     }
 }
 
@@ -89,27 +89,27 @@ pub(super) const SQLITE_CLOCK: &str = include_str!("../../../sql/sqlite/sqlite_c
 pub(super) const SQLITE_BUSY_TIMEOUT: &str =
     include_str!("../../../sql/sqlite/sqlite_busy_timeout.sql");
 
-pub(super) fn find_checksum_query(dialect: &str) -> &'static str {
+pub(super) fn find_checksum_query(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_MIGRATION_FIND_CHECKSUM,
-        "mysql" => MYSQL_MIGRATION_FIND_CHECKSUM,
-        _ => SQLITE_MIGRATION_FIND_CHECKSUM,
+        SqlDialect::Postgres => PG_MIGRATION_FIND_CHECKSUM,
+        SqlDialect::MySql => MYSQL_MIGRATION_FIND_CHECKSUM,
+        SqlDialect::Sqlite => SQLITE_MIGRATION_FIND_CHECKSUM,
     }
 }
 
-pub(super) fn insert_migration_query(dialect: &str) -> &'static str {
+pub(super) fn insert_migration_query(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_MIGRATION_INSERT,
-        "mysql" => MYSQL_MIGRATION_INSERT,
-        _ => SQLITE_MIGRATION_INSERT,
+        SqlDialect::Postgres => PG_MIGRATION_INSERT,
+        SqlDialect::MySql => MYSQL_MIGRATION_INSERT,
+        SqlDialect::Sqlite => SQLITE_MIGRATION_INSERT,
     }
 }
 
-pub(super) fn delete_migration_query(dialect: &str) -> &'static str {
+pub(super) fn delete_migration_query(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_MIGRATION_DELETE,
-        "mysql" => MYSQL_MIGRATION_DELETE,
-        _ => SQLITE_MIGRATION_DELETE,
+        SqlDialect::Postgres => PG_MIGRATION_DELETE,
+        SqlDialect::MySql => MYSQL_MIGRATION_DELETE,
+        SqlDialect::Sqlite => SQLITE_MIGRATION_DELETE,
     }
 }
 
@@ -130,8 +130,6 @@ pub(super) const SQLITE_ADD_APPLIED_ORDER_SQL: &str =
     include_str!("../../../sql/sqlite/migration_add_applied_order.sql");
 pub(super) const ADD_APPLIED_ORDER_SQL: &str =
     include_str!("../../../sql/common/migration_add_applied_order.sql");
-pub(super) const PROBE_APPLIED_ORDER_SQL: &str =
-    include_str!("../../../sql/common/migration_probe_applied_order.sql");
 
 // Transaction-control SQL used by the MySQL migration paths.
 #[cfg(feature = "mysql")]
@@ -166,13 +164,13 @@ pub(super) fn select_rollback_target<'a>(
 
 pub(super) async fn ensure_applied_order_column_tx<T: DatabaseTransaction>(
     tx: &T,
-    dialect: &str,
+    dialect: SqlDialect,
 ) -> Result<(), PersistenceError> {
     match dialect {
-        "postgres" => {
+        SqlDialect::Postgres => {
             tx.execute(PG_ADD_APPLIED_ORDER_SQL).await?;
         }
-        "sqlite" => {
+        SqlDialect::Sqlite => {
             let count = tx.query_scalar(APPLIED_ORDER_SQLITE_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
                 let alter = tx.execute(SQLITE_ADD_APPLIED_ORDER_SQL).await;
@@ -185,9 +183,10 @@ pub(super) async fn ensure_applied_order_column_tx<T: DatabaseTransaction>(
                 }
             }
         }
-        _ => {
-            // Why: `ensure_applied_order_column_tx` is only invoked from the `"postgres"` and
-            // `"sqlite"` transactional paths; custom dialects use `ensure_applied_order_column_backend`.
+        SqlDialect::MySql => {
+            // Why: `ensure_applied_order_column_tx` is only invoked from the `Postgres` and
+            // `Sqlite` transactional paths; MySQL performs the same check on a pinned
+            // connection via `ensure_applied_order_column_mysql`.
         }
     }
     Ok(())
@@ -197,10 +196,10 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
     backend: &B,
 ) -> Result<(), PersistenceError> {
     match backend.dialect() {
-        "postgres" => {
+        SqlDialect::Postgres => {
             backend.execute(PG_ADD_APPLIED_ORDER_SQL).await?;
         }
-        "sqlite" => {
+        SqlDialect::Sqlite => {
             let count = backend.query_scalar(APPLIED_ORDER_SQLITE_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
                 let alter = backend.execute(SQLITE_ADD_APPLIED_ORDER_SQL).await;
@@ -214,7 +213,7 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
                 }
             }
         }
-        "mysql" => {
+        SqlDialect::MySql => {
             let count = backend.query_scalar(APPLIED_ORDER_MYSQL_COUNT_SQL).await?;
             if count.as_deref() == Some("0") {
                 let alter = backend.execute(ADD_APPLIED_ORDER_SQL).await;
@@ -226,25 +225,6 @@ pub(super) async fn ensure_applied_order_column_backend<B: DatabaseBackend>(
                     if recount.as_deref() == Some("0") {
                         return Err(err);
                     }
-                }
-            }
-        }
-        _ => {
-            // Why: Custom `DatabaseBackend` dialects have no dialect-specific catalog query, so
-            // probe `applied_order` directly and run standard SQL `ALTER TABLE ... ADD COLUMN`
-            // only if the probe fails (re-probing after any concurrent `ALTER` race).
-            if backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await.is_err() {
-                let alter = backend.execute(ADD_APPLIED_ORDER_SQL).await;
-                if let Err(err) = alter
-                    && let Err(probe_err) = backend.query_scalar(PROBE_APPLIED_ORDER_SQL).await
-                {
-                    // Why: the ALTER error is what callers act on, but the re-probe
-                    // failure explains why we could not confirm the column exists.
-                    tracing::debug!(
-                        error = %probe_err,
-                        "re-probe of applied_order column after ALTER failure also failed"
-                    );
-                    return Err(err);
                 }
             }
         }

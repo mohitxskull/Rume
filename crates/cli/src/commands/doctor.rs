@@ -216,7 +216,7 @@ fn render(output: DoctorOutput, format: &str) {
 }
 
 fn check_migration_safety() -> DoctorCheck {
-    use crate::commands::sql_lint::{LintDialect, LintSeverity};
+    use crate::commands::sql_lint::{LintSeverity, lint_dialect_from_url, lint_dialect_label};
 
     let path = Path::new("migrations");
     if !path.is_dir() {
@@ -230,8 +230,7 @@ fn check_migration_safety() -> DoctorCheck {
     let dialect = crate::commands::db::resolve_db_url()
         .ok()
         .flatten()
-        .map(|url| LintDialect::from_url(&url))
-        .unwrap_or(LintDialect::Generic);
+        .and_then(|url| lint_dialect_from_url(&url));
 
     match crate::commands::sql_check::lint_path(path, dialect) {
         Ok(findings) => {
@@ -247,11 +246,11 @@ fn check_migration_safety() -> DoctorCheck {
                 .len();
 
             let status = if findings.is_empty() {
-                format!("clean ({dialect_name})", dialect_name = dialect.as_str())
+                format!("clean ({})", lint_dialect_label(dialect))
             } else {
                 format!(
-                    "{errors} error(s), {warnings} warning(s) across {files} file(s) ({dialect_name})",
-                    dialect_name = dialect.as_str()
+                    "{errors} error(s), {warnings} warning(s) across {files} file(s) ({})",
+                    lint_dialect_label(dialect)
                 )
             };
 

@@ -129,11 +129,11 @@ impl<B: DatabaseBackend> SqlAuditLogger<B> {
     /// Returns the schema DDL for the specified dialect.
     // Why: Removed the unused generic `SCHEMA` alias because audit table DDL is
     // dialect-specific and callers must resolve it via `schema_for_dialect`.
-    pub fn schema_for_dialect(dialect: &str) -> &'static str {
+    pub fn schema_for_dialect(dialect: rume_data::persistence::SqlDialect) -> &'static str {
         match dialect {
-            "mysql" => Self::MYSQL_SCHEMA,
-            "sqlite" => Self::SQLITE_SCHEMA,
-            _ => Self::POSTGRES_SCHEMA,
+            rume_data::persistence::SqlDialect::Postgres => Self::POSTGRES_SCHEMA,
+            rume_data::persistence::SqlDialect::MySql => Self::MYSQL_SCHEMA,
+            rume_data::persistence::SqlDialect::Sqlite => Self::SQLITE_SCHEMA,
         }
     }
 

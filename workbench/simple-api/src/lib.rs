@@ -75,7 +75,7 @@ pub struct CreateItemRequest {
 }
 
 pub fn migrator() -> Migrator {
-    rume::embed_migrations!("migrations").with_rume_core("sqlite")
+    rume::embed_migrations!("migrations").with_rume_core(rume::persistence::SqlDialect::Sqlite)
 }
 
 /// Generated gRPC types for the items service.

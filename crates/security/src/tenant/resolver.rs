@@ -442,11 +442,11 @@ impl<B: rume_data::persistence::DatabaseBackend> SqlTenantStore<B> {
 impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<B> {
     fn find_by_id<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                "postgres" => rume_data::sql::PG_AUTH_TENANT_FIND_BY_ID,
-                "mysql" => rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
-                _ => rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
-            };
+            let sql = self.backend.dialect().select(
+                rume_data::sql::PG_AUTH_TENANT_FIND_BY_ID,
+                rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
+                rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
+            );
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(id)])
@@ -461,11 +461,11 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
         slug: &'a str,
     ) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                "postgres" => rume_data::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
-                "mysql" => rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
-                _ => rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
-            };
+            let sql = self.backend.dialect().select(
+                rume_data::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
+                rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
+                rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
+            );
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(slug)])
@@ -505,7 +505,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
                     TenantError::Internal(msg)
                 }
             }
-            if self.backend.dialect() == "mysql" {
+            if self.backend.dialect() == rume_data::persistence::SqlDialect::MySql {
                 use rume_data::persistence::DatabaseTransaction;
 
                 // Why: MySQL `ON DUPLICATE KEY UPDATE` triggers on ANY unique index collision
@@ -560,8 +560,15 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
             }
 
             let sql = match self.backend.dialect() {
-                "postgres" => rume_data::sql::PG_AUTH_TENANT_UPSERT,
-                _ => rume_data::sql::SQLITE_AUTH_TENANT_UPSERT,
+                rume_data::persistence::SqlDialect::Postgres => {
+                    rume_data::sql::PG_AUTH_TENANT_UPSERT
+                }
+                // Why: MySQL returned above; SQLite (and any future non-PG arm) uses the
+                // portable upsert.
+                rume_data::persistence::SqlDialect::MySql
+                | rume_data::persistence::SqlDialect::Sqlite => {
+                    rume_data::sql::SQLITE_AUTH_TENANT_UPSERT
+                }
             };
             let params = [
                 rume_data::persistence::DbValue::from(tenant.id.as_str()),
@@ -579,11 +586,11 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 
     fn deactivate<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                "postgres" => rume_data::sql::PG_AUTH_TENANT_DEACTIVATE,
-                "mysql" => rume_data::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
-                _ => rume_data::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
-            };
+            let sql = self.backend.dialect().select(
+                rume_data::sql::PG_AUTH_TENANT_DEACTIVATE,
+                rume_data::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
+                rume_data::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
+            );
             let affected = self
                 .backend
                 .execute_params(sql, &[rume_data::persistence::DbValue::from(id)])
@@ -1182,8 +1189,8 @@ mod tests {
         }
 
         impl DatabaseTransaction for FakeMysqlTx {
-            fn dialect(&self) -> &'static str {
-                "mysql"
+            fn dialect(&self) -> rume_data::persistence::SqlDialect {
+                rume_data::persistence::SqlDialect::MySql
             }
 
             fn execute_params(
@@ -1290,8 +1297,8 @@ mod tests {
         impl DatabaseBackend for FakeMysqlBackend {
             type Transaction = FakeMysqlTx;
 
-            fn dialect(&self) -> &'static str {
-                "mysql"
+            fn dialect(&self) -> rume_data::persistence::SqlDialect {
+                rume_data::persistence::SqlDialect::MySql
             }
 
             fn ping(&self) -> DbBoxFuture<'_, Result<(), PersistenceError>> {

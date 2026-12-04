@@ -5732,6 +5732,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "rume-foundation",
  "rume-manifest",
  "serde",
  "serde_json",

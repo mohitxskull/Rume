@@ -187,8 +187,8 @@ async fn test_transaction_fixture_multi_thread_sync_rollback() {
     }
 
     impl DatabaseTransaction for GatedRollbackTx {
-        fn dialect(&self) -> &'static str {
-            "postgres"
+        fn dialect(&self) -> rume_data::persistence::SqlDialect {
+            rume_data::persistence::SqlDialect::Postgres
         }
 
         fn execute_params(

@@ -363,8 +363,8 @@ impl DatabaseBackend for SqliteBackend {
         })
     }
 
-    fn dialect(&self) -> &'static str {
-        "sqlite"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Sqlite
     }
 }
 
@@ -397,8 +397,8 @@ impl Debug for SqliteTransaction {
 }
 
 impl DatabaseTransaction for SqliteTransaction {
-    fn dialect(&self) -> &'static str {
-        "sqlite"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Sqlite
     }
 
     fn execute_params(

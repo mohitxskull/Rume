@@ -20,7 +20,7 @@ use rume_ai::{
 use serde_json::{Value, json};
 
 use crate::cli::AllowTool;
-use crate::commands::sql_lint::{LintDialect, LintSeverity};
+use crate::commands::sql_lint::{LintSeverity, lint_dialect_from_name, lint_dialect_label};
 
 use super::{config, doctor, inspect, openapi, sql_check, task};
 
@@ -181,7 +181,7 @@ impl HostTools for CliHostTools {
     fn sql_check<'a>(&'a self, args: &'a SqlCheckArgs) -> HostFuture<'a> {
         Box::pin(async move {
             let path = sql_path(args.path.as_deref());
-            let dialect = LintDialect::from_name(args.dialect.as_deref());
+            let dialect = lint_dialect_from_name(args.dialect.as_deref());
             let production = args.production.unwrap_or(false);
 
             match sql_check::lint_path(Path::new(&path), dialect) {
@@ -203,7 +203,7 @@ impl HostTools for CliHostTools {
                     Ok(json!({
                         "ok": true,
                         "path": path,
-                        "dialect": dialect.as_str(),
+                        "dialect": lint_dialect_label(dialect),
                         "production": production,
                         "findings": findings_out,
                     }))

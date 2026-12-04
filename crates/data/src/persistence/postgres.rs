@@ -307,8 +307,8 @@ impl DatabaseBackend for PostgresBackend {
         })
     }
 
-    fn dialect(&self) -> &'static str {
-        "postgres"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Postgres
     }
 }
 
@@ -337,8 +337,8 @@ impl Debug for PostgresTransaction {
 }
 
 impl DatabaseTransaction for PostgresTransaction {
-    fn dialect(&self) -> &'static str {
-        "postgres"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Postgres
     }
 
     fn execute_params(

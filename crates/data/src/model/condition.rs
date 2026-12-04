@@ -1,6 +1,5 @@
 //! Composable, parameterized SQL conditions.
 
-use std::fmt::Write as _;
 use std::ops::{BitAnd, BitOr, Not};
 
 use crate::persistence::backend::DbValue;
@@ -298,12 +297,7 @@ fn write_qualified(
 }
 
 fn write_placeholder(out: &mut String, dialect: SqlDialect, bound: usize) {
-    match dialect {
-        SqlDialect::Postgres => {
-            let _ = write!(out, "${}", bound + 1);
-        }
-        SqlDialect::Sqlite | SqlDialect::MySql => out.push('?'),
-    }
+    out.push_str(&dialect.placeholder(bound + 1));
 }
 
 /// Validates and quotes a SQL identifier for the given dialect.
@@ -313,10 +307,7 @@ fn write_placeholder(out: &mut String, dialect: SqlDialect, bound: usize) {
 /// cannot smuggle unquoted SQL through `TABLE` or a column name.
 pub(crate) fn quote_ident(dialect: SqlDialect, ident: &str) -> Result<String, PersistenceError> {
     validate_sql_identifier(ident)?;
-    Ok(match dialect {
-        SqlDialect::MySql => format!("`{ident}`"),
-        SqlDialect::Postgres | SqlDialect::Sqlite => format!("\"{ident}\""),
-    })
+    Ok(dialect.quote_ident(ident))
 }
 
 impl BitAnd for Condition {

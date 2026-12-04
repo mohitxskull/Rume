@@ -53,7 +53,7 @@ async fn setup_postgres_pool(
 #[tokio::test]
 async fn test_postgres_unified_database_conformance_suite() {
     let (_container, pool) = setup_postgres_pool(16).await;
-    rume::testing::verify_database_conformance(&pool, "postgres")
+    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::Postgres)
         .await
         .expect("postgres database conformance suite must pass");
     pool.close_async().await;
@@ -2238,7 +2238,7 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
 
     let (_container, pool) = setup_postgres_pool(4).await;
     Migrator::new()
-        .add_migration(presence_migration("postgres").expect("postgres presence migration"))
+        .add_migration(presence_migration(rume::persistence::SqlDialect::Postgres))
         .run_pending_backend(pool.backend())
         .await
         .expect("apply presence migration");

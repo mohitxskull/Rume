@@ -14,41 +14,7 @@ use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 use crate::persistence::row::{DbRow, FromRow};
 
-/// Supported SQL dialects for compiling dynamic `sea-query` statements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqlDialect {
-    /// SQLite dialect (`"..."` identifiers, `?` placeholders).
-    Sqlite,
-    /// PostgreSQL dialect (`"..."` identifiers, `$1, $2, ...` placeholders).
-    Postgres,
-    /// MySQL / MariaDB dialect (`` `...` `` identifiers, `?` placeholders).
-    MySql,
-}
-
-impl SqlDialect {
-    /// Parses a dialect name matching [`DatabaseBackend::dialect`] into a [`SqlDialect`].
-    pub fn from_str_name(dialect: &str) -> Result<Self, PersistenceError> {
-        match dialect.to_ascii_lowercase().as_str() {
-            "sqlite" => Ok(Self::Sqlite),
-            "postgres" | "postgresql" => Ok(Self::Postgres),
-            "mysql" | "mariadb" => Ok(Self::MySql),
-            _ => Err(PersistenceError::DialectMismatch {
-                query: "SqlDialect".to_string(),
-                expected: "sqlite | postgres | mysql".to_string(),
-                actual: dialect.to_string(),
-            }),
-        }
-    }
-
-    /// Returns the canonical lowercase dialect name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sqlite => "sqlite",
-            Self::Postgres => "postgres",
-            Self::MySql => "mysql",
-        }
-    }
-}
+pub use rume_foundation::sql::SqlDialect;
 
 /// A compiled, parameterized SQL statement ready for execution via [`DatabasePool`] or
 /// [`DatabaseTransaction`].
@@ -293,7 +259,7 @@ macro_rules! impl_dynamic_statement {
                 &self,
                 pool: &DatabasePool<B>,
             ) -> Result<BuiltQuery, PersistenceError> {
-                let dialect = SqlDialect::from_str_name(pool.backend().dialect())?;
+                let dialect = pool.backend().dialect();
                 Ok(self.build(dialect))
             }
 
@@ -302,7 +268,7 @@ macro_rules! impl_dynamic_statement {
                 &self,
                 tx: &T,
             ) -> Result<BuiltQuery, PersistenceError> {
-                let dialect = SqlDialect::from_str_name(tx.dialect())?;
+                let dialect = tx.dialect();
                 Ok(self.build(dialect))
             }
         }
@@ -452,19 +418,13 @@ mod tests {
     }
 
     #[test]
-    fn sql_dialect_from_str_name_parses_known_and_rejects_unknown() {
+    fn sql_dialect_from_str_parses_known_and_rejects_unknown() {
+        assert_eq!("sqlite".parse::<SqlDialect>().unwrap(), SqlDialect::Sqlite);
         assert_eq!(
-            SqlDialect::from_str_name("sqlite").unwrap(),
-            SqlDialect::Sqlite
-        );
-        assert_eq!(
-            SqlDialect::from_str_name("PostgreSQL").unwrap(),
+            "PostgreSQL".parse::<SqlDialect>().unwrap(),
             SqlDialect::Postgres
         );
-        assert_eq!(
-            SqlDialect::from_str_name("mysql").unwrap(),
-            SqlDialect::MySql
-        );
-        assert!(SqlDialect::from_str_name("oracle").is_err());
+        assert_eq!("mysql".parse::<SqlDialect>().unwrap(), SqlDialect::MySql);
+        assert!("oracle".parse::<SqlDialect>().is_err());
     }
 }

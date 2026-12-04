@@ -87,7 +87,7 @@ impl<T: DatabaseTransaction + 'static> Drop for TestTransactionFixture<T> {
                         let _ = handle.block_on(tokio::time::timeout(timeout, tx.rollback()));
                     });
                 }
-                _ if tx.dialect() == "sqlite" => {
+                _ if tx.dialect() == rume_data::persistence::SqlDialect::Sqlite => {
                     // Why: `sqlx-sqlite` runs queries over channels on its own dedicated OS worker
                     // thread rather than Tokio's socket reactor, so awaiting `tx.rollback()` on a
                     // joined helper thread's runtime finishes synchronously without deadlocking

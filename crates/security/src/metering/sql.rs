@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, SqlDialect};
 use rume_data::sql;
 
 use super::meter::{
@@ -13,26 +13,13 @@ const CURRENT_WINDOW: &str = "current";
 const CURRENT_PERIOD_START: &str = "1970-01-01T00:00:00Z";
 const MYSQL_CURRENT_PERIOD_START: &str = "1970-01-01 00:00:00";
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
-}
-
-fn period_start_for_dialect(dialect: &str) -> &'static str {
+fn period_start_for_dialect(dialect: SqlDialect) -> &'static str {
     // Why: MySQL 8.0+ strict mode rejects RFC 3339 `T`/`Z` literals in `DATETIME(6)`
     // columns (`RC-15`), so MySQL receives `"YYYY-MM-DD HH:MM:SS"` while Postgres/SQLite
     // keep the ISO-8601 UTC timestamp.
     match dialect {
-        "mysql" => MYSQL_CURRENT_PERIOD_START,
-        _ => CURRENT_PERIOD_START,
+        SqlDialect::MySql => MYSQL_CURRENT_PERIOD_START,
+        SqlDialect::Postgres | SqlDialect::Sqlite => CURRENT_PERIOD_START,
     }
 }
 
@@ -60,8 +47,7 @@ impl<B: DatabaseBackend> SqlUsageMeter<B> {
 
     /// Ensures the `rume_usage_counters` schema exists on the underlying backend.
     pub async fn ensure_schema(&self) -> Result<(), MeteringError> {
-        let ddl = select_sql(
-            self.backend.dialect(),
+        let ddl = self.backend.dialect().select(
             sql::PG_USAGE_METERING_SCHEMA,
             sql::MYSQL_USAGE_METERING_SCHEMA,
             sql::SQLITE_USAGE_METERING_SCHEMA,
@@ -89,8 +75,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 MeteringError::Store(format!("usage quantity exceeds i64::MAX: {e}"))
             })?;
             let id = counter_id(tenant_id, metric);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_USAGE_METERING_INCREMENT,
                 sql::MYSQL_USAGE_METERING_INCREMENT,
                 sql::SQLITE_USAGE_METERING_INCREMENT,
@@ -118,8 +103,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
     ) -> BoxFuture<'a, Result<u64, MeteringError>> {
         Box::pin(async move {
             let id = counter_id(tenant_id, metric);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_USAGE_METERING_GET,
                 sql::MYSQL_USAGE_METERING_GET,
                 sql::SQLITE_USAGE_METERING_GET,
@@ -164,8 +148,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
 
             let mut batches_to_export: Vec<(String, Vec<UsageRecord>)> = Vec::new();
 
-            let pending_stmt = select_sql(
-                dialect,
+            let pending_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
                 sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
                 sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
@@ -177,8 +160,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                     return Err(MeteringError::Store(e.to_string()));
                 }
             };
-            let claim_stmt = select_sql(
-                dialect,
+            let claim_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_CLAIM,
                 sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
                 sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
@@ -224,8 +206,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 batches_to_export.push((batch_id, records));
             }
 
-            let list_stmt = select_sql(
-                dialect,
+            let list_stmt = dialect.select(
                 sql::PG_USAGE_METERING_LIST_NONZERO,
                 sql::MYSQL_USAGE_METERING_LIST_NONZERO,
                 sql::SQLITE_USAGE_METERING_LIST_NONZERO,
@@ -280,8 +261,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 }
 
                 if !ids_and_records.is_empty() {
-                    let dec_stmt = select_sql(
-                        dialect,
+                    let dec_stmt = dialect.select(
                         sql::PG_USAGE_METERING_DECREMENT,
                         sql::MYSQL_USAGE_METERING_DECREMENT,
                         sql::SQLITE_USAGE_METERING_DECREMENT,
@@ -308,8 +288,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                         }
                     };
                     let batch_id = uuid::Uuid::new_v4().to_string();
-                    let insert_batch_stmt = select_sql(
-                        dialect,
+                    let insert_batch_stmt = dialect.select(
                         sql::PG_USAGE_METERING_BATCH_INSERT,
                         sql::MYSQL_USAGE_METERING_BATCH_INSERT,
                         sql::SQLITE_USAGE_METERING_BATCH_INSERT,
@@ -342,14 +321,12 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             }
 
             // Phase 2 (OUTSIDE any DB transaction): export each claimed batch to `sink`.
-            let mark_exported_stmt = select_sql(
-                dialect,
+            let mark_exported_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
                 sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
                 sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
             );
-            let release_claim_stmt = select_sql(
-                dialect,
+            let release_claim_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
                 sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
                 sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
@@ -447,9 +424,18 @@ mod tests {
             sql::MYSQL_FEATURE_FLAGS_SCHEMA.contains("VARCHAR(128)"),
             "MySQL feature_flags_schema.sql must use VARCHAR(128) for tenant_id"
         );
-        assert_eq!(period_start_for_dialect("mysql"), "1970-01-01 00:00:00");
-        assert_eq!(period_start_for_dialect("postgres"), "1970-01-01T00:00:00Z");
-        assert_eq!(period_start_for_dialect("sqlite"), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::MySql),
+            "1970-01-01 00:00:00"
+        );
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::Postgres),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::Sqlite),
+            "1970-01-01T00:00:00Z"
+        );
     }
 
     #[test]

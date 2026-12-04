@@ -141,6 +141,18 @@ fn ident_from_validated(name: &str, span: proc_macro2::Span) -> Ident {
     }
 }
 
+/// Maps a dialect directory name to the canonical `SqlDialect` variant path.
+fn sql_dialect_tokens(dialect: &str) -> Option<proc_macro2::TokenStream> {
+    match dialect {
+        "postgres" | "postgresql" | "pg" => {
+            Some(quote! { ::rume::persistence::SqlDialect::Postgres })
+        }
+        "mysql" | "mariadb" => Some(quote! { ::rume::persistence::SqlDialect::MySql }),
+        "sqlite" | "sqlite3" => Some(quote! { ::rume::persistence::SqlDialect::Sqlite }),
+        _ => None,
+    }
+}
+
 fn validate_query_ident(
     file_name: &str,
     query_name: &str,
@@ -479,7 +491,13 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
                 let logical_name = &q.logical_name;
                 let rel_path = &q.relative_path;
                 let dialect_expr = match &q.dialect {
-                    Some(d) => quote! { ::core::option::Option::Some(#d) },
+                    Some(d) => match sql_dialect_tokens(d) {
+                        Some(path) => quote! { ::core::option::Option::Some(#path) },
+                        None => {
+                            let msg = format!("sql_assets!: unsupported SQL dialect '{d}'");
+                            quote! { ::core::compile_error!(#msg) }
+                        }
+                    },
                     None => quote! { ::core::option::Option::None },
                 };
                 quote! {
@@ -513,7 +531,13 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
             let logical_name = &q.logical_name;
             let rel_path = &q.relative_path;
             let dialect_expr = match &q.dialect {
-                Some(d) => quote! { ::core::option::Option::Some(#d) },
+                Some(d) => match sql_dialect_tokens(d) {
+                    Some(path) => quote! { ::core::option::Option::Some(#path) },
+                    None => {
+                        let msg = format!("sql_assets!: unsupported SQL dialect '{d}'");
+                        quote! { ::core::compile_error!(#msg) }
+                    }
+                },
                 None => quote! { ::core::option::Option::None },
             };
             quote! {
@@ -578,7 +602,7 @@ fn extract_migration_version(id: &str) -> &str {
 ///
 /// # Usage
 /// ```ignore
-/// let migrator = rume::embed_migrations!("migrations").with_rume_core("postgres");
+/// let migrator = rume::embed_migrations!("migrations").with_rume_core(rume::persistence::SqlDialect::Postgres);
 /// ```
 #[proc_macro]
 pub fn embed_migrations(input: TokenStream) -> TokenStream {

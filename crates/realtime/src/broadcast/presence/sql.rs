@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use rume_data::persistence::SqlDialect;
 use rume_data::persistence::backend::{DatabaseBackend, DbValue};
 use rume_data::persistence::error::PersistenceError;
 use rume_data::persistence::migration::Migration;
@@ -28,8 +29,7 @@ const PRESENCE_SCHEMA: &str = include_str!("../../../sql/presence/schema.sql");
 const PRESENCE_MYSQL_SCHEMA: &str = include_str!("../../../sql/presence/mysql/schema.sql");
 const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
 
-/// Returns the presence-table [`Migration`] for `dialect`, or `None` when the
-/// dialect is unsupported.
+/// Returns the presence-table [`Migration`] for `dialect`.
 ///
 /// The migration is intentionally **not** part of
 /// [`Migrator::with_rume_core`](rume_data::persistence::migration::Migrator::with_rume_core):
@@ -40,79 +40,40 @@ const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
 /// use rume::persistence::migration::Migrator;
 ///
 /// let migrator = Migrator::new()
-///     .add_migration(rume::realtime::presence_migration("postgres").unwrap());
+///     .add_migration(rume::realtime::presence_migration(rume::persistence::SqlDialect::Postgres));
 /// ```
 ///
 /// PostgreSQL and SQLite share the same portable DDL; MySQL has its own table
 /// DDL because it does not support `CREATE INDEX IF NOT EXISTS` or unbounded
 /// `TEXT` primary-key columns.
-pub fn presence_migration(dialect: &str) -> Option<Migration> {
-    let up_sql = match dialect {
-        "postgres" | "sqlite" => PRESENCE_SCHEMA,
-        "mysql" => PRESENCE_MYSQL_SCHEMA,
-        _ => return None,
-    };
-    Some(
-        Migration::from_sql(
-            RUME_PRESENCE_MIGRATION_ID,
-            "Initialize Rume presence members table",
-            up_sql,
-        )
-        .with_down(PRESENCE_DOWN),
+pub fn presence_migration(dialect: SqlDialect) -> Migration {
+    let up_sql = dialect.select(PRESENCE_SCHEMA, PRESENCE_MYSQL_SCHEMA, PRESENCE_SCHEMA);
+    Migration::from_sql(
+        RUME_PRESENCE_MIGRATION_ID,
+        "Initialize Rume presence members table",
+        up_sql,
     )
+    .with_down(PRESENCE_DOWN)
 }
 
-/// SQL dialect capabilities needed by the presence statements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PresenceDialect {
-    Postgres,
-    Mysql,
-    Sqlite,
+/// Returns the comma-separated bind placeholders for `count` parameters.
+fn placeholders(dialect: SqlDialect, count: usize) -> String {
+    (1..=count)
+        .map(|index| dialect.placeholder(index))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-impl PresenceDialect {
-    fn from_backend<B: DatabaseBackend>(backend: &B) -> Result<Self, PresenceError> {
-        match backend.dialect() {
-            "postgres" => Ok(Self::Postgres),
-            "mysql" => Ok(Self::Mysql),
-            "sqlite" => Ok(Self::Sqlite),
-            other => {
-                // Why: the upsert and placeholder syntax below is only verified for
-                // these dialects; fail closed instead of emitting wrong SQL.
-                tracing::error!(
-                    dialect = other,
-                    "sql presence store requires a postgres, mysql, or sqlite backend"
-                );
-                Err(PresenceError::Backend)
-            }
-        }
-    }
-
-    fn placeholder(self, index: usize) -> String {
-        match self {
-            Self::Postgres => format!("${index}"),
-            Self::Mysql | Self::Sqlite => "?".to_string(),
-        }
-    }
-
-    fn placeholders(self, count: usize) -> String {
-        (1..=count)
-            .map(|index| self.placeholder(index))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-fn join_sql(dialect: PresenceDialect) -> String {
-    let values = dialect.placeholders(5);
+fn join_sql(dialect: SqlDialect) -> String {
+    let values = placeholders(dialect, 5);
     match dialect {
-        PresenceDialect::Postgres | PresenceDialect::Sqlite => format!(
+        SqlDialect::Postgres | SqlDialect::Sqlite => format!(
             "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
              VALUES ({values}) \
              ON CONFLICT (tenant_id, channel, member_id) \
              DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at"
         ),
-        PresenceDialect::Mysql => format!(
+        SqlDialect::MySql => format!(
             "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
              VALUES ({values}) AS new \
              ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at"
@@ -120,7 +81,7 @@ fn join_sql(dialect: PresenceDialect) -> String {
     }
 }
 
-fn prune_sql(dialect: PresenceDialect) -> String {
+fn prune_sql(dialect: SqlDialect) -> String {
     format!(
         "DELETE FROM {PRESENCE_TABLE} \
          WHERE tenant_id = {} AND channel = {} AND expires_at <= {}",
@@ -130,7 +91,7 @@ fn prune_sql(dialect: PresenceDialect) -> String {
     )
 }
 
-fn leave_sql(dialect: PresenceDialect) -> String {
+fn leave_sql(dialect: SqlDialect) -> String {
     format!(
         "DELETE FROM {PRESENCE_TABLE} \
          WHERE tenant_id = {} AND channel = {} AND member_id = {}",
@@ -140,7 +101,7 @@ fn leave_sql(dialect: PresenceDialect) -> String {
     )
 }
 
-fn members_sql(dialect: PresenceDialect) -> String {
+fn members_sql(dialect: SqlDialect) -> String {
     format!(
         "SELECT member_id, member_json FROM {PRESENCE_TABLE} \
          WHERE tenant_id = {} AND channel = {} AND expires_at > {} \
@@ -151,7 +112,7 @@ fn members_sql(dialect: PresenceDialect) -> String {
     )
 }
 
-fn heartbeat_sql(dialect: PresenceDialect) -> String {
+fn heartbeat_sql(dialect: SqlDialect) -> String {
     format!(
         "UPDATE {PRESENCE_TABLE} SET expires_at = {} \
          WHERE tenant_id = {} AND channel = {} AND member_id = {} AND expires_at > {}",
@@ -163,7 +124,7 @@ fn heartbeat_sql(dialect: PresenceDialect) -> String {
     )
 }
 
-fn purge_expired_sql(dialect: PresenceDialect) -> String {
+fn purge_expired_sql(dialect: SqlDialect) -> String {
     format!(
         "DELETE FROM {PRESENCE_TABLE} WHERE expires_at <= {}",
         dialect.placeholder(1)
@@ -223,7 +184,7 @@ impl<B: DatabaseBackend> SqlPresenceStore<B> {
 
     /// Prunes every expired member and returns how many rows were removed.
     pub async fn purge_expired(&self) -> Result<u64, PresenceError> {
-        let dialect = PresenceDialect::from_backend(&self.backend)?;
+        let dialect = self.backend.dialect();
         let sql = purge_expired_sql(dialect);
         let params = [DbValue::from(now_ms())];
         self.backend
@@ -233,7 +194,7 @@ impl<B: DatabaseBackend> SqlPresenceStore<B> {
     }
 
     async fn prune(&self, tenant_id: &str, channel: &str, now: i64) -> Result<(), PresenceError> {
-        let dialect = PresenceDialect::from_backend(&self.backend)?;
+        let dialect = self.backend.dialect();
         let sql = prune_sql(dialect);
         let params = [
             DbValue::from(tenant_id),
@@ -272,7 +233,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
             let now = now_ms();
             let expires_at = expiry_from(now, self.default_ttl);
             let member_json = encode_member(&member)?;
-            let dialect = PresenceDialect::from_backend(&self.backend)?;
+            let dialect = self.backend.dialect();
 
             self.prune(&tenant_id, &channel, now).await?;
             let sql = join_sql(dialect);
@@ -299,7 +260,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
-            let dialect = PresenceDialect::from_backend(&self.backend)?;
+            let dialect = self.backend.dialect();
             let sql = leave_sql(dialect);
             let params = [
                 DbValue::from(tenant_id.as_str()),
@@ -322,7 +283,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
         Box::pin(async move {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
             let now = now_ms();
-            let dialect = PresenceDialect::from_backend(&self.backend)?;
+            let dialect = self.backend.dialect();
 
             self.prune(&tenant_id, &channel, now).await?;
             let sql = members_sql(dialect);
@@ -373,7 +334,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
             let now = now_ms();
             let expires_at = expiry_from(now, ttl);
-            let dialect = PresenceDialect::from_backend(&self.backend)?;
+            let dialect = self.backend.dialect();
 
             self.prune(&tenant_id, &channel, now).await?;
             let sql = heartbeat_sql(dialect);
@@ -413,7 +374,7 @@ mod tests {
     async fn test_store(ttl: Duration) -> SqlPresenceStore<SqliteBackend> {
         let backend = SqliteBackend::in_memory().await.expect("sqlite in-memory");
         Migrator::new()
-            .add_migration(presence_migration("sqlite").expect("sqlite presence migration"))
+            .add_migration(presence_migration(SqlDialect::Sqlite))
             .run_pending(&backend)
             .await
             .expect("apply presence migration");
@@ -670,57 +631,57 @@ mod tests {
 
     #[test]
     fn placeholders_follow_the_backend_dialect() {
-        assert_eq!(PresenceDialect::Postgres.placeholders(3), "$1, $2, $3");
-        assert_eq!(PresenceDialect::Mysql.placeholders(3), "?, ?, ?");
-        assert_eq!(PresenceDialect::Sqlite.placeholders(3), "?, ?, ?");
-        assert_eq!(PresenceDialect::Postgres.placeholders(0), "");
-        assert_eq!(PresenceDialect::Mysql.placeholders(0), "");
-        assert_eq!(PresenceDialect::Sqlite.placeholders(0), "");
+        assert_eq!(placeholders(SqlDialect::Postgres, 3), "$1, $2, $3");
+        assert_eq!(placeholders(SqlDialect::MySql, 3), "?, ?, ?");
+        assert_eq!(placeholders(SqlDialect::Sqlite, 3), "?, ?, ?");
+        assert_eq!(placeholders(SqlDialect::Postgres, 0), "");
+        assert_eq!(placeholders(SqlDialect::MySql, 0), "");
+        assert_eq!(placeholders(SqlDialect::Sqlite, 0), "");
     }
 
     #[test]
     fn join_upsert_snapshots_per_dialect() {
         assert_eq!(
-            join_sql(PresenceDialect::Postgres),
+            join_sql(SqlDialect::Postgres),
             "INSERT INTO rume_presence_members (tenant_id, channel, member_id, member_json, expires_at) \
              VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (tenant_id, channel, member_id) \
              DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at"
         );
         assert_eq!(
-            join_sql(PresenceDialect::Sqlite),
+            join_sql(SqlDialect::Sqlite),
             "INSERT INTO rume_presence_members (tenant_id, channel, member_id, member_json, expires_at) \
              VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT (tenant_id, channel, member_id) \
              DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at"
         );
         assert_eq!(
-            join_sql(PresenceDialect::Mysql),
+            join_sql(SqlDialect::MySql),
             "INSERT INTO rume_presence_members (tenant_id, channel, member_id, member_json, expires_at) \
              VALUES (?, ?, ?, ?, ?) AS new \
              ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at"
         );
         assert!(
-            !join_sql(PresenceDialect::Mysql).contains("ON CONFLICT"),
+            !join_sql(SqlDialect::MySql).contains("ON CONFLICT"),
             "MySQL does not support the postgres/sqlite ON CONFLICT syntax"
         );
     }
 
     #[test]
     fn statements_are_parameterized_and_dialect_correct() {
-        let postgres = join_sql(PresenceDialect::Postgres);
+        let postgres = join_sql(SqlDialect::Postgres);
         assert!(postgres.contains("VALUES ($1, $2, $3, $4, $5)"));
         assert!(postgres.contains("ON CONFLICT (tenant_id, channel, member_id)"));
 
-        let sqlite = join_sql(PresenceDialect::Sqlite);
+        let sqlite = join_sql(SqlDialect::Sqlite);
         assert!(sqlite.contains("VALUES (?, ?, ?, ?, ?)"));
-        assert!(members_sql(PresenceDialect::Sqlite).contains("expires_at > ?"));
-        assert!(heartbeat_sql(PresenceDialect::Postgres).contains("expires_at = $1"));
-        assert!(prune_sql(PresenceDialect::Postgres).contains("expires_at <= $3"));
-        assert!(leave_sql(PresenceDialect::Sqlite).contains("member_id = ?"));
-        assert!(purge_expired_sql(PresenceDialect::Sqlite).contains("expires_at <= ?"));
+        assert!(members_sql(SqlDialect::Sqlite).contains("expires_at > ?"));
+        assert!(heartbeat_sql(SqlDialect::Postgres).contains("expires_at = $1"));
+        assert!(prune_sql(SqlDialect::Postgres).contains("expires_at <= $3"));
+        assert!(leave_sql(SqlDialect::Sqlite).contains("member_id = ?"));
+        assert!(purge_expired_sql(SqlDialect::Sqlite).contains("expires_at <= ?"));
 
-        let mysql = PresenceDialect::Mysql;
+        let mysql = SqlDialect::MySql;
         assert!(members_sql(mysql).contains("expires_at > ?"));
         assert!(heartbeat_sql(mysql).contains("expires_at = ?"));
         assert!(prune_sql(mysql).contains("expires_at <= ?"));
@@ -746,10 +707,10 @@ mod tests {
     }
 
     #[test]
-    fn migration_is_registered_for_sql_dialects_only() {
-        let sqlite = presence_migration("sqlite").expect("sqlite migration");
-        let postgres = presence_migration("postgres").expect("postgres migration");
-        let mysql = presence_migration("mysql").expect("mysql migration");
+    fn migration_is_registered_for_every_sql_dialect() {
+        let sqlite = presence_migration(SqlDialect::Sqlite);
+        let postgres = presence_migration(SqlDialect::Postgres);
+        let mysql = presence_migration(SqlDialect::MySql);
         assert_eq!(sqlite.id, RUME_PRESENCE_MIGRATION_ID);
         assert_eq!(postgres.id, RUME_PRESENCE_MIGRATION_ID);
         assert_eq!(mysql.id, RUME_PRESENCE_MIGRATION_ID);
@@ -770,6 +731,5 @@ mod tests {
         );
         assert!(sqlite.down_sql.as_deref().is_some());
         assert!(mysql.down_sql.as_deref().is_some());
-        assert!(presence_migration("oracle").is_none());
     }
 }

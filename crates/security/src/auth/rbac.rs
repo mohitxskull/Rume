@@ -87,19 +87,6 @@ pub trait RoleStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Vec<String>, AuthError>>;
 }
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
-}
-
 fn to_sql_tenant(tenant_id: Option<&str>) -> Result<&str, AuthError> {
     match tenant_id {
         None => Ok(""),
@@ -312,8 +299,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let insert_stmt = select_sql(
-                dialect,
+            let insert_stmt = dialect.select(
                 sql::PG_AUTH_ROLE_INSERT,
                 sql::MYSQL_AUTH_ROLE_INSERT,
                 sql::SQLITE_AUTH_ROLE_INSERT,
@@ -330,8 +316,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
             .await
             .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let grant_stmt = select_sql(
-                dialect,
+            let grant_stmt = dialect.select(
                 sql::PG_AUTH_ROLE_GRANT_PERMISSION,
                 sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
                 sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
@@ -357,8 +342,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
 
     fn delete_role<'a>(&'a self, role_id: &'a str) -> BoxFuture<'a, Result<bool, AuthError>> {
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_ROLE_DELETE,
                 sql::MYSQL_AUTH_ROLE_DELETE,
                 sql::SQLITE_AUTH_ROLE_DELETE,
@@ -378,8 +362,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_ROLE_GRANT_PERMISSION,
                 sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
                 sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
@@ -398,8 +381,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_ROLE_REVOKE_PERMISSION,
                 sql::MYSQL_AUTH_ROLE_REVOKE_PERMISSION,
                 sql::SQLITE_AUTH_ROLE_REVOKE_PERMISSION,
@@ -421,8 +403,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
             let dialect = self.backend.dialect();
-            let stmt = select_sql(
-                dialect,
+            let stmt = dialect.select(
                 sql::PG_AUTH_USER_ROLE_ASSIGN,
                 sql::MYSQL_AUTH_USER_ROLE_ASSIGN,
                 sql::SQLITE_AUTH_USER_ROLE_ASSIGN,
@@ -445,8 +426,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 // Why: `INSERT ... SELECT ... WHERE r.tenant_id IN ('', tenant)` returns 0 rows
                 // both for idempotent re-assignment and for missing/cross-tenant roles. Disambiguate
                 // so cross-tenant assignments fail closed instead of silently succeeding.
-                let lookup_stmt = select_sql(
-                    dialect,
+                let lookup_stmt = dialect.select(
                     PG_ROLE_TENANT_LOOKUP,
                     ROLE_TENANT_LOOKUP,
                     ROLE_TENANT_LOOKUP,
@@ -480,8 +460,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_USER_ROLE_UNASSIGN,
                 sql::MYSQL_AUTH_USER_ROLE_UNASSIGN,
                 sql::SQLITE_AUTH_USER_ROLE_UNASSIGN,
@@ -508,8 +487,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<BTreeSet<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_USER_EFFECTIVE_PERMISSIONS,
                 sql::MYSQL_AUTH_USER_EFFECTIVE_PERMISSIONS,
                 sql::SQLITE_AUTH_USER_EFFECTIVE_PERMISSIONS,
@@ -538,8 +516,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<Vec<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_USER_ROLES_LIST,
                 sql::MYSQL_AUTH_USER_ROLES_LIST,
                 sql::SQLITE_AUTH_USER_ROLES_LIST,
@@ -823,7 +800,7 @@ mod tests {
 
     async fn setup_sqlite() -> Arc<SqliteBackend> {
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let migrator = Migrator::new().with_rume_auth("sqlite");
+        let migrator = Migrator::new().with_rume_auth(rume_data::persistence::SqlDialect::Sqlite);
         migrator.run_pending(backend.as_ref()).await.unwrap();
         backend
     }

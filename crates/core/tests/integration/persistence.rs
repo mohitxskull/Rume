@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use rume::persistence::{
     DatabaseBackend, DatabaseConfig, DatabasePool, DatabaseTransaction, Migration, Migrator,
-    PersistenceError, SqliteBackend,
+    PersistenceError, SqlDialect, SqliteBackend,
 };
 use rume::prelude::*;
 
@@ -502,7 +502,7 @@ async fn migrator_with_rume_core_registers_and_applies_core_persistence() {
     let backend = SqliteBackend::in_memory().await.expect("sqlite in memory");
 
     let migrator = Migrator::new()
-        .with_rume_core("sqlite")
+        .with_rume_core(SqlDialect::Sqlite)
         .add_migration(Migration::from_sql(
             "20261104_002_custom_app",
             "Application schema",
@@ -528,15 +528,15 @@ async fn migrator_with_rume_core_registers_and_applies_core_persistence() {
 async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledger() {
     let expected_digests = [
         (
-            "sqlite",
+            SqlDialect::Sqlite,
             "089cf2a10e1a27763d7af263900ff224e3951655d6fa029e11fc6471d5573d84",
         ),
         (
-            "mysql",
+            SqlDialect::MySql,
             "ec8511c2d5c7dd2ca4b9e68b5f0a3f7da639bc86e04617854820959cc2f88d16",
         ),
         (
-            "postgres",
+            SqlDialect::Postgres,
             "cc1b960472da3e3723fcfad0f97c331a17d8a996de5f077fce8016592ab8c62d",
         ),
     ];
@@ -564,7 +564,7 @@ async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledge
     }
 
     let backend = SqliteBackend::in_memory().await.expect("sqlite in memory");
-    let migrator = Migrator::new().with_rume_core("sqlite");
+    let migrator = Migrator::new().with_rume_core(SqlDialect::Sqlite);
 
     let summary = migrator.run_pending_backend(&backend).await.unwrap();
     assert_eq!(
@@ -655,7 +655,7 @@ async fn migrator_with_rume_core_checksum_unchanged_and_rollback_preserves_ledge
     // Upgrade to with_rume_core + app_m: core and audit apply AFTER app_m.
     let upgraded_migrator = Migrator::new()
         .add_migration(app_m)
-        .with_rume_core("sqlite");
+        .with_rume_core(SqlDialect::Sqlite);
     let upgraded = upgraded_migrator
         .run_pending_backend(&upgrade_backend)
         .await

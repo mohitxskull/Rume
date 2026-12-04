@@ -759,7 +759,8 @@ pub async fn run_full_production_suite(
         .expect("connect pg pool");
 
     let pg_backend = rume::persistence::postgres::PostgresBackend::from_pool(pg_pool.clone());
-    let migrator = rume::persistence::migration::Migrator::new().with_rume_core("postgres");
+    let migrator = rume::persistence::migration::Migrator::new()
+        .with_rume_core(rume::persistence::SqlDialect::Postgres);
     migrator
         .run_pending(&pg_backend)
         .await

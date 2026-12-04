@@ -5,7 +5,7 @@ use rume_data::persistence::error::PersistenceError;
 use rume_data::persistence::migration::{Migration, Migrator};
 use rume_data::persistence::pool::DatabasePool;
 use rume_data::persistence::row::{DbRow, FromRow};
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, SqlDialect};
 use rume_http::routing::health::{HealthCheck, HealthStatus};
 
 const CONFORMANCE_TABLE_DDL: &str = include_str!("../sql/common/conformance_table.sql");
@@ -47,8 +47,8 @@ impl FromRow for ConformanceRecord {
     }
 }
 
-fn format_query(sql: &str, dialect: &str) -> String {
-    if dialect == "mysql" {
+fn format_query(sql: &str, dialect: SqlDialect) -> String {
+    if dialect == SqlDialect::MySql {
         let mut out = String::with_capacity(sql.len());
         let mut chars = sql.chars().peekable();
         while let Some(c) = chars.next() {
@@ -83,7 +83,7 @@ fn format_query(sql: &str, dialect: &str) -> String {
 /// 7. Constraint violation error handling without silent swallowing or panics
 pub async fn verify_database_conformance<B>(
     pool: &DatabasePool<B>,
-    dialect: &str,
+    dialect: SqlDialect,
 ) -> Result<(), PersistenceError>
 where
     B: DatabaseBackend + Send + Sync + 'static,
@@ -107,12 +107,8 @@ where
     // 2. Migration Execution & Fail-Closed Checksum Verification
     // -------------------------------------------------------------------------
     let table_ddl = match dialect {
-        "postgres" => CONFORMANCE_TABLE_DDL,
-        "mysql" => CONFORMANCE_TABLE_DDL,
-        _ => {
-            // SQLite
-            SQLITE_CONFORMANCE_TABLE_DDL
-        }
+        SqlDialect::Postgres | SqlDialect::MySql => CONFORMANCE_TABLE_DDL,
+        SqlDialect::Sqlite => SQLITE_CONFORMANCE_TABLE_DDL,
     };
 
     let migration1 = Migration::from_sql("20261104000001", "create_conformance_table", table_ddl);

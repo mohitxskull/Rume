@@ -272,20 +272,22 @@ fn render(template: &str, context: &TemplateContext<'_>) -> String {
     // `$1`/`$2`/`$3` placeholders per `--dialect` so `sql_assets!` preserves flat
     // `queries::items::*` bindings and `tests/smoke.rs`'s `SqliteTestFixture` continues to pass
     // across `--dialect sqlite|postgres|mysql`.
-    let (p1, p2, p3, dialect_name) = match context.dialect {
-        NewProjectDialect::Sqlite => ("?", "?", "?", "sqlite"),
-        NewProjectDialect::Mysql => ("?", "?", "?", "mysql"),
-        NewProjectDialect::Postgres => ("$1", "$2", "$3", "postgres"),
-    };
+    let dialect: rume::persistence::SqlDialect = context.dialect.into();
+    let (p1, p2, p3) = (
+        dialect.placeholder(1),
+        dialect.placeholder(2),
+        dialect.placeholder(3),
+    );
+    let dialect_name = dialect.as_str();
     template
         .replace("{{name}}", context.name)
         .replace("{{crate_name}}", &crate_name)
         .replace("{{rume_dependency}}", context.rume_dependency)
         .replace("{{rume_dev_dependency}}", &rume_dev_dependency)
         .replace("{{dialect}}", dialect_name)
-        .replace("{{p1}}", p1)
-        .replace("{{p2}}", p2)
-        .replace("{{p3}}", p3)
+        .replace("{{p1}}", &p1)
+        .replace("{{p2}}", &p2)
+        .replace("{{p3}}", &p3)
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), NewError> {

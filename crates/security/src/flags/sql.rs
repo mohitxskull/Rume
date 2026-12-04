@@ -10,19 +10,6 @@ use super::eval::{
 };
 use super::store::{BoxFuture, FeatureFlagStore, FlagError};
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
-}
-
 fn composite_id(tenant_id: Option<&str>, key: &str) -> String {
     // Why: SQL UNIQUE indexes treat NULLs as distinct, so global flags (`None`)
     // and tenant-scoped flags (`Some(tid)`) use disjoint length-prefixed framing
@@ -72,8 +59,7 @@ impl<B: DatabaseBackend> SqlFeatureFlags<B> {
 
     /// Ensures the `rume_feature_flags` schema exists on the underlying backend.
     pub async fn ensure_schema(&self) -> Result<(), FlagError> {
-        let ddl = select_sql(
-            self.backend.dialect(),
+        let ddl = self.backend.dialect().select(
             sql::PG_FEATURE_FLAGS_SCHEMA,
             sql::MYSQL_FEATURE_FLAGS_SCHEMA,
             sql::SQLITE_FEATURE_FLAGS_SCHEMA,
@@ -92,8 +78,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
             let id = composite_id(flag.tenant_id.as_deref(), &flag.key);
             let rules_json = serde_json::to_string(&flag.rules)
                 .map_err(|e| FlagError::Serialization(e.to_string()))?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_UPSERT,
                 sql::MYSQL_FEATURE_FLAGS_UPSERT,
                 sql::SQLITE_FEATURE_FLAGS_UPSERT,
@@ -121,8 +106,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
     ) -> BoxFuture<'a, Result<Option<FeatureFlag>, FlagError>> {
         Box::pin(async move {
             let id = composite_id(tenant_id, key);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_GET,
                 sql::MYSQL_FEATURE_FLAGS_GET,
                 sql::SQLITE_FEATURE_FLAGS_GET,
@@ -143,8 +127,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         Box::pin(async move {
             let rows = match tenant_id {
                 Some(tid) => {
-                    let stmt = select_sql(
-                        self.backend.dialect(),
+                    let stmt = self.backend.dialect().select(
                         sql::PG_FEATURE_FLAGS_LIST_TENANT,
                         sql::MYSQL_FEATURE_FLAGS_LIST_TENANT,
                         sql::SQLITE_FEATURE_FLAGS_LIST_TENANT,
@@ -155,8 +138,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
                         .map_err(|e| FlagError::Store(e.to_string()))?
                 }
                 None => {
-                    let stmt = select_sql(
-                        self.backend.dialect(),
+                    let stmt = self.backend.dialect().select(
                         sql::PG_FEATURE_FLAGS_LIST_GLOBAL,
                         sql::MYSQL_FEATURE_FLAGS_LIST_GLOBAL,
                         sql::SQLITE_FEATURE_FLAGS_LIST_GLOBAL,
@@ -178,8 +160,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
     ) -> BoxFuture<'a, Result<bool, FlagError>> {
         Box::pin(async move {
             let id = composite_id(tenant_id, key);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_DELETE,
                 sql::MYSQL_FEATURE_FLAGS_DELETE,
                 sql::SQLITE_FEATURE_FLAGS_DELETE,

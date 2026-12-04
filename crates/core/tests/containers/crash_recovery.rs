@@ -249,7 +249,8 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
 
     // Initialize core schema
     let backend = rume::persistence::postgres::PostgresBackend::from_pool(pool.clone());
-    let migrator = rume::persistence::migration::Migrator::new().with_rume_core("postgres");
+    let migrator = rume::persistence::migration::Migrator::new()
+        .with_rume_core(rume::persistence::SqlDialect::Postgres);
     migrator
         .run_pending(&backend)
         .await

@@ -9,6 +9,7 @@ pub mod error;
 pub mod health;
 pub mod paths;
 pub mod runtime;
+pub mod sql;
 pub mod ssrf;
 pub mod state;
 pub mod telemetry;
@@ -20,6 +21,7 @@ pub use health::{
     HealthCheck, HealthCheckObserver, HealthCheckResult, HealthChecks, HealthReport, HealthStatus,
 };
 pub use paths::ProjectPaths;
+pub use sql::{ParseSqlDialectError, SqlDialect};
 pub use state::{
     ApplicationMode, Availability, AvailabilityState, Environment, Lifecycle, LifecycleState,
 };

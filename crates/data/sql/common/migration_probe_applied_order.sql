@@ -1,1 +1,0 @@
-SELECT applied_order FROM rume_migrations WHERE 1 = 0

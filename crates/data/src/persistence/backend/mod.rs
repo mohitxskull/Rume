@@ -282,10 +282,8 @@ pub trait DatabaseBackend: Debug + Send + Sync + 'static {
         Box::pin(async move {})
     }
 
-    /// Returns the database dialect (e.g. "postgres", "mysql", "sqlite", "default").
-    fn dialect(&self) -> &'static str {
-        "default"
-    }
+    /// Returns the SQL dialect of this backend.
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect;
 
     /// Returns the underlying MySQL pool when this backend (or a wrapper around it)
     /// supports session-pinned `GET_LOCK`/`RELEASE_LOCK` migration locking.
@@ -312,13 +310,10 @@ pub trait DatabaseBackend: Debug + Send + Sync + 'static {
         metadata: &str,
         created_at: i64,
     ) -> BoxFuture<'_, Result<(), PersistenceError>> {
-        let is_postgres = self.dialect() == "postgres";
-        let stmt = if is_postgres {
-            BACKEND_AUDIT_INSERT_POSTGRES
-        } else if self.dialect() == "mysql" {
-            BACKEND_AUDIT_INSERT_MYSQL
-        } else {
-            BACKEND_AUDIT_INSERT_SQLITE
+        let stmt = match self.dialect() {
+            rume_foundation::sql::SqlDialect::Postgres => BACKEND_AUDIT_INSERT_POSTGRES,
+            rume_foundation::sql::SqlDialect::MySql => BACKEND_AUDIT_INSERT_MYSQL,
+            rume_foundation::sql::SqlDialect::Sqlite => BACKEND_AUDIT_INSERT_SQLITE,
         };
         let params = vec![
             DbValue::from(id),
@@ -365,10 +360,8 @@ pub use validation::fuzz_support;
 
 /// Active transaction handle providing isolated mutation and explicit commit/rollback.
 pub trait DatabaseTransaction: Debug + Send + Sync {
-    /// Returns the database dialect of this transaction (e.g. "postgres", "sqlite", "mysql", "default").
-    fn dialect(&self) -> &'static str {
-        "default"
-    }
+    /// Returns the SQL dialect of this transaction.
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect;
 
     /// Executes a parameterized statement within the transaction boundary.
     fn execute_params(
@@ -434,11 +427,11 @@ pub trait DatabaseTransaction: Debug + Send + Sync {
         let tenant_id = tenant_id.to_string();
         Box::pin(async move {
             validate_tenant_id(&tenant_id)?;
-            if self.dialect() != "postgres" {
+            if self.dialect() != rume_foundation::sql::SqlDialect::Postgres {
                 return Err(PersistenceError::DialectMismatch {
                     query: "set_tenant_context".into(),
                     expected: "postgres".into(),
-                    actual: self.dialect().into(),
+                    actual: self.dialect().as_str().into(),
                 });
             }
             // Why: Use parameterized `set_config('app.current_tenant', $1, true)` instead of
@@ -459,11 +452,11 @@ pub trait DatabaseTransaction: Debug + Send + Sync {
         let schema = schema.to_string();
         Box::pin(async move {
             validate_sql_identifier(&schema)?;
-            if self.dialect() != "postgres" {
+            if self.dialect() != rume_foundation::sql::SqlDialect::Postgres {
                 return Err(PersistenceError::DialectMismatch {
                     query: "set_tenant_search_path".into(),
                     expected: "postgres".into(),
-                    actual: self.dialect().into(),
+                    actual: self.dialect().as_str().into(),
                 });
             }
             // Why: Use parameterized `set_config('search_path', $1, true)` rather than

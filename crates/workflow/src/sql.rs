@@ -10,6 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rume_data::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, Migration, Migrator, PersistenceError,
+    SqlDialect,
 };
 
 use crate::entry::Entry;
@@ -65,7 +66,7 @@ const WORKFLOW_CLAIM_LEASE_UPDATE: &str =
     include_str!("../sql/common/workflow_runs_claim_lease_update.sql");
 
 /// Migration registry for the workflow tables, selected by dialect.
-pub fn migrator(dialect: &str) -> Migrator {
+pub fn migrator(dialect: SqlDialect) -> Migrator {
     Migrator::new()
         .add_migration(
             Migration::from_sql(
@@ -85,101 +86,92 @@ pub fn migrator(dialect: &str) -> Migrator {
         )
 }
 
-fn schema_sql(dialect: &str) -> &'static str {
+fn schema_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_SCHEMA,
-        "mysql" => MYSQL_WORKFLOW_SCHEMA,
-        _ => SQLITE_WORKFLOW_SCHEMA,
+        SqlDialect::Postgres => PG_WORKFLOW_SCHEMA,
+        SqlDialect::MySql => MYSQL_WORKFLOW_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_SCHEMA,
     }
 }
 
 // Why: the lease columns are a separate append-only migration so the original
 // `WORKFLOW_MIGRATION_ID` checksum never changes on deployed databases.
-fn lease_schema_sql(dialect: &str) -> &'static str {
+fn lease_schema_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_LEASE_SCHEMA,
-        "mysql" => MYSQL_WORKFLOW_LEASE_SCHEMA,
-        _ => SQLITE_WORKFLOW_LEASE_SCHEMA,
+        SqlDialect::Postgres => PG_WORKFLOW_LEASE_SCHEMA,
+        SqlDialect::MySql => MYSQL_WORKFLOW_LEASE_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_LEASE_SCHEMA,
     }
 }
 
-fn lease_down_sql(dialect: &str) -> &'static str {
+fn lease_down_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_LEASE_DOWN,
-        "mysql" => MYSQL_WORKFLOW_LEASE_DOWN,
-        _ => SQLITE_WORKFLOW_LEASE_DOWN,
+        SqlDialect::Postgres => PG_WORKFLOW_LEASE_DOWN,
+        SqlDialect::MySql => MYSQL_WORKFLOW_LEASE_DOWN,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_LEASE_DOWN,
     }
 }
 
 const COLUMNS: &str = "id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at";
 
-fn insert_sql(dialect: &str) -> &'static str {
+fn insert_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_INSERT,
-        _ => WORKFLOW_INSERT,
+        SqlDialect::Postgres => PG_WORKFLOW_INSERT,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_INSERT,
     }
 }
 
-fn select_sql(dialect: &str) -> String {
-    match dialect {
-        "postgres" => format!("SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = $1"),
-        _ => format!("SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = ?"),
-    }
+fn select_sql(dialect: SqlDialect) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
+        dialect.placeholder(1)
+    )
 }
 
-fn select_for_update_sql(dialect: &str) -> String {
+fn select_for_update_sql(dialect: SqlDialect) -> String {
     let mut sql = format!(
         "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
-        placeholder(dialect, 1)
+        dialect.placeholder(1)
     );
-    if matches!(dialect, "postgres" | "mysql") {
+    if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
         sql.push_str(" FOR UPDATE");
     }
     sql
 }
 
-fn select_commit_state_for_update_sql(dialect: &str) -> &'static str {
+fn select_commit_state_for_update_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-        "mysql" => MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-        _ => SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        SqlDialect::Postgres => PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        SqlDialect::MySql => MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
     }
 }
 
-fn update_sql(dialect: &str) -> &'static str {
+fn update_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_UPDATE,
-        _ => WORKFLOW_UPDATE,
+        SqlDialect::Postgres => PG_WORKFLOW_UPDATE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_UPDATE,
     }
 }
 
-fn renew_lease_sql(dialect: &str) -> &'static str {
+fn renew_lease_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_RENEW_LEASE,
-        _ => WORKFLOW_RENEW_LEASE,
+        SqlDialect::Postgres => PG_WORKFLOW_RENEW_LEASE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RENEW_LEASE,
     }
 }
 
-/// Returns the parameter placeholder for `index` (1-based) in `dialect`.
-fn placeholder(dialect: &str, index: usize) -> String {
-    if dialect == "postgres" {
-        format!("${index}")
-    } else {
-        "?".to_string()
-    }
-}
-
-fn list_sql(dialect: &str, filter: &RunFilter) -> (String, Vec<DbValue>) {
+fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
     let mut params = Vec::new();
     let mut clauses = Vec::new();
 
     if let Some(status) = filter.status {
         params.push(DbValue::Text(status.as_str().to_string()));
-        clauses.push(format!("status = {}", placeholder(dialect, params.len())));
+        clauses.push(format!("status = {}", dialect.placeholder(params.len())));
     }
     if let Some(name) = &filter.name {
         params.push(DbValue::Text(name.clone()));
-        clauses.push(format!("name = {}", placeholder(dialect, params.len())));
+        clauses.push(format!("name = {}", dialect.placeholder(params.len())));
     }
 
     let mut sql = format!("SELECT {COLUMNS} FROM rume_workflow_runs");
@@ -191,63 +183,63 @@ fn list_sql(dialect: &str, filter: &RunFilter) -> (String, Vec<DbValue>) {
 
     if let Some(limit) = filter.limit {
         params.push(DbValue::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
-        sql.push_str(&format!(" LIMIT {}", placeholder(dialect, params.len())));
+        sql.push_str(&format!(" LIMIT {}", dialect.placeholder(params.len())));
     }
 
     (sql, params)
 }
 
-fn cancel_sql(dialect: &str) -> &'static str {
+fn cancel_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_CANCEL,
-        _ => WORKFLOW_CANCEL,
+        SqlDialect::Postgres => PG_WORKFLOW_CANCEL,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CANCEL,
     }
 }
 
-fn retry_sql(dialect: &str) -> &'static str {
+fn retry_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_RETRY,
-        _ => WORKFLOW_RETRY,
+        SqlDialect::Postgres => PG_WORKFLOW_RETRY,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
     }
 }
 
-fn prune_sql(dialect: &str) -> &'static str {
+fn prune_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_PRUNE,
-        _ => WORKFLOW_PRUNE,
+        SqlDialect::Postgres => PG_WORKFLOW_PRUNE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE,
     }
 }
 
-fn overdue_sql(dialect: &str) -> String {
+fn overdue_sql(dialect: SqlDialect) -> String {
     format!(
         "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC",
-        placeholder(dialect, 1)
+        dialect.placeholder(1)
     )
 }
 
-fn claim_select_sql(dialect: &str) -> String {
+fn claim_select_sql(dialect: SqlDialect) -> String {
     let mut sql = format!(
         "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC LIMIT {}",
-        placeholder(dialect, 1),
-        placeholder(dialect, 2)
+        dialect.placeholder(1),
+        dialect.placeholder(2)
     );
-    if matches!(dialect, "postgres" | "mysql") {
+    if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
         sql.push_str(" FOR UPDATE SKIP LOCKED");
     }
     sql
 }
 
-fn claim_update_sql(dialect: &str) -> &'static str {
+fn claim_update_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_CLAIM_UPDATE,
-        _ => WORKFLOW_CLAIM_UPDATE,
+        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_UPDATE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_UPDATE,
     }
 }
 
-fn claim_lease_update_sql(dialect: &str) -> &'static str {
+fn claim_lease_update_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
-        _ => WORKFLOW_CLAIM_LEASE_UPDATE,
+        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_LEASE_UPDATE,
     }
 }
 
@@ -728,71 +720,71 @@ mod tests {
 
     #[test]
     fn schema_and_statements_are_dialect_specific() {
-        assert!(schema_sql("postgres").contains("BYTEA"));
-        assert!(schema_sql("mysql").contains("LONGBLOB"));
-        assert!(schema_sql("sqlite").contains("BLOB"));
-        assert!(schema_sql("postgres").contains("CREATE INDEX IF NOT EXISTS"));
+        assert!(schema_sql(SqlDialect::Postgres).contains("BYTEA"));
+        assert!(schema_sql(SqlDialect::MySql).contains("LONGBLOB"));
+        assert!(schema_sql(SqlDialect::Sqlite).contains("BLOB"));
+        assert!(schema_sql(SqlDialect::Postgres).contains("CREATE INDEX IF NOT EXISTS"));
 
-        assert!(insert_sql("postgres").contains("$12"));
-        assert!(insert_sql("sqlite").contains('?'));
-        assert!(!insert_sql("mysql").contains('$'));
+        assert!(insert_sql(SqlDialect::Postgres).contains("$12"));
+        assert!(insert_sql(SqlDialect::Sqlite).contains('?'));
+        assert!(!insert_sql(SqlDialect::MySql).contains('$'));
 
-        assert!(select_commit_state_for_update_sql("postgres").contains("FOR UPDATE"));
-        assert!(select_commit_state_for_update_sql("mysql").contains("FOR UPDATE"));
-        assert!(!select_commit_state_for_update_sql("sqlite").contains("FOR UPDATE"));
-        assert!(select_commit_state_for_update_sql("postgres").contains("lease_token"));
+        assert!(select_commit_state_for_update_sql(SqlDialect::Postgres).contains("FOR UPDATE"));
+        assert!(select_commit_state_for_update_sql(SqlDialect::MySql).contains("FOR UPDATE"));
+        assert!(!select_commit_state_for_update_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
+        assert!(select_commit_state_for_update_sql(SqlDialect::Postgres).contains("lease_token"));
 
-        assert!(select_for_update_sql("postgres").ends_with("FOR UPDATE"));
-        assert!(select_for_update_sql("mysql").ends_with("FOR UPDATE"));
-        assert!(!select_for_update_sql("sqlite").contains("FOR UPDATE"));
+        assert!(select_for_update_sql(SqlDialect::Postgres).ends_with("FOR UPDATE"));
+        assert!(select_for_update_sql(SqlDialect::MySql).ends_with("FOR UPDATE"));
+        assert!(!select_for_update_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
 
-        assert!(lease_schema_sql("postgres").contains("lease_token"));
-        assert!(lease_schema_sql("mysql").contains("leased_until"));
-        assert!(lease_schema_sql("sqlite").contains("leased_until INTEGER"));
-        assert!(lease_down_sql("sqlite").contains("DROP COLUMN"));
+        assert!(lease_schema_sql(SqlDialect::Postgres).contains("lease_token"));
+        assert!(lease_schema_sql(SqlDialect::MySql).contains("leased_until"));
+        assert!(lease_schema_sql(SqlDialect::Sqlite).contains("leased_until INTEGER"));
+        assert!(lease_down_sql(SqlDialect::Sqlite).contains("DROP COLUMN"));
 
-        assert!(update_sql("postgres").contains("$7"));
-        assert!(update_sql("sqlite").ends_with("WHERE id = ?"));
+        assert!(update_sql(SqlDialect::Postgres).contains("$7"));
+        assert!(update_sql(SqlDialect::Sqlite).ends_with("WHERE id = ?"));
 
         let filter = RunFilter::new()
             .status(RunStatus::Failed)
             .name("wf")
             .limit(5);
-        let (pg_list, pg_params) = list_sql("postgres", &filter);
+        let (pg_list, pg_params) = list_sql(SqlDialect::Postgres, &filter);
         assert!(pg_list.contains("status = $1"));
         assert!(pg_list.contains("name = $2"));
         assert!(pg_list.ends_with("LIMIT $3"));
         assert_eq!(pg_params.len(), 3);
 
-        let (sqlite_list, sqlite_params) = list_sql("sqlite", &filter);
+        let (sqlite_list, sqlite_params) = list_sql(SqlDialect::Sqlite, &filter);
         assert!(sqlite_list.contains("status = ? AND name = ?"));
         assert!(sqlite_list.ends_with("LIMIT ?"));
         assert_eq!(sqlite_params.len(), 3);
 
-        let (unfiltered, no_params) = list_sql("postgres", &RunFilter::new());
+        let (unfiltered, no_params) = list_sql(SqlDialect::Postgres, &RunFilter::new());
         assert!(!unfiltered.contains("WHERE"));
         assert!(!unfiltered.contains("LIMIT"));
         assert!(no_params.is_empty());
 
-        assert!(cancel_sql("postgres").contains("$4"));
-        assert!(cancel_sql("sqlite").contains('?'));
-        assert!(cancel_sql("sqlite").contains("lease_token = NULL"));
-        assert!(retry_sql("postgres").contains("$2"));
-        assert!(prune_sql("mysql").ends_with("updated_at < ?"));
-        assert!(overdue_sql("postgres").contains("wake_at <= $1"));
-        assert!(overdue_sql("sqlite").contains("wake_at <= ?"));
+        assert!(cancel_sql(SqlDialect::Postgres).contains("$4"));
+        assert!(cancel_sql(SqlDialect::Sqlite).contains('?'));
+        assert!(cancel_sql(SqlDialect::Sqlite).contains("lease_token = NULL"));
+        assert!(retry_sql(SqlDialect::Postgres).contains("$2"));
+        assert!(prune_sql(SqlDialect::MySql).ends_with("updated_at < ?"));
+        assert!(overdue_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
+        assert!(overdue_sql(SqlDialect::Sqlite).contains("wake_at <= ?"));
 
-        assert!(claim_select_sql("postgres").contains("wake_at <= $1"));
-        assert!(claim_select_sql("postgres").ends_with("FOR UPDATE SKIP LOCKED"));
-        assert!(claim_select_sql("mysql").ends_with("FOR UPDATE SKIP LOCKED"));
-        assert!(!claim_select_sql("sqlite").contains("FOR UPDATE"));
-        assert!(claim_select_sql("sqlite").contains("LIMIT ?"));
-        assert!(claim_update_sql("postgres").contains("$3"));
-        assert!(claim_update_sql("sqlite").ends_with("wake_at <= ?"));
-        assert!(claim_lease_update_sql("postgres").contains("$4"));
-        assert!(claim_lease_update_sql("sqlite").ends_with("leased_until <= ?)"));
-        assert!(update_sql("sqlite").contains("lease_token = NULL"));
-        assert!(update_sql("postgres").contains("leased_until = NULL"));
+        assert!(claim_select_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
+        assert!(claim_select_sql(SqlDialect::Postgres).ends_with("FOR UPDATE SKIP LOCKED"));
+        assert!(claim_select_sql(SqlDialect::MySql).ends_with("FOR UPDATE SKIP LOCKED"));
+        assert!(!claim_select_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
+        assert!(claim_select_sql(SqlDialect::Sqlite).contains("LIMIT ?"));
+        assert!(claim_update_sql(SqlDialect::Postgres).contains("$3"));
+        assert!(claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ?"));
+        assert!(claim_lease_update_sql(SqlDialect::Postgres).contains("$4"));
+        assert!(claim_lease_update_sql(SqlDialect::Sqlite).ends_with("leased_until <= ?)"));
+        assert!(update_sql(SqlDialect::Sqlite).contains("lease_token = NULL"));
+        assert!(update_sql(SqlDialect::Postgres).contains("leased_until = NULL"));
     }
 
     #[tokio::test]

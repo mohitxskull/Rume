@@ -21,13 +21,7 @@ use super::condition::quote_ident;
 const MYSQL_LAST_INSERT_ID: &str = include_str!("../../sql/mysql/last_insert_id.sql");
 
 fn push_placeholder(sql: &mut String, dialect: SqlDialect, bound: usize) {
-    match dialect {
-        SqlDialect::Postgres => {
-            use core::fmt::Write as _;
-            let _ = write!(sql, "${}", bound + 1);
-        }
-        SqlDialect::Sqlite | SqlDialect::MySql => sql.push('?'),
-    }
+    sql.push_str(&dialect.placeholder(bound + 1));
 }
 
 fn validate_columns<M: Model>(
@@ -129,7 +123,7 @@ impl<M: Model> ModelCreate<M> {
             )));
         }
 
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let mut query = self.build_insert(dialect)?;
 
         if dialect != SqlDialect::MySql {
@@ -252,7 +246,7 @@ impl<M: Model> ModelUpdate<M> {
         &self,
         backend: &B,
     ) -> Result<M, PersistenceError> {
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let query = self.build_update(dialect)?;
         backend.execute_params(&query.sql, &query.params).await?;
 
@@ -277,7 +271,7 @@ pub async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
     backend: &B,
     key: DbValue,
 ) -> Result<Option<M>, PersistenceError> {
-    let dialect = SqlDialect::from_str_name(backend.dialect())?;
+    let dialect = backend.dialect();
 
     let mut sql = String::from("SELECT ");
     for (index, column) in M::COLUMNS.iter().enumerate() {

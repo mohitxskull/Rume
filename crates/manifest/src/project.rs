@@ -14,7 +14,7 @@ pub struct ProjectInfo {
     /// Project root, relative to the invocation directory when possible.
     #[serde(default = "default_root")]
     pub root: String,
-    /// Primary SQL dialect, when known (`sqlite`, `postgres`, `mysql`).
+    /// Primary SQL dialect, when known (canonical names: `postgres`, `mysql`, `sqlite`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<String>,
 }

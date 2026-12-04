@@ -8,6 +8,7 @@ description = "MCP protocol types and a read-only project server for Rume AI too
 
 [dependencies]
 rume-manifest.workspace = true
+rume-foundation.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 serde.workspace = true

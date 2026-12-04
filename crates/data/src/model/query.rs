@@ -154,7 +154,7 @@ impl<M: Model> ModelQuery<M> {
         self.write_orders(dialect, &mut sql)?;
         if let Some(limit) = self.limit {
             let limit = i64::try_from(limit).map_err(|err| {
-                PersistenceError::QueryFailed(format!("LIMIT {limit} exceeds i64::MAX: {err}"))
+                PersistenceError::QueryFailed(format!("LIMIT exceeds i64::MAX ({limit}): {err}"))
             })?;
             sql.push_str(" LIMIT ");
             push_placeholder(&mut sql, dialect, params.len());
@@ -168,7 +168,7 @@ impl<M: Model> ModelQuery<M> {
                 ));
             }
             let offset = i64::try_from(offset).map_err(|err| {
-                PersistenceError::QueryFailed(format!("OFFSET {offset} exceeds i64::MAX: {err}"))
+                PersistenceError::QueryFailed(format!("OFFSET exceeds i64::MAX ({offset}): {err}"))
             })?;
             sql.push_str(" OFFSET ");
             push_placeholder(&mut sql, dialect, params.len());
@@ -183,7 +183,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<Vec<M>, PersistenceError> {
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let query = self.build(dialect)?;
         let rows = backend.fetch_all(&query.sql, &query.params).await?;
         rows.iter().map(M::from_row).collect()
@@ -194,7 +194,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<Option<M>, PersistenceError> {
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let mut query = self.clone();
         query.limit = Some(1);
         let query = query.build(dialect)?;
@@ -210,7 +210,7 @@ impl<M: Model> ModelQuery<M> {
         backend: &B,
     ) -> Result<u64, PersistenceError> {
         self.require_tenant_scope()?;
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let mut sql = String::from("SELECT COUNT(*) FROM ");
         sql.push_str(&quote_ident(dialect, M::TABLE)?);
 
@@ -235,7 +235,7 @@ impl<M: Model> ModelQuery<M> {
         backend: &B,
     ) -> Result<bool, PersistenceError> {
         self.require_tenant_scope()?;
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
 
         let mut sql = String::from("SELECT EXISTS(SELECT 1 FROM ");
         sql.push_str(&quote_ident(dialect, M::TABLE)?);
@@ -270,7 +270,7 @@ impl<M: Model> ModelQuery<M> {
             )));
         }
 
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let mut sql = String::from("SELECT ");
         aggregate.render(dialect, &mut sql)?;
         sql.push_str(" FROM ");
@@ -355,13 +355,7 @@ impl<M: Model> ModelQuery<M> {
 }
 
 fn push_placeholder(sql: &mut String, dialect: SqlDialect, bound: usize) {
-    match dialect {
-        SqlDialect::Postgres => {
-            use core::fmt::Write as _;
-            let _ = write!(sql, "${}", bound + 1);
-        }
-        SqlDialect::Sqlite | SqlDialect::MySql => sql.push('?'),
-    }
+    sql.push_str(&dialect.placeholder(bound + 1));
 }
 
 impl<M: Model> Clone for ModelQuery<M> {

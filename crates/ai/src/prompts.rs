@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rume_foundation::SqlDialect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -56,7 +57,7 @@ struct PromptSpec {
 }
 
 const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-const DIALECTS: &[&str] = &["postgres", "sqlite", "mysql"];
+const DIALECTS: &[&str] = &["postgres", "mysql", "sqlite"];
 const TEST_KINDS: &[&str] = &["route", "module", "task"];
 
 const NEW_MODULE_ARGS: &[ArgSpec] = &[
@@ -110,7 +111,7 @@ const ADD_MIGRATION_ARGS: &[ArgSpec] = &[
     },
     ArgSpec {
         name: "dialect",
-        description: "Target SQL dialect: postgres, sqlite, or mysql.",
+        description: "Target SQL dialect: postgres, mysql, or sqlite.",
         required: false,
         kind: ArgKind::Enum(DIALECTS),
     },
@@ -155,7 +156,7 @@ const REVIEW_SQL_ARGS: &[ArgSpec] = &[
     },
     ArgSpec {
         name: "dialect",
-        description: "SQL dialect: postgres, sqlite, or mysql.",
+        description: "SQL dialect: postgres, mysql, or sqlite.",
         required: false,
         kind: ArgKind::Enum(DIALECTS),
     },
@@ -541,11 +542,13 @@ Return findings grouped by severity with file/line references and concrete fixes
 }
 
 fn placeholder_hint(dialect: &str) -> &'static str {
-    match dialect {
-        "postgres" => "$1, $2, ...",
-        "sqlite" => "?1, ?2, ...",
-        "mysql" => "?, ?, ...",
-        _ => "the dialect's native placeholders",
+    match dialect.parse::<SqlDialect>() {
+        Ok(SqlDialect::Postgres) => "$1, $2, ...",
+        Ok(SqlDialect::Sqlite) => "?1, ?2, ...",
+        Ok(SqlDialect::MySql) => "?, ?, ...",
+        // Why: MCP clients may send an unrecognized dialect string; that is user
+        // input, not a fourth SQL dialect.
+        Err(_) => "the dialect's native placeholders",
     }
 }
 

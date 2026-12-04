@@ -160,9 +160,12 @@ mod tests {
 
     #[test]
     fn presence_migration_is_registered_through_the_facade() {
-        for dialect in ["postgres", "mysql", "sqlite"] {
-            let migration = realtime::presence_migration(dialect)
-                .unwrap_or_else(|| panic!("{dialect} presence migration"));
+        for dialect in [
+            persistence::SqlDialect::Postgres,
+            persistence::SqlDialect::MySql,
+            persistence::SqlDialect::Sqlite,
+        ] {
+            let migration = realtime::presence_migration(dialect);
             assert_eq!(migration.id, realtime::RUME_PRESENCE_MIGRATION_ID);
             let migrator = persistence::migration::Migrator::new().add_migration(migration);
             assert_eq!(migrator.migrations().len(), 1);
@@ -171,7 +174,6 @@ mod tests {
                 realtime::RUME_PRESENCE_MIGRATION_ID
             );
         }
-        assert!(realtime::presence_migration("oracle").is_none());
     }
 
     #[cfg(feature = "sqlite")]
@@ -181,7 +183,7 @@ mod tests {
             .await
             .expect("sqlite in-memory backend");
         let migrator = persistence::migration::Migrator::new().add_migration(
-            realtime::presence_migration("sqlite").expect("sqlite presence migration"),
+            realtime::presence_migration(persistence::SqlDialect::Sqlite),
         );
         let summary = migrator
             .run_pending(&backend)

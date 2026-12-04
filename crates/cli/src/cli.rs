@@ -1,11 +1,25 @@
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Supported database SQL dialects for newly scaffolded projects.
+///
+/// This is a `clap::ValueEnum` adapter over [`rume::persistence::SqlDialect`]:
+/// the canonical dialect type lives in `rume-foundation`, but `clap` cannot
+/// implement its foreign `ValueEnum` trait for it here.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewProjectDialect {
     Sqlite,
     Postgres,
     Mysql,
+}
+
+impl From<NewProjectDialect> for rume::persistence::SqlDialect {
+    fn from(dialect: NewProjectDialect) -> Self {
+        match dialect {
+            NewProjectDialect::Sqlite => Self::Sqlite,
+            NewProjectDialect::Postgres => Self::Postgres,
+            NewProjectDialect::Mysql => Self::MySql,
+        }
+    }
 }
 
 /// Mutating MCP tools that can be opted into with `rume mcp --allow`.
