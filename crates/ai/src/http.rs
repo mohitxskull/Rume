@@ -37,9 +37,20 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Interval between SSE keep-alive comments.
 pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// A bearer token that never appears in `Debug` output.
+/// A bearer token that never appears in `Debug` output and is scrubbed on drop.
 #[derive(Clone)]
 pub struct McpToken(String);
+
+impl Drop for McpToken {
+    fn drop(&mut self) {
+        // Why: `secrecy`/`zeroize` are not dependencies of this crate, so zero the
+        // token's heap buffer in place before it is freed. `black_box` prevents the
+        // compiler from eliding the stores to memory that is about to be released.
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
 
 impl McpToken {
     /// Validates and wraps an HTTP bearer token.
@@ -425,6 +436,23 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("JSON body")
+    }
+
+    #[test]
+    fn mcp_token_debug_never_exposes_the_secret() {
+        let secret = "super-secret-bearer";
+        let token = McpToken::new(secret).expect("valid token");
+        assert_eq!(format!("{token:?}"), "McpToken([redacted])");
+
+        let config = HttpTransportConfig::new(
+            "127.0.0.1:9401".parse().expect("address"),
+            Some(secret.to_string()),
+            false,
+            false,
+        )
+        .expect("valid config");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret), "{debug}");
     }
 
     #[tokio::test]
