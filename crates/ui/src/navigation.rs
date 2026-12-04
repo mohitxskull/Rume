@@ -3,7 +3,6 @@
 use rume_views::{Html, html};
 
 use crate::IntoContent;
-use crate::attrs::Attrs;
 
 /// One breadcrumb entry: a link or the current page.
 #[derive(Clone, Debug)]
@@ -94,11 +93,10 @@ impl SkipLink {
 
     /// Renders the skip link.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("href", format!("#{}", self.target))
-            .value("class", "skip-link")
-            .finish();
-        Html::raw(format!("<a{attrs}>{}</a>", self.label.as_str()))
+        html! {
+            crate = rume_views;
+            <a href=(format!("#{}", self.target)) class="skip-link">{ &self.label }</a>
+        }
     }
 }
 

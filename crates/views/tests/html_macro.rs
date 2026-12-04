@@ -111,3 +111,34 @@ fn empty_markup_renders_empty_html() {
     let rendered = html! { crate = rume_views; };
     assert!(rendered.is_empty());
 }
+
+#[test]
+fn renders_conditional_attributes() {
+    let enabled = true;
+    let rendered = html! {
+        crate = rume_views;
+        <button
+            type="button"
+            @if (enabled) { aria-pressed="true" }
+            @else { disabled }
+        >"Toggle"</button>
+    };
+    assert_eq!(
+        rendered.as_str(),
+        "<button type=\"button\" aria-pressed=\"true\">Toggle</button>"
+    );
+
+    let enabled = false;
+    let rendered = html! {
+        crate = rume_views;
+        <button
+            type="button"
+            @if (enabled) { aria-pressed="true" }
+            @else { disabled }
+        >"Toggle"</button>
+    };
+    assert_eq!(
+        rendered.as_str(),
+        "<button type=\"button\" disabled>Toggle</button>"
+    );
+}

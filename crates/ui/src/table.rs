@@ -3,7 +3,6 @@
 use rume_views::{Html, html};
 
 use crate::IntoContent;
-use crate::attrs::Attrs;
 
 /// A caption-, header-, and empty-state-aware table.
 #[derive(Clone, Debug, Default)]
@@ -87,15 +86,16 @@ impl Table {
             }
         }
 
-        let attrs = Attrs::new()
-            .value("class", self.class.as_deref().unwrap_or("table"))
-            .finish();
         let head = format!("<thead><tr>{}</tr></thead>", head.as_str());
         let body = format!("<tbody>{}</tbody>", body.as_str());
-        Html::raw(format!(
-            "<table{attrs}>{}{head}{body}</table>",
-            caption.as_str()
-        ))
+        html! {
+            crate = rume_views;
+            <table class=(self.class.as_deref().unwrap_or("table"))>
+                { caption }
+                { Html::raw(head) }
+                { Html::raw(body) }
+            </table>
+        }
     }
 }
 

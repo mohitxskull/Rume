@@ -3,7 +3,6 @@
 use rume_views::{Html, html};
 
 use crate::IntoContent;
-use crate::attrs::Attrs;
 
 /// The `type` of a [`Button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,15 +92,17 @@ impl Button {
 
     /// Renders the button.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("type", self.kind.as_str())
-            .optional("name", self.name.as_deref())
-            .optional("value", self.value.as_deref())
-            .optional("class", self.class.as_deref())
-            .flag("disabled", self.disabled)
-            .optional("aria-busy", self.busy.then_some("true"))
-            .finish();
-        Html::raw(format!("<button{attrs}>{}</button>", self.label.as_str()))
+        html! {
+            crate = rume_views;
+            <button
+                type=(self.kind.as_str())
+                @if (let Some(name) = self.name.as_deref()) { name=(name) }
+                @if (let Some(value) = self.value.as_deref()) { value=(value) }
+                @if (let Some(class) = self.class.as_deref()) { class=(class) }
+                @if (self.disabled) { disabled }
+                @if (self.busy) { aria-busy="true" }
+            >{ &self.label }</button>
+        }
     }
 }
 
@@ -231,19 +232,21 @@ impl Input {
 
     /// Renders the input.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("type", self.kind.as_str())
-            .value("name", &self.name)
-            .optional("id", self.id.as_deref())
-            .optional("value", self.value.as_deref())
-            .optional("placeholder", self.placeholder.as_deref())
-            .optional("autocomplete", self.autocomplete.as_deref())
-            .optional("aria-describedby", self.described_by.as_deref())
-            .optional("aria-invalid", self.invalid.then_some("true"))
-            .flag("required", self.required)
-            .flag("disabled", self.disabled)
-            .finish();
-        Html::raw(format!("<input{attrs} />"))
+        html! {
+            crate = rume_views;
+            <input
+                type=(self.kind.as_str())
+                name=(&self.name)
+                @if (let Some(id) = self.id.as_deref()) { id=(id) }
+                @if (let Some(value) = self.value.as_deref()) { value=(value) }
+                @if (let Some(placeholder) = self.placeholder.as_deref()) { placeholder=(placeholder) }
+                @if (let Some(autocomplete) = self.autocomplete.as_deref()) { autocomplete=(autocomplete) }
+                @if (let Some(described_by) = self.described_by.as_deref()) { aria-describedby=(described_by) }
+                @if (self.invalid) { aria-invalid="true" }
+                @if (self.required) { required }
+                @if (self.disabled) { disabled }
+            />
+        }
     }
 }
 
@@ -273,11 +276,13 @@ impl Label {
 
     /// Renders the label.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("for", &self.for_id)
-            .optional("class", self.class.as_deref())
-            .finish();
-        Html::raw(format!("<label{attrs}>{}</label>", self.text.as_str()))
+        html! {
+            crate = rume_views;
+            <label
+                for=(&self.for_id)
+                @if (let Some(class) = self.class.as_deref()) { class=(class) }
+            >{ &self.text }</label>
+        }
     }
 }
 

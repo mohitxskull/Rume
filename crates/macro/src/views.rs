@@ -7,6 +7,7 @@
 //! node        := element | string-literal | "{" expr "}"
 //! element     := "<" name attribute* ( "/>" | ">" node* "</" name ">" )
 //! attribute   := name ( "=" ( string-literal | "(" expr ")" | "{" expr "}" ) )?
+//!              | "@if" "(" expr ")" "{" attribute* "}" ( "@else" "{" attribute* "}" )?
 //! name        := ident ( "-" ident )*
 //! ```
 //!
@@ -95,9 +96,30 @@ struct Element {
 }
 
 struct Attribute {
-    name: String,
     span: Span,
-    value: Option<AttributeValue>,
+    kind: AttributeKind,
+}
+
+enum AttributeKind {
+    Plain {
+        name: String,
+        value: Option<AttributeValue>,
+    },
+    Conditional {
+        condition: Expr,
+        then_attrs: Vec<Attribute>,
+        else_attrs: Vec<Attribute>,
+    },
+}
+
+impl Attribute {
+    /// The name of an unconditional attribute, for duplicate detection.
+    fn plain_name(&self) -> Option<&str> {
+        match &self.kind {
+            AttributeKind::Plain { name, .. } => Some(name),
+            AttributeKind::Conditional { .. } => None,
+        }
+    }
 }
 
 enum AttributeValue {
@@ -155,10 +177,12 @@ fn parse_element(input: ParseStream) -> syn::Result<Element> {
         }
 
         let attr = parse_attribute(input)?;
-        if !seen.insert(attr.name.clone()) {
+        if let Some(name) = attr.plain_name()
+            && !seen.insert(name.to_string())
+        {
             return Err(syn::Error::new(
                 attr.span,
-                format!("duplicate attribute `{}` on `<{tag}>`", attr.name),
+                format!("duplicate attribute `{name}` on `<{tag}>`"),
             ));
         }
         attrs.push(attr);
@@ -218,14 +242,17 @@ fn parse_children(input: ParseStream, tag: &str, tag_span: Span) -> syn::Result<
 }
 
 fn parse_attribute(input: ParseStream) -> syn::Result<Attribute> {
+    if input.peek(Token![@]) {
+        return parse_conditional_attribute(input);
+    }
+
     let (name, span) = parse_name(input)?;
     validate_attribute_name(&name, span)?;
 
     if !input.peek(Token![=]) {
         return Ok(Attribute {
-            name,
             span,
-            value: None,
+            kind: AttributeKind::Plain { name, value: None },
         });
     }
     input.parse::<Token![=]>()?;
@@ -247,10 +274,72 @@ fn parse_attribute(input: ParseStream) -> syn::Result<Attribute> {
     };
 
     Ok(Attribute {
-        name,
         span,
-        value: Some(value),
+        kind: AttributeKind::Plain {
+            name,
+            value: Some(value),
+        },
     })
+}
+
+fn parse_conditional_attribute(input: ParseStream) -> syn::Result<Attribute> {
+    let at: Token![@] = input.parse()?;
+    let keyword: Ident = input.call(Ident::parse_any)?;
+    if keyword != "if" {
+        return Err(syn::Error::new(
+            keyword.span(),
+            "expected `@if (condition) { attributes }`",
+        ));
+    }
+    let condition;
+    parenthesized!(condition in input);
+    let condition: Expr = condition.parse()?;
+    let then_attrs = parse_attribute_group(input)?;
+    let else_attrs = if peek_else(input) {
+        input.parse::<Token![@]>()?;
+        input.call(Ident::parse_any)?;
+        parse_attribute_group(input)?
+    } else {
+        Vec::new()
+    };
+    Ok(Attribute {
+        span: at.span,
+        kind: AttributeKind::Conditional {
+            condition,
+            then_attrs,
+            else_attrs,
+        },
+    })
+}
+
+fn peek_else(input: ParseStream) -> bool {
+    if !input.peek(Token![@]) {
+        return false;
+    }
+    let fork = input.fork();
+    fork.parse::<Token![@]>()
+        .and_then(|_| fork.call(Ident::parse_any))
+        .is_ok_and(|ident| ident == "else")
+}
+
+fn parse_attribute_group(input: ParseStream) -> syn::Result<Vec<Attribute>> {
+    let content;
+    braced!(content in input);
+    let mut attrs = Vec::new();
+    let mut seen = BTreeSet::new();
+    while !content.is_empty() {
+        let attr = parse_attribute(&content)?;
+        if let Some(name) = attr.plain_name()
+            && !seen.insert(name.to_string())
+        {
+            return Err(syn::Error::new(
+                attr.span,
+                format!("duplicate attribute `{name}`"),
+            ));
+        }
+        attrs.push(attr);
+    }
+    Ok(attrs)
 }
 
 fn parse_name(input: ParseStream) -> syn::Result<(String, Span)> {
@@ -335,8 +424,30 @@ fn expand_element(element: &Element, out: &Ident, crate_path: &Path, body: &mut 
     body.extend(quote! { #out.raw(#open); });
 
     for attr in &element.attrs {
-        let name = &attr.name;
-        match &attr.value {
+        expand_attribute(attr, out, body);
+    }
+
+    if element.self_closing {
+        body.extend(quote! { #out.raw(" />"); });
+        return;
+    }
+
+    body.extend(quote! { #out.raw(">"); });
+    if is_void(tag) {
+        return;
+    }
+
+    for child in &element.children {
+        expand_node(child, out, crate_path, body);
+    }
+
+    let close = format!("</{tag}>");
+    body.extend(quote! { #out.raw(#close); });
+}
+
+fn expand_attribute(attr: &Attribute, out: &Ident, body: &mut TokenStream2) {
+    match &attr.kind {
+        AttributeKind::Plain { name, value } => match value {
             None => {
                 let rendered = format!(" {name}");
                 body.extend(quote! { #out.raw(#rendered); });
@@ -358,25 +469,29 @@ fn expand_element(element: &Element, out: &Ident, crate_path: &Path, body: &mut 
                     #out.raw("\"");
                 });
             }
+        },
+        AttributeKind::Conditional {
+            condition,
+            then_attrs,
+            else_attrs,
+        } => {
+            let mut then_body = TokenStream2::new();
+            for attr in then_attrs {
+                expand_attribute(attr, out, &mut then_body);
+            }
+            let mut else_body = TokenStream2::new();
+            for attr in else_attrs {
+                expand_attribute(attr, out, &mut else_body);
+            }
+            body.extend(quote! {
+                if #condition {
+                    #then_body
+                } else {
+                    #else_body
+                }
+            });
         }
     }
-
-    if element.self_closing {
-        body.extend(quote! { #out.raw(" />"); });
-        return;
-    }
-
-    body.extend(quote! { #out.raw(">"); });
-    if is_void(tag) {
-        return;
-    }
-
-    for child in &element.children {
-        expand_node(child, out, crate_path, body);
-    }
-
-    let close = format!("</{tag}>");
-    body.extend(quote! { #out.raw(#close); });
 }
 
 #[cfg(test)]
@@ -415,6 +530,21 @@ mod tests {
     #[test]
     fn rejects_duplicate_attributes() {
         assert!(parse_error(r#"<div class="a" class="b"></div>"#).contains("duplicate attribute"));
+    }
+
+    #[test]
+    fn accepts_conditional_attributes() {
+        syn::parse_str::<HtmlInput>(
+            r#"<button @if (disabled) { disabled aria-disabled="true" } @else { type="button" }>"Go"</button>"#,
+        )
+        .expect("conditional attributes");
+        syn::parse_str::<HtmlInput>(r#"<input @if (let Some(name) = name) { name=(name) } />"#)
+            .expect("let-conditional attributes");
+    }
+
+    #[test]
+    fn rejects_unknown_attribute_directive() {
+        assert!(parse_error(r#"<div @for (x) { id="a" }></div>"#).contains("@if"));
     }
 
     #[test]

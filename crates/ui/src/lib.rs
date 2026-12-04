@@ -24,7 +24,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod attrs;
 mod dialog;
 mod feedback;
 mod form;

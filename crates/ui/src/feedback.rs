@@ -3,7 +3,6 @@
 use rume_views::{Html, html};
 
 use crate::IntoContent;
-use crate::attrs::Attrs;
 
 /// Semantic tone shared by feedback and badge components.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,10 +79,6 @@ impl Alert {
 
     /// Renders the alert.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("role", self.tone.alert_role())
-            .value("class", format!("alert alert-{}", self.tone.class()))
-            .finish();
         let title = self
             .title
             .as_ref()
@@ -91,11 +86,16 @@ impl Alert {
                 html! { crate = rume_views; <p class="alert-title">{ title }</p> }
             })
             .unwrap_or_default();
-        Html::raw(format!(
-            "<div{attrs}>{}{}</div>",
-            title.as_str(),
-            self.body.as_str()
-        ))
+        html! {
+            crate = rume_views;
+            <div
+                role=(self.tone.alert_role())
+                class=(format!("alert alert-{}", self.tone.class()))
+            >
+                { title }
+                { &self.body }
+            </div>
+        }
     }
 }
 
@@ -123,10 +123,10 @@ impl Badge {
 
     /// Renders the badge.
     pub fn render(&self) -> Html {
-        let attrs = Attrs::new()
-            .value("class", format!("badge badge-{}", self.tone.class()))
-            .finish();
-        Html::raw(format!("<span{attrs}>{}</span>", self.text.as_str()))
+        html! {
+            crate = rume_views;
+            <span class=(format!("badge badge-{}", self.tone.class()))>{ &self.text }</span>
+        }
     }
 }
 

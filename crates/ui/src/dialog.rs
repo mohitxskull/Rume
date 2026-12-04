@@ -3,7 +3,6 @@
 use rume_views::{Html, html};
 
 use crate::IntoContent;
-use crate::attrs::Attrs;
 
 /// A labelled `<dialog>` with a close action.
 #[derive(Clone, Debug)]
@@ -47,20 +46,20 @@ impl Dialog {
     /// Renders the dialog.
     pub fn render(&self) -> Html {
         let title_id = format!("{}-title", self.id);
-        let attrs = Attrs::new()
-            .value("id", &self.id)
-            .value("aria-labelledby", &title_id)
-            .flag("open", self.open)
-            .finish();
-        let inner = html! {
+        html! {
             crate = rume_views;
-            <h2 id=(title_id)>{ &self.title }</h2>
-            <div class="dialog-body">{ &self.body }</div>
-            <form method="dialog">
-                <button type="submit">"Close"</button>
-            </form>
-        };
-        Html::raw(format!("<dialog{attrs}>{}</dialog>", inner.as_str()))
+            <dialog
+                id=(&self.id)
+                aria-labelledby=(&title_id)
+                @if (self.open) { open }
+            >
+                <h2 id=(&title_id)>{ &self.title }</h2>
+                <div class="dialog-body">{ &self.body }</div>
+                <form method="dialog">
+                    <button type="submit">"Close"</button>
+                </form>
+            </dialog>
+        }
     }
 }
 

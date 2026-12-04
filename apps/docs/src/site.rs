@@ -20,6 +20,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{StreamExt, stream};
 use rume::RumeBuilder;
+use rume::views::{Html as ViewHtml, html};
 use rume_foundation::util::html::escape_html;
 use serde::Deserialize;
 
@@ -958,174 +959,39 @@ fn layout(
         format!("{title} \u{b7} Rume")
     };
     let description = description.unwrap_or("Documentation for the Rume Rust web framework.");
+    let versions = ViewHtml::raw(version_selector(site, current_version, slug));
+    let body = ViewHtml::raw(body);
 
-    format!(
-        "<!doctype html>\n\
-         <html lang=\"en\">\n\
-         <head>\n\
-         <meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n\
-         <meta name=\"description\" content=\"{description}\">\n\
-         <style>{css}</style>\n\
-         </head>\n\
-         <body>\n\
-         <a class=\"skip\" href=\"#main\">Skip to content</a>\n\
-         <header class=\"site\">\n\
-           <a class=\"brand\" href=\"/\">Rume</a>\n\
-           <nav aria-label=\"Site\"><a href=\"/docs\">Docs</a><a href=\"/search\">Search</a></nav>\n\
-           {versions}\n\
-         </header>\n\
-         <main id=\"main\">\n{body}\n</main>\n\
-         <footer class=\"site\"><p>Rume is pre-1.0. The code is the source of truth.</p></footer>\n\
-         </body>\n\
-         </html>\n",
-        title = escape_html(&title),
-        description = escape_html(description),
-        css = CSS,
-        versions = version_selector(site, current_version, slug),
-        body = body,
-    )
+    let document = html! {
+        <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title>{ &title }</title>
+                <meta name="description" content=(description)>
+                <style>{ ViewHtml::raw(CSS) }</style>
+            </head>
+            <body>
+                <a class="skip" href="#main">"Skip to content"</a>
+                <header class="site">
+                    <a class="brand" href="/">"Rume"</a>
+                    <nav aria-label="Site">
+                        <a href="/docs">"Docs"</a>
+                        <a href="/search">"Search"</a>
+                    </nav>
+                    { versions }
+                </header>
+                <main id="main">{ body }</main>
+                <footer class="site">
+                    <p>"Rume is pre-1.0. The code is the source of truth."</p>
+                </footer>
+            </body>
+        </html>
+    };
+    format!("<!doctype html>\n{document}")
 }
 
-const CSS: &str = r#"
-:root {
-  color-scheme: light dark;
-  --bg: #fdfdfc;
-  --fg: #1b1b19;
-  --muted: #5c5c57;
-  --accent: #8a3b12;
-  --line: #e2e1dc;
-  --code-bg: #f3f2ee;
-  --card: #f7f6f2;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #151513;
-    --fg: #ecebe6;
-    --muted: #a8a79f;
-    --accent: #f0a273;
-    --line: #34332e;
-    --code-bg: #23221e;
-    --card: #1d1c19;
-  }
-}
-* { box-sizing: border-box; }
-html { font-size: 100%; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font: 1rem/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-}
-a { color: var(--accent); text-underline-offset: .18em; }
-a:hover { text-decoration-thickness: .14em; }
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: .18rem solid var(--accent);
-  outline-offset: .15rem;
-}
-.skip {
-  position: absolute;
-  left: -100rem;
-  top: 0;
-  background: var(--bg);
-  padding: .6rem 1rem;
-  z-index: 10;
-}
-.skip:focus { left: 0; }
-header.site, footer.site {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 1rem;
-  max-width: 62rem;
-  margin: 0 auto;
-  padding: 1rem 1.25rem;
-}
-header.site { border-bottom: 1px solid var(--line); }
-footer.site { border-top: 1px solid var(--line); margin-top: 3rem; color: var(--muted); }
-header.site nav { display: flex; gap: 1rem; }
-.versions { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem; font-size: .9rem; color: var(--muted); }
-.versions .label { font-weight: 600; }
-.versions ul { display: flex; flex-wrap: wrap; gap: .45rem; list-style: none; margin: 0; padding: 0; }
-.versions a[aria-current="page"] { font-weight: 700; text-decoration: none; }
-.version-note { color: var(--muted); font-size: .94rem; }
-.versions-list { display: flex; gap: 1rem; padding-left: 1.2rem; }
-.brand { font-weight: 700; font-size: 1.15rem; text-decoration: none; color: var(--fg); }
-main { max-width: 62rem; margin: 0 auto; padding: 1.5rem 1.25rem 1rem; }
-h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.8em 0 .6em; }
-h1 { margin-top: .8em; font-size: clamp(1.8rem, 4vw, 2.5rem); }
-h2 { font-size: 1.45rem; }
-h3 { font-size: 1.18rem; }
-p, ul, ol, blockquote, table { margin: 0 0 1.1rem; }
-.lede { color: var(--muted); font-size: 1.12rem; max-width: 46rem; }
-.hero { padding: 1rem 0 1.5rem; }
-.group { margin: 2rem 0; }
-.pages { list-style: none; padding: 0; display: grid; gap: .9rem; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
-.pages li { background: var(--card); border: 1px solid var(--line); border-radius: .55rem; padding: .9rem 1rem; }
-.pages li p { margin: .35rem 0 0; color: var(--muted); font-size: .94rem; }
-.pages li a { font-weight: 600; }
-.search { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1.2rem 0; }
-.search label { flex-basis: 100%; font-weight: 600; }
-.search input {
-  flex: 1 1 16rem;
-  min-width: 0;
-  padding: .55rem .7rem;
-  font: inherit;
-  color: inherit;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: .4rem;
-}
-.search button {
-  padding: .55rem 1rem;
-  font: inherit;
-  font-weight: 600;
-  color: var(--bg);
-  background: var(--accent);
-  border: 0;
-  border-radius: .4rem;
-  cursor: pointer;
-}
-.results { padding-left: 1.4rem; }
-.results li { margin-bottom: 1rem; }
-.results .heading { color: var(--muted); }
-.snippet { color: var(--muted); margin: .25rem 0 0; }
-.doc { display: grid; gap: 2rem; }
-.toc { align-self: start; border: 1px solid var(--line); border-radius: .55rem; padding: .9rem 1rem; }
-.toc h2 { font-size: .9rem; margin: 0 0 .5rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.toc ul { list-style: none; padding: 0; margin: 0; }
-.toc li { margin: .25rem 0; }
-.toc .level-3 { padding-left: 1rem; }
-.toc .level-4 { padding-left: 2rem; }
-@media (min-width: 60rem) {
-  .doc { grid-template-columns: minmax(0, 1fr) 15rem; }
-  .toc { order: 2; position: sticky; top: 1rem; }
-}
-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: .92em;
-  background: var(--code-bg);
-  padding: .12em .35em;
-  border-radius: .25rem;
-}
-pre {
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: .55rem;
-  padding: 1rem;
-  overflow-x: auto;
-}
-pre code { background: none; padding: 0; }
-blockquote { border-left: .25rem solid var(--line); padding-left: 1rem; color: var(--muted); }
-hr { border: 0; border-top: 1px solid var(--line); margin: 2rem 0; }
-.table-wrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: .5rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-th { font-weight: 600; }
-img { max-width: 100%; height: auto; }
-"#;
+const CSS: &str = include_str!("theme.css");
 
 #[cfg(test)]
 mod tests {
