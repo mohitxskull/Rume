@@ -3,6 +3,16 @@
 use std::path::{Path, PathBuf};
 
 /// Project directory layout.
+///
+/// ```
+/// use rume_foundation::paths::ProjectPaths;
+///
+/// let paths = ProjectPaths::from_root("/srv/app");
+/// assert_eq!(
+///     paths.config_path("app.toml"),
+///     std::path::PathBuf::from("/srv/app/config/app.toml")
+/// );
+/// ```
 #[derive(Debug, Clone)]
 pub struct ProjectPaths {
     /// Project root directory.

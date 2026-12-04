@@ -46,6 +46,13 @@ pub struct HealthCheckResult {
 
 impl HealthCheckResult {
     /// Creates a healthy result.
+    ///
+    /// ```
+    /// use rume_foundation::health::{HealthCheckResult, HealthStatus};
+    ///
+    /// let result = HealthCheckResult::ok("db", "reachable");
+    /// assert_eq!(result.status, HealthStatus::Ok);
+    /// ```
     pub fn ok(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             name: name.into(),

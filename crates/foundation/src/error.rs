@@ -132,6 +132,18 @@ impl std::fmt::Display for InternalSource {
 impl std::error::Error for InternalSource {}
 
 /// Errors that can be returned from a Rume handler.
+///
+/// ```
+/// use rume_foundation::error::AppError;
+///
+/// let missing = AppError::not_found("post missing");
+/// let conflict = AppError::conflict("already exists");
+/// let internal = AppError::internal("database unavailable");
+///
+/// assert_eq!(missing.status_code(), axum::http::StatusCode::NOT_FOUND);
+/// assert_eq!(conflict.status_code(), axum::http::StatusCode::CONFLICT);
+/// assert_eq!(internal.status_code(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+/// ```
 #[derive(Debug, Error)]
 pub enum AppError {
     /// The requested resource does not exist.

@@ -38,6 +38,20 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// lifecycle hooks, and dependencies on other modules.
 pub trait Module: Send + Sync + 'static {
     /// The unique name of this module (e.g. `"users"`, `"billing"`).
+    ///
+    /// ```
+    /// use rume_app::module::Module;
+    ///
+    /// struct Users;
+    ///
+    /// impl Module for Users {
+    ///     fn name(&self) -> &str {
+    ///         "users"
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(Users.name(), "users");
+    /// ```
     fn name(&self) -> &str;
 
     /// The list of module names that this module explicitly depends on.

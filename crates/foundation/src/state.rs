@@ -4,6 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Runtime environment, normalized from `RUME_ENV`/`NODE_ENV`.
+///
+/// ```
+/// use rume_foundation::state::Environment;
+///
+/// let env = Environment::new("production");
+/// assert!(env.in_production());
+/// assert!(!env.in_development());
+/// ```
 #[derive(Debug, Clone)]
 pub struct Environment {
     name: String,
@@ -73,6 +81,15 @@ pub enum LifecycleState {
 }
 
 /// A shared lifecycle handle.
+///
+/// ```
+/// use rume_foundation::state::{Lifecycle, LifecycleState};
+///
+/// let lifecycle = Lifecycle::new();
+/// assert_eq!(lifecycle.state(), LifecycleState::Created);
+/// lifecycle.set(LifecycleState::Ready);
+/// assert!(lifecycle.is_ready());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Lifecycle {
     inner: Arc<AtomicU8>,
@@ -150,6 +167,19 @@ pub enum AvailabilityState {
 }
 
 /// A shared availability handle.
+///
+/// ```
+/// use rume_foundation::state::{Availability, AvailabilityState};
+///
+/// let availability = Availability::new();
+/// availability.set(AvailabilityState::Ready);
+/// assert!(availability.is_ready());
+///
+/// // Drain is monotonic: once refusing traffic, Ready is rejected.
+/// availability.set(AvailabilityState::RefusingTraffic);
+/// availability.set(AvailabilityState::Ready);
+/// assert!(!availability.is_ready());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Availability {
     inner: Arc<AtomicU8>,
