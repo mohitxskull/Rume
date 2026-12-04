@@ -25,6 +25,7 @@ pub const DEFAULT_ADVANCE_LEASE: Duration = Duration::from_secs(300);
 struct StoreLeaseRenewer<S> {
     store: S,
     id: RunId,
+    tenant: Option<String>,
     token: String,
     lease: Duration,
 }
@@ -39,12 +40,19 @@ impl<S: Store + Clone> LeaseRenewer for StoreLeaseRenewer<S> {
     fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         let store = self.store.clone();
         let id = self.id.clone();
+        let tenant = self.tenant.clone();
         let token = self.token.clone();
         let lease = self.lease;
         async move {
-            store
-                .renew_lease(&id, &token, lease, rume_foundation::time::now())
-                .await
+            let now = rume_foundation::time::now();
+            match tenant {
+                Some(tenant) => {
+                    store
+                        .renew_lease_for_tenant(&id, &tenant, &token, lease, now)
+                        .await
+                }
+                None => store.renew_lease(&id, &token, lease, now).await,
+            }
         }
     }
 }
@@ -90,19 +98,38 @@ impl<S: Store> Engine<S> {
 
     /// Persists a new run for `workflow` and returns its ID.
     pub async fn start<W: Workflow>(&self, workflow: &W) -> Result<RunId, Error> {
+        self.start_inner(workflow, None).await
+    }
+
+    /// Persists a new run owned by `tenant` and returns its ID.
+    pub async fn start_for_tenant<W: Workflow>(
+        &self,
+        tenant: &str,
+        workflow: &W,
+    ) -> Result<RunId, Error> {
+        self.start_inner(workflow, Some(tenant)).await
+    }
+
+    async fn start_inner<W: Workflow>(
+        &self,
+        workflow: &W,
+        tenant: Option<&str>,
+    ) -> Result<RunId, Error> {
         let id = RunId::generate();
         let input = serde_json::to_vec(workflow)?;
         let now = rume_foundation::time::now();
 
-        self.store
-            .create(NewRun {
-                id: id.clone(),
-                name: W::NAME.to_string(),
-                input,
-                created_at: now,
-            })
-            .await
-            .map_err(store_error)?;
+        let run = NewRun {
+            id: id.clone(),
+            name: W::NAME.to_string(),
+            input,
+            created_at: now,
+        };
+        match tenant {
+            Some(tenant) => self.store.create_for_tenant(run, tenant).await,
+            None => self.store.create(run).await,
+        }
+        .map_err(store_error)?;
 
         Ok(id)
     }
@@ -124,14 +151,49 @@ impl<S: Store> Engine<S> {
     where
         S: Clone,
     {
+        self.advance_inner::<W>(id, None).await
+    }
+
+    /// Executes one advance of `id` as tenant `tenant`.
+    ///
+    /// Shares the replay/lease logic with [`Self::advance`], but every store
+    /// operation is scoped to the tenant so another tenant's run can never be
+    /// claimed or committed.
+    pub async fn advance_for_tenant<W: Workflow>(
+        &self,
+        tenant: &str,
+        id: &RunId,
+    ) -> Result<Advance<W::Output>, Error>
+    where
+        S: Clone,
+    {
+        self.advance_inner::<W>(id, Some(tenant)).await
+    }
+
+    async fn advance_inner<W: Workflow>(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+    ) -> Result<Advance<W::Output>, Error>
+    where
+        S: Clone,
+    {
         let now = rume_foundation::time::now();
-        let Some(record) = self
-            .store
-            .claim_run(id, DEFAULT_ADVANCE_LEASE, now)
-            .await
-            .map_err(store_error)?
-        else {
-            let record = self.store.load(id).await.map_err(store_error)?;
+        let claimed = match tenant {
+            Some(tenant) => {
+                self.store
+                    .claim_run_for_tenant(id, tenant, DEFAULT_ADVANCE_LEASE, now)
+                    .await
+            }
+            None => self.store.claim_run(id, DEFAULT_ADVANCE_LEASE, now).await,
+        }
+        .map_err(store_error)?;
+        let Some(record) = claimed else {
+            let record = match tenant {
+                Some(tenant) => self.store.load_for_tenant(id, tenant).await,
+                None => self.store.load(id).await,
+            }
+            .map_err(store_error)?;
             return match record {
                 None => Err(Error::Store(format!("workflow run '{id}' not found"))),
                 Some(record) if record.status.is_terminal() => {
@@ -157,6 +219,7 @@ impl<S: Store> Engine<S> {
         let lease_guard = LeaseHeartbeatGuard::spawn(StoreLeaseRenewer {
             store: self.store.clone(),
             id: id.clone(),
+            tenant: tenant.map(|tenant| tenant.to_string()),
             token: lease_token.clone(),
             lease: DEFAULT_ADVANCE_LEASE,
         });
@@ -175,60 +238,88 @@ impl<S: Store> Engine<S> {
         match outcome {
             Ok(output) => {
                 let bytes = serde_json::to_vec(&output)?;
-                self.store
-                    .commit(
-                        id,
-                        Commit {
-                            entries,
-                            status: RunStatus::Completed,
-                            wake_at: None,
-                            output: Some(bytes),
-                            error: None,
-                            lease_token: Some(lease_token),
-                            updated_at: now,
-                        },
-                    )
-                    .await
-                    .map_err(store_error)?;
+                self.commit_run(
+                    id,
+                    tenant,
+                    Commit {
+                        entries,
+                        status: RunStatus::Completed,
+                        wake_at: None,
+                        output: Some(bytes),
+                        error: None,
+                        lease_token: Some(lease_token),
+                        updated_at: now,
+                    },
+                )
+                .await?;
                 Ok(Advance::Completed(output))
             }
             Err(Error::Suspended { wake_at }) => {
-                self.store
-                    .commit(
-                        id,
-                        Commit {
-                            entries,
-                            status: RunStatus::Sleeping,
-                            wake_at,
-                            output: None,
-                            error: None,
-                            lease_token: Some(lease_token),
-                            updated_at: now,
-                        },
-                    )
-                    .await
-                    .map_err(store_error)?;
+                self.commit_run(
+                    id,
+                    tenant,
+                    Commit {
+                        entries,
+                        status: RunStatus::Sleeping,
+                        wake_at,
+                        output: None,
+                        error: None,
+                        lease_token: Some(lease_token),
+                        updated_at: now,
+                    },
+                )
+                .await?;
                 Ok(Advance::Suspended { wake_at })
             }
             Err(err) => {
-                self.store
-                    .commit(
-                        id,
-                        Commit {
-                            entries,
-                            status: RunStatus::Failed,
-                            wake_at: None,
-                            output: None,
-                            error: Some(err.to_string()),
-                            lease_token: Some(lease_token),
-                            updated_at: now,
-                        },
-                    )
-                    .await
-                    .map_err(store_error)?;
+                self.commit_run(
+                    id,
+                    tenant,
+                    Commit {
+                        entries,
+                        status: RunStatus::Failed,
+                        wake_at: None,
+                        output: None,
+                        error: Some(err.to_string()),
+                        lease_token: Some(lease_token),
+                        updated_at: now,
+                    },
+                )
+                .await?;
                 Err(err)
             }
         }
+    }
+
+    async fn commit_run(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        commit: Commit,
+    ) -> Result<(), Error> {
+        let result = match tenant {
+            Some(tenant) => self.store.commit_for_tenant(id, tenant, commit).await,
+            None => self.store.commit(id, commit).await,
+        };
+        result.map_err(store_error)
+    }
+
+    /// Cancels a non-terminal run.
+    pub async fn cancel(&self, id: &RunId, reason: Option<String>) -> Result<bool, Error> {
+        self.store.cancel(id, reason).await.map_err(store_error)
+    }
+
+    /// Cancels a non-terminal run owned by `tenant`.
+    pub async fn cancel_for_tenant(
+        &self,
+        tenant: &str,
+        id: &RunId,
+        reason: Option<String>,
+    ) -> Result<bool, Error> {
+        self.store
+            .cancel_for_tenant(id, tenant, reason)
+            .await
+            .map_err(store_error)
     }
 
     /// Starts `workflow` and advances it once.
@@ -259,4 +350,72 @@ fn index_entries(entries: &[Entry]) -> Result<BTreeMap<String, Entry>, Error> {
 
 fn store_error(err: StoreError) -> Error {
     Error::Store(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::Run;
+    use crate::store::InMemoryStore;
+    use crate::workflow::Workflow;
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct Counter;
+
+    impl Workflow for Counter {
+        const NAME: &'static str = "counter";
+        type Output = u8;
+
+        async fn run(self, _run: &Run) -> Result<u8, Error> {
+            Ok(7)
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_advance_only_sees_its_own_run() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine
+            .start_for_tenant("tenant-a", &Counter)
+            .await
+            .expect("start");
+
+        let err = engine
+            .advance_for_tenant::<Counter>("tenant-b", &id)
+            .await
+            .expect_err("cross-tenant advance must fail");
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        let advance = engine
+            .advance_for_tenant::<Counter>("tenant-a", &id)
+            .await
+            .expect("owner advance");
+        assert_eq!(advance, Advance::Completed(7));
+
+        let unscoped = engine
+            .advance::<Counter>(&id)
+            .await
+            .expect_err("unscoped advance must not see tenant rows");
+        assert!(unscoped.to_string().contains("not found"), "{unscoped}");
+    }
+
+    #[tokio::test]
+    async fn tenant_cancel_only_cancels_own_run() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine
+            .start_for_tenant("tenant-a", &Counter)
+            .await
+            .expect("start");
+        assert!(
+            !engine
+                .cancel_for_tenant("tenant-b", &id, None)
+                .await
+                .expect("cancel b")
+        );
+        assert!(
+            engine
+                .cancel_for_tenant("tenant-a", &id, None)
+                .await
+                .expect("cancel a")
+        );
+    }
 }

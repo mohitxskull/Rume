@@ -25,6 +25,9 @@ pub const WORKFLOW_MIGRATION_ID: &str = "20261203_001_rume_workflow_runs";
 /// Migration ID for the advance lease columns.
 pub const WORKFLOW_LEASE_MIGRATION_ID: &str = "20261204_001_rume_workflow_run_leases";
 
+/// Migration ID for run tenant ownership.
+pub const WORKFLOW_TENANT_MIGRATION_ID: &str = "20261205_001_rume_workflow_run_tenants";
+
 const WORKFLOW_MIGRATION_DOWN: &str =
     include_str!("../sql/common/workflow_runs_migration_down.sql");
 const PG_WORKFLOW_SCHEMA: &str = include_str!("../sql/postgres/workflow_runs_schema.sql");
@@ -39,8 +42,17 @@ const SQLITE_WORKFLOW_LEASE_SCHEMA: &str =
 const PG_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/postgres/workflow_runs_lease_down.sql");
 const MYSQL_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/mysql/workflow_runs_lease_down.sql");
 const SQLITE_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/sqlite/workflow_runs_lease_down.sql");
+const PG_WORKFLOW_TENANT_SCHEMA: &str =
+    include_str!("../sql/postgres/workflow_runs_tenant_schema.sql");
+const MYSQL_WORKFLOW_TENANT_SCHEMA: &str =
+    include_str!("../sql/mysql/workflow_runs_tenant_schema.sql");
+const SQLITE_WORKFLOW_TENANT_SCHEMA: &str =
+    include_str!("../sql/sqlite/workflow_runs_tenant_schema.sql");
 const PG_WORKFLOW_INSERT: &str = include_str!("../sql/postgres/workflow_runs_insert.sql");
 const WORKFLOW_INSERT: &str = include_str!("../sql/common/workflow_runs_insert.sql");
+const PG_WORKFLOW_INSERT_TENANT: &str =
+    include_str!("../sql/postgres/workflow_runs_insert_tenant.sql");
+const WORKFLOW_INSERT_TENANT: &str = include_str!("../sql/common/workflow_runs_insert_tenant.sql");
 const PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
     include_str!("../sql/postgres/workflow_runs_select_commit_state_for_update.sql");
 const MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
@@ -80,6 +92,11 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
             lease_schema_sql(dialect),
         )
         .with_down(lease_down_sql(dialect)),
+        Migration::from_sql(
+            WORKFLOW_TENANT_MIGRATION_ID,
+            "Add tenant ownership to Rume workflow runs",
+            tenant_schema_sql(dialect),
+        ),
     ]
 }
 
@@ -114,6 +131,16 @@ fn lease_down_sql(dialect: SqlDialect) -> &'static str {
     }
 }
 
+// Why: append-only tenant migration; legacy rows keep `tenant_id = NULL`, which is
+// the single-tenant contract, so no destructive backfill is required.
+fn tenant_schema_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_TENANT_SCHEMA,
+        SqlDialect::MySql => MYSQL_WORKFLOW_TENANT_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_TENANT_SCHEMA,
+    }
+}
+
 const COLUMNS: &str = "id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at";
 
 fn insert_sql(dialect: SqlDialect) -> &'static str {
@@ -123,47 +150,99 @@ fn insert_sql(dialect: SqlDialect) -> &'static str {
     }
 }
 
-fn select_sql(dialect: SqlDialect) -> String {
-    format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
-        dialect.placeholder(1)
-    )
+fn insert_tenant_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_INSERT_TENANT,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_INSERT_TENANT,
+    }
 }
 
-fn select_for_update_sql(dialect: SqlDialect) -> String {
+/// Returns `AND tenant_id IS NULL` for unscoped operations or
+/// `AND tenant_id = <placeholder>` for a tenant.
+///
+/// `next_index` is the 1-based placeholder index the predicate would use; only
+/// PostgreSQL numbers placeholders, so MySQL/SQLite ignore it.
+fn tenant_clause(dialect: SqlDialect, next_index: usize, tenant: Option<&str>) -> String {
+    match tenant {
+        Some(_) => format!("AND tenant_id = {}", dialect.placeholder(next_index)),
+        None => "AND tenant_id IS NULL".to_string(),
+    }
+}
+
+/// Appends a tenant predicate to `sql`, keeping a trailing `FOR UPDATE` clause last.
+fn with_tenant_clause(
+    dialect: SqlDialect,
+    sql: &str,
+    next_index: usize,
+    tenant: Option<&str>,
+) -> String {
+    let clause = tenant_clause(dialect, next_index, tenant);
+    match sql.find(" FOR UPDATE") {
+        Some(pos) => format!("{} {} {}", &sql[..pos], clause, &sql[pos..]),
+        None => format!("{sql} {clause}"),
+    }
+}
+
+fn select_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     let mut sql = format!(
         "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
         dialect.placeholder(1)
     );
+    sql.push(' ');
+    sql.push_str(&tenant_clause(dialect, 2, tenant));
+    sql
+}
+
+fn select_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let mut sql = select_sql(dialect, tenant);
     if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
         sql.push_str(" FOR UPDATE");
     }
     sql
 }
 
-fn select_commit_state_for_update_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn select_commit_state_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
         SqlDialect::MySql => MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
         SqlDialect::Sqlite => SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-    }
+    };
+    with_tenant_clause(dialect, base, 2, tenant)
 }
 
-fn update_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_UPDATE,
-    }
+    };
+    with_tenant_clause(dialect, base, 8, tenant)
 }
 
-fn renew_lease_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_RENEW_LEASE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RENEW_LEASE,
-    }
+    };
+    with_tenant_clause(dialect, base, 5, tenant)
 }
 
 fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
+    list_sql_scoped(dialect, filter, None)
+}
+
+fn list_sql_for_tenant(
+    dialect: SqlDialect,
+    filter: &RunFilter,
+    tenant: &str,
+) -> (String, Vec<DbValue>) {
+    list_sql_scoped(dialect, filter, Some(tenant))
+}
+
+fn list_sql_scoped(
+    dialect: SqlDialect,
+    filter: &RunFilter,
+    tenant: Option<&str>,
+) -> (String, Vec<DbValue>) {
     let mut params = Vec::new();
     let mut clauses = Vec::new();
 
@@ -175,12 +254,18 @@ fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
         params.push(DbValue::Text(name.clone()));
         clauses.push(format!("name = {}", dialect.placeholder(params.len())));
     }
-
-    let mut sql = format!("SELECT {COLUMNS} FROM rume_workflow_runs");
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
+    match tenant {
+        Some(tenant) => {
+            params.push(DbValue::Text(tenant.to_string()));
+            clauses.push(format!("tenant_id = {}", dialect.placeholder(params.len())));
+        }
+        None => clauses.push("tenant_id IS NULL".to_string()),
     }
+
+    let mut sql = format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE {}",
+        clauses.join(" AND ")
+    );
     sql.push_str(" ORDER BY created_at DESC, id DESC");
 
     if let Some(limit) = filter.limit {
@@ -191,37 +276,40 @@ fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
     (sql, params)
 }
 
-fn cancel_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn cancel_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_CANCEL,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CANCEL,
-    }
+    };
+    with_tenant_clause(dialect, base, 5, tenant)
 }
 
-fn retry_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn retry_sql(dialect: SqlDialect) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_RETRY,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
-    }
+    };
+    format!("{base} AND tenant_id IS NULL")
 }
 
-fn prune_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn prune_sql(dialect: SqlDialect) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_PRUNE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE,
-    }
+    };
+    format!("{base} AND tenant_id IS NULL")
 }
 
 fn overdue_sql(dialect: SqlDialect) -> String {
     format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC",
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} AND tenant_id IS NULL ORDER BY wake_at ASC, id ASC",
         dialect.placeholder(1)
     )
 }
 
 fn claim_select_sql(dialect: SqlDialect) -> String {
     let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC LIMIT {}",
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} AND tenant_id IS NULL ORDER BY wake_at ASC, id ASC LIMIT {}",
         dialect.placeholder(1),
         dialect.placeholder(2)
     );
@@ -231,18 +319,20 @@ fn claim_select_sql(dialect: SqlDialect) -> String {
     sql
 }
 
-fn claim_update_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn claim_update_sql(dialect: SqlDialect) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_CLAIM_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_UPDATE,
-    }
+    };
+    format!("{base} AND tenant_id IS NULL")
 }
 
-fn claim_lease_update_sql(dialect: SqlDialect) -> &'static str {
-    match dialect {
+fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_LEASE_UPDATE,
-    }
+    };
+    with_tenant_clause(dialect, base, 5, tenant)
 }
 
 fn persistence_error(err: PersistenceError) -> StoreError {
@@ -329,45 +419,31 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
 
 impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
     fn create(&self, run: NewRun) -> BoxFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move {
-            let created_ms = run.created_at.timestamp_millis();
-            let params = [
-                DbValue::Text(run.id.as_str().to_string()),
-                DbValue::Text(run.name),
-                DbValue::Bytes(run.input),
-                DbValue::Text(RunStatus::Pending.as_str().to_string()),
-                DbValue::Text("[]".to_string()),
-                DbValue::Null,
-                DbValue::Null,
-                DbValue::Null,
-                DbValue::Null,
-                DbValue::Null,
-                DbValue::Int(created_ms),
-                DbValue::Int(created_ms),
-            ];
+        Box::pin(async move { self.create_scoped(run, None).await })
+    }
 
-            self.backend
-                .execute_params(insert_sql(self.backend.dialect()), &params)
-                .await
-                .map_err(persistence_error)?;
-            Ok(())
-        })
+    fn create_for_tenant(
+        &self,
+        run: NewRun,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.create_scoped(run, Some(&tenant)).await })
     }
 
     fn load(&self, id: &RunId) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let row = self
-                .backend
-                .fetch_optional(
-                    &select_sql(self.backend.dialect()),
-                    &[DbValue::Text(id.as_str().to_string())],
-                )
-                .await
-                .map_err(persistence_error)?;
+        Box::pin(async move { self.load_scoped(&id, None).await })
+    }
 
-            row.map(row_to_record).transpose()
-        })
+    fn load_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.load_scoped(&id, Some(&tenant)).await })
     }
 
     fn claim_run(
@@ -377,77 +453,19 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let dialect = self.backend.dialect();
-            let now_ms = now.timestamp_millis();
-            let leased_until = lease_deadline(now, lease);
-            let token = rume_foundation::id::uuid_v4().to_string();
+        Box::pin(async move { self.claim_run_scoped(&id, None, lease, now).await })
+    }
 
-            // Why: the read and the lease stamp share one transaction. On
-            // PostgreSQL/MySQL the row lock serializes competing claims;
-            // SQLite's `BEGIN IMMEDIATE` serializes writers instead.
-            let tx = self
-                .backend
-                .begin_immediate_transaction()
-                .await
-                .map_err(persistence_error)?;
-
-            let row = match tx
-                .fetch_optional(
-                    &select_for_update_sql(dialect),
-                    &[DbValue::Text(id.as_str().to_string())],
-                )
-                .await
-            {
-                Ok(row) => row,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-
-            let Some(row) = row else {
-                let _ = tx.rollback().await;
-                return Ok(None);
-            };
-            let mut record = match row_to_record(row) {
-                Ok(record) => record,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(err);
-                }
-            };
-            if record.status.is_terminal() || record.leased_until.is_some_and(|until| until > now) {
-                let _ = tx.rollback().await;
-                return Ok(None);
-            }
-
-            let params = [
-                DbValue::Text(token.clone()),
-                DbValue::Int(leased_until.timestamp_millis()),
-                DbValue::Text(id.as_str().to_string()),
-                DbValue::Int(now_ms),
-            ];
-            let affected = match tx
-                .execute_params(claim_lease_update_sql(dialect), &params)
-                .await
-            {
-                Ok(affected) => affected,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-            if affected == 0 {
-                let _ = tx.rollback().await;
-                return Ok(None);
-            }
-
-            tx.commit().await.map_err(persistence_error)?;
-            record.lease_token = Some(token);
-            record.leased_until = Some(leased_until);
-            Ok(Some(record))
-        })
+    fn claim_run_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.claim_run_scoped(&id, Some(&tenant), lease, now).await })
     }
 
     fn renew_lease(
@@ -459,125 +477,53 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         let id = id.clone();
         let token = token.to_string();
+        Box::pin(async move { self.renew_lease_scoped(&id, None, &token, lease, now).await })
+    }
+
+    fn renew_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        let token = token.to_string();
         Box::pin(async move {
-            let leased_until = lease_deadline(now, lease).timestamp_millis();
-            let affected = self
-                .backend
-                .execute_params(
-                    renew_lease_sql(self.backend.dialect()),
-                    &[
-                        DbValue::Int(leased_until),
-                        DbValue::Text(id.as_str().to_string()),
-                        DbValue::Text(token),
-                        DbValue::Int(now.timestamp_millis()),
-                    ],
-                )
+            self.renew_lease_scoped(&id, Some(&tenant), &token, lease, now)
                 .await
-                .map_err(persistence_error)?;
-            Ok(affected > 0)
         })
     }
 
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let dialect = self.backend.dialect();
-            let tx = self
-                .backend
-                .begin_immediate_transaction()
-                .await
-                .map_err(persistence_error)?;
+        Box::pin(async move { self.commit_scoped(&id, None, commit).await })
+    }
 
-            let row = match tx
-                .fetch_optional(
-                    select_commit_state_for_update_sql(dialect),
-                    &[DbValue::Text(id.as_str().to_string())],
-                )
-                .await
-            {
-                Ok(row) => row,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-
-            let Some(row) = row else {
-                let _ = tx.rollback().await;
-                return Err(StoreError::NotFound(id));
-            };
-
-            let existing_lease = match row.get::<Option<String>>("lease_token") {
-                Ok(lease) => lease,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-            if existing_lease != commit.lease_token {
-                let _ = tx.rollback().await;
-                return Err(StoreError::LeaseLost(id));
-            }
-
-            let existing = match row.get::<String>("entries") {
-                Ok(entries) => entries,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-            let mut entries: Vec<Entry> = match serde_json::from_str(&existing) {
-                Ok(entries) => entries,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(StoreError::Backend(format!(
-                        "corrupt workflow entries: {err}"
-                    )));
-                }
-            };
-            entries.extend(commit.entries);
-            let entries = match serde_json::to_string(&entries) {
-                Ok(entries) => entries,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(StoreError::Backend(format!(
-                        "failed to serialize workflow entries: {err}"
-                    )));
-                }
-            };
-
-            let params = [
-                DbValue::Text(entries),
-                DbValue::Text(commit.status.as_str().to_string()),
-                commit
-                    .wake_at
-                    .map(|at| DbValue::Int(at.timestamp_millis()))
-                    .unwrap_or(DbValue::Null),
-                commit.output.map(DbValue::Bytes).unwrap_or(DbValue::Null),
-                commit.error.map(DbValue::Text).unwrap_or(DbValue::Null),
-                DbValue::Int(commit.updated_at.timestamp_millis()),
-                DbValue::Text(id.as_str().to_string()),
-            ];
-
-            if let Err(err) = tx.execute_params(update_sql(dialect), &params).await {
-                let _ = tx.rollback().await;
-                return Err(persistence_error(err));
-            }
-
-            tx.commit().await.map_err(persistence_error)
-        })
+    fn commit_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        commit: Commit,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.commit_scoped(&id, Some(&tenant), commit).await })
     }
 
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
-        Box::pin(async move {
-            let (sql, params) = list_sql(self.backend.dialect(), &filter);
-            let rows = self
-                .backend
-                .fetch_all(&sql, &params)
-                .await
-                .map_err(persistence_error)?;
-            rows.into_iter().map(row_to_record).collect()
-        })
+        Box::pin(async move { self.list_scoped(filter, None).await })
+    }
+
+    fn list_for_tenant(
+        &self,
+        filter: RunFilter,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.list_scoped(filter, Some(&tenant)).await })
     }
 
     fn cancel(
@@ -586,20 +532,18 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         reason: Option<String>,
     ) -> BoxFuture<'_, Result<bool, StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let params = [
-                DbValue::Text(RunStatus::Cancelled.as_str().to_string()),
-                reason.map(DbValue::Text).unwrap_or(DbValue::Null),
-                DbValue::Int(rume_foundation::time::now().timestamp_millis()),
-                DbValue::Text(id.as_str().to_string()),
-            ];
-            let affected = self
-                .backend
-                .execute_params(cancel_sql(self.backend.dialect()), &params)
-                .await
-                .map_err(persistence_error)?;
-            Ok(affected > 0)
-        })
+        Box::pin(async move { self.cancel_scoped(&id, None, reason).await })
+    }
+
+    fn cancel_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.cancel_scoped(&id, Some(&tenant), reason).await })
     }
 
     fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
@@ -611,7 +555,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             ];
             let affected = self
                 .backend
-                .execute_params(retry_sql(self.backend.dialect()), &params)
+                .execute_params(&retry_sql(self.backend.dialect()), &params)
                 .await
                 .map_err(persistence_error)?;
             Ok(affected > 0)
@@ -622,7 +566,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         Box::pin(async move {
             let params = [DbValue::Int(before.timestamp_millis())];
             self.backend
-                .execute_params(prune_sql(self.backend.dialect()), &params)
+                .execute_params(&prune_sql(self.backend.dialect()), &params)
                 .await
                 .map_err(persistence_error)
         })
@@ -693,7 +637,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                     DbValue::Text(record.id.as_str().to_string()),
                     DbValue::Int(now_ms),
                 ];
-                if let Err(err) = tx.execute_params(claim_update_sql(dialect), &params).await {
+                if let Err(err) = tx.execute_params(&claim_update_sql(dialect), &params).await {
                     let _ = tx.rollback().await;
                     return Err(persistence_error(err));
                 }
@@ -704,6 +648,307 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             tx.commit().await.map_err(persistence_error)?;
             Ok(records)
         })
+    }
+}
+
+impl<B: DatabaseBackend> SqlWorkflowStore<B> {
+    async fn create_scoped(&self, run: NewRun, tenant: Option<&str>) -> Result<(), StoreError> {
+        let created_ms = run.created_at.timestamp_millis();
+        let dialect = self.backend.dialect();
+        let mut params = vec![
+            DbValue::Text(run.id.as_str().to_string()),
+            DbValue::Text(run.name),
+            DbValue::Bytes(run.input),
+            DbValue::Text(RunStatus::Pending.as_str().to_string()),
+            DbValue::Text("[]".to_string()),
+            DbValue::Null,
+            DbValue::Null,
+            DbValue::Null,
+            DbValue::Null,
+            DbValue::Null,
+            DbValue::Int(created_ms),
+            DbValue::Int(created_ms),
+        ];
+        let statement = match tenant {
+            Some(tenant) => {
+                params.push(DbValue::Text(tenant.to_string()));
+                insert_tenant_sql(dialect)
+            }
+            None => insert_sql(dialect),
+        };
+        self.backend
+            .execute_params(statement, &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(())
+    }
+
+    async fn load_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+    ) -> Result<Option<RunRecord>, StoreError> {
+        let mut params = vec![DbValue::Text(id.as_str().to_string())];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let row = self
+            .backend
+            .fetch_optional(&select_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+
+        row.map(row_to_record).transpose()
+    }
+
+    async fn claim_run_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunRecord>, StoreError> {
+        let dialect = self.backend.dialect();
+        let now_ms = now.timestamp_millis();
+        let leased_until = lease_deadline(now, lease);
+        let token = rume_foundation::id::uuid_v4().to_string();
+
+        // Why: the read and the lease stamp share one transaction. On
+        // PostgreSQL/MySQL the row lock serializes competing claims;
+        // SQLite's `BEGIN IMMEDIATE` serializes writers instead.
+        let tx = self
+            .backend
+            .begin_immediate_transaction()
+            .await
+            .map_err(persistence_error)?;
+
+        let mut select_params = vec![DbValue::Text(id.as_str().to_string())];
+        if let Some(tenant) = tenant {
+            select_params.push(DbValue::Text(tenant.to_string()));
+        }
+        let row = match tx
+            .fetch_optional(&select_for_update_sql(dialect, tenant), &select_params)
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let mut record = match row_to_record(row) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if record.status.is_terminal() || record.leased_until.is_some_and(|until| until > now) {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+
+        let mut params = vec![
+            DbValue::Text(token.clone()),
+            DbValue::Int(leased_until.timestamp_millis()),
+            DbValue::Text(id.as_str().to_string()),
+            DbValue::Int(now_ms),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let affected = match tx
+            .execute_params(&claim_lease_update_sql(dialect, tenant), &params)
+            .await
+        {
+            Ok(affected) => affected,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if affected == 0 {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+
+        tx.commit().await.map_err(persistence_error)?;
+        record.lease_token = Some(token);
+        record.leased_until = Some(leased_until);
+        Ok(Some(record))
+    }
+
+    async fn renew_lease_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        token: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut params = vec![
+            DbValue::Int(lease_deadline(now, lease).timestamp_millis()),
+            DbValue::Text(id.as_str().to_string()),
+            DbValue::Text(token.to_string()),
+            DbValue::Int(now.timestamp_millis()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let affected = self
+            .backend
+            .execute_params(&renew_lease_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(affected > 0)
+    }
+
+    async fn commit_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        commit: Commit,
+    ) -> Result<(), StoreError> {
+        let dialect = self.backend.dialect();
+        let tx = self
+            .backend
+            .begin_immediate_transaction()
+            .await
+            .map_err(persistence_error)?;
+
+        let mut select_params = vec![DbValue::Text(id.as_str().to_string())];
+        if let Some(tenant) = tenant {
+            select_params.push(DbValue::Text(tenant.to_string()));
+        }
+        let row = match tx
+            .fetch_optional(
+                &select_commit_state_for_update_sql(dialect, tenant),
+                &select_params,
+            )
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Err(StoreError::NotFound(id.clone()));
+        };
+
+        let existing_lease = match row.get::<Option<String>>("lease_token") {
+            Ok(lease) => lease,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if existing_lease != commit.lease_token {
+            let _ = tx.rollback().await;
+            return Err(StoreError::LeaseLost(id.clone()));
+        }
+
+        let existing = match row.get::<String>("entries") {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let mut entries: Vec<Entry> = match serde_json::from_str(&existing) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "corrupt workflow entries: {err}"
+                )));
+            }
+        };
+        entries.extend(commit.entries);
+        let entries = match serde_json::to_string(&entries) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "failed to serialize workflow entries: {err}"
+                )));
+            }
+        };
+
+        let mut params = vec![
+            DbValue::Text(entries),
+            DbValue::Text(commit.status.as_str().to_string()),
+            commit
+                .wake_at
+                .map(|at| DbValue::Int(at.timestamp_millis()))
+                .unwrap_or(DbValue::Null),
+            commit.output.map(DbValue::Bytes).unwrap_or(DbValue::Null),
+            commit.error.map(DbValue::Text).unwrap_or(DbValue::Null),
+            DbValue::Int(commit.updated_at.timestamp_millis()),
+            DbValue::Text(id.as_str().to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+
+        if let Err(err) = tx
+            .execute_params(&update_sql(dialect, tenant), &params)
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(persistence_error(err));
+        }
+
+        tx.commit().await.map_err(persistence_error)
+    }
+
+    async fn list_scoped(
+        &self,
+        filter: RunFilter,
+        tenant: Option<&str>,
+    ) -> Result<Vec<RunRecord>, StoreError> {
+        let dialect = self.backend.dialect();
+        let (sql, params) = match tenant {
+            Some(tenant) => list_sql_for_tenant(dialect, &filter, tenant),
+            None => list_sql(dialect, &filter),
+        };
+        let rows = self
+            .backend
+            .fetch_all(&sql, &params)
+            .await
+            .map_err(persistence_error)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn cancel_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        reason: Option<String>,
+    ) -> Result<bool, StoreError> {
+        let mut params = vec![
+            DbValue::Text(RunStatus::Cancelled.as_str().to_string()),
+            reason.map(DbValue::Text).unwrap_or(DbValue::Null),
+            DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+            DbValue::Text(id.as_str().to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let affected = self
+            .backend
+            .execute_params(&cancel_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(affected > 0)
     }
 }
 
@@ -729,22 +974,58 @@ mod tests {
         assert!(insert_sql(SqlDialect::Sqlite).contains('?'));
         assert!(!insert_sql(SqlDialect::MySql).contains('$'));
 
-        assert!(select_commit_state_for_update_sql(SqlDialect::Postgres).contains("FOR UPDATE"));
-        assert!(select_commit_state_for_update_sql(SqlDialect::MySql).contains("FOR UPDATE"));
-        assert!(!select_commit_state_for_update_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
-        assert!(select_commit_state_for_update_sql(SqlDialect::Postgres).contains("lease_token"));
+        assert!(
+            select_commit_state_for_update_sql(SqlDialect::Postgres, None).contains("FOR UPDATE")
+        );
+        assert!(select_commit_state_for_update_sql(SqlDialect::MySql, None).contains("FOR UPDATE"));
+        assert!(
+            !select_commit_state_for_update_sql(SqlDialect::Sqlite, None).contains("FOR UPDATE")
+        );
+        assert!(
+            select_commit_state_for_update_sql(SqlDialect::Postgres, None).contains("lease_token")
+        );
+        assert!(
+            select_commit_state_for_update_sql(SqlDialect::Postgres, Some("acme"))
+                .contains("tenant_id = $2")
+        );
 
-        assert!(select_for_update_sql(SqlDialect::Postgres).ends_with("FOR UPDATE"));
-        assert!(select_for_update_sql(SqlDialect::MySql).ends_with("FOR UPDATE"));
-        assert!(!select_for_update_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
+        assert!(select_for_update_sql(SqlDialect::Postgres, None).ends_with("FOR UPDATE"));
+        assert!(select_for_update_sql(SqlDialect::MySql, None).ends_with("FOR UPDATE"));
+        assert!(!select_for_update_sql(SqlDialect::Sqlite, None).contains("FOR UPDATE"));
 
         assert!(lease_schema_sql(SqlDialect::Postgres).contains("lease_token"));
         assert!(lease_schema_sql(SqlDialect::MySql).contains("leased_until"));
         assert!(lease_schema_sql(SqlDialect::Sqlite).contains("leased_until INTEGER"));
         assert!(lease_down_sql(SqlDialect::Sqlite).contains("DROP COLUMN"));
 
-        assert!(update_sql(SqlDialect::Postgres).contains("$7"));
-        assert!(update_sql(SqlDialect::Sqlite).ends_with("WHERE id = ?"));
+        // The tenant column is an append-only third migration for every dialect.
+        for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+            let registered = migrations(dialect);
+            assert_eq!(registered.len(), 3);
+            assert_eq!(registered[2].id, WORKFLOW_TENANT_MIGRATION_ID);
+            assert!(
+                registered[2]
+                    .up_sql
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("tenant_id")
+            );
+        }
+        assert!(
+            tenant_schema_sql(SqlDialect::Postgres)
+                .contains("CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_tenant")
+        );
+        assert!(
+            tenant_schema_sql(SqlDialect::MySql)
+                .contains("CREATE INDEX idx_rume_workflow_runs_tenant")
+        );
+
+        assert!(update_sql(SqlDialect::Postgres, None).contains("$7"));
+        assert!(update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
+        assert!(update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $8"));
+        assert!(
+            update_sql(SqlDialect::Sqlite, None).ends_with("WHERE id = ? AND tenant_id IS NULL")
+        );
 
         let filter = RunFilter::new()
             .status(RunStatus::Failed)
@@ -762,15 +1043,16 @@ mod tests {
         assert_eq!(sqlite_params.len(), 3);
 
         let (unfiltered, no_params) = list_sql(SqlDialect::Postgres, &RunFilter::new());
-        assert!(!unfiltered.contains("WHERE"));
+        assert!(unfiltered.contains("WHERE tenant_id IS NULL"));
         assert!(!unfiltered.contains("LIMIT"));
         assert!(no_params.is_empty());
 
-        assert!(cancel_sql(SqlDialect::Postgres).contains("$4"));
-        assert!(cancel_sql(SqlDialect::Sqlite).contains('?'));
-        assert!(cancel_sql(SqlDialect::Sqlite).contains("lease_token = NULL"));
+        assert!(cancel_sql(SqlDialect::Postgres, None).contains("$4"));
+        assert!(cancel_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5"));
+        assert!(cancel_sql(SqlDialect::Sqlite, None).contains('?'));
+        assert!(cancel_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
         assert!(retry_sql(SqlDialect::Postgres).contains("$2"));
-        assert!(prune_sql(SqlDialect::MySql).ends_with("updated_at < ?"));
+        assert!(prune_sql(SqlDialect::MySql).ends_with("updated_at < ? AND tenant_id IS NULL"));
         assert!(overdue_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
         assert!(overdue_sql(SqlDialect::Sqlite).contains("wake_at <= ?"));
 
@@ -780,11 +1062,20 @@ mod tests {
         assert!(!claim_select_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
         assert!(claim_select_sql(SqlDialect::Sqlite).contains("LIMIT ?"));
         assert!(claim_update_sql(SqlDialect::Postgres).contains("$3"));
-        assert!(claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ?"));
-        assert!(claim_lease_update_sql(SqlDialect::Postgres).contains("$4"));
-        assert!(claim_lease_update_sql(SqlDialect::Sqlite).ends_with("leased_until <= ?)"));
-        assert!(update_sql(SqlDialect::Sqlite).contains("lease_token = NULL"));
-        assert!(update_sql(SqlDialect::Postgres).contains("leased_until = NULL"));
+        assert!(
+            claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ? AND tenant_id IS NULL")
+        );
+        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$4"));
+        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
+        assert!(
+            claim_lease_update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5")
+        );
+        assert!(
+            claim_lease_update_sql(SqlDialect::Sqlite, None)
+                .ends_with("leased_until <= ?) AND tenant_id IS NULL")
+        );
+        assert!(update_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
+        assert!(update_sql(SqlDialect::Postgres, None).contains("leased_until = NULL"));
     }
 
     #[tokio::test]
@@ -1136,6 +1427,161 @@ mod tests {
                 .await
                 .expect("claim")
                 .is_empty()
+        );
+    }
+    #[tokio::test]
+    async fn sqlite_tenant_scoped_runs_are_isolated() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("tenant-run");
+
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: id.clone(),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(100),
+                },
+                "tenant-a",
+            )
+            .await
+            .expect("create for tenant");
+
+        // The owning tenant sees the run; every other view does not.
+        assert!(
+            store
+                .load_for_tenant(&id, "tenant-a")
+                .await
+                .expect("load a")
+                .is_some()
+        );
+        assert!(
+            store
+                .load_for_tenant(&id, "tenant-b")
+                .await
+                .expect("load b")
+                .is_none()
+        );
+        assert!(store.load(&id).await.expect("unscoped load").is_none());
+
+        // No cross-tenant mutation: tenant B cannot cancel or claim tenant A's run.
+        assert!(
+            !store
+                .cancel_for_tenant(&id, "tenant-b", Some("nope".into()))
+                .await
+                .expect("cancel b")
+        );
+        assert!(
+            store
+                .claim_run_for_tenant(&id, "tenant-b", Duration::from_secs(30), at(200))
+                .await
+                .expect("claim b")
+                .is_none()
+        );
+
+        let claimed = store
+            .claim_run_for_tenant(&id, "tenant-a", Duration::from_secs(30), at(200))
+            .await
+            .expect("claim a")
+            .expect("claimed");
+        let token = claimed.lease_token.clone().expect("token");
+
+        assert!(
+            !store
+                .renew_lease_for_tenant(&id, "tenant-b", &token, Duration::from_secs(30), at(210))
+                .await
+                .expect("renew b")
+        );
+        assert!(
+            store
+                .renew_lease_for_tenant(&id, "tenant-a", &token, Duration::from_secs(30), at(210))
+                .await
+                .expect("renew a")
+        );
+
+        let err = store
+            .commit_for_tenant(
+                &id,
+                "tenant-b",
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token.clone()),
+                    updated_at: at(220),
+                },
+            )
+            .await
+            .expect_err("commit b");
+        assert!(matches!(err, StoreError::NotFound(_)));
+
+        store
+            .commit_for_tenant(
+                &id,
+                "tenant-a",
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token),
+                    updated_at: at(220),
+                },
+            )
+            .await
+            .expect("commit a");
+
+        // Listings are tenant-scoped too.
+        assert_eq!(
+            store
+                .list_for_tenant(RunFilter::new(), "tenant-a")
+                .await
+                .expect("list a")
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_for_tenant(RunFilter::new(), "tenant-b")
+                .await
+                .expect("list b")
+                .is_empty()
+        );
+        assert!(store.list(RunFilter::new()).await.expect("list").is_empty());
+
+        // A second run proves only its owner can cancel it.
+        let cancel_id = RunId::from("tenant-cancel");
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: cancel_id.clone(),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(300),
+                },
+                "tenant-a",
+            )
+            .await
+            .expect("create for cancel");
+        assert!(
+            !store
+                .cancel_for_tenant(&cancel_id, "tenant-b", None)
+                .await
+                .expect("cancel b")
+        );
+        assert!(
+            store
+                .cancel_for_tenant(&cancel_id, "tenant-a", Some("done".into()))
+                .await
+                .expect("cancel a")
         );
     }
 }
