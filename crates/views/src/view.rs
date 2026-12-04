@@ -209,6 +209,13 @@ impl View {
     ///
     /// Unlike V1, repeated calls append instead of replacing: a streaming body
     /// is an ordered sequence of fragments.
+    ///
+    /// ```
+    /// use rume_views::{View, ViewContext, html};
+    ///
+    /// let view = View::page("Home").body(html! { crate = rume_views; <h1>"Hello"</h1> });
+    /// assert!(view.render(&ViewContext::new()).as_str().contains("<h1>Hello</h1>"));
+    /// ```
     pub fn body(mut self, body: impl Into<Fragment>) -> Self {
         self.body.push(body.into());
         self
@@ -288,6 +295,14 @@ impl View {
     /// Suspense boundaries record their errors on the returned
     /// [`ViewStream`] instead of failing the page. Timeouts need a Tokio
     /// runtime with time enabled.
+    /// Renders the page as a stream.
+    ///
+    /// ```
+    /// use rume_views::{View, ViewContext};
+    ///
+    /// let stream = View::page("Home").render_stream(&ViewContext::new());
+    /// drop(stream);
+    /// ```
     pub fn render_stream(self, ctx: &ViewContext) -> ViewStream {
         let View { head, body, layout } = self;
         if let Some(layout) = layout {

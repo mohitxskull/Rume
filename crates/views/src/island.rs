@@ -13,9 +13,13 @@
 //! island registry and no hidden global state: assets are an explicit
 //! [`IslandAssets`] value passed by the caller.
 //!
-//! ```ignore
+//! ```
+//! use rume_views::{IslandAssets, render_island};
+//!
 //! let assets = IslandAssets::new().with("Counter", "/assets/counter.js");
-//! let markup = render_island("Counter", json!({ "start": 0 }), &assets)?;
+//! let markup = render_island("Counter", serde_json::json!({ "start": 0 }), &assets)
+//!     .expect("island renders");
+//! assert!(markup.as_str().contains("Counter"));
 //! ```
 
 use std::collections::BTreeMap;

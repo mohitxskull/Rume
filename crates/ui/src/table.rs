@@ -17,6 +17,13 @@ pub struct Table {
 
 impl Table {
     /// Creates a table with column headers.
+    ///
+    /// ```
+    /// use rume_ui::Table;
+    ///
+    /// let html = Table::new(["Name", "Role"]).row(["Ada", "Engineer"]).render();
+    /// assert!(html.as_str().contains("<th scope=\"col\">Name</th>"));
+    /// ```
     pub fn new(headers: impl IntoIterator<Item = impl IntoContent>) -> Self {
         Self {
             headers: headers.into_iter().map(IntoContent::into_content).collect(),

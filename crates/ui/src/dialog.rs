@@ -16,6 +16,13 @@ pub struct Dialog {
 
 impl Dialog {
     /// Creates a dialog with a stable ID and escaped title.
+    ///
+    /// ```
+    /// use rume_ui::Dialog;
+    ///
+    /// let html = Dialog::new("confirm", "Delete?").body("Gone").render();
+    /// assert!(html.as_str().contains("aria-labelledby=\"confirm-title\""));
+    /// ```
     pub fn new(id: impl Into<String>, title: impl IntoContent) -> Self {
         Self {
             id: id.into(),

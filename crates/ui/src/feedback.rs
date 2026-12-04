@@ -51,6 +51,13 @@ pub struct Alert {
 
 impl Alert {
     /// Creates an alert with escaped text (or trusted [`Html`]).
+    ///
+    /// ```
+    /// use rume_ui::{Alert, Tone};
+    ///
+    /// let html = Alert::new("Saved.").tone(Tone::Success).render();
+    /// assert!(html.as_str().contains("role=\"status\""));
+    /// ```
     pub fn new(body: impl IntoContent) -> Self {
         Self {
             tone: Tone::default(),

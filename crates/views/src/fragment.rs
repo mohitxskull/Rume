@@ -70,6 +70,16 @@ impl Fragment {
     ///
     /// The factory runs once when the view starts streaming. Clone anything it
     /// needs out of the context (cloning [`ViewContext`] is cheap).
+    /// Creates a deferred fragment from an async render.
+    ///
+    /// ```
+    /// use rume_views::{Fragment, Html, ViewError};
+    ///
+    /// let fragment = Fragment::deferred(|_ctx| async {
+    ///     Ok::<_, ViewError>(Html::raw("<p>later</p>"))
+    /// });
+    /// assert!(fragment.fallback().is_empty());
+    /// ```
     pub fn deferred<F, Fut>(render: F) -> Self
     where
         F: FnOnce(&ViewContext) -> Fut + Send + 'static,

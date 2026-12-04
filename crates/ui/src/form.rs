@@ -41,6 +41,13 @@ pub struct Button {
 
 impl Button {
     /// Creates a button with escaped text (or trusted [`Html`]).
+    ///
+    /// ```
+    /// use rume_ui::{Button, ButtonKind};
+    ///
+    /// let html = Button::new("Save").kind(ButtonKind::Submit).render();
+    /// assert_eq!(html.as_str(), "<button type=\"submit\">Save</button>");
+    /// ```
     pub fn new(label: impl IntoContent) -> Self {
         Self {
             label: label.into_content(),
@@ -290,6 +297,16 @@ pub struct Field {
 
 impl Field {
     /// Creates a field whose input is named after `id`.
+    ///
+    /// ```
+    /// use rume_ui::{Field, InputKind};
+    ///
+    /// let html = Field::new("email", "Email")
+    ///     .input(|input| input.kind(InputKind::Email))
+    ///     .hint("We never share it.")
+    ///     .render();
+    /// assert!(html.as_str().contains("aria-describedby=\"email-hint\""));
+    /// ```
     pub fn new(id: impl Into<String>, label: impl IntoContent) -> Self {
         let id = id.into();
         Self {
