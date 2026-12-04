@@ -53,6 +53,13 @@ impl fmt::Debug for Fragment {
 
 impl Fragment {
     /// Creates an immediately available fragment.
+    ///
+    /// ```
+    /// use rume_views::{Fragment, Html};
+    ///
+    /// let fragment = Fragment::ready(Html::raw("<p>ready</p>"));
+    /// assert_eq!(fragment.fallback().as_str(), "<p>ready</p>");
+    /// ```
     pub fn ready(html: impl Into<Html>) -> Self {
         Self {
             kind: FragmentKind::Ready(html.into()),
@@ -87,6 +94,15 @@ impl Fragment {
 
     /// Creates a suspense boundary: `fallback` is emitted if the future fails
     /// or exceeds its timeout.
+    ///
+    /// ```
+    /// use rume_views::{Fragment, Html, ViewContext, ViewError};
+    ///
+    /// let fragment = Fragment::suspense(Html::raw("<p>loading</p>"), |_ctx| async {
+    ///     Ok::<_, ViewError>(Html::raw("<p>done</p>"))
+    /// });
+    /// assert_eq!(fragment.fallback().as_str(), "<p>loading</p>");
+    /// ```
     pub fn suspense<F, Fut>(fallback: impl Into<Html>, render: F) -> Self
     where
         F: FnOnce(&ViewContext) -> Fut + Send + 'static,

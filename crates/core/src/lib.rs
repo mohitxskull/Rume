@@ -5,6 +5,19 @@
 //! leverage built-in modules, persistence, background jobs, multi-tenancy, transactional
 //! outbox, sagas, resilience, authentication, and architectural verification.
 //!
+//! # Hello, Rume
+//!
+//! ```no_run
+//! use rume::Rume;
+//!
+//! # async fn example() -> Result<(), std::io::Error> {
+//! Rume::new()
+//!     .get("/", || async { "Hello, Rume!" })
+//!     .run()
+//!     .await
+//! # }
+//! ```
+//!
 //! # Stability Tiers & SemVer Guarantees
 //!
 //! Rume categorizes its subsystem APIs into explicit stability tiers with concrete pre-1.0 contracts:

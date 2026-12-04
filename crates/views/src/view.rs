@@ -14,6 +14,16 @@ use crate::stream::ViewStream;
 ///
 /// Every value is escaped for its output context; nothing is interpolated as
 /// raw markup.
+///
+/// ```
+/// use rume_views::Head;
+///
+/// let head = Head::new()
+///     .title("Posts · Rume")
+///     .description("Latest posts")
+///     .og("Posts");
+/// assert!(head.render().as_str().contains("Posts · Rume"));
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     title: Option<String>,
@@ -168,6 +178,13 @@ pub struct View {
 
 impl View {
     /// Creates a page with a title.
+    ///
+    /// ```
+    /// use rume_views::{View, ViewContext};
+    ///
+    /// let page = View::page("Home").render(&ViewContext::new());
+    /// assert!(page.as_str().contains("<title>Home</title>"));
+    /// ```
     pub fn page(title: impl Into<String>) -> Self {
         Self {
             head: Head::new().title(title),

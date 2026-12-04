@@ -37,6 +37,8 @@ tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
+# Compile-checked crate docs for the `Model` derive.
+rume-macros = { path = "../macro" }
 
 [features]
 default = []

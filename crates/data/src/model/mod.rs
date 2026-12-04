@@ -8,11 +8,11 @@
 //! The [`Model`] trait is normally derived with `#[derive(Model)]` from
 //! `rume-macros`, which also generates typed column constants and `find`:
 //!
-//! ```ignore
-//! use rume::model::Model;
+//! ```
+//! use rume_macros::Model;
 //!
 //! #[derive(Model)]
-//! #[model(table = "posts")]
+//! #[model(table = "posts", crate = "rume_data::model")]
 //! struct Post {
 //!     #[key]
 //!     id: i64,
@@ -21,12 +21,10 @@
 //!     views: i64,
 //! }
 //!
-//! let posts = Post::query()
+//! let _query = Post::query()
 //!     .filter(Post::views.gt(100))
 //!     .order_by(Post::id.desc())
-//!     .limit(10)
-//!     .get(&pool)
-//!     .await?;
+//!     .limit(10);
 //! ```
 
 use std::future::Future;
@@ -68,9 +66,21 @@ pub type ModelFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// [`ModelQuery::for_tenant`] so the tenant predicate is added in exactly one
 /// place:
 ///
-/// ```ignore
-/// let scope = TenantScope::<Post>::new("acme")?;
-/// let posts = Post::query().for_tenant(&scope)?.get(&backend).await?;
+/// ```
+/// use rume_data::model::TenantScope;
+/// use rume_macros::Model;
+///
+/// #[derive(Model)]
+/// #[model(table = "posts", crate = "rume_data::model")]
+/// struct Post {
+///     #[key]
+///     id: i64,
+///     #[tenant]
+///     tenant_id: String,
+/// }
+///
+/// let scope = TenantScope::<Post>::new("acme").expect("valid tenant");
+/// let _query = Post::query().for_tenant(&scope).expect("tenant scope");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantScope<M: Model> {

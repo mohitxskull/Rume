@@ -5817,6 +5817,7 @@ dependencies = [
  "redis",
  "reqwest",
  "rume-foundation",
+ "rume-macros",
  "rume-observability",
  "sea-query",
  "secrecy",

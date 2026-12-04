@@ -63,6 +63,13 @@ pub(crate) enum ConditionExpr {
 ///
 /// Conditions are produced by [`Column`](crate::model::Column) methods and are
 /// rendered with bound parameters only; values are never interpolated into SQL.
+///
+/// ```
+/// use rume_data::model::{Column, Condition};
+///
+/// const VIEWS: Column<i64> = Column::new("posts", "views");
+/// let _combined: Condition = VIEWS.gt(10).or(VIEWS.eq(0)).negate();
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
     pub(crate) expr: ConditionExpr,

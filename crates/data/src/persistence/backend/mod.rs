@@ -20,6 +20,14 @@ const BACKEND_AUDIT_INSERT_MYSQL: &str = include_str!("../../../sql/mysql/audit_
 const BACKEND_AUDIT_INSERT_SQLITE: &str = include_str!("../../../sql/sqlite/audit_insert.sql");
 
 /// A portable SQL parameter value supported across database backends.
+///
+/// ```
+/// use rume_data::persistence::DbValue;
+///
+/// let value = DbValue::from(42_i64);
+/// assert_eq!(value, DbValue::Int(42));
+/// assert_eq!(DbValue::from("acme"), DbValue::Text("acme".into()));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbValue {
     /// SQL NULL value.

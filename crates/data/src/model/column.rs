@@ -94,9 +94,12 @@ impl Aggregate {
 /// The generic parameter is the Rust type of the column's values, so comparing
 /// a column to the wrong type is a compile error:
 ///
-/// ```ignore
-/// Post::views.gt(100);      // Column<i64>, ok
-/// Post::title.gt(100);      // Column<String>, compile error
+/// ```
+/// use rume_data::model::Column;
+///
+/// const VIEWS: Column<i64> = Column::new("posts", "views");
+/// let _popular = VIEWS.gt(100).and(VIEWS.lt(1_000));
+/// // VIEWS.gt("many"); // compile error: expected i64
 /// ```
 pub struct Column<T> {
     table: &'static str,

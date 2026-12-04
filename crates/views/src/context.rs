@@ -39,6 +39,13 @@ struct ViewContextInner {
 
 impl ViewContext {
     /// Creates an empty context.
+    ///
+    /// ```
+    /// use rume_views::ViewContext;
+    ///
+    /// let ctx = ViewContext::new();
+    /// assert!(ctx.tenant().is_none());
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
@@ -50,6 +57,13 @@ impl ViewContext {
     }
 
     /// Sets the resolved tenant.
+    ///
+    /// ```
+    /// use rume_views::ViewContext;
+    ///
+    /// let ctx = ViewContext::new().with_tenant("acme");
+    /// assert_eq!(ctx.tenant(), Some("acme"));
+    /// ```
     pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
         Arc::make_mut(&mut self.inner).tenant = Some(tenant.into());
         self

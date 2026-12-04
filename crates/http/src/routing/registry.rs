@@ -98,6 +98,22 @@ impl RouteInfo {
 /// Application-scoped route registry. Each Rume application owns its own
 /// registry; route metadata is tied to the application that registered it,
 /// not to a process-global singleton.
+///
+/// ```
+/// use axum::http::Method;
+/// use rume_http::routing::{RouteInfo, RouteRegistry};
+///
+/// let mut registry = RouteRegistry::new();
+/// registry.register(RouteInfo {
+///     method: Method::GET,
+///     path: "/users/{id}".into(),
+///     name: Some("users.show".into()),
+///     params: vec!["id".into()],
+///     matchers: vec![],
+///     request_schema: None,
+/// });
+/// assert_eq!(registry.len(), 1);
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteRegistry {
     routes: Vec<RouteInfo>,
