@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DbRow, DbValue};
-use rume_data::sql;
 
 use super::eval::{
     EvaluationContext, FeatureFlag, RolloutPercentage, TargetingRule, evaluate_flag,

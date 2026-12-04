@@ -14,7 +14,7 @@ pub type PostgresJobQueue = SqlJobQueue<PostgresBackend>;
 
 impl SqlJobQueue<PostgresBackend> {
     /// Schema DDL for durable background jobs.
-    pub const SCHEMA: &'static str = rume_data::sql::PG_JOBS_SCHEMA;
+    pub const SCHEMA: &'static str = crate::sql::PG_JOBS_SCHEMA;
 
     /// Creates a new PostgreSQL job queue with a 60-second default lease duration.
     pub fn new(pool: PgPool) -> Self {
@@ -36,7 +36,7 @@ impl SqlJobQueue<PostgresBackend> {
 mod tests {
     #[test]
     fn postgres_job_queue_defer_uses_externalized_sql_constant() {
-        let defer_sql = rume_data::sql::PG_JOBS_DEFER;
+        let defer_sql = crate::sql::PG_JOBS_DEFER;
         assert!(!defer_sql.trim().is_empty());
         assert!(defer_sql.contains("status = 'pending'"));
         assert!(defer_sql.contains("attempt = GREATEST(attempt - 1, 0)"));

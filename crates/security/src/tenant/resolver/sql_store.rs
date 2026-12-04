@@ -44,9 +44,9 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
     fn find_by_id<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
             let sql = self.backend.dialect().select(
-                rume_data::sql::PG_AUTH_TENANT_FIND_BY_ID,
-                rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
-                rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
+                crate::sql::PG_AUTH_TENANT_FIND_BY_ID,
+                crate::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
+                crate::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
             );
             let row = self
                 .backend
@@ -63,9 +63,9 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
     ) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
             let sql = self.backend.dialect().select(
-                rume_data::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
-                rume_data::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
-                rume_data::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
+                crate::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
+                crate::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
+                crate::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
             );
             let row = self
                 .backend
@@ -123,7 +123,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 
                 let existing = tx
                     .fetch_optional(
-                        rume_data::sql::MYSQL_AUTH_TENANT_FIND_ID_FOR_UPDATE,
+                        crate::sql::MYSQL_AUTH_TENANT_FIND_ID_FOR_UPDATE,
                         &[rume_data::persistence::DbValue::from(tenant.id.as_str())],
                     )
                     .await
@@ -131,7 +131,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 
                 if existing.is_some() {
                     tx.execute_params(
-                        rume_data::sql::MYSQL_AUTH_TENANT_UPDATE,
+                        crate::sql::MYSQL_AUTH_TENANT_UPDATE,
                         &[
                             rume_data::persistence::DbValue::from(tenant.slug.as_str()),
                             rume_data::persistence::DbValue::from(metadata_json),
@@ -142,7 +142,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
                     .map_err(|e| map_tenant_upsert_error(e, &tenant.slug))?;
                 } else {
                     tx.execute_params(
-                        rume_data::sql::MYSQL_AUTH_TENANT_INSERT,
+                        crate::sql::MYSQL_AUTH_TENANT_INSERT,
                         &[
                             rume_data::persistence::DbValue::from(tenant.id.as_str()),
                             rume_data::persistence::DbValue::from(tenant.slug.as_str()),
@@ -161,14 +161,12 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
             }
 
             let sql = match self.backend.dialect() {
-                rume_data::persistence::SqlDialect::Postgres => {
-                    rume_data::sql::PG_AUTH_TENANT_UPSERT
-                }
+                rume_data::persistence::SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_UPSERT,
                 // Why: MySQL returned above; SQLite (and any future non-PG arm) uses the
                 // portable upsert.
                 rume_data::persistence::SqlDialect::MySql
                 | rume_data::persistence::SqlDialect::Sqlite => {
-                    rume_data::sql::SQLITE_AUTH_TENANT_UPSERT
+                    crate::sql::SQLITE_AUTH_TENANT_UPSERT
                 }
             };
             let params = [
@@ -188,9 +186,9 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
     fn deactivate<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, TenantError>> {
         Box::pin(async move {
             let sql = self.backend.dialect().select(
-                rume_data::sql::PG_AUTH_TENANT_DEACTIVATE,
-                rume_data::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
-                rume_data::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
+                crate::sql::PG_AUTH_TENANT_DEACTIVATE,
+                crate::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
+                crate::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
             );
             let affected = self
                 .backend
@@ -222,7 +220,7 @@ mod tests {
         // 1. SQLite: duplicate slug with different id must error and leave deactivated t1 inactive.
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
         backend
-            .execute(rume_data::sql::SQLITE_AUTH_SCHEMA)
+            .execute(crate::sql::SQLITE_AUTH_SCHEMA)
             .await
             .unwrap();
         let store = SqlTenantStore::new(Arc::clone(&backend));
@@ -273,7 +271,7 @@ mod tests {
                 Box::pin(async move {
                     self.state.executed_sql.lock().unwrap().push(stmt.clone());
                     let mut rows = self.state.rows.lock().unwrap();
-                    if stmt == rume_data::sql::MYSQL_AUTH_TENANT_INSERT {
+                    if stmt == crate::sql::MYSQL_AUTH_TENANT_INSERT {
                         let (DbValue::Text(id), DbValue::Text(slug), DbValue::Text(meta)) =
                             (&params[0], &params[1], &params[2])
                         else {
@@ -288,7 +286,7 @@ mod tests {
                         }
                         rows.insert(id.clone(), (slug.clone(), meta.clone(), true));
                         Ok(1)
-                    } else if stmt == rume_data::sql::MYSQL_AUTH_TENANT_UPDATE {
+                    } else if stmt == crate::sql::MYSQL_AUTH_TENANT_UPDATE {
                         let (DbValue::Text(slug), DbValue::Text(meta), DbValue::Text(id)) =
                             (&params[0], &params[1], &params[2])
                         else {
@@ -336,7 +334,7 @@ mod tests {
                 let params = params.to_vec();
                 Box::pin(async move {
                     let rows = self.state.rows.lock().unwrap();
-                    if stmt == rume_data::sql::MYSQL_AUTH_TENANT_FIND_ID_FOR_UPDATE {
+                    if stmt == crate::sql::MYSQL_AUTH_TENANT_FIND_ID_FOR_UPDATE {
                         let DbValue::Text(id) = &params[0] else {
                             return Ok(None);
                         };
@@ -465,9 +463,9 @@ mod tests {
         assert_eq!(
             sqls,
             vec![
-                rume_data::sql::MYSQL_AUTH_TENANT_INSERT.to_string(),
-                rume_data::sql::MYSQL_AUTH_TENANT_UPDATE.to_string(),
-                rume_data::sql::MYSQL_AUTH_TENANT_INSERT.to_string(),
+                crate::sql::MYSQL_AUTH_TENANT_INSERT.to_string(),
+                crate::sql::MYSQL_AUTH_TENANT_UPDATE.to_string(),
+                crate::sql::MYSQL_AUTH_TENANT_INSERT.to_string(),
             ]
         );
     }

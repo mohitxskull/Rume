@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, SqlDialect};
-use rume_data::sql;
 
 use super::meter::{
     BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord, current_epoch_secs,

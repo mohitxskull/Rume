@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue};
-use rume_data::sql;
 
 use crate::auth::error::AuthError;
 use crate::auth::session::BoxFuture;

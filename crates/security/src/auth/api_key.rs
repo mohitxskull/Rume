@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::sql;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::distr::Alphanumeric;
 use rand::{Rng as _, RngExt as _};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
-use rume_data::sql;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;

@@ -14,7 +14,7 @@ pub type SqliteJobQueue = SqlJobQueue<SqliteBackend>;
 
 impl SqlJobQueue<SqliteBackend> {
     /// Schema DDL for durable background jobs in SQLite.
-    pub const SCHEMA: &'static str = rume_data::sql::SQLITE_JOBS_SCHEMA;
+    pub const SCHEMA: &'static str = crate::sql::SQLITE_JOBS_SCHEMA;
 
     /// Creates a new SQLite job queue with a 60-second default lease duration.
     pub fn new(pool: SqlitePool) -> Self {

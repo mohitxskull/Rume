@@ -194,7 +194,7 @@ mod tests {
 
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
         backend
-            .execute(rume_data::sql::SQLITE_AUTH_SCHEMA)
+            .execute(crate::sql::SQLITE_AUTH_SCHEMA)
             .await
             .unwrap();
 

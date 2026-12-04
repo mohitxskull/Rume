@@ -1,8 +1,9 @@
 //! One [`DatabaseBackend`]-generic implementation of the outbox repository.
 //!
 //! The execution seam moved from raw `sqlx` pools to the `DatabaseBackend` /
-//! `DatabaseTransaction` traits. Every query is the same `rume_data::sql` asset
-//! the former per-dialect modules used, with one exception: PostgreSQL's batch
+//! `DatabaseTransaction` traits. Every query is the same SQL asset the former
+//! per-dialect modules used (owned by `rume-messaging` under
+//! `crates/messaging/sql/`), with one exception: PostgreSQL's batch
 //! `UPDATE ... FROM unnest($1::text[], $2::text[])` lease claim cannot be
 //! expressed through [`DbValue`] (there is no array variant), so it runs the
 //! equivalent single-row update from `crates/messaging/sql/postgres/`.
@@ -85,61 +86,61 @@ impl OutboxSql {
     fn for_dialect(dialect: SqlDialect) -> Self {
         match dialect {
             SqlDialect::Postgres => Self {
-                insert: rume_data::sql::PG_OUTBOX_INSERT,
-                fetch_pending: rume_data::sql::PG_OUTBOX_FETCH_PENDING,
-                claim: rume_data::sql::PG_OUTBOX_CLAIM,
+                insert: crate::sql::PG_OUTBOX_INSERT,
+                fetch_pending: crate::sql::PG_OUTBOX_FETCH_PENDING,
+                claim: crate::sql::PG_OUTBOX_CLAIM,
                 claim_lease: PG_OUTBOX_CLAIM_LEASE_ROW,
                 select_lease_expires_at: None,
-                renew_lease: rume_data::sql::PG_OUTBOX_RENEW_LEASE,
-                mark_published: rume_data::sql::PG_OUTBOX_MARK_PUBLISHED,
-                select_retry_count: rume_data::sql::PG_OUTBOX_SELECT_RETRY_COUNT,
-                mark_failed: rume_data::sql::PG_OUTBOX_MARK_FAILED,
-                recover: rume_data::sql::PG_OUTBOX_RECOVER,
-                pending_count: rume_data::sql::PG_OUTBOX_PENDING_COUNT,
-                published_count: rume_data::sql::PG_OUTBOX_PUBLISHED_COUNT,
-                failed_count: rume_data::sql::PG_OUTBOX_FAILED_COUNT,
-                fetch_failed: rume_data::sql::PG_OUTBOX_FETCH_FAILED,
-                reprocess_failed: rume_data::sql::PG_OUTBOX_REPROCESS_FAILED,
-                purge_published: rume_data::sql::PG_OUTBOX_PURGE_PUBLISHED,
+                renew_lease: crate::sql::PG_OUTBOX_RENEW_LEASE,
+                mark_published: crate::sql::PG_OUTBOX_MARK_PUBLISHED,
+                select_retry_count: crate::sql::PG_OUTBOX_SELECT_RETRY_COUNT,
+                mark_failed: crate::sql::PG_OUTBOX_MARK_FAILED,
+                recover: crate::sql::PG_OUTBOX_RECOVER,
+                pending_count: crate::sql::PG_OUTBOX_PENDING_COUNT,
+                published_count: crate::sql::PG_OUTBOX_PUBLISHED_COUNT,
+                failed_count: crate::sql::PG_OUTBOX_FAILED_COUNT,
+                fetch_failed: crate::sql::PG_OUTBOX_FETCH_FAILED,
+                reprocess_failed: crate::sql::PG_OUTBOX_REPROCESS_FAILED,
+                purge_published: crate::sql::PG_OUTBOX_PURGE_PUBLISHED,
             },
             SqlDialect::MySql => Self {
-                insert: rume_data::sql::MYSQL_OUTBOX_INSERT,
-                fetch_pending: rume_data::sql::MYSQL_OUTBOX_FETCH_PENDING,
-                claim: rume_data::sql::MYSQL_OUTBOX_CLAIM,
-                claim_lease: rume_data::sql::MYSQL_OUTBOX_CLAIM_LEASE,
-                select_lease_expires_at: Some(rume_data::sql::MYSQL_OUTBOX_SELECT_LEASE_EXPIRES_AT),
-                renew_lease: rume_data::sql::MYSQL_OUTBOX_RENEW_LEASE,
-                mark_published: rume_data::sql::MYSQL_OUTBOX_MARK_PUBLISHED,
-                select_retry_count: rume_data::sql::MYSQL_OUTBOX_SELECT_RETRY_COUNT,
-                mark_failed: rume_data::sql::MYSQL_OUTBOX_MARK_FAILED,
-                recover: rume_data::sql::MYSQL_OUTBOX_RECOVER,
-                pending_count: rume_data::sql::MYSQL_OUTBOX_PENDING_COUNT,
-                published_count: rume_data::sql::MYSQL_OUTBOX_PUBLISHED_COUNT,
-                failed_count: rume_data::sql::MYSQL_OUTBOX_FAILED_COUNT,
-                fetch_failed: rume_data::sql::MYSQL_OUTBOX_FETCH_FAILED,
-                reprocess_failed: rume_data::sql::MYSQL_OUTBOX_REPROCESS_FAILED,
-                purge_published: rume_data::sql::MYSQL_OUTBOX_PURGE_PUBLISHED,
+                insert: crate::sql::MYSQL_OUTBOX_INSERT,
+                fetch_pending: crate::sql::MYSQL_OUTBOX_FETCH_PENDING,
+                claim: crate::sql::MYSQL_OUTBOX_CLAIM,
+                claim_lease: crate::sql::MYSQL_OUTBOX_CLAIM_LEASE,
+                select_lease_expires_at: Some(crate::sql::MYSQL_OUTBOX_SELECT_LEASE_EXPIRES_AT),
+                renew_lease: crate::sql::MYSQL_OUTBOX_RENEW_LEASE,
+                mark_published: crate::sql::MYSQL_OUTBOX_MARK_PUBLISHED,
+                select_retry_count: crate::sql::MYSQL_OUTBOX_SELECT_RETRY_COUNT,
+                mark_failed: crate::sql::MYSQL_OUTBOX_MARK_FAILED,
+                recover: crate::sql::MYSQL_OUTBOX_RECOVER,
+                pending_count: crate::sql::MYSQL_OUTBOX_PENDING_COUNT,
+                published_count: crate::sql::MYSQL_OUTBOX_PUBLISHED_COUNT,
+                failed_count: crate::sql::MYSQL_OUTBOX_FAILED_COUNT,
+                fetch_failed: crate::sql::MYSQL_OUTBOX_FETCH_FAILED,
+                reprocess_failed: crate::sql::MYSQL_OUTBOX_REPROCESS_FAILED,
+                purge_published: crate::sql::MYSQL_OUTBOX_PURGE_PUBLISHED,
             },
             SqlDialect::Sqlite => Self {
-                insert: rume_data::sql::SQLITE_OUTBOX_INSERT,
+                insert: crate::sql::SQLITE_OUTBOX_INSERT,
                 // Why: SQLite's historical `fetch_pending` intentionally reuses the
                 // claim statement (plain `SELECT`, no `FOR UPDATE`), unlike PG/MySQL
                 // which have a dedicated non-locking fetch asset.
-                fetch_pending: rume_data::sql::SQLITE_OUTBOX_CLAIM,
-                claim: rume_data::sql::SQLITE_OUTBOX_CLAIM,
-                claim_lease: rume_data::sql::SQLITE_OUTBOX_CLAIM_LEASE,
+                fetch_pending: crate::sql::SQLITE_OUTBOX_CLAIM,
+                claim: crate::sql::SQLITE_OUTBOX_CLAIM,
+                claim_lease: crate::sql::SQLITE_OUTBOX_CLAIM_LEASE,
                 select_lease_expires_at: None,
-                renew_lease: rume_data::sql::SQLITE_OUTBOX_RENEW_LEASE,
-                mark_published: rume_data::sql::SQLITE_OUTBOX_MARK_PUBLISHED,
-                select_retry_count: rume_data::sql::SQLITE_OUTBOX_SELECT_RETRY_COUNT,
-                mark_failed: rume_data::sql::SQLITE_OUTBOX_MARK_FAILED,
-                recover: rume_data::sql::SQLITE_OUTBOX_RECOVER,
-                pending_count: rume_data::sql::SQLITE_OUTBOX_PENDING_COUNT,
-                published_count: rume_data::sql::SQLITE_OUTBOX_PUBLISHED_COUNT,
-                failed_count: rume_data::sql::SQLITE_OUTBOX_FAILED_COUNT,
-                fetch_failed: rume_data::sql::SQLITE_OUTBOX_FETCH_FAILED,
-                reprocess_failed: rume_data::sql::SQLITE_OUTBOX_REPROCESS_FAILED,
-                purge_published: rume_data::sql::SQLITE_OUTBOX_PURGE_PUBLISHED,
+                renew_lease: crate::sql::SQLITE_OUTBOX_RENEW_LEASE,
+                mark_published: crate::sql::SQLITE_OUTBOX_MARK_PUBLISHED,
+                select_retry_count: crate::sql::SQLITE_OUTBOX_SELECT_RETRY_COUNT,
+                mark_failed: crate::sql::SQLITE_OUTBOX_MARK_FAILED,
+                recover: crate::sql::SQLITE_OUTBOX_RECOVER,
+                pending_count: crate::sql::SQLITE_OUTBOX_PENDING_COUNT,
+                published_count: crate::sql::SQLITE_OUTBOX_PUBLISHED_COUNT,
+                failed_count: crate::sql::SQLITE_OUTBOX_FAILED_COUNT,
+                fetch_failed: crate::sql::SQLITE_OUTBOX_FETCH_FAILED,
+                reprocess_failed: crate::sql::SQLITE_OUTBOX_REPROCESS_FAILED,
+                purge_published: crate::sql::SQLITE_OUTBOX_PURGE_PUBLISHED,
             },
         }
     }

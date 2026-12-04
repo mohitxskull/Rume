@@ -14,7 +14,7 @@ pub type MysqlJobQueue = SqlJobQueue<MysqlBackend>;
 
 impl SqlJobQueue<MysqlBackend> {
     /// Schema DDL for durable background jobs in MySQL.
-    pub const SCHEMA: &'static str = rume_data::sql::MYSQL_JOBS_SCHEMA;
+    pub const SCHEMA: &'static str = crate::sql::MYSQL_JOBS_SCHEMA;
 
     /// Creates a new MySQL job queue with a 60-second default lease duration.
     pub fn new(pool: MySqlPool) -> Self {
@@ -36,9 +36,9 @@ impl SqlJobQueue<MysqlBackend> {
 mod tests {
     #[test]
     fn mysql_job_queue_sql_constants_are_populated() {
-        assert!(!rume_data::sql::MYSQL_JOBS_SCHEMA.trim().is_empty());
-        assert!(rume_data::sql::MYSQL_JOBS_CLAIM.contains("FOR UPDATE SKIP LOCKED"));
-        assert!(rume_data::sql::MYSQL_JOBS_CLAIM.contains("ORDER BY priority DESC"));
-        assert!(rume_data::sql::MYSQL_JOBS_DEFER.contains("GREATEST(attempt - 1, 0)"));
+        assert!(!crate::sql::MYSQL_JOBS_SCHEMA.trim().is_empty());
+        assert!(crate::sql::MYSQL_JOBS_CLAIM.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(crate::sql::MYSQL_JOBS_CLAIM.contains("ORDER BY priority DESC"));
+        assert!(crate::sql::MYSQL_JOBS_DEFER.contains("GREATEST(attempt - 1, 0)"));
     }
 }

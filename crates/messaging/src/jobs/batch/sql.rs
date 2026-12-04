@@ -101,43 +101,43 @@ impl BatchSql {
     fn for_dialect(dialect: SqlDialect) -> Self {
         match dialect {
             SqlDialect::Postgres => Self {
-                schema: rume_data::sql::PG_BATCHES_SCHEMA,
-                insert: rume_data::sql::PG_BATCHES_INSERT,
-                load: rume_data::sql::PG_BATCHES_LOAD,
-                record_outcome: rume_data::sql::PG_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: rume_data::sql::PG_BATCHES_RECORD_SUCCESS,
-                record_failure: rume_data::sql::PG_BATCHES_RECORD_FAILURE,
-                claim_then: rume_data::sql::PG_BATCHES_CLAIM_THEN,
-                release_then: rume_data::sql::PG_BATCHES_RELEASE_THEN,
-                claim_finally: rume_data::sql::PG_BATCHES_CLAIM_FINALLY,
-                release_finally: rume_data::sql::PG_BATCHES_RELEASE_FINALLY,
-                cancel: rume_data::sql::PG_BATCHES_CANCEL,
+                schema: crate::sql::PG_BATCHES_SCHEMA,
+                insert: crate::sql::PG_BATCHES_INSERT,
+                load: crate::sql::PG_BATCHES_LOAD,
+                record_outcome: crate::sql::PG_BATCHES_RECORD_JOB_OUTCOME,
+                record_success: crate::sql::PG_BATCHES_RECORD_SUCCESS,
+                record_failure: crate::sql::PG_BATCHES_RECORD_FAILURE,
+                claim_then: crate::sql::PG_BATCHES_CLAIM_THEN,
+                release_then: crate::sql::PG_BATCHES_RELEASE_THEN,
+                claim_finally: crate::sql::PG_BATCHES_CLAIM_FINALLY,
+                release_finally: crate::sql::PG_BATCHES_RELEASE_FINALLY,
+                cancel: crate::sql::PG_BATCHES_CANCEL,
             },
             SqlDialect::MySql => Self {
-                schema: rume_data::sql::MYSQL_BATCHES_SCHEMA,
-                insert: rume_data::sql::MYSQL_BATCHES_INSERT,
-                load: rume_data::sql::MYSQL_BATCHES_LOAD,
-                record_outcome: rume_data::sql::MYSQL_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: rume_data::sql::MYSQL_BATCHES_RECORD_SUCCESS,
-                record_failure: rume_data::sql::MYSQL_BATCHES_RECORD_FAILURE,
-                claim_then: rume_data::sql::MYSQL_BATCHES_CLAIM_THEN,
-                release_then: rume_data::sql::MYSQL_BATCHES_RELEASE_THEN,
-                claim_finally: rume_data::sql::MYSQL_BATCHES_CLAIM_FINALLY,
-                release_finally: rume_data::sql::MYSQL_BATCHES_RELEASE_FINALLY,
-                cancel: rume_data::sql::MYSQL_BATCHES_CANCEL,
+                schema: crate::sql::MYSQL_BATCHES_SCHEMA,
+                insert: crate::sql::MYSQL_BATCHES_INSERT,
+                load: crate::sql::MYSQL_BATCHES_LOAD,
+                record_outcome: crate::sql::MYSQL_BATCHES_RECORD_JOB_OUTCOME,
+                record_success: crate::sql::MYSQL_BATCHES_RECORD_SUCCESS,
+                record_failure: crate::sql::MYSQL_BATCHES_RECORD_FAILURE,
+                claim_then: crate::sql::MYSQL_BATCHES_CLAIM_THEN,
+                release_then: crate::sql::MYSQL_BATCHES_RELEASE_THEN,
+                claim_finally: crate::sql::MYSQL_BATCHES_CLAIM_FINALLY,
+                release_finally: crate::sql::MYSQL_BATCHES_RELEASE_FINALLY,
+                cancel: crate::sql::MYSQL_BATCHES_CANCEL,
             },
             SqlDialect::Sqlite => Self {
-                schema: rume_data::sql::SQLITE_BATCHES_SCHEMA,
-                insert: rume_data::sql::SQLITE_BATCHES_INSERT,
-                load: rume_data::sql::SQLITE_BATCHES_LOAD,
-                record_outcome: rume_data::sql::SQLITE_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: rume_data::sql::SQLITE_BATCHES_RECORD_SUCCESS,
-                record_failure: rume_data::sql::SQLITE_BATCHES_RECORD_FAILURE,
-                claim_then: rume_data::sql::SQLITE_BATCHES_CLAIM_THEN,
-                release_then: rume_data::sql::SQLITE_BATCHES_RELEASE_THEN,
-                claim_finally: rume_data::sql::SQLITE_BATCHES_CLAIM_FINALLY,
-                release_finally: rume_data::sql::SQLITE_BATCHES_RELEASE_FINALLY,
-                cancel: rume_data::sql::SQLITE_BATCHES_CANCEL,
+                schema: crate::sql::SQLITE_BATCHES_SCHEMA,
+                insert: crate::sql::SQLITE_BATCHES_INSERT,
+                load: crate::sql::SQLITE_BATCHES_LOAD,
+                record_outcome: crate::sql::SQLITE_BATCHES_RECORD_JOB_OUTCOME,
+                record_success: crate::sql::SQLITE_BATCHES_RECORD_SUCCESS,
+                record_failure: crate::sql::SQLITE_BATCHES_RECORD_FAILURE,
+                claim_then: crate::sql::SQLITE_BATCHES_CLAIM_THEN,
+                release_then: crate::sql::SQLITE_BATCHES_RELEASE_THEN,
+                claim_finally: crate::sql::SQLITE_BATCHES_CLAIM_FINALLY,
+                release_finally: crate::sql::SQLITE_BATCHES_RELEASE_FINALLY,
+                cancel: crate::sql::SQLITE_BATCHES_CANCEL,
             },
         }
     }
@@ -483,7 +483,7 @@ impl BatchStore for SqlBatchStore {
             match self {
                 #[cfg(feature = "sqlite")]
                 SqlBatchStore::Sqlite(pool) => {
-                    let row = sqlx::query(rume_data::sql::SQLITE_BATCHES_LOAD)
+                    let row = sqlx::query(crate::sql::SQLITE_BATCHES_LOAD)
                         .bind(&id)
                         .fetch_optional(pool)
                         .await
@@ -492,7 +492,7 @@ impl BatchStore for SqlBatchStore {
                 }
                 #[cfg(feature = "postgres")]
                 SqlBatchStore::Postgres(pool) => {
-                    let row = sqlx::query(rume_data::sql::PG_BATCHES_LOAD)
+                    let row = sqlx::query(crate::sql::PG_BATCHES_LOAD)
                         .bind(&id)
                         .fetch_optional(pool)
                         .await
@@ -501,7 +501,7 @@ impl BatchStore for SqlBatchStore {
                 }
                 #[cfg(feature = "mysql")]
                 SqlBatchStore::Mysql(pool) => {
-                    let row = sqlx::query(rume_data::sql::MYSQL_BATCHES_LOAD)
+                    let row = sqlx::query(crate::sql::MYSQL_BATCHES_LOAD)
                         .bind(&id)
                         .fetch_optional(pool)
                         .await
