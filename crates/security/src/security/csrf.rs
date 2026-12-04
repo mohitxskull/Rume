@@ -141,7 +141,7 @@ impl CsrfConfig {
     /// Creates a CSRF configuration signed with `secret` (minimum
     /// [`MIN_CSRF_SECRET_LEN`] bytes).
     pub fn signed(secret: impl Into<Vec<u8>>) -> Result<Self, CsrfConfigError> {
-        Self::default().with_secret(secret)
+        Self::base().with_secret(secret)
     }
 
     /// Creates an HMAC-less double-submit configuration.
@@ -151,13 +151,14 @@ impl CsrfConfig {
     pub fn double_submit() -> Self {
         Self {
             allow_unauthenticated: true,
-            ..Self::default()
+            ..Self::base()
         }
     }
 }
 
-impl Default for CsrfConfig {
-    fn default() -> Self {
+impl CsrfConfig {
+    /// Shared defaults for the explicit constructors.
+    fn base() -> Self {
         Self {
             header_name: "x-csrf-token".to_string(),
             cookie_name: "csrf_token".to_string(),
@@ -176,14 +177,6 @@ impl Default for CsrfConfig {
 }
 
 impl CsrfConfig {
-    /// Creates a legacy default CSRF configuration (double-submit without a
-    /// secret, rejecting mutating requests unless `allow_unauthenticated` is set).
-    ///
-    /// Prefer [`Self::signed`] or [`Self::double_submit`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Sets custom header name.
     pub fn with_header(mut self, header: impl Into<String>) -> Self {
         self.header_name = header.into().to_lowercase();
@@ -450,7 +443,7 @@ impl CsrfLayer {
     /// of the time behind a load balancer. Use [`CsrfLayer::with_random_secret`]
     /// as the explicit single-instance alternative.
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self, CsrfConfigError> {
-        let config = CsrfConfig::default().with_secret(secret.as_ref().to_vec())?;
+        let config = CsrfConfig::signed(secret.as_ref().to_vec())?;
         Ok(Self::with_config(config))
     }
 
@@ -459,7 +452,7 @@ impl CsrfLayer {
     /// This is an explicit opt-in. Prefer `CsrfLayer::new(secret)` with a
     /// shared secret in multi-instance deployments.
     pub fn with_random_secret() -> Self {
-        Self::with_config(CsrfConfig::default().with_random_secret())
+        Self::with_config(CsrfConfig::base().with_random_secret())
     }
 
     /// Creates a CSRF protection layer with custom configuration.
@@ -670,9 +663,7 @@ mod tests {
             }
         );
         assert_eq!(
-            CsrfConfig::default()
-                .with_secret(vec![0u8; 31])
-                .unwrap_err(),
+            CsrfConfig::base().with_secret(vec![0u8; 31]).unwrap_err(),
             CsrfConfigError::SecretTooShort {
                 min: 32,
                 actual: 31,
@@ -710,7 +701,7 @@ mod tests {
 
     #[test]
     fn test_csrf_token_is_bound_to_session_and_expires() {
-        let config = CsrfConfig::default()
+        let config = CsrfConfig::base()
             .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
             .unwrap()
             .with_token_ttl(Duration::from_secs(300));
@@ -735,7 +726,7 @@ mod tests {
         use tower::ServiceExt;
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
-        let config = CsrfConfig::default().with_secret(secret.clone()).unwrap();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
         let token_for_a = config.generate_token_for_session("sess-A");
 
         let app = Router::new()
@@ -787,7 +778,7 @@ mod tests {
         use tower::ServiceExt;
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
-        let config = CsrfConfig::default().with_secret(secret.clone()).unwrap();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
         let valid_token = config.generate_token();
 
         let app = Router::new()
@@ -838,7 +829,7 @@ mod tests {
     async fn safe_method_auto_inject_cookie_caps_csrf_cookie_candidates() {
         use tower::ServiceExt;
 
-        let mut config = CsrfConfig::default()
+        let mut config = CsrfConfig::base()
             .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
             .unwrap();
         config.auto_inject_cookie = true;

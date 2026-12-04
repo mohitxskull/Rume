@@ -134,22 +134,27 @@ impl ServiceConfig {
                 let service_identity = required_string(table, "service_identity")?;
                 let tenant_required = optional_bool(table, "tenant_required")?.unwrap_or(false);
 
-                ServiceTransport::Http(ServiceClientConfig {
-                    base_url,
-                    service_identity,
-                    api_version: optional_string(table, "api_version")?
-                        .unwrap_or_else(|| "v1".to_string()),
-                    expected_tenant: optional_string(table, "expected_tenant")?,
-                    tenant_requirement: if tenant_required {
+                let mut config = ServiceClientConfig::try_new(base_url, service_identity)
+                    .map_err(|err| ServiceConfigError::InvalidValue {
+                        key: "base_url".to_string(),
+                        message: err.to_string(),
+                    })?
+                    .with_api_version(
+                        optional_string(table, "api_version")?.unwrap_or_else(|| "v1".to_string()),
+                    )
+                    .with_tenant_requirement(if tenant_required {
                         TenantRequirement::Required
                     } else {
                         TenantRequirement::Optional
-                    },
-                    timeout: optional_millis(table, "timeout_ms")?
-                        .unwrap_or(Duration::from_secs(5)),
-                    connect_timeout: optional_millis(table, "connect_timeout_ms")?
-                        .unwrap_or(Duration::from_secs(2)),
-                    retry: rume_http::client::RetryConfig {
+                    })
+                    .with_timeout(
+                        optional_millis(table, "timeout_ms")?.unwrap_or(Duration::from_secs(5)),
+                    )
+                    .with_connect_timeout(
+                        optional_millis(table, "connect_timeout_ms")?
+                            .unwrap_or(Duration::from_secs(2)),
+                    )
+                    .with_retry(rume_http::client::RetryConfig {
                         max_attempts: optional_attempts(table)?.unwrap_or(1),
                         initial_backoff: optional_millis(table, "initial_backoff_ms")?
                             .unwrap_or(Duration::from_millis(50)),
@@ -157,9 +162,11 @@ impl ServiceConfig {
                             .unwrap_or(Duration::from_secs(5)),
                         retry_non_idempotent: optional_bool(table, "retry_non_idempotent")?
                             .unwrap_or(false),
-                    },
-                    circuit_breaker: None,
-                })
+                    });
+                if let Some(expected_tenant) = optional_string(table, "expected_tenant")? {
+                    config = config.with_expected_tenant(expected_tenant);
+                }
+                ServiceTransport::Http(config)
             }
             "grpc" => ServiceTransport::Grpc(GrpcServiceConfig {
                 endpoint: required_string(table, "endpoint")?,
@@ -398,7 +405,7 @@ mod tests {
         }
 
         fn http(&self, config: &ServiceClientConfig) -> Result<Arc<dyn EchoApi>, ServiceError> {
-            assert_eq!(config.base_url, "http://echo:8080");
+            assert_eq!(config.base_url(), "http://echo:8080");
             Ok(Arc::new(Echo("http")))
         }
 
@@ -430,11 +437,11 @@ max_attempts = 4
         );
         match http.transport {
             ServiceTransport::Http(config) => {
-                assert_eq!(config.base_url, "http://echo:8080");
-                assert_eq!(config.service_identity, "billing");
-                assert_eq!(config.tenant_requirement, TenantRequirement::Required);
-                assert_eq!(config.timeout, Duration::from_millis(1500));
-                assert_eq!(config.retry.max_attempts, 4);
+                assert_eq!(config.base_url(), "http://echo:8080");
+                assert_eq!(config.service_identity(), "billing");
+                assert_eq!(config.tenant_requirement(), TenantRequirement::Required);
+                assert_eq!(config.timeout(), Duration::from_millis(1500));
+                assert_eq!(config.retry().max_attempts, 4);
             }
             other => panic!("expected http, got {other:?}"),
         }
