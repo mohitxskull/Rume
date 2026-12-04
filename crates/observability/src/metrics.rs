@@ -252,6 +252,18 @@ impl MetricsRegistryConfig {
         Self::default()
     }
 
+    /// Reads the OTLP endpoint from `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    ///
+    /// Explicit process boundary: [`MetricsRegistry::standalone`] and
+    /// [`MetricsRegistry::new`] never read the environment themselves.
+    pub fn from_env() -> Self {
+        Self {
+            otlp_endpoint: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+        }
+    }
+
     /// Sets the OTLP metrics endpoint. Blank values disable OTLP export.
     pub fn with_otlp_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         let endpoint = endpoint.into();
@@ -306,12 +318,7 @@ impl MetricsRegistry {
             use opentelemetry_otlp::{Protocol, WithExportConfig};
             let mut builder = builder;
             let mut attached = false;
-            let endpoint = config.otlp_endpoint.or_else(|| {
-                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            });
-            if let Some(endpoint) = endpoint {
+            if let Some(endpoint) = config.otlp_endpoint {
                 let normalized =
                     crate::otel::normalize_otlp_http_endpoint(&endpoint, "/v1/metrics");
                 match opentelemetry_otlp::MetricExporter::builder()

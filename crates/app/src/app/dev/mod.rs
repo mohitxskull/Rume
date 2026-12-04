@@ -364,12 +364,19 @@ impl DevAuth {
     }
 }
 
-/// Builds the authenticated dev router.
-pub fn router<S>(config: DevConfig, state: DevState) -> Result<Router<S>, DevConfigError>
+/// Builds the authenticated dev router for `environment`.
+///
+/// The caller supplies the application's configured environment; this function
+/// never reads the process environment.
+pub fn router<S>(
+    config: DevConfig,
+    state: DevState,
+    environment: &Environment,
+) -> Result<Router<S>, DevConfigError>
 where
     S: Clone + Send + Sync + 'static,
 {
-    config.validate(&Environment::from_env())?;
+    config.validate(environment)?;
 
     let base = config.path.trim_end_matches('/').to_string();
     let path = |suffix: &str| {
@@ -569,7 +576,7 @@ mod tests {
     }
 
     fn app(config: DevConfig, state: DevState) -> Router<()> {
-        router::<()>(config, state).expect("dev router")
+        router::<()>(config, state, &Environment::new("test")).expect("dev router")
     }
 
     #[derive(Debug)]

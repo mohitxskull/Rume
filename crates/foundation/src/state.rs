@@ -1,5 +1,6 @@
 //! Runtime state types: environment, lifecycle, and availability.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -17,8 +18,41 @@ pub struct Environment {
     name: String,
 }
 
+tokio::task_local! {
+    static CURRENT_ENVIRONMENT: Environment;
+}
+
 impl Environment {
+    /// The fail-closed default used when no environment was supplied.
+    pub fn production() -> Self {
+        Self::new("production")
+    }
+
+    /// Runs `future` with `self` as the request-scoped environment.
+    ///
+    /// Application middleware scopes the configured environment so error
+    /// rendering never has to read process environment variables.
+    pub async fn scope<F>(self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        CURRENT_ENVIRONMENT.scope(self, future).await
+    }
+
+    /// The environment scoped to the current task, if any.
+    pub fn current() -> Option<Self> {
+        CURRENT_ENVIRONMENT.try_with(Clone::clone).ok()
+    }
+
+    /// The environment used to render errors: the scoped value, else production.
+    pub fn for_error_rendering() -> Self {
+        Self::current().unwrap_or_else(Self::production)
+    }
+
     /// Reads the environment name from `RUME_ENV`/`NODE_ENV`.
+    ///
+    /// This is an explicit process boundary; runtime code should use a value
+    /// supplied by the application instead.
     pub fn from_env() -> Self {
         Self {
             name: crate::env::resolve_env_name(),

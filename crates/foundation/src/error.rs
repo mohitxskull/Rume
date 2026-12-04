@@ -456,11 +456,10 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // Why: fail closed when no environment is configured. `from_env()`
-        // defaults to "development", which would disable production redaction
-        // for every unset deployment; `fail_closed_environment()` only keeps
-        // development when it was explicitly requested.
-        let env = fail_closed_environment();
+        // Why: never resolve the process environment at response time. The
+        // application scopes its configured environment around each request;
+        // without one we fail closed to production redaction.
+        let env = Environment::for_error_rendering();
         self.into_response_in_env(&env)
     }
 }
@@ -652,17 +651,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn into_response_matches_explicit_environment_rendering() {
-        // `IntoResponse` must not special-case the test harness: it must render
-        // identically to `into_response_in_env(&Environment::from_env())`.
-        let env = crate::state::Environment::from_env();
+    async fn into_response_uses_the_scoped_environment_and_fails_closed_without_one() {
         let make = || AppError::Internal {
             source: InternalSource::new("boom").with_span_context("span-1"),
             request_id: Some("req-1".into()),
         };
-        let implicit = body_json(make().into_response()).await;
-        let explicit = body_json(make().into_response_in_env(&env)).await;
+
+        // Scoped development renders diagnostics, matching the explicit path.
+        let dev = crate::state::Environment::new("development");
+        let implicit = dev
+            .clone()
+            .scope(async { body_json(make().into_response()).await })
+            .await;
+        let explicit = body_json(make().into_response_in_env(&dev)).await;
         assert_eq!(implicit, explicit);
+        assert_eq!(
+            implicit["detail"].as_str(),
+            Some("Internal Error: boom"),
+            "scoped development environment must surface diagnostics"
+        );
+
+        // No scoped environment → fail closed to production redaction.
+        let unscoped = body_json(make().into_response()).await;
+        assert_eq!(
+            unscoped["detail"].as_str(),
+            Some("An unexpected error occurred.")
+        );
+        assert!(unscoped["instance"].is_null());
     }
 
     #[tokio::test]

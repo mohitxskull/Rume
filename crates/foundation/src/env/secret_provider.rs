@@ -66,8 +66,7 @@ pub trait SecretProvider: Send + Sync + 'static {
 
 #[derive(Clone)]
 enum EnvSource {
-    System,
-    Map(BTreeMap<String, SecretString>),
+    Snapshot(BTreeMap<String, SecretString>),
 }
 
 /// [`SecretProvider`] backed by process environment variables or an explicit
@@ -80,11 +79,28 @@ pub struct EnvSecretProvider {
 }
 
 impl EnvSecretProvider {
-    /// Creates a provider that reads from `std::env::var`.
-    pub fn system() -> Self {
+    /// Snapshots the process environment into a provider.
+    ///
+    /// This is the explicit process boundary: lookups never read
+    /// `std::env::var` again, so later environment mutation cannot change what
+    /// the provider returns.
+    pub fn from_env() -> Self {
+        let snapshot = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.into_string().ok()?,
+                    SecretString::from(value.into_string().ok()?),
+                ))
+            })
+            .collect();
         Self {
-            source: EnvSource::System,
+            source: EnvSource::Snapshot(snapshot),
         }
+    }
+
+    /// Alias for [`Self::from_env`] retained for compatibility.
+    pub fn system() -> Self {
+        Self::from_env()
     }
 
     /// Creates a hermetic provider backed by an in-memory map of key/secret pairs.
@@ -99,28 +115,25 @@ impl EnvSecretProvider {
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
         Self {
-            source: EnvSource::Map(map),
+            source: EnvSource::Snapshot(map),
         }
     }
 }
 
 impl Default for EnvSecretProvider {
+    /// Snapshots the process environment (see [`Self::from_env`]).
     fn default() -> Self {
-        Self::system()
+        Self::from_env()
     }
 }
 
 impl fmt::Debug for EnvSecretProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.source {
-            EnvSource::System => f
-                .debug_struct("EnvSecretProvider")
-                .field("source", &"system")
-                .finish(),
-            EnvSource::Map(map) => {
+            EnvSource::Snapshot(map) => {
                 let keys: Vec<&str> = map.keys().map(String::as_str).collect();
                 f.debug_struct("EnvSecretProvider")
-                    .field("source", &"map")
+                    .field("source", &"snapshot")
                     .field("keys", &keys)
                     .finish()
             }
@@ -135,13 +148,7 @@ impl SecretProvider for EnvSecretProvider {
     ) -> BoxFuture<'a, Result<SecretString, SecretProviderError>> {
         Box::pin(async move {
             match &self.source {
-                EnvSource::System => {
-                    let val = std::env::var(key).map_err(|_| SecretProviderError::NotFound {
-                        key: key.to_string(),
-                    })?;
-                    Ok(SecretString::from(val))
-                }
-                EnvSource::Map(map) => {
+                EnvSource::Snapshot(map) => {
                     map.get(key)
                         .cloned()
                         .ok_or_else(|| SecretProviderError::NotFound {

@@ -376,6 +376,38 @@ fn explicit_role_wins_over_ambient_configuration() {
 }
 
 #[tokio::test]
+async fn injected_environment_controls_http_error_rendering() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use rume_foundation::state::Environment;
+    use tower::ServiceExt;
+
+    let app = RumeBuilder::new(test_ctx())
+        .environment(Environment::new("development"))
+        .get("/boom", || async {
+            rume_foundation::error::AppError::internal("secret diagnostic")
+        })
+        .into_test_parts()
+        .expect("test parts build")
+        .router;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/boom")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+    assert_eq!(json["detail"], "Internal Error: secret diagnostic");
+}
+
+#[tokio::test]
 async fn preflight_failure_aborts_before_startup_hooks_run() {
     // Preflight validation must fail closed BEFORE any startup hooks run.
     let ready_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

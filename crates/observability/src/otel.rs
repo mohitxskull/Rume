@@ -141,15 +141,29 @@ impl Default for ObservabilityBuilder {
 }
 
 impl ObservabilityBuilder {
-    /// Creates a new observability builder with default service name `"rume"`.
+    /// Creates a new observability builder with default service name `"rume"` and no OTLP endpoint.
     pub fn new() -> Self {
         Self {
             service_name: "rume".to_string(),
             #[cfg(feature = "otel")]
-            otlp_endpoint: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            otlp_endpoint: None,
         }
+    }
+
+    /// Creates a builder seeded from `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    ///
+    /// This is the explicit process boundary; constructors and runtime methods
+    /// never read the environment themselves.
+    pub fn from_env() -> Self {
+        #[allow(unused_mut)]
+        let mut builder = Self::new();
+        #[cfg(feature = "otel")]
+        {
+            builder.otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+        }
+        builder
     }
 
     /// Sets the OpenTelemetry `service.name` resource attribute.
@@ -387,7 +401,7 @@ pub async fn shutdown_global_observability_async() {
 /// Returns `Ok(())` on successful initialization, or `Err(err)` if a global subscriber
 /// has already been set.
 pub fn try_init_tracing() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let guard = ObservabilityBuilder::new().try_init()?;
+    let guard = ObservabilityBuilder::from_env().try_init()?;
     let _ = GLOBAL_OBSERVABILITY_GUARD.set(guard);
     Ok(())
 }

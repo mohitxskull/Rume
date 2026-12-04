@@ -398,6 +398,7 @@ where
             cors,
             compression,
             redaction,
+            environment,
             realtime,
             ops,
             dev,
@@ -408,6 +409,9 @@ where
             tasks,
             ..
         } = self;
+
+        let resolved_environment =
+            environment.unwrap_or_else(rume_foundation::state::Environment::for_error_rendering);
 
         // --- Step 1: Module preflight & route mounting ---
         // Service/package validation, config defaults, health-check registration,
@@ -554,7 +558,7 @@ where
                     ctx.health_checks.clone(),
                     surface,
                 );
-                let dev_router = crate::app::dev::router(dev, state.clone())
+                let dev_router = crate::app::dev::router(dev, state.clone(), &resolved_environment)
                     .map_err(|err| BuildError::Dev(err.to_string()))?;
                 router = router.merge(dev_router);
                 router = router.layer(axum::middleware::from_fn_with_state(
@@ -619,6 +623,16 @@ where
         if let Some(hub) = realtime {
             router = router.layer(axum::Extension(hub));
         }
+
+        // Outermost layer: scope the application's configured environment for
+        // the whole request so `AppError::into_response` never has to read the
+        // process environment. Absent an injected value we fail closed.
+        router = router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let environment = resolved_environment.clone();
+                async move { environment.scope(next.run(req)).await }
+            },
+        ));
 
         Ok((router, ctx))
     }

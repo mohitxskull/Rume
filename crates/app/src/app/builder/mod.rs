@@ -217,6 +217,7 @@ pub struct ProcessOverrides {
     task_name: Option<String>,
     task_list: bool,
     dev: Option<crate::app::dev::DevConfig>,
+    environment: Option<rume_foundation::state::Environment>,
 }
 
 impl ProcessOverrides {
@@ -225,11 +226,15 @@ impl ProcessOverrides {
         let args: Vec<String> = std::env::args_os()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        Self::parse(
+        let mut overrides = Self::parse(
             |key| std::env::var(key).ok(),
             &args,
             crate::app::dev::DevConfig::from_env(),
-        )
+        );
+        // Why: resolve the environment once at the process boundary using the
+        // fail-closed rule, so response rendering never reads process env.
+        overrides.environment = Some(rume_foundation::error::fail_closed_environment());
+        overrides
     }
 
     fn parse(
@@ -296,6 +301,7 @@ impl ProcessOverrides {
             task_name,
             task_list,
             dev,
+            environment: None,
         }
     }
 
@@ -305,6 +311,7 @@ impl ProcessOverrides {
             && self.task_name.is_none()
             && !self.task_list
             && self.dev.is_none()
+            && self.environment.is_none()
     }
 }
 
@@ -520,6 +527,8 @@ where
     openapi_info: Option<rume_http::openapi::OpenApiInfo>,
     /// Process env/argv overrides, populated once at the run boundary.
     process: ProcessOverrides,
+    /// Environment used to render error responses for this application.
+    environment: Option<rume_foundation::state::Environment>,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -577,6 +586,7 @@ where
             task_name: None,
             openapi_info: None,
             process: ProcessOverrides::default(),
+            environment: None,
         }
     }
 
@@ -836,14 +846,24 @@ where
 
     /// Reads process env/argv once at the run boundary.
     fn apply_process_overrides(&mut self) {
-        if !self.process.is_empty() {
-            return;
+        if self.process.is_empty() {
+            self.process = ProcessOverrides::from_env_and_args();
         }
-        let overrides = ProcessOverrides::from_env_and_args();
         if self.dev.is_none() {
-            self.dev = overrides.dev.clone();
+            self.dev = self.process.dev.clone();
         }
-        self.process = overrides;
+        if self.environment.is_none() {
+            self.environment = self.process.environment.clone();
+        }
+    }
+
+    /// Sets the environment used to render error responses.
+    ///
+    /// Defaults to the fail-closed production environment when unset and no
+    /// environment is scoped to the request.
+    pub fn environment(mut self, environment: rume_foundation::state::Environment) -> Self {
+        self.environment = Some(environment);
+        self
     }
 
     /// Resolves the effective role from the builder, `RUME_ROLE`, or `--rume-role`.
