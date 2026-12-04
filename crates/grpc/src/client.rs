@@ -108,15 +108,19 @@ impl GrpcTransportConfig {
     }
 
     /// Sets the contract/API version sent in `x-api-version`.
-    pub fn with_api_version(mut self, api_version: impl Into<String>) -> Self {
-        self.api_version = api_version.into();
-        self
+    pub fn with_api_version(mut self, api_version: impl Into<String>) -> Result<Self, AppError> {
+        let api_version = api_version.into();
+        validate_metadata_value("api version", &api_version)?;
+        self.api_version = api_version;
+        Ok(self)
     }
 
     /// Requires calls to carry exactly `tenant`.
-    pub fn with_expected_tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.expected_tenant = Some(tenant.into());
-        self
+    pub fn with_expected_tenant(mut self, tenant: impl Into<String>) -> Result<Self, AppError> {
+        let tenant = tenant.into();
+        validate_tenant(&tenant)?;
+        self.expected_tenant = Some(tenant);
+        Ok(self)
     }
 
     /// Sets whether a tenant ID is mandatory.
@@ -126,21 +130,33 @@ impl GrpcTransportConfig {
     }
 
     /// Sets the overall per-call timeout.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, AppError> {
+        if timeout.is_zero() {
+            tracing::error!("gRPC transport timeout must be greater than zero");
+            return Err(AppError::internal("invalid gRPC transport configuration"));
+        }
         self.timeout = timeout;
-        self
+        Ok(self)
     }
 
     /// Sets the TCP/TLS connect timeout.
-    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Result<Self, AppError> {
+        if connect_timeout.is_zero() {
+            tracing::error!("gRPC connect timeout must be greater than zero");
+            return Err(AppError::internal("invalid gRPC transport configuration"));
+        }
         self.connect_timeout = connect_timeout;
-        self
+        Ok(self)
     }
 
     /// Sets the retry policy.
-    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Result<Self, AppError> {
+        if retry.max_attempts == 0 {
+            tracing::error!("gRPC retry max_attempts must be at least 1");
+            return Err(AppError::internal("invalid gRPC transport configuration"));
+        }
         self.retry = retry;
-        self
+        Ok(self)
     }
 }
 
@@ -858,13 +874,16 @@ mod tests {
         GrpcTransportConfig::new("orders-service")
             .expect("valid config")
             .with_expected_tenant("acme")
+            .expect("valid tenant")
             .with_tenant_requirement(TenantRequirement::Required)
             .with_timeout(Duration::from_secs(5))
+            .expect("valid timeout")
             .with_retry(RetryPolicy {
                 max_attempts: 3,
                 initial_backoff: Duration::ZERO,
                 max_backoff: Duration::ZERO,
             })
+            .expect("valid retry policy")
     }
 
     fn call_context() -> GrpcCallContext {

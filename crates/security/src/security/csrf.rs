@@ -74,6 +74,18 @@ pub enum SameSitePolicy {
     None,
 }
 
+impl From<&str> for SameSitePolicy {
+    fn from(value: &str) -> Self {
+        Self::parse(value)
+    }
+}
+
+impl From<String> for SameSitePolicy {
+    fn from(value: String) -> Self {
+        Self::parse(&value)
+    }
+}
+
 impl SameSitePolicy {
     /// Parses a `SameSite` value (case-insensitive), defaulting to [`Self::Strict`].
     pub fn parse(value: &str) -> Self {
@@ -256,9 +268,8 @@ impl CsrfConfig {
     /// Sets the cookie SameSite attribute (default: `Strict`).
     ///
     /// `SameSite=None` forces the `Secure` flag on.
-    pub fn with_same_site(mut self, same_site: impl Into<String>) -> Self {
-        let same_site: String = same_site.into();
-        self.cookie_same_site = SameSitePolicy::parse(&same_site);
+    pub fn with_same_site(mut self, same_site: impl Into<SameSitePolicy>) -> Self {
+        self.cookie_same_site = same_site.into();
         if self.cookie_same_site.requires_secure() {
             self.cookie_secure = true;
         }
@@ -426,9 +437,9 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
 
 /// Tower Layer enforcing CSRF token validation on mutating requests.
 ///
-/// A secret is required to construct a layer; there is no `Default` because
-/// a secret-less layer would fail closed on every mutating request
-/// (RC-15 root cause: `Default()` vs `new()` contradiction).
+/// Build it with an explicit [`CsrfConfig`] constructor: a signed secret
+/// ([`CsrfConfig::signed`]) or an intentionally HMAC-less double-submit setup
+/// ([`CsrfConfig::double_submit`]).
 #[derive(Debug, Clone)]
 pub struct CsrfLayer {
     config: Arc<CsrfConfig>,
