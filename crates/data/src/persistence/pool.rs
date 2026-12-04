@@ -110,6 +110,14 @@ impl<B: DatabaseBackend> DatabasePool<B> {
         &self.backend
     }
 
+    /// Returns a shared handle to the underlying backend.
+    ///
+    /// Services that need their own store over the same database (for example
+    /// a workflow store) can hold this without borrowing the pool.
+    pub fn backend_arc(&self) -> Arc<B> {
+        Arc::clone(&self.backend)
+    }
+
     /// Returns the current pool status and connection metrics derived from driver state.
     pub fn status(&self) -> PoolStatus {
         let is_closed = self.is_closed.load(Ordering::Relaxed) || self.backend.is_closed();

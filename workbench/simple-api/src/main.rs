@@ -20,8 +20,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 3. Execute embedded migrations
     migrator().run_pending(pool.backend()).await?;
 
-    // 4. Build application router
-    let app = build_app(pool);
+    // 4. Build application router (also ensures the workflow journal schema)
+    let app = build_app(pool).await?;
 
     // 5. Run HTTP server with graceful shutdown
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", config.port)).await?;

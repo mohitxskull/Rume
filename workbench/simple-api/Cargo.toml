@@ -10,8 +10,9 @@ name = "workbench-simple-api"
 path = "src/main.rs"
 
 [dependencies]
-rume = { path = "../../crates/core", features = ["sqlite", "testing", "views", "ui"] }
+rume = { path = "../../crates/core", features = ["sqlite", "testing", "views", "ui", "model", "workflow", "graphql"] }
 axum = { workspace = true }
+async-graphql = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

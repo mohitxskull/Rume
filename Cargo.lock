@@ -8523,6 +8523,7 @@ dependencies = [
 name = "workbench-simple-api"
 version = "0.1.0"
 dependencies = [
+ "async-graphql",
  "axum",
  "garde",
  "reqwest",

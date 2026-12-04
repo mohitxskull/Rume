@@ -4,19 +4,26 @@
 //! requiring modular monolith ceremony or enterprise infrastructure.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use garde::Validate;
-use rume::persistence::PersistenceError;
+use rume::graphql::{GraphQlConfig, graphql_routes_from_builder};
+use rume::model::Model;
+use rume::openapi::{OpenApiInfo, OpenApiSpec, generate_openapi};
 use rume::persistence::migration::Migrator;
 use rume::persistence::pool::DatabasePool;
-use rume::persistence::row::{DbRow, FromRow};
 use rume::persistence::sqlite::SqliteBackend;
+use rume::realtime::{
+    RealtimeConfig, RealtimeEvent, RealtimeHub, RealtimeTicketSigner, sse_handler, ws_handler,
+};
+use rume::routing::{RouteInfo, RouteRegistry};
 use rume::ui::{Alert, Button, ButtonKind, Field, InputKind, Table, Tone};
 use rume::views::{View, ViewContext, html};
+use rume::workflow::{Advance, Engine, Run, SqlWorkflowStore, Workflow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,26 +53,15 @@ pub fn load_config(root_dir: &Path) -> Result<AppConfig, rume::config::ConfigErr
     rume::config::load_in(root_dir)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Model)]
+#[model(table = "items", crate = "rume::model")]
 pub struct Item {
+    #[key]
     pub id: String,
     pub title: String,
     pub description: Option<String>,
     pub price_cents: u64,
     pub created_at: i64,
-}
-
-impl FromRow for Item {
-    fn from_row(row: &DbRow) -> Result<Self, PersistenceError> {
-        let price_int: i64 = row.get("price_cents")?;
-        Ok(Self {
-            id: row.get("id")?,
-            title: row.get("title")?,
-            description: row.get_opt("description")?,
-            price_cents: price_int.max(0) as u64,
-            created_at: row.get("created_at")?,
-        })
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Validate)]
@@ -82,20 +78,129 @@ pub fn migrator() -> Migrator {
     rume::embed_migrations!("migrations").with_rume_core("sqlite")
 }
 
-pub fn build_app(pool: DatabasePool<SqliteBackend>) -> Router {
-    Router::new()
+/// Shared application state: the database pool, workflow engine, and realtime hub.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: DatabasePool<SqliteBackend>,
+    pub workflows: Arc<Engine<SqlWorkflowStore<SqliteBackend>>>,
+    pub hub: RealtimeHub,
+}
+
+/// Workbench-only ticket signer with a fixed development secret.
+pub fn realtime_signer() -> RealtimeTicketSigner {
+    RealtimeTicketSigner::new(b"workbench-simple-api-realtime-dev-secret")
+        .expect("development secret is at least 32 bytes")
+}
+
+/// Builds the router and ensures the workflow journal schema is present.
+pub async fn build_app(
+    pool: DatabasePool<SqliteBackend>,
+) -> Result<Router, rume::workflow::StoreError> {
+    let workflow_store = SqlWorkflowStore::new(pool.backend_arc());
+    workflow_store.ensure_schema().await?;
+    let hub = RealtimeHub::new(RealtimeConfig::default());
+    let state = AppState {
+        pool,
+        workflows: Arc::new(Engine::new(workflow_store)),
+        hub: hub.clone(),
+    };
+    let graphql = graphql_routes_from_builder(
+        async_graphql::Schema::build(
+            QueryRoot,
+            async_graphql::EmptyMutation,
+            async_graphql::EmptySubscription,
+        )
+        .data(state.pool.clone()),
+        GraphQlConfig::default(),
+    );
+    Ok(Router::new()
         .route("/", get(index_page))
         .route("/health", get(|| async { "ok" }))
         .route("/items", post(create_item).get(list_items))
         .route("/items/{id}", get(get_item).delete(delete_item))
-        .with_state(pool)
+        .route("/workflows/quote", post(quote))
+        .route("/openapi.json", get(openapi_json))
+        .route("/ws/{room}", get(ws_handler))
+        .route("/sse/{room}", get(sse_handler))
+        .with_state(state)
+        .merge(graphql)
+        .layer(Extension(hub))
+        .layer(Extension(realtime_signer())))
+}
+
+/// GraphQL projection of an item.
+#[derive(async_graphql::SimpleObject)]
+struct ItemNode {
+    id: String,
+    title: String,
+    price_cents: u64,
+}
+
+/// GraphQL query root backed by the same pool as the REST routes.
+struct QueryRoot;
+
+#[async_graphql::Object]
+impl QueryRoot {
+    async fn items(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+    ) -> async_graphql::Result<Vec<ItemNode>> {
+        let pool = ctx.data::<DatabasePool<SqliteBackend>>()?;
+        let items = Item::query()
+            .order_by(Item::created_at.asc())
+            .get(pool.backend())
+            .await
+            .map_err(|_| async_graphql::Error::new("failed to list items"))?;
+        Ok(items
+            .into_iter()
+            .map(|item| ItemNode {
+                id: item.id,
+                title: item.title,
+                price_cents: item.price_cents,
+            })
+            .collect())
+    }
+}
+
+/// Returns the OpenAPI 3.1 document for the API surface.
+async fn openapi_json() -> Json<OpenApiSpec> {
+    let mut registry = RouteRegistry::new();
+    for (method, path, name) in [
+        (axum::http::Method::GET, "/items", "items.index"),
+        (axum::http::Method::POST, "/items", "items.create"),
+        (axum::http::Method::GET, "/items/{id}", "items.show"),
+        (axum::http::Method::DELETE, "/items/{id}", "items.destroy"),
+        (
+            axum::http::Method::POST,
+            "/workflows/quote",
+            "workflows.quote",
+        ),
+    ] {
+        registry.register(RouteInfo {
+            method,
+            path: path.into(),
+            name: Some(name.into()),
+            params: if path.contains('{') {
+                vec!["id".into()]
+            } else {
+                Vec::new()
+            },
+            matchers: vec![],
+            request_schema: None,
+        });
+    }
+    Json(generate_openapi(
+        &registry,
+        OpenApiInfo::new("Simple API", "0.1.0").with_description("Workbench API surface"),
+    ))
 }
 
 /// Renders the HTML index with the typed view layer and UI primitives.
 async fn index_page(
-    State(pool): State<DatabasePool<SqliteBackend>>,
+    State(state): State<AppState>,
 ) -> Result<axum::response::Html<String>, rume::error::AppError> {
-    let items: Vec<Item> = pool
+    let items: Vec<Item> = state
+        .pool
         .fetch_all_as(
             "SELECT id, title, description, price_cents, created_at FROM items ORDER BY created_at ASC",
             &[],
@@ -128,8 +233,69 @@ async fn index_page(
     Ok(axum::response::Html(page.into_string()))
 }
 
+/// Request for a price quote.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QuoteRequest {
+    pub price_cents: u64,
+}
+
+/// Completed quote produced by [`QuoteWorkflow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteOutput {
+    pub subtotal: u64,
+    pub tax: u64,
+    pub total: u64,
+}
+
+/// Durable quote workflow: each computation is a recorded step.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QuoteWorkflow {
+    pub price_cents: u64,
+}
+
+impl Workflow for QuoteWorkflow {
+    const NAME: &'static str = "items.quote";
+    type Output = QuoteOutput;
+
+    async fn run(self, run: &Run) -> Result<Self::Output, rume::workflow::Error> {
+        let subtotal = run
+            .step("subtotal", async {
+                Ok::<_, rume::workflow::Error>(self.price_cents)
+            })
+            .await?;
+        let tax = run
+            .step("tax", async {
+                Ok::<_, rume::workflow::Error>(subtotal * 8 / 100)
+            })
+            .await?;
+        Ok(QuoteOutput {
+            subtotal,
+            tax,
+            total: subtotal + tax,
+        })
+    }
+}
+
+/// Starts and advances the quote workflow, which is journaled in SQL.
+async fn quote(
+    State(state): State<AppState>,
+    Json(request): Json<QuoteRequest>,
+) -> Result<Json<QuoteOutput>, rume::error::AppError> {
+    let advance = state
+        .workflows
+        .start_and_advance(QuoteWorkflow {
+            price_cents: request.price_cents,
+        })
+        .await
+        .map_err(|_| rume::error::AppError::internal("workflow advance failed"))?;
+    match advance {
+        Advance::Completed(output) => Ok(Json(output)),
+        _ => Err(rume::error::AppError::internal("workflow did not complete")),
+    }
+}
+
 async fn create_item(
-    State(pool): State<DatabasePool<SqliteBackend>>,
+    State(state): State<AppState>,
     Json(payload): Json<CreateItemRequest>,
 ) -> Result<(StatusCode, Json<Item>), rume::error::AppError> {
     if let Err(e) = payload.validate() {
@@ -149,7 +315,9 @@ async fn create_item(
         created_at: chrono_now_millis(),
     };
 
-    pool.execute_params(
+    state
+        .pool
+        .execute_params(
         "INSERT INTO items (id, title, description, price_cents, created_at) VALUES ($1, $2, $3, $4, $5)",
         &rume::params![
             &item.id,
@@ -162,32 +330,41 @@ async fn create_item(
     .await
     .map_err(|_| rume::error::AppError::internal("failed to create item"))?;
 
+    state
+        .hub
+        .publish(
+            "default",
+            "items",
+            RealtimeEvent {
+                event: "item.created".into(),
+                data: serde_json::json!({ "id": item.id, "title": item.title }),
+                id: None,
+                socket_id: None,
+            },
+        )
+        .await
+        .map_err(|_| rume::error::AppError::internal("failed to publish item event"))?;
+
     Ok((StatusCode::CREATED, Json(item)))
 }
 
 async fn get_item(
-    State(pool): State<DatabasePool<SqliteBackend>>,
+    State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Item>, StatusCode> {
-    let item: Option<Item> = pool
-        .fetch_optional_as(
-            "SELECT id, title, description, price_cents, created_at FROM items WHERE id = $1",
-            &rume::params![&id],
-        )
+    Item::find(state.pool.backend(), id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    item.map(Json).ok_or(StatusCode::NOT_FOUND)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn list_items(
-    State(pool): State<DatabasePool<SqliteBackend>>,
+    State(state): State<AppState>,
 ) -> Result<Json<Vec<Item>>, rume::error::AppError> {
-    let items: Vec<Item> = pool
-        .fetch_all_as(
-            "SELECT id, title, description, price_cents, created_at FROM items ORDER BY created_at ASC",
-            &[],
-        )
+    let items = Item::query()
+        .order_by(Item::created_at.asc())
+        .get(state.pool.backend())
         .await
         .map_err(|_| rume::error::AppError::internal("failed to list items"))?;
 
@@ -195,10 +372,11 @@ async fn list_items(
 }
 
 async fn delete_item(
-    State(pool): State<DatabasePool<SqliteBackend>>,
+    State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, StatusCode> {
-    let rows = pool
+    let rows = state
+        .pool
         .execute_params("DELETE FROM items WHERE id = $1", &rume::params![&id])
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

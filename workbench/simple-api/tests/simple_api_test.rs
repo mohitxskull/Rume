@@ -29,7 +29,7 @@ async fn test_simple_api_lifecycle_validation_and_crud() {
         .await
         .expect("migrations apply");
 
-    let router = build_app(pool);
+    let router = build_app(pool).await.expect("app builds");
     let server = TestServer::start(router).await.expect("test server starts");
 
     // 1. Health check
@@ -125,7 +125,7 @@ async fn test_simple_api_renders_html_views_and_ui() {
         .await
         .expect("migrations apply");
 
-    let server = TestServer::start(build_app(pool))
+    let server = TestServer::start(build_app(pool).await.expect("app builds"))
         .await
         .expect("test server starts");
 
@@ -156,6 +156,66 @@ async fn test_simple_api_renders_html_views_and_ui() {
     assert!(html.contains("<label for=\"title\">Title</label>"));
     assert!(html.contains("aria-describedby=\"title-hint\""));
     assert!(html.contains("<button type=\"submit\">Create item</button>"));
+
+    let quote = server
+        .post_json(
+            "/workflows/quote",
+            json!({ "price_cents": 1000 }).to_string(),
+        )
+        .await
+        .expect("quote workflow")
+        .assert_status(StatusCode::OK);
+    let quote: serde_json::Value = quote.json();
+    assert_eq!(quote["subtotal"], 1000);
+    assert_eq!(quote["tax"], 80);
+    assert_eq!(quote["total"], 1080);
+
+    let spec = server
+        .get("/openapi.json")
+        .await
+        .expect("openapi document")
+        .assert_status(StatusCode::OK);
+    let spec: serde_json::Value = spec.json();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/items"]["get"].is_object());
+    assert!(spec["paths"]["/workflows/quote"]["post"].is_object());
+
+    let graphql = server
+        .post_json(
+            "/graphql",
+            json!({ "query": "{ items { title } }" }).to_string(),
+        )
+        .await
+        .expect("graphql query")
+        .assert_status(StatusCode::OK);
+    let graphql: serde_json::Value = graphql.json();
+    assert_eq!(graphql["data"]["items"][0]["title"], "Desk Lamp");
+
+    // Realtime handshake: a signed ticket subscribes; no ticket is rejected.
+    let ticket = workbench_simple_api::realtime_signer()
+        .issue("tester", "default", Some("items".into()), 60)
+        .expect("realtime ticket");
+    let client = reqwest::Client::new();
+    let sse = client
+        .get(server.url(&format!("/sse/items?ticket={ticket}")))
+        .send()
+        .await
+        .expect("sse handshake");
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert!(
+        sse.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+    );
+    drop(sse);
+
+    let unauthorized = client
+        .get(server.url("/sse/items"))
+        .send()
+        .await
+        .expect("unauthenticated sse");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
     server.shutdown().await.expect("server shuts down cleanly");
 }
