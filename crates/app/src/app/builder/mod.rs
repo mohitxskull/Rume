@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-use crate::app::builder::middleware::validate_middleware_config;
+use crate::app::builder::middleware::{AppliedStep, validate_middleware_config};
 use crate::app::builder::router::{collect_and_validate_routes, merge_module_router};
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
@@ -218,6 +218,7 @@ pub struct ProcessOverrides {
     task_list: bool,
     dev: Option<crate::app::dev::DevConfig>,
     environment: Option<rume_foundation::state::Environment>,
+    inspect_target: Option<inspect::InspectTarget>,
 }
 
 impl ProcessOverrides {
@@ -294,6 +295,7 @@ impl ProcessOverrides {
 
         let task_list = env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
             || has_arg("--rume-list-tasks");
+        let inspect_target = inspect::parse_target(&env, args);
 
         Self {
             role,
@@ -302,6 +304,7 @@ impl ProcessOverrides {
             task_list,
             dev,
             environment: None,
+            inspect_target,
         }
     }
 
@@ -312,6 +315,7 @@ impl ProcessOverrides {
             && !self.task_list
             && self.dev.is_none()
             && self.environment.is_none()
+            && self.inspect_target.is_none()
     }
 }
 
@@ -442,7 +446,7 @@ where
                 + 'static,
         >,
     >,
-    middleware_order: Vec<String>,
+    middleware_order: Vec<AppliedStep>,
     groups: BTreeMap<String, Vec<String>>,
     groups_order: Vec<String>,
     applied_middleware: BTreeSet<String>,
@@ -1291,7 +1295,7 @@ where
     }
 
     pub(crate) fn run_inspect_mode(self) -> Result<(), std::io::Error> {
-        let target = inspect::inspect_target();
+        let target = self.runtime.process.inspect_target;
         // Why: capture metadata before `inspect_routes_preflight` consumes the
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
@@ -2013,6 +2017,26 @@ mod guard_tests {
             Some(ApplicationMode::Inspect)
         );
         assert_eq!(ProcessOverrides::parse(|_| None, &args, None).mode, None);
+    }
+
+    #[test]
+    fn inspect_target_is_parsed_at_the_process_boundary() {
+        let args = vec!["app".to_string()];
+        let overrides = ProcessOverrides::parse(
+            |key| (key == "RUME_INSPECT").then(|| "routes".to_string()),
+            &args,
+            None,
+        );
+        assert_eq!(
+            overrides.inspect_target,
+            Some(inspect::InspectTarget::Routes)
+        );
+
+        assert_eq!(
+            inspect::parse_target(|_| None, &["app".into(), "--inspect".into()]),
+            Some(inspect::InspectTarget::Manifest)
+        );
+        assert_eq!(inspect::parse_target(|_| None, &args), None);
     }
 
     #[test]

@@ -32,14 +32,16 @@ pub(crate) enum InspectTarget {
     Manifest,
 }
 
-/// Resolves the requested inspect target from `RUME_INSPECT` or CLI flags.
+/// Resolves the requested inspect target from supplied env/argv.
 ///
 /// Precedence matches the environment: `RUME_INSPECT` wins, then explicit
 /// flags. A bare `--inspect` means the manifest, since it is the superset.
-pub(crate) fn inspect_target() -> Option<InspectTarget> {
-    if let Ok(value) = std::env::var("RUME_INSPECT")
-        && !value.is_empty()
-    {
+/// This function reads no process state; `ProcessOverrides` supplies the values.
+pub(crate) fn parse_target(
+    env: impl Fn(&str) -> Option<String>,
+    args: &[String],
+) -> Option<InspectTarget> {
+    if let Some(value) = env("RUME_INSPECT").filter(|value| !value.is_empty()) {
         return Some(if value == "routes" {
             InspectTarget::Routes
         } else {
@@ -47,8 +49,7 @@ pub(crate) fn inspect_target() -> Option<InspectTarget> {
         });
     }
 
-    for arg in std::env::args_os() {
-        let arg = arg.to_string_lossy();
+    for arg in args {
         if arg == "--rume-inspect-routes" {
             return Some(InspectTarget::Routes);
         }

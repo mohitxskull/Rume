@@ -17,13 +17,11 @@ type LayerFn<E, C, S> = Box<
 
 /// One declaration-ordered step in the middleware pipeline.
 ///
-/// Steps are stored as tagged, length-prefixed strings in the builder's
-/// `middleware_order` vector so `.layer()`, `.use_middleware()`, and
-/// `.use_group()` share one ordered log instead of being applied by three
-/// independent loops. Encoding the name with its byte length keeps aliases
-/// containing `:` or any other character unambiguous.
+/// Steps are stored directly in the builder's `middleware_order` vector so
+/// `.layer()`, `.use_middleware()`, and `.use_group()` share one ordered log
+/// instead of being applied by three independent loops.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AppliedStep {
+pub(crate) enum AppliedStep {
     /// A deferred Tower layer; its closure lives in `RumeBuilder::layers`.
     Layer,
     /// A middleware alias applied with `.use_middleware()`.
@@ -32,51 +30,6 @@ enum AppliedStep {
     Group(String),
     /// A duplicate `.middleware()` registration, reported when the router is built.
     DuplicateMiddleware(String),
-}
-
-impl AppliedStep {
-    fn encode(&self) -> String {
-        match self {
-            Self::Layer => "L".to_string(),
-            Self::Middleware(name) => encode_named('M', name),
-            Self::Group(name) => encode_named('G', name),
-            Self::DuplicateMiddleware(name) => encode_named('D', name),
-        }
-    }
-
-    fn decode(token: &str) -> Option<Self> {
-        let mut chars = token.chars();
-        let tag = chars.next()?;
-        let rest = chars.as_str();
-        if tag == 'L' {
-            return rest.is_empty().then_some(Self::Layer);
-        }
-        let (encoded_len, name) = rest.split_once(':')?;
-        if name.len() != encoded_len.parse::<usize>().ok()? {
-            return None;
-        }
-        match tag {
-            'M' => Some(Self::Middleware(name.to_string())),
-            'G' => Some(Self::Group(name.to_string())),
-            'D' => Some(Self::DuplicateMiddleware(name.to_string())),
-            _ => None,
-        }
-    }
-}
-
-fn encode_named(tag: char, name: &str) -> String {
-    format!("{tag}{}:{name}", name.len())
-}
-
-fn decode_pipeline(pipeline: &[String]) -> Result<Vec<AppliedStep>, BuildError> {
-    pipeline
-        .iter()
-        .map(|token| {
-            AppliedStep::decode(token).ok_or_else(|| {
-                BuildError::Startup(format!("corrupt middleware pipeline entry '{token}'"))
-            })
-        })
-        .collect()
 }
 
 /// Errors that can occur when building the middleware stack.
@@ -188,7 +141,7 @@ where
             // the pipeline log and fail closed when the router is built.
             self.middleware_pipeline
                 .middleware_order
-                .push(AppliedStep::DuplicateMiddleware(name.to_string()).encode());
+                .push(AppliedStep::DuplicateMiddleware(name.to_string()));
         }
     }
 
@@ -202,7 +155,7 @@ where
         {
             self.middleware_pipeline
                 .middleware_order
-                .push(AppliedStep::Middleware(name.to_string()).encode());
+                .push(AppliedStep::Middleware(name.to_string()));
         }
     }
 
@@ -210,7 +163,7 @@ where
     pub(crate) fn record_layer_step(&mut self) {
         self.middleware_pipeline
             .middleware_order
-            .push(AppliedStep::Layer.encode());
+            .push(AppliedStep::Layer);
     }
 
     /// Marks a registered middleware as applied to the router.
@@ -247,7 +200,7 @@ where
         {
             self.middleware_pipeline
                 .middleware_order
-                .push(AppliedStep::Group(name.to_string()).encode());
+                .push(AppliedStep::Group(name.to_string()));
         }
         self
     }
@@ -256,7 +209,7 @@ where
 /// Validates the declaration-ordered pipeline and every registered group.
 pub(crate) fn validate_middleware_config<V>(
     middleware: &BTreeMap<String, V>,
-    pipeline: &[String],
+    pipeline: &[AppliedStep],
     groups: &BTreeMap<String, Vec<String>>,
     groups_order: &[String],
     // Why: kept for callers outside this module; the pipeline log now carries
@@ -264,7 +217,7 @@ pub(crate) fn validate_middleware_config<V>(
     _applied_middleware: &BTreeSet<String>,
     _applied_groups: &BTreeSet<String>,
 ) -> Result<(), BuildError> {
-    let steps = decode_pipeline(pipeline)?;
+    let steps = pipeline;
 
     let mut seen_groups: HashSet<&str> = HashSet::new();
     for name in groups_order {
@@ -273,7 +226,7 @@ pub(crate) fn validate_middleware_config<V>(
         }
     }
 
-    for step in &steps {
+    for step in steps {
         match step {
             AppliedStep::DuplicateMiddleware(name) => {
                 return Err(
@@ -334,7 +287,7 @@ pub(crate) fn validate_middleware_config<V>(
 /// expanded at their group's declaration position, in listed order on entry.
 pub(crate) fn apply_middleware_pipeline<E, C, S>(
     mut router: Router<AppContext<E, C, S>>,
-    pipeline: &[String],
+    pipeline: &[AppliedStep],
     layers: Vec<LayerFn<E, C, S>>,
     middleware: &BTreeMap<String, MiddlewareFn<E, C, S>>,
     groups: &BTreeMap<String, Vec<String>>,
@@ -344,7 +297,7 @@ where
     C: Clone + Send + Sync + 'static,
     S: Clone + Send + Sync + 'static,
 {
-    let steps = decode_pipeline(pipeline)?;
+    let steps = pipeline;
     let mut layers = layers.into_iter().rev();
 
     for step in steps.iter().rev() {
@@ -408,7 +361,7 @@ mod pipeline_tests {
     use crate::app::paths::ProjectPaths;
     use crate::app::state::Availability;
 
-    use super::{AppliedStep, RumeBuilder};
+    use super::RumeBuilder;
 
     type TestMiddleware =
         Box<dyn Fn(Router<AppContext<(), (), ()>>) -> Router<AppContext<(), (), ()>> + Send + Sync>;
@@ -476,18 +429,6 @@ mod pipeline_tests {
                 tag,
             })
         })
-    }
-
-    #[test]
-    fn pipeline_steps_round_trip_through_the_ordered_log() {
-        for step in [
-            AppliedStep::Layer,
-            AppliedStep::Middleware("mw:with:colons".into()),
-            AppliedStep::Group("group".into()),
-            AppliedStep::DuplicateMiddleware("dup".into()),
-        ] {
-            assert_eq!(AppliedStep::decode(&step.encode()), Some(step));
-        }
     }
 
     #[tokio::test]
