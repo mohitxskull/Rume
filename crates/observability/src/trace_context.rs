@@ -44,6 +44,17 @@ impl Injector for TraceContextInjector {
 
 /// W3C TraceContext representation propagating distributed trace identity across HTTP, jobs, and outbox.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// W3C `TraceContext` propagated across HTTP, gRPC, and messaging boundaries.
+///
+/// ```
+/// use rume_observability::TraceContext;
+///
+/// let ctx = TraceContext::parse_serialized(
+///     "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+/// )
+/// .expect("valid traceparent");
+/// assert_eq!(ctx.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+/// ```
 pub struct TraceContext {
     /// W3C `traceparent` header string (e.g. `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`).
     pub traceparent: String,

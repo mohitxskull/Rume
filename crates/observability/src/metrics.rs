@@ -160,6 +160,16 @@ where
 /// [`MetricsRegistry::export_metrics`] and [`MetricsRegistry::snapshot`], and
 /// optionally exported over OTLP when `feature = "otel"` is enabled and
 /// `OTEL_EXPORTER_OTLP_ENDPOINT` is configured.
+///
+/// ```
+/// use rume_observability::MetricsRegistry;
+///
+/// let registry = MetricsRegistry::new();
+/// registry.inc_in_flight();
+/// assert_eq!(registry.in_flight(), 1);
+/// registry.dec_in_flight();
+/// assert_eq!(registry.in_flight(), 0);
+/// ```
 #[derive(Clone)]
 pub struct MetricsRegistry {
     inner: Arc<Inner>,

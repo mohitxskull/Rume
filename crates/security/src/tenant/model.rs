@@ -11,6 +11,13 @@ use crate::tenant::error::TenantError;
 use rume_foundation::error::AppError;
 
 /// An identified tenant in a multi-tenant application.
+///
+/// ```
+/// use rume_security::tenant::Tenant;
+///
+/// let tenant = Tenant::new("t-1", "acme");
+/// assert_eq!(tenant.slug, "acme");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     /// Unique tenant identifier (e.g. UUID).

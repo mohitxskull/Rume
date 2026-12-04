@@ -14,6 +14,21 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Trait implemented by typed domain and application events.
 pub trait Event: Debug + Clone + Send + Sync + 'static {
     /// Canonical event type identifier (e.g. "order.placed", "user.registered").
+    ///
+    /// ```
+    /// use rume_messaging::events::Event;
+    ///
+    /// #[derive(Debug, Clone)]
+    /// struct OrderPlaced {
+    ///     order_id: i64,
+    /// }
+    ///
+    /// impl Event for OrderPlaced {
+    ///     const TYPE: &'static str = "order.placed";
+    /// }
+    ///
+    /// assert_eq!(OrderPlaced::TYPE, "order.placed");
+    /// ```
     const TYPE: &'static str;
 }
 

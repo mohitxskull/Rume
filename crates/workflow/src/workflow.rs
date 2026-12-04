@@ -11,6 +11,25 @@ use crate::{Error, Run};
 /// Implementations are ordinary structs whose fields are the workflow input.
 /// `run` is re-executed from the top on every advance; steps return recorded
 /// results instead of executing again.
+///
+/// ```
+/// use rume_workflow::{Error, Run, Workflow};
+///
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Greet {
+///     name: String,
+/// }
+///
+/// impl Workflow for Greet {
+///     const NAME: &'static str = "demo.greet";
+///     type Output = String;
+///
+///     async fn run(self, run: &Run) -> Result<String, Error> {
+///         run.step("greet", async { Ok::<_, Error>(format!("hello {}", self.name)) })
+///             .await
+///     }
+/// }
+/// ```
 pub trait Workflow: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Stable identity persisted with the run.
     ///
