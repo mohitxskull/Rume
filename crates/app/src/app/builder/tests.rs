@@ -408,6 +408,93 @@ async fn injected_environment_controls_http_error_rendering() {
 }
 
 #[tokio::test]
+async fn fatal_runtime_service_refuses_traffic_and_triggers_shutdown() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService, RuntimeStatus,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct GatedFailingRuntime {
+        trigger: std::sync::Arc<Notify>,
+    }
+
+    impl RuntimeService for GatedFailingRuntime {
+        fn name(&self) -> &'static str {
+            "gated-failing"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let trigger = std::sync::Arc::clone(&self.trigger);
+            Box::pin(async move {
+                let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+                tokio::spawn(async move {
+                    trigger.notified().await;
+                    let _ = status_tx.send(RuntimeStatus::Failed("boom".to_string()));
+                });
+                Ok(
+                    RuntimeHandle::new("gated-failing", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    let ctx = test_ctx();
+    let availability = ctx.availability.clone();
+    let trigger = std::sync::Arc::new(Notify::new());
+    let trigger_for_service = std::sync::Arc::clone(&trigger);
+
+    // Capture readiness at the start of shutdown, before it is reset to Unknown.
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed_hook = std::sync::Arc::clone(&observed);
+    let availability_hook = availability.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let run = tokio::spawn(async move {
+        RumeBuilder::new(ctx)
+            .service(GatedFailingRuntime {
+                trigger: trigger_for_service,
+            })
+            .on_shutdown(move |_| {
+                let observed = std::sync::Arc::clone(&observed_hook);
+                let availability = availability_hook.clone();
+                async move {
+                    *observed.lock().expect("observed lock") = Some(availability.state());
+                }
+            })
+            .run_with_listener_and_signal(listener, std::future::pending())
+            .await
+    });
+
+    for _ in 0..200 {
+        if availability.state() == AvailabilityState::Ready {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        availability.state(),
+        AvailabilityState::Ready,
+        "server must become ready before the fatal service exit is injected"
+    );
+
+    trigger.notify_one();
+
+    run.await
+        .expect("run task joins")
+        .expect("fatal service must trigger a controlled shutdown");
+
+    assert_eq!(
+        *observed.lock().expect("observed lock"),
+        Some(AvailabilityState::RefusingTraffic),
+        "a fatal runtime service must refuse traffic (making /health/ready return 503)"
+    );
+}
+
+#[tokio::test]
 async fn preflight_failure_aborts_before_startup_hooks_run() {
     // Preflight validation must fail closed BEFORE any startup hooks run.
     let ready_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

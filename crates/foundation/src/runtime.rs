@@ -54,6 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio::sync::watch;
 
 /// Pinned boxed future used by runtime service contracts.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -150,6 +151,7 @@ pub enum RuntimeError {
 pub struct RuntimeHandle {
     service: &'static str,
     shutdown: Box<dyn FnOnce(Duration) -> BoxFuture<'static, bool> + Send>,
+    status: Option<watch::Receiver<RuntimeStatus>>,
 }
 
 impl fmt::Debug for RuntimeHandle {
@@ -172,12 +174,33 @@ impl RuntimeHandle {
         Self {
             service,
             shutdown: Box::new(shutdown),
+            status: None,
         }
+    }
+
+    /// Attaches a status receiver so the supervisor can observe the service's
+    /// exit. Services publish [`RuntimeStatus::Failed`] from a monitor task
+    /// when their long-lived future ends unexpectedly.
+    pub fn with_status(mut self, status: watch::Receiver<RuntimeStatus>) -> Self {
+        self.status = Some(status);
+        self
     }
 
     /// Name of the service this handle controls.
     pub fn service(&self) -> &'static str {
         self.service
+    }
+
+    /// Current reported status, or [`RuntimeStatus::Running`] if unwired.
+    pub fn status(&self) -> RuntimeStatus {
+        self.status
+            .as_ref()
+            .map(|status| status.borrow().clone())
+            .unwrap_or(RuntimeStatus::Running)
+    }
+
+    fn status_receiver(&self) -> Option<watch::Receiver<RuntimeStatus>> {
+        self.status.clone()
     }
 
     /// Drains the service within `timeout`, returning whether it drained cleanly.
@@ -330,7 +353,7 @@ impl RuntimeSupervisor {
             match service.start().await {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
-                    let report = RuntimeHandles { handles }
+                    let report = RuntimeHandles::from_handles(handles)
                         .shutdown(START_FAILURE_DRAIN_TIMEOUT)
                         .await;
                     if !report.all_drained() {
@@ -344,7 +367,7 @@ impl RuntimeSupervisor {
             }
         }
 
-        Ok(RuntimeHandles { handles })
+        Ok(RuntimeHandles::from_handles(handles))
     }
 }
 
@@ -352,9 +375,62 @@ impl RuntimeSupervisor {
 #[derive(Debug)]
 pub struct RuntimeHandles {
     handles: Vec<RuntimeHandle>,
+    /// First service that reported a fatal exit, if any.
+    failure_rx: watch::Receiver<Option<&'static str>>,
 }
 
 impl RuntimeHandles {
+    /// Builds handles and starts one monitor per service that supplied a
+    /// status receiver. A [`RuntimeStatus::Failed`] report is published on the
+    /// returned failure watch.
+    fn from_handles(handles: Vec<RuntimeHandle>) -> Self {
+        let (failure_tx, failure_rx) = watch::channel(None);
+        for handle in &handles {
+            let Some(mut status) = handle.status_receiver() else {
+                continue;
+            };
+            let failure_tx = failure_tx.clone();
+            let service = handle.service();
+            tokio::spawn(async move {
+                loop {
+                    let reported_failure = match &*status.borrow() {
+                        RuntimeStatus::Failed(_) => true,
+                        RuntimeStatus::Stopped => break,
+                        _ => false,
+                    };
+                    if reported_failure {
+                        let _ = failure_tx.send(Some(service));
+                        break;
+                    }
+                    if status.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            handles,
+            failure_rx,
+        }
+    }
+
+    /// Watch for the first supervised service that exits fatally.
+    ///
+    /// The value is the service name; `None` means no failure has been
+    /// reported yet. The channel closes once every monitor has ended.
+    pub fn failure_watch(&self) -> watch::Receiver<Option<&'static str>> {
+        self.failure_rx.clone()
+    }
+
+    /// Services whose status is currently [`RuntimeStatus::Failed`].
+    pub fn failed_services(&self) -> Vec<&'static str> {
+        self.handles
+            .iter()
+            .filter(|handle| matches!(handle.status(), RuntimeStatus::Failed(_)))
+            .map(RuntimeHandle::service)
+            .collect()
+    }
+
     /// Number of running services.
     pub fn len(&self) -> usize {
         self.handles.len()
@@ -577,6 +653,47 @@ mod tests {
             *log.lock().unwrap(),
             vec!["start:a".to_string(), "drain:a".to_string()]
         );
+    }
+
+    #[derive(Debug)]
+    struct EarlyExitService;
+
+    impl RuntimeService for EarlyExitService {
+        fn name(&self) -> &'static str {
+            "early-exit"
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+                tokio::spawn(async move {
+                    let _ = status_tx.send(RuntimeStatus::Failed("exited early".to_string()));
+                });
+                Ok(
+                    RuntimeHandle::new("early-exit", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn early_service_exit_is_published_on_the_failure_watch() {
+        let handles = RuntimeSupervisor::new()
+            .with_service(EarlyExitService)
+            .start()
+            .await
+            .expect("starts");
+
+        let mut failures = handles.failure_watch();
+        let failed = failures
+            .wait_for(|value| value.is_some())
+            .await
+            .expect("failure must be published");
+        assert_eq!(*failed, Some("early-exit"));
+        assert_eq!(handles.failed_services(), vec!["early-exit"]);
+
+        let _ = handles.shutdown(Duration::from_secs(1)).await;
     }
 
     #[test]

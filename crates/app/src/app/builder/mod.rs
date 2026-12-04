@@ -1599,6 +1599,22 @@ where
             }
         };
 
+        let mut failure_rx = handles.failure_watch();
+        let failure_availability = serve_ctx.availability.clone();
+        let failure_shutdown = shutdown_tx.clone();
+        let failure_task = tokio::spawn(async move {
+            if failure_rx.wait_for(|value| value.is_some()).await.is_ok() {
+                let service = (*failure_rx.borrow()).unwrap_or("unknown");
+                tracing::error!(
+                    service,
+                    "runtime service exited fatally; refusing traffic and shutting down"
+                );
+                failure_availability.set(AvailabilityState::RefusingTraffic);
+                let _ = failure_shutdown.send(true);
+            }
+        });
+        let _failure_guard = AbortOnDrop(failure_task);
+
         let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
 
         let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
@@ -1701,6 +1717,24 @@ where
             }
         };
 
+        // Observe fatal service exits: refuse traffic and trigger a controlled
+        // shutdown instead of serving with a dead background service.
+        let mut failure_rx = runtime_handles.failure_watch();
+        let failure_availability = serve_ctx.availability.clone();
+        let failure_shutdown = shutdown_tx.clone();
+        let failure_task = tokio::spawn(async move {
+            if failure_rx.wait_for(|value| value.is_some()).await.is_ok() {
+                let service = (*failure_rx.borrow()).unwrap_or("unknown");
+                tracing::error!(
+                    service,
+                    "runtime service exited fatally; refusing traffic and shutting down"
+                );
+                failure_availability.set(AvailabilityState::RefusingTraffic);
+                let _ = failure_shutdown.send(true);
+            }
+        });
+        let _failure_guard = AbortOnDrop(failure_task);
+
         // --- Step 3–6b: Boot, module on_start, application on_ready, and Ready transition ---
         if let Err(err) = crate::app::lifecycle::run_startup(
             &serve_ctx,
@@ -1798,6 +1832,13 @@ where
             );
         }
 
+        // Why the realtime hub stays special-cased here: `RealtimeHub` also
+        // implements `RuntimeService`, but the builder must (a) mount it as an
+        // `axum::Extension` for handlers, (b) call `initiate_shutdown` as soon as
+        // the signal fires so streams stop accepting work, and (c) distinguish a
+        // signalled drain (`wait_drained`) from a forced shutdown. A supervised
+        // service handle cannot express the Extension mount or that early/late
+        // split without changing serve semantics.
         if let Some(hub) = realtime {
             if *drain_check_rx.borrow() {
                 let _ = budget.run(hub.wait_drained()).await;

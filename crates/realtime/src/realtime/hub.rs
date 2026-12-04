@@ -578,6 +578,37 @@ impl RealtimeHub {
     }
 }
 
+impl rume_foundation::runtime::RuntimeService for RealtimeHub {
+    fn name(&self) -> &'static str {
+        "realtime"
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        // Realtime is part of serving HTTP, so it runs for both `All` and `Server`.
+        rume_foundation::runtime::RuntimeRole::Server
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        let hub = self.clone();
+        Box::pin(async move {
+            Ok(rume_foundation::runtime::RuntimeHandle::new(
+                "realtime",
+                move |_timeout| {
+                    Box::pin(async move {
+                        hub.shutdown().await;
+                        true
+                    })
+                },
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
