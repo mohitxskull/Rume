@@ -13,6 +13,7 @@ use crate::outbox::repository::OutboxRepository;
 
 use super::config::{OutboxRelayConfig, OutboxSweeperConfig};
 use super::dispatcher::{CancellableMessageDispatcher, broker_dispatcher};
+use super::handle::OutboxRelayHandle;
 use super::health::RelayHealthCheck;
 use super::result::RelayPollResult;
 use super::status::RelayStatus;
@@ -535,12 +536,33 @@ impl<R: OutboxRepository> OutboxRelay<R> {
     /// Spawns the background polling loop with explicit interval.
     ///
     /// Returns a [`tokio::task::JoinHandle`] enabling background task supervision and cancellation.
+    /// Prefer [`Self::start_owned`] when the relay is not needed afterwards: its
+    /// [`OutboxRelayHandle`] bounds drain plus join with one timeout budget.
     pub fn start(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let mut config = self.config.clone();
         config.poll_interval = interval;
         let mut relay = self.clone();
         relay.config = config;
         relay.start_with_config()
+    }
+
+    /// Consumes the relay, spawns the polling loop with explicit interval, and returns a
+    /// supervising handle.
+    pub fn start_owned(self, interval: Duration) -> OutboxRelayHandle<R> {
+        let mut config = self.config.clone();
+        config.poll_interval = interval;
+        let mut relay = self;
+        relay.config = config;
+        relay.into_handle()
+    }
+
+    /// Consumes the relay, spawns the polling loop with the configured interval, and
+    /// returns a supervising handle.
+    pub fn into_handle(self) -> OutboxRelayHandle<R> {
+        // Why: `start_with_config` only borrows the relay to spawn a clone; once the
+        // task exists, moving `self` into the handle lets shutdown drain and join it.
+        let task = self.start_with_config();
+        OutboxRelayHandle::new(self, task)
     }
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.

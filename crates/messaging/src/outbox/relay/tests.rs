@@ -606,3 +606,15 @@ async fn finalized_flag_suppresses_spurious_lease_loss_from_late_heartbeat_error
     assert_eq!(poll.published, 1);
     assert_eq!(poll.failed_transitions, 0);
 }
+
+#[tokio::test]
+async fn outbox_relay_handle_shutdown_drains_and_joins_under_one_budget() {
+    let repo = Arc::new(NoopOutboxRepo);
+    let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });
+
+    let handle = relay.start_owned(Duration::from_millis(10));
+    assert!(
+        handle.shutdown(Duration::from_secs(1)).await,
+        "handle shutdown must drain the empty outbox and join the poll loop"
+    );
+}

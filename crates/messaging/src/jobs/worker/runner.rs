@@ -74,7 +74,12 @@ pub struct JobWorker<Q: JobQueue> {
     idempotency_store: Option<Arc<dyn IdempotencyStore>>,
     transition_errors: Arc<AtomicU64>,
     lost_leases: Arc<AtomicU64>,
-    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    // Why: polling and liveness (worker heartbeat / abandoned recovery) shut down
+    // in two phases. `poll_shutdown_tx` stops dequeuing immediately on drain, while
+    // `liveness_shutdown_tx` fires only after in-flight jobs finish so a draining
+    // worker keeps its heartbeat alive and a peer reaper never reclaims its jobs.
+    poll_shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    liveness_shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     abort_requested: Arc<AtomicBool>,
     abort_tx: Arc<tokio::sync::watch::Sender<bool>>,
     active_tasks: Arc<AtomicU32>,
@@ -104,7 +109,8 @@ impl<Q: JobQueue> Clone for JobWorker<Q> {
             idempotency_store: self.idempotency_store.clone(),
             transition_errors: Arc::clone(&self.transition_errors),
             lost_leases: Arc::clone(&self.lost_leases),
-            shutdown_tx: Arc::clone(&self.shutdown_tx),
+            poll_shutdown_tx: Arc::clone(&self.poll_shutdown_tx),
+            liveness_shutdown_tx: Arc::clone(&self.liveness_shutdown_tx),
             abort_requested: Arc::clone(&self.abort_requested),
             abort_tx: Arc::clone(&self.abort_tx),
             active_tasks: Arc::clone(&self.active_tasks),
@@ -149,7 +155,8 @@ impl<Q: JobQueue> JobWorker<Q> {
         concurrency_limit: usize,
     ) -> Self {
         let limit = concurrency_limit.max(1);
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (poll_shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (abort_tx, _) = tokio::sync::watch::channel(false);
         let worker_id = format!("worker-{}", Uuid::new_v4());
         Self {
@@ -172,7 +179,8 @@ impl<Q: JobQueue> JobWorker<Q> {
             idempotency_store: None,
             transition_errors: Arc::new(AtomicU64::new(0)),
             lost_leases: Arc::new(AtomicU64::new(0)),
-            shutdown_tx: Arc::new(shutdown_tx),
+            poll_shutdown_tx: Arc::new(poll_shutdown_tx),
+            liveness_shutdown_tx: Arc::new(liveness_shutdown_tx),
             abort_requested: Arc::new(AtomicBool::new(false)),
             abort_tx: Arc::new(abort_tx),
             active_tasks: Arc::new(AtomicU32::new(0)),
@@ -270,7 +278,19 @@ impl<Q: JobQueue> JobWorker<Q> {
     ///
     /// Returns a [`WorkerHandle`] providing lifecycle supervision, status queries,
     /// and graceful awaitable shutdown across execution, heartbeat, and recovery tasks.
+    ///
+    /// This borrows the worker so it stays usable (for example for
+    /// [`JobWorker::drain`]); [`JobWorker::start_owned`] is the consuming form.
     pub fn start(&self) -> WorkerHandle {
+        self.clone().start_owned()
+    }
+
+    /// Consumes the worker, spawns its background loops, and returns the supervising handle.
+    ///
+    /// The handle owns the two-phase shutdown: polling stops first, while worker
+    /// heartbeats and abandoned-job recovery keep running until in-flight jobs
+    /// drain, then everything is stopped and joined.
+    pub fn start_owned(self) -> WorkerHandle {
         // Why: snapshot `worker_id` per `start()` invocation so cloning a running
         // `JobWorker` and calling `.with_worker_id(...)` on the clone never mutates
         // the live polling or heartbeat tasks of the already-started worker.
@@ -280,7 +300,9 @@ impl<Q: JobQueue> JobWorker<Q> {
 
         if let Some(heartbeat) = self.heartbeat_registry.clone() {
             let hb_worker_id = run_worker_id.clone();
-            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            // Why: the liveness channel stays open until in-flight jobs drain, so a
+            // draining worker keeps renewing its registration.
+            let mut shutdown_rx = self.liveness_shutdown_tx.subscribe();
             let hb_guard = ActiveTaskGuard::acquire(&self.active_tasks);
             let ttl = self.heartbeat_ttl;
             let interval = self.heartbeat_interval;
@@ -306,7 +328,7 @@ impl<Q: JobQueue> JobWorker<Q> {
 
             if let Some(recovery_interval) = self.abandoned_recovery_interval {
                 let queue = Arc::clone(&self.queue);
-                let mut shutdown_rx = self.shutdown_tx.subscribe();
+                let mut shutdown_rx = self.liveness_shutdown_tx.subscribe();
                 let rec_guard = ActiveTaskGuard::acquire(&self.active_tasks);
                 let hb_reap = Arc::clone(&heartbeat);
 
@@ -389,25 +411,36 @@ impl<Q: JobQueue> JobWorker<Q> {
         }
 
         let worker_task_guard = ActiveTaskGuard::acquire(&self.active_tasks);
-        let worker = self.clone();
+        // Clone the handle's shared state before moving the worker into the poll loop.
+        let is_stopping = Arc::clone(&self.is_stopping);
+        let admission_lock = Arc::clone(&self.admission_lock);
+        let drain_dirty = Arc::clone(&self.drain_dirty);
+        let poll_shutdown_tx = Arc::clone(&self.poll_shutdown_tx);
+        let liveness_shutdown_tx = Arc::clone(&self.liveness_shutdown_tx);
+        let abort_requested = Arc::clone(&self.abort_requested);
+        let abort_tx = Arc::clone(&self.abort_tx);
+        let in_flight_count = Arc::clone(&self.in_flight_count);
+        let in_flight_zero = Arc::clone(&self.in_flight_zero);
+        let active_tasks = Arc::clone(&self.active_tasks);
         let worker_task = tokio::spawn(async move {
             let _guard = worker_task_guard;
-            worker.run_loop(run_worker_id).await;
+            self.run_loop(run_worker_id).await;
         });
 
         WorkerHandle {
             worker_task,
             heartbeat_task,
             recovery_task,
-            is_stopping: Arc::clone(&self.is_stopping),
-            admission_lock: Arc::clone(&self.admission_lock),
-            drain_dirty: Arc::clone(&self.drain_dirty),
-            shutdown_tx: Arc::clone(&self.shutdown_tx),
-            abort_requested: Arc::clone(&self.abort_requested),
-            abort_tx: Arc::clone(&self.abort_tx),
-            in_flight_count: Arc::clone(&self.in_flight_count),
-            in_flight_zero: Arc::clone(&self.in_flight_zero),
-            active_tasks: Arc::clone(&self.active_tasks),
+            is_stopping,
+            admission_lock,
+            drain_dirty,
+            poll_shutdown_tx,
+            liveness_shutdown_tx,
+            abort_requested,
+            abort_tx,
+            in_flight_count,
+            in_flight_zero,
+            active_tasks,
             worker_result: None,
             heartbeat_result: None,
             recovery_result: None,
@@ -438,7 +471,7 @@ impl<Q: JobQueue> JobWorker<Q> {
     ) -> bool {
         let timer = sleep(duration);
         tokio::pin!(timer);
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut shutdown_rx = self.poll_shutdown_tx.subscribe();
         loop {
             if *shutdown_rx.borrow() || self.is_stopping.load(Ordering::SeqCst) {
                 return true;
@@ -500,7 +533,7 @@ impl<Q: JobQueue> JobWorker<Q> {
         // per-job abort handles.
         let mut in_flight_tasks = tokio::task::JoinSet::<()>::new();
         let mut consecutive_errors: u32 = 0;
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut shutdown_rx = self.poll_shutdown_tx.subscribe();
 
         loop {
             while let Some(outcome) = in_flight_tasks.try_join_next() {
@@ -666,7 +699,10 @@ impl<Q: JobQueue> JobWorker<Q> {
                     let registry = Arc::clone(&self.registry);
                     let idempotency = self.idempotency_store.clone();
                     let stopping = Arc::clone(&self.is_stopping);
-                    let job_shutdown_rx = self.shutdown_tx.subscribe();
+                    // Why: per-job cooperative cancellation follows the poll channel
+                    // (stop accepting work now), while the lease heartbeat keeps renewing
+                    // during drain.
+                    let job_shutdown_rx = self.poll_shutdown_tx.subscribe();
                     let transition_errors = Arc::clone(&self.transition_errors);
                     let lost_leases = Arc::clone(&self.lost_leases);
 
@@ -1265,6 +1301,12 @@ impl<Q: JobQueue> JobWorker<Q> {
     }
 
     /// Gracefully requests worker shutdown and waits for in-flight jobs and background polling tasks to complete within `timeout`.
+    ///
+    /// Shutdown is two-phase, matching [`CronSchedulerHandle`](crate::cron::CronSchedulerHandle):
+    /// the poll loop is stopped immediately, while worker heartbeats and abandoned-job
+    /// recovery keep running until every in-flight job has drained. If the drain times out,
+    /// the liveness heartbeat is left running for a later retry; call
+    /// [`WorkerHandle::shutdown`] (or [`WorkerHandle::abort_all`]) to force cancellation.
     pub async fn drain(&self, timeout: Duration) -> bool {
         {
             let _guard = self
@@ -1272,13 +1314,13 @@ impl<Q: JobQueue> JobWorker<Q> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.is_stopping.store(true, Ordering::SeqCst);
-            self.shutdown_tx.send_replace(true);
+            self.poll_shutdown_tx.send_replace(true);
         }
         // Why: use `tokio::time::Instant` so drain deadlines stay consistent with
         // Tokio sleeps under paused virtual time as well as wall-clock time.
         let deadline = tokio::time::Instant::now() + timeout;
 
-        // 1. Wait for in-flight jobs to finish
+        // 1. Wait for in-flight jobs to finish while heartbeats stay alive.
         while self.in_flight_count.load(Ordering::SeqCst) > 0 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -1287,7 +1329,10 @@ impl<Q: JobQueue> JobWorker<Q> {
             sleep(remaining.min(Duration::from_millis(10))).await;
         }
 
-        // 2. Wait for polling, heartbeat, and recovery loops to exit
+        // 2. Jobs drained: now stop the liveness heartbeat and recovery loops.
+        self.liveness_shutdown_tx.send_replace(true);
+
+        // 3. Wait for polling, heartbeat, and recovery loops to exit
         while self.active_tasks.load(Ordering::SeqCst) > 0 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {

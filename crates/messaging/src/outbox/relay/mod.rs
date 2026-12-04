@@ -3,6 +3,7 @@
 mod config;
 mod dispatcher;
 mod engine;
+mod handle;
 mod health;
 mod result;
 mod status;
@@ -12,7 +13,8 @@ mod tests;
 
 pub use config::{OutboxRelayConfig, OutboxSweeperConfig};
 pub use dispatcher::{CancellableMessageDispatcher, broker_dispatcher};
-pub use engine::OutboxRelay;
+pub use engine::{DrainOutcome, OutboxRelay};
+pub use handle::OutboxRelayHandle;
 pub use health::RelayHealthCheck;
 pub use result::RelayPollResult;
 pub use status::RelayStatus;

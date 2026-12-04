@@ -261,6 +261,7 @@ async fn worker_drain_while_dequeue_blocked_does_not_start_job_and_defers_withou
 async fn test_worker_handle_shutdown_reports_panic() {
     let is_stopping = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
     let (abort_tx, _) = tokio::sync::watch::channel(false);
     let in_flight_count = Arc::new(AtomicU32::new(0));
     let active_tasks = Arc::new(AtomicU32::new(1));
@@ -276,7 +277,8 @@ async fn test_worker_handle_shutdown_reports_panic() {
         is_stopping,
         admission_lock: Arc::new(std::sync::Mutex::new(())),
         drain_dirty: Arc::new(AtomicBool::new(false)),
-        shutdown_tx: Arc::new(shutdown_tx),
+        poll_shutdown_tx: Arc::new(shutdown_tx),
+        liveness_shutdown_tx: Arc::new(liveness_shutdown_tx),
         abort_requested: Arc::new(AtomicBool::new(false)),
         abort_tx: Arc::new(abort_tx),
         in_flight_count,
@@ -305,6 +307,7 @@ async fn test_worker_handle_timeout_aborts_tasks() {
 
     let is_stopping = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
     let (abort_tx, _) = tokio::sync::watch::channel(false);
     let in_flight_count = Arc::new(AtomicU32::new(0));
     let active_tasks = Arc::new(AtomicU32::new(1));
@@ -328,7 +331,8 @@ async fn test_worker_handle_timeout_aborts_tasks() {
         is_stopping,
         admission_lock: Arc::new(std::sync::Mutex::new(())),
         drain_dirty: Arc::new(AtomicBool::new(false)),
-        shutdown_tx: Arc::new(shutdown_tx),
+        poll_shutdown_tx: Arc::new(shutdown_tx),
+        liveness_shutdown_tx: Arc::new(liveness_shutdown_tx),
         abort_requested: Arc::new(AtomicBool::new(false)),
         abort_tx: Arc::new(abort_tx),
         in_flight_count,
@@ -367,6 +371,7 @@ async fn test_worker_handle_try_shutdown_retry_after_heartbeat_timeout() {
         tokio::time::sleep(Duration::from_millis(60)).await;
     });
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
     let (abort_tx, _) = tokio::sync::watch::channel(false);
 
     let mut handle = WorkerHandle {
@@ -376,7 +381,8 @@ async fn test_worker_handle_try_shutdown_retry_after_heartbeat_timeout() {
         is_stopping: Arc::new(AtomicBool::new(false)),
         admission_lock: Arc::new(std::sync::Mutex::new(())),
         drain_dirty: Arc::new(AtomicBool::new(false)),
-        shutdown_tx: Arc::new(shutdown_tx),
+        poll_shutdown_tx: Arc::new(shutdown_tx),
+        liveness_shutdown_tx: Arc::new(liveness_shutdown_tx),
         abort_requested: Arc::new(AtomicBool::new(false)),
         abort_tx: Arc::new(abort_tx),
         in_flight_count: Arc::new(AtomicU32::new(0)),
@@ -2558,4 +2564,233 @@ async fn job_worker_enforces_per_queue_concurrency_cap() {
 
     assert!(handle.shutdown(Duration::from_secs(2)).await);
     assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
+    use crate::jobs::reliability::HeartbeatRegistry;
+
+    #[derive(Debug, Default)]
+    struct CountingHeartbeatRegistry {
+        beats: AtomicUsize,
+        beat: tokio::sync::Notify,
+    }
+
+    impl HeartbeatRegistry for CountingHeartbeatRegistry {
+        fn record_heartbeat(
+            &self,
+            _worker_id: &str,
+            _ttl: Duration,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
+            self.beats.fetch_add(1, Ordering::SeqCst);
+            self.beat.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+
+        fn is_alive(&self, _worker_id: &str) -> BoxFuture<'_, Result<bool, JobError>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn reap_dead_workers(&self) -> BoxFuture<'_, Result<Vec<String>, JobError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct GatedJob;
+
+    impl Job for GatedJob {
+        const NAME: &'static str = "gated_drain_job";
+    }
+
+    struct GatedHandler {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl JobHandler<GatedJob> for GatedHandler {
+        fn handle<'a>(
+            &'a self,
+            _ctx: &'a JobContext,
+            _job: GatedJob,
+        ) -> BoxFuture<'a, Result<(), JobError>> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            let finished = Arc::clone(&self.finished);
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                finished.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct OneShotQueue {
+        job: Mutex<Option<QueuedJob>>,
+    }
+
+    impl JobQueue for OneShotQueue {
+        fn dequeue_excluding(
+            &self,
+            worker_id: &str,
+            _excluded_queues: &[String],
+        ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
+            self.dequeue_for(worker_id)
+        }
+
+        fn enqueue_delayed_with_trace<J: Job>(
+            &self,
+            _job: J,
+            _delay: Duration,
+            _trace_context: Option<String>,
+        ) -> BoxFuture<'_, Result<String, JobError>> {
+            Box::pin(async { Ok("one-shot-id".to_string()) })
+        }
+
+        fn dequeue_for(
+            &self,
+            worker_id: &str,
+        ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
+            let worker_id = worker_id.to_string();
+            Box::pin(async move {
+                let mut guard = self.job.lock().await;
+                Ok(guard.take().map(|mut job| {
+                    job.attempt += 1;
+                    job.assigned_worker = Some(worker_id);
+                    job.lease_token = Some("heartbeat-drain-token".into());
+                    job
+                }))
+            })
+        }
+
+        fn reclaim_abandoned_jobs(
+            &self,
+            _dead_workers: &[String],
+        ) -> BoxFuture<'_, Result<usize, JobError>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn nack(
+            &self,
+            _job: QueuedJob,
+            _lease_token: &str,
+            _delay: Duration,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dead_letter(
+            &self,
+            _job: QueuedJob,
+            _lease_token: &str,
+            _reason: String,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn renew_lease(
+            &self,
+            _job_id: &str,
+            _lease_token: &str,
+            _extension: Duration,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn pending_count(&self) -> BoxFuture<'_, Result<usize, JobError>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn dead_letter_count(&self) -> BoxFuture<'_, Result<usize, JobError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    let queued = QueuedJob {
+        id: "gated-1".to_string(),
+        name: GatedJob::NAME.to_string(),
+        queue: "default".to_string(),
+        priority: 0,
+        payload: serde_json::to_vec(&GatedJob).unwrap(),
+        attempt: 0,
+        retry_policy: RetryPolicy::new(),
+        timeout: Some(Duration::from_secs(30)),
+        idempotency_key: None,
+        tenant_id: None,
+        assigned_worker: None,
+        lease_token: None,
+        available_at: Instant::now(),
+        lease_duration: Duration::from_secs(30),
+        trace_context: None,
+    };
+
+    let queue = Arc::new(OneShotQueue {
+        job: Mutex::new(Some(queued)),
+    });
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(AtomicBool::new(false));
+
+    let mut registry = JobRegistry::new();
+    registry.register(GatedHandler {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        finished: Arc::clone(&finished),
+    });
+
+    let heartbeat = Arc::new(CountingHeartbeatRegistry::default());
+    let heartbeat_registry: Arc<dyn HeartbeatRegistry> = heartbeat.clone();
+    let worker = JobWorker::new(queue, Arc::new(registry)).with_heartbeat(
+        heartbeat_registry,
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+    );
+
+    let handle = worker.start();
+
+    // Wait for the in-flight job to start and for at least one worker heartbeat.
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("job should start");
+    while heartbeat.beats.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // Drain blocks on the in-flight job; its heartbeat must keep ticking meanwhile.
+    let drain = tokio::spawn(async move {
+        let mut handle = handle;
+        handle.try_shutdown(Duration::from_secs(2)).await
+    });
+
+    // Wait deterministically until drain has actually started before sampling the beats.
+    while !worker.is_stopping.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let beats_at_drain = heartbeat.beats.load(Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while heartbeat.beats.load(Ordering::SeqCst) <= beats_at_drain {
+            heartbeat.beat.notified().await;
+        }
+    })
+    .await
+    .expect("worker heartbeat must keep running while in-flight jobs drain");
+
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "drain must still be waiting for the in-flight job"
+    );
+
+    release.notify_one();
+    assert!(
+        drain.await.expect("drain task must not panic"),
+        "drain should succeed once the in-flight job finishes"
+    );
+    assert!(finished.load(Ordering::SeqCst));
 }
