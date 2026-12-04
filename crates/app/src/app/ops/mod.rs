@@ -21,8 +21,8 @@
 //!     )
 //! ```
 
+use rume_foundation::time::MonotonicInstant;
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use axum::Extension;
 use axum::Router;
@@ -257,7 +257,7 @@ pub struct OpsState {
     availability: Availability,
     lifecycle: Lifecycle,
     health_checks: HealthChecks,
-    started: Instant,
+    started: MonotonicInstant,
     environment: String,
     path: String,
     capabilities: Vec<&'static str>,
@@ -277,7 +277,7 @@ impl OpsState {
             availability,
             lifecycle,
             health_checks,
-            started: Instant::now(),
+            started: rume_foundation::time::monotonic_now(),
             environment: environment.name().to_string(),
             path: String::new(),
             capabilities: Vec::new(),
@@ -317,7 +317,9 @@ impl OpsState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: self.started.elapsed().as_secs(),
+            uptime_secs: rume_foundation::time::monotonic_now()
+                .saturating_duration_since(self.started)
+                .as_secs(),
             availability: self.availability_name(),
             lifecycle: self.lifecycle_name(),
         }

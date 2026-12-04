@@ -4,7 +4,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use axum::body::{Body, HttpBody};
 use axum::http::Request;
@@ -222,7 +221,7 @@ where
 
         Box::pin(
             async move {
-                let start = Instant::now();
+                let start = rume_foundation::time::monotonic_now();
 
                 // Why: emit redacted request/response header debug events inside the instrumented
                 // async block so they attach to the `http_request` span, and never buffer request
@@ -247,7 +246,8 @@ where
                     tracing::debug!(headers = ?redacted_headers, "http response headers");
                 }
 
-                let elapsed = start.elapsed();
+                let elapsed =
+                    rume_foundation::time::monotonic_now().saturating_duration_since(start);
                 let latency_ms = elapsed.as_millis() as u64;
                 let status = response.status();
 

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, Response};
@@ -780,7 +780,7 @@ where
 
         let registry = self.registry.clone();
         let method = req.method().to_string();
-        let start = Instant::now();
+        let start = rume_foundation::time::monotonic_now();
 
         registry.inc_in_flight();
         let guard = InFlightGuard(registry.clone());
@@ -788,7 +788,7 @@ where
         Box::pin(async move {
             let _guard = guard;
             let response = inner.call(req).await;
-            let duration = start.elapsed();
+            let duration = rume_foundation::time::monotonic_now().saturating_duration_since(start);
 
             match response {
                 Ok(res) => {
