@@ -1,122 +1,77 @@
-//! SQL-backed durable [`SagaStore`] supporting SQLite, PostgreSQL, and MySQL.
+//! SQL-backed durable [`SagaStore`] over any [`DatabaseBackend`].
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+use std::fmt::Debug;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-use sqlx::Row;
-
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-use super::BoxFuture;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-use super::store::{SagaRecord, SagaStatus, SagaStore};
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-use crate::saga::error::SagaError;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::persistence::backend::{DatabaseBackend, DbValue};
+use rume_data::persistence::{DbRow, PersistenceError};
+use rume_foundation::sql::SqlDialect;
 
-/// Durable SQL-backed [`SagaStore`] with atomic CAS and lease-fenced execution claims.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-#[derive(Debug, Clone)]
-pub enum SqlSagaStore {
-    /// SQLite-backed saga store.
-    #[cfg(feature = "sqlite")]
-    Sqlite {
-        /// SQLite connection pool.
-        pool: sqlx::SqlitePool,
-        /// Claim lease duration.
-        claim_ttl: Duration,
-    },
-    /// PostgreSQL-backed saga store.
-    #[cfg(feature = "postgres")]
-    Postgres {
-        /// PostgreSQL connection pool.
-        pool: sqlx::PgPool,
-        /// Claim lease duration.
-        claim_ttl: Duration,
-    },
-    /// MySQL-backed saga store.
-    #[cfg(feature = "mysql")]
-    Mysql {
-        /// MySQL connection pool.
-        pool: sqlx::MySqlPool,
-        /// Claim lease duration.
-        claim_ttl: Duration,
-    },
+use super::BoxFuture;
+use super::store::{SagaRecord, SagaStatus, SagaStore};
+use crate::saga::error::SagaError;
+
+/// Object-safe subset of [`DatabaseBackend`] used by [`SqlSagaStore`].
+///
+/// Why: `DatabaseBackend` has an associated transaction type, so it cannot be
+/// stored as a trait object. The saga store never opens an explicit transaction
+/// (each CAS/claim statement is atomic on its own), so this narrower executor is
+/// all it needs. The blanket implementation below keeps the store generic over
+/// any backend.
+trait SagaSqlExecutor: Debug + Send + Sync {
+    fn sql_dialect(&self) -> SqlDialect;
+
+    fn execute_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<u64, PersistenceError>>;
+
+    fn fetch_optional_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<Option<DbRow>, PersistenceError>>;
+
+    fn fetch_all_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<Vec<DbRow>, PersistenceError>>;
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-impl SqlSagaStore {
-    /// Creates a SQLite-backed saga store with a 60-second default claim lease TTL.
-    #[cfg(feature = "sqlite")]
-    pub fn sqlite(pool: sqlx::SqlitePool) -> Self {
-        Self::Sqlite {
-            pool,
-            claim_ttl: Duration::from_secs(60),
-        }
+impl<B: DatabaseBackend> SagaSqlExecutor for B {
+    fn sql_dialect(&self) -> SqlDialect {
+        DatabaseBackend::dialect(self)
     }
 
-    /// Creates a PostgreSQL-backed saga store with a 60-second default claim lease TTL.
-    #[cfg(feature = "postgres")]
-    pub fn postgres(pool: sqlx::PgPool) -> Self {
-        Self::Postgres {
-            pool,
-            claim_ttl: Duration::from_secs(60),
-        }
+    fn execute_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<u64, PersistenceError>> {
+        Box::pin(async move { DatabaseBackend::execute_params(self, statement, &params).await })
     }
 
-    /// Creates a MySQL-backed saga store with a 60-second default claim lease TTL.
-    #[cfg(feature = "mysql")]
-    pub fn mysql(pool: sqlx::MySqlPool) -> Self {
-        Self::Mysql {
-            pool,
-            claim_ttl: Duration::from_secs(60),
-        }
+    fn fetch_optional_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<Option<DbRow>, PersistenceError>> {
+        Box::pin(async move { DatabaseBackend::fetch_optional(self, statement, &params).await })
     }
 
-    /// Configures the execution claim lease TTL.
-    pub fn with_claim_ttl(mut self, ttl: Duration) -> Self {
-        match &mut self {
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite { claim_ttl, .. } => *claim_ttl = ttl,
-            #[cfg(feature = "postgres")]
-            Self::Postgres { claim_ttl, .. } => *claim_ttl = ttl,
-            #[cfg(feature = "mysql")]
-            Self::Mysql { claim_ttl, .. } => *claim_ttl = ttl,
-        }
-        self
-    }
-
-    /// Initializes the `rume_sagas` table and indexes for the configured SQL dialect.
-    pub async fn init_schema(&self) -> Result<(), SagaError> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite { pool, .. } => {
-                sqlx::raw_sql(rume_data::sql::SQLITE_SAGA_SCHEMA)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| storage_err(None, e))?;
-            }
-            #[cfg(feature = "postgres")]
-            Self::Postgres { pool, .. } => {
-                sqlx::raw_sql(rume_data::sql::PG_SAGA_SCHEMA)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| storage_err(None, e))?;
-            }
-            #[cfg(feature = "mysql")]
-            Self::Mysql { pool, .. } => {
-                sqlx::raw_sql(rume_data::sql::MYSQL_SAGA_SCHEMA)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| storage_err(None, e))?;
-            }
-        }
-        Ok(())
+    fn fetch_all_sql(
+        &self,
+        statement: &'static str,
+        params: Vec<DbValue>,
+    ) -> BoxFuture<'_, Result<Vec<DbRow>, PersistenceError>> {
+        Box::pin(async move { DatabaseBackend::fetch_all(self, statement, &params).await })
     }
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 fn storage_err(saga_id: Option<&str>, err: impl std::fmt::Display) -> SagaError {
     SagaError::Storage {
         saga_id: saga_id.map(str::to_string),
@@ -124,7 +79,6 @@ fn storage_err(saga_id: Option<&str>, err: impl std::fmt::Display) -> SagaError 
     }
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 fn serialize_record(record: &SagaRecord) -> Result<(String, String, String), SagaError> {
     let id = Some(record.saga_id.as_str());
     let status_json = serde_json::to_string(&record.status).map_err(|e| storage_err(id, e))?;
@@ -135,7 +89,6 @@ fn serialize_record(record: &SagaRecord) -> Result<(String, String, String), Sag
     Ok((status_json, completed_json, compensated_json))
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 fn decode_record(
     saga_id: String,
     saga_name: String,
@@ -162,32 +115,25 @@ fn decode_record(
     })
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-fn parse_row<'r, R>(row: &'r R) -> Result<SagaRecord, SagaError>
-where
-    R: Row,
-    &'r str: sqlx::ColumnIndex<R>,
-    String: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
-    i64: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
-{
-    let saga_id: String = row.try_get("saga_id").map_err(|e| storage_err(None, e))?;
+fn parse_row(row: &DbRow) -> Result<SagaRecord, SagaError> {
+    let saga_id: String = row.get("saga_id").map_err(|e| storage_err(None, e))?;
     let saga_name: String = row
-        .try_get("saga_name")
+        .get("saga_name")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     let status_json: String = row
-        .try_get("status_json")
+        .get("status_json")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     let completed_json: String = row
-        .try_get("completed_steps_json")
+        .get("completed_steps_json")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     let compensated_json: String = row
-        .try_get("compensated_steps_json")
+        .get("compensated_steps_json")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     let updated_at: i64 = row
-        .try_get("updated_at")
+        .get("updated_at")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     let version: i64 = row
-        .try_get("version")
+        .get("version")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
     decode_record(
         saga_id,
@@ -200,12 +146,182 @@ where
     )
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 fn ttl_millis(ttl: Duration) -> i64 {
     i64::try_from(conservative_lease_deadline(ttl).0).unwrap_or(i64::MAX)
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+fn terminal_param(dialect: SqlDialect, is_terminal: bool) -> DbValue {
+    // Why: each backend's `is_terminal` column has its own type (BOOLEAN,
+    // TINYINT, INTEGER) and the former enum arms bound it accordingly.
+    match dialect {
+        SqlDialect::Postgres => DbValue::from(is_terminal),
+        SqlDialect::MySql => DbValue::from(i8::from(is_terminal)),
+        SqlDialect::Sqlite => DbValue::from(i32::from(is_terminal)),
+    }
+}
+
+/// Per-dialect SQL used by [`SqlSagaStore`].
+#[derive(Clone, Copy)]
+struct SagaSql {
+    schema: &'static str,
+    insert: &'static str,
+    update_cas: &'static str,
+    load: &'static str,
+    list_incomplete: &'static str,
+    acquire_claim: &'static str,
+    renew_claim: &'static str,
+    release_claim: &'static str,
+}
+
+impl SagaSql {
+    fn for_dialect(dialect: SqlDialect) -> Self {
+        match dialect {
+            SqlDialect::Postgres => Self {
+                schema: rume_data::sql::PG_SAGA_SCHEMA,
+                insert: rume_data::sql::PG_SAGA_INSERT,
+                update_cas: rume_data::sql::PG_SAGA_UPDATE_CAS,
+                load: rume_data::sql::PG_SAGA_LOAD,
+                list_incomplete: rume_data::sql::PG_SAGA_LIST_INCOMPLETE,
+                acquire_claim: rume_data::sql::PG_SAGA_ACQUIRE_CLAIM,
+                renew_claim: rume_data::sql::PG_SAGA_RENEW_CLAIM,
+                release_claim: rume_data::sql::PG_SAGA_RELEASE_CLAIM,
+            },
+            SqlDialect::MySql => Self {
+                schema: rume_data::sql::MYSQL_SAGA_SCHEMA,
+                insert: rume_data::sql::MYSQL_SAGA_INSERT,
+                update_cas: rume_data::sql::MYSQL_SAGA_UPDATE_CAS,
+                load: rume_data::sql::MYSQL_SAGA_LOAD,
+                list_incomplete: rume_data::sql::MYSQL_SAGA_LIST_INCOMPLETE,
+                acquire_claim: rume_data::sql::MYSQL_SAGA_ACQUIRE_CLAIM,
+                renew_claim: rume_data::sql::MYSQL_SAGA_RENEW_CLAIM,
+                release_claim: rume_data::sql::MYSQL_SAGA_RELEASE_CLAIM,
+            },
+            SqlDialect::Sqlite => Self {
+                schema: rume_data::sql::SQLITE_SAGA_SCHEMA,
+                insert: rume_data::sql::SQLITE_SAGA_INSERT,
+                update_cas: rume_data::sql::SQLITE_SAGA_UPDATE_CAS,
+                load: rume_data::sql::SQLITE_SAGA_LOAD,
+                list_incomplete: rume_data::sql::SQLITE_SAGA_LIST_INCOMPLETE,
+                acquire_claim: rume_data::sql::SQLITE_SAGA_ACQUIRE_CLAIM,
+                renew_claim: rume_data::sql::SQLITE_SAGA_RENEW_CLAIM,
+                release_claim: rume_data::sql::SQLITE_SAGA_RELEASE_CLAIM,
+            },
+        }
+    }
+}
+
+/// Durable SQL-backed [`SagaStore`] with atomic CAS and lease-fenced execution claims.
+#[derive(Debug, Clone)]
+pub struct SqlSagaStore {
+    executor: Arc<dyn SagaSqlExecutor>,
+    claim_ttl: Duration,
+}
+
+impl SqlSagaStore {
+    /// Creates a SQLite-backed saga store with a 60-second default claim lease TTL.
+    #[cfg(feature = "sqlite")]
+    pub fn sqlite(pool: sqlx::SqlitePool) -> Self {
+        Self::from_database_backend(rume_data::persistence::SqliteBackend::from_pool(pool))
+    }
+
+    /// Creates a PostgreSQL-backed saga store with a 60-second default claim lease TTL.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(pool: sqlx::PgPool) -> Self {
+        Self::from_database_backend(rume_data::persistence::PostgresBackend::from_pool(pool))
+    }
+
+    /// Creates a MySQL-backed saga store with a 60-second default claim lease TTL.
+    #[cfg(feature = "mysql")]
+    pub fn mysql(pool: sqlx::MySqlPool) -> Self {
+        Self::from_database_backend(rume_data::persistence::MysqlBackend::from_pool(pool))
+    }
+
+    fn from_database_backend<B: DatabaseBackend>(backend: B) -> Self {
+        Self {
+            executor: Arc::new(backend),
+            claim_ttl: Duration::from_secs(60),
+        }
+    }
+
+    /// Configures the execution claim lease TTL.
+    pub fn with_claim_ttl(mut self, ttl: Duration) -> Self {
+        self.claim_ttl = ttl;
+        self
+    }
+
+    /// Initializes the `rume_sagas` table and indexes for the configured SQL dialect.
+    pub async fn init_schema(&self) -> Result<(), SagaError> {
+        let schema = SagaSql::for_dialect(self.executor.sql_dialect()).schema;
+        self.executor
+            .execute_sql(schema, Vec::new())
+            .await
+            .map_err(|e| storage_err(None, e))?;
+        Ok(())
+    }
+
+    fn params_insert(&self, values: &SaveParams<'_>) -> Vec<DbValue> {
+        let dialect = self.executor.sql_dialect();
+        let mut params = vec![
+            DbValue::from(values.record.saga_id.as_str()),
+            DbValue::from(values.record.saga_name.as_str()),
+            DbValue::from(values.status_json),
+            DbValue::from(values.completed_json),
+            DbValue::from(values.compensated_json),
+            terminal_param(dialect, values.is_terminal),
+            DbValue::from(values.updated_at),
+            DbValue::from(values.claim_token),
+        ];
+        // Why: MySQL's positional `?` binds `claim_token` twice (column value and
+        // `CASE WHEN ? IS NOT NULL`), then `ttl_ms`; PG/SQLite bind it once.
+        if dialect == SqlDialect::MySql {
+            params.push(DbValue::from(values.claim_token));
+        }
+        params.push(DbValue::from(ttl_millis(self.claim_ttl)));
+        params
+    }
+
+    fn params_update_cas(&self, values: &SaveParams<'_>) -> Vec<DbValue> {
+        let dialect = self.executor.sql_dialect();
+        match dialect {
+            SqlDialect::Postgres | SqlDialect::Sqlite => vec![
+                DbValue::from(values.record.saga_id.as_str()),
+                DbValue::from(values.record.saga_name.as_str()),
+                DbValue::from(values.status_json),
+                DbValue::from(values.completed_json),
+                DbValue::from(values.compensated_json),
+                terminal_param(dialect, values.is_terminal),
+                DbValue::from(values.updated_at),
+                DbValue::from(values.expected_version),
+                DbValue::from(values.claim_token),
+            ],
+            SqlDialect::MySql => vec![
+                DbValue::from(values.record.saga_name.as_str()),
+                DbValue::from(values.status_json),
+                DbValue::from(values.completed_json),
+                DbValue::from(values.compensated_json),
+                terminal_param(dialect, values.is_terminal),
+                DbValue::from(values.updated_at),
+                DbValue::from(values.record.saga_id.as_str()),
+                DbValue::from(values.expected_version),
+                DbValue::from(values.claim_token),
+                DbValue::from(values.claim_token),
+            ],
+        }
+    }
+}
+
+/// Borrowed inputs shared by the insert and CAS parameter builders.
+struct SaveParams<'a> {
+    record: &'a SagaRecord,
+    status_json: &'a str,
+    completed_json: &'a str,
+    compensated_json: &'a str,
+    is_terminal: bool,
+    updated_at: i64,
+    expected_version: i64,
+    claim_token: Option<&'a str>,
+}
+
 impl SagaStore for SqlSagaStore {
     fn save_record_cas(
         &self,
@@ -228,119 +344,28 @@ impl SagaStore for SqlSagaStore {
             let is_terminal = record.status.is_terminal();
             let updated_at = i64::try_from(record.updated_at).unwrap_or(i64::MAX);
             let expected_ver = i64::try_from(expected_version).unwrap_or(i64::MAX);
+            let sql = SagaSql::for_dialect(self.executor.sql_dialect());
+            let values = SaveParams {
+                record: &record,
+                status_json: &status_json,
+                completed_json: &completed_json,
+                compensated_json: &compensated_json,
+                is_terminal,
+                updated_at,
+                expected_version: expected_ver,
+                claim_token: claim_token.as_deref(),
+            };
 
-            let rows_affected = match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, claim_ttl } => {
-                    let is_term_int = i32::from(is_terminal);
-                    if expected_version == 0 {
-                        sqlx::query(rume_data::sql::SQLITE_SAGA_INSERT)
-                            .bind(&record.saga_id)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_term_int)
-                            .bind(updated_at)
-                            .bind(claim_token.as_deref())
-                            .bind(ttl_millis(*claim_ttl))
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    } else {
-                        sqlx::query(rume_data::sql::SQLITE_SAGA_UPDATE_CAS)
-                            .bind(&record.saga_id)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_term_int)
-                            .bind(updated_at)
-                            .bind(expected_ver)
-                            .bind(claim_token.as_deref())
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    }
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, claim_ttl } => {
-                    if expected_version == 0 {
-                        sqlx::query(rume_data::sql::PG_SAGA_INSERT)
-                            .bind(&record.saga_id)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_terminal)
-                            .bind(updated_at)
-                            .bind(claim_token.as_deref())
-                            .bind(ttl_millis(*claim_ttl))
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    } else {
-                        sqlx::query(rume_data::sql::PG_SAGA_UPDATE_CAS)
-                            .bind(&record.saga_id)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_terminal)
-                            .bind(updated_at)
-                            .bind(expected_ver)
-                            .bind(claim_token.as_deref())
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    }
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, claim_ttl } => {
-                    let is_term_int = i8::from(is_terminal);
-                    if expected_version == 0 {
-                        // Why: MySQL positional `?` binds `claim_token` twice (once for the
-                        // column value and once for `CASE WHEN ? IS NOT NULL`), then `ttl_ms`.
-                        sqlx::query(rume_data::sql::MYSQL_SAGA_INSERT)
-                            .bind(&record.saga_id)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_term_int)
-                            .bind(updated_at)
-                            .bind(claim_token.as_deref())
-                            .bind(claim_token.as_deref())
-                            .bind(ttl_millis(*claim_ttl))
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    } else {
-                        // Why: MySQL uses positional `?` placeholders, so `SET` columns precede `WHERE`,
-                        // `claim_token` is bound twice for `(? IS NULL OR (claim_token = ? AND claim_expires_at > ...))`,
-                        // and lease freshness is evaluated against the DB server clock (`RC-01`).
-                        sqlx::query(rume_data::sql::MYSQL_SAGA_UPDATE_CAS)
-                            .bind(&record.saga_name)
-                            .bind(&status_json)
-                            .bind(&completed_json)
-                            .bind(&compensated_json)
-                            .bind(is_term_int)
-                            .bind(updated_at)
-                            .bind(&record.saga_id)
-                            .bind(expected_ver)
-                            .bind(claim_token.as_deref())
-                            .bind(claim_token.as_deref())
-                            .execute(pool)
-                            .await
-                            .map_err(|e| storage_err(Some(&record.saga_id), e))?
-                            .rows_affected()
-                    }
-                }
+            let rows_affected = if expected_version == 0 {
+                self.executor
+                    .execute_sql(sql.insert, self.params_insert(&values))
+                    .await
+                    .map_err(|e| storage_err(Some(&record.saga_id), e))?
+            } else {
+                self.executor
+                    .execute_sql(sql.update_cas, self.params_update_cas(&values))
+                    .await
+                    .map_err(|e| storage_err(Some(&record.saga_id), e))?
             };
 
             if rows_affected == 0 {
@@ -373,66 +398,25 @@ impl SagaStore for SqlSagaStore {
     fn load_record(&self, saga_id: &str) -> BoxFuture<'_, Result<Option<SagaRecord>, SagaError>> {
         let saga_id = saga_id.to_string();
         Box::pin(async move {
-            match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, .. } => {
-                    let row = sqlx::query(rume_data::sql::SQLITE_SAGA_LOAD)
-                        .bind(&saga_id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                    row.as_ref().map(parse_row).transpose()
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, .. } => {
-                    let row = sqlx::query(rume_data::sql::PG_SAGA_LOAD)
-                        .bind(&saga_id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                    row.as_ref().map(parse_row).transpose()
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, .. } => {
-                    let row = sqlx::query(rume_data::sql::MYSQL_SAGA_LOAD)
-                        .bind(&saga_id)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                    row.as_ref().map(parse_row).transpose()
-                }
-            }
+            let sql = SagaSql::for_dialect(self.executor.sql_dialect());
+            let row = self
+                .executor
+                .fetch_optional_sql(sql.load, vec![DbValue::from(saga_id.as_str())])
+                .await
+                .map_err(|e| storage_err(Some(&saga_id), e))?;
+            row.as_ref().map(parse_row).transpose()
         })
     }
 
     fn list_incomplete(&self) -> BoxFuture<'_, Result<Vec<SagaRecord>, SagaError>> {
         Box::pin(async move {
-            match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, .. } => {
-                    let rows = sqlx::query(rume_data::sql::SQLITE_SAGA_LIST_INCOMPLETE)
-                        .fetch_all(pool)
-                        .await
-                        .map_err(|e| storage_err(None, e))?;
-                    rows.iter().map(parse_row).collect()
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, .. } => {
-                    let rows = sqlx::query(rume_data::sql::PG_SAGA_LIST_INCOMPLETE)
-                        .fetch_all(pool)
-                        .await
-                        .map_err(|e| storage_err(None, e))?;
-                    rows.iter().map(parse_row).collect()
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, .. } => {
-                    let rows = sqlx::query(rume_data::sql::MYSQL_SAGA_LIST_INCOMPLETE)
-                        .fetch_all(pool)
-                        .await
-                        .map_err(|e| storage_err(None, e))?;
-                    rows.iter().map(parse_row).collect()
-                }
-            }
+            let sql = SagaSql::for_dialect(self.executor.sql_dialect());
+            let rows = self
+                .executor
+                .fetch_all_sql(sql.list_incomplete, Vec::new())
+                .await
+                .map_err(|e| storage_err(None, e))?;
+            rows.iter().map(parse_row).collect()
         })
     }
 
@@ -440,42 +424,26 @@ impl SagaStore for SqlSagaStore {
         let saga_id = saga_id.to_string();
         Box::pin(async move {
             let token = uuid::Uuid::new_v4().to_string();
-            let rows_affected = match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, claim_ttl } => {
-                    sqlx::query(rume_data::sql::SQLITE_SAGA_ACQUIRE_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&token)
-                        .bind(ttl_millis(*claim_ttl))
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, claim_ttl } => {
-                    sqlx::query(rume_data::sql::PG_SAGA_ACQUIRE_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&token)
-                        .bind(ttl_millis(*claim_ttl))
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, claim_ttl } => {
-                    // Why: MySQL positional `?` binds `claim_token`, `ttl_ms`, then `saga_id`.
-                    sqlx::query(rume_data::sql::MYSQL_SAGA_ACQUIRE_CLAIM)
-                        .bind(&token)
-                        .bind(ttl_millis(*claim_ttl))
-                        .bind(&saga_id)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
+            let dialect = self.executor.sql_dialect();
+            let sql = SagaSql::for_dialect(dialect);
+            let params = match dialect {
+                SqlDialect::Postgres | SqlDialect::Sqlite => vec![
+                    DbValue::from(saga_id.as_str()),
+                    DbValue::from(token.as_str()),
+                    DbValue::from(ttl_millis(self.claim_ttl)),
+                ],
+                // Why: MySQL positional `?` binds `claim_token`, `ttl_ms`, then `saga_id`.
+                SqlDialect::MySql => vec![
+                    DbValue::from(token.as_str()),
+                    DbValue::from(ttl_millis(self.claim_ttl)),
+                    DbValue::from(saga_id.as_str()),
+                ],
             };
+            let rows_affected = self
+                .executor
+                .execute_sql(sql.acquire_claim, params)
+                .await
+                .map_err(|e| storage_err(Some(&saga_id), e))?;
 
             if rows_affected == 0 {
                 return Err(SagaError::Storage {
@@ -495,57 +463,32 @@ impl SagaStore for SqlSagaStore {
         let saga_id = saga_id.to_string();
         let claim_token = claim_token.to_string();
         Box::pin(async move {
-            let rows_affected = match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, claim_ttl } => {
-                    sqlx::query(rume_data::sql::SQLITE_SAGA_RENEW_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .bind(ttl_millis(*claim_ttl))
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, claim_ttl } => {
-                    sqlx::query(rume_data::sql::PG_SAGA_RENEW_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .bind(ttl_millis(*claim_ttl))
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, claim_ttl } => {
-                    // Why: MySQL positional `?` binds `ttl_ms`, `saga_id`, then `claim_token`;
-                    // lease expiry comparison uses the DB server clock (`RC-01`).
-                    sqlx::query(rume_data::sql::MYSQL_SAGA_RENEW_CLAIM)
-                        .bind(ttl_millis(*claim_ttl))
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?
-                        .rows_affected()
-                }
+            let dialect = self.executor.sql_dialect();
+            let sql = SagaSql::for_dialect(dialect);
+            let params = match dialect {
+                SqlDialect::Postgres | SqlDialect::Sqlite => vec![
+                    DbValue::from(saga_id.as_str()),
+                    DbValue::from(claim_token.as_str()),
+                    DbValue::from(ttl_millis(self.claim_ttl)),
+                ],
+                // Why: MySQL positional `?` binds `ttl_ms`, `saga_id`, then `claim_token`.
+                SqlDialect::MySql => vec![
+                    DbValue::from(ttl_millis(self.claim_ttl)),
+                    DbValue::from(saga_id.as_str()),
+                    DbValue::from(claim_token.as_str()),
+                ],
             };
-
+            let rows_affected = self
+                .executor
+                .execute_sql(sql.renew_claim, params)
+                .await
+                .map_err(|e| storage_err(Some(&saga_id), e))?;
             Ok(rows_affected > 0)
         })
     }
 
     fn claim_ttl(&self) -> Option<Duration> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite { claim_ttl, .. } => Some(*claim_ttl),
-            #[cfg(feature = "postgres")]
-            Self::Postgres { claim_ttl, .. } => Some(*claim_ttl),
-            #[cfg(feature = "mysql")]
-            Self::Mysql { claim_ttl, .. } => Some(*claim_ttl),
-        }
+        Some(self.claim_ttl)
     }
 
     fn release_execution(
@@ -556,35 +499,17 @@ impl SagaStore for SqlSagaStore {
         let saga_id = saga_id.to_string();
         let claim_token = claim_token.to_string();
         Box::pin(async move {
-            match self {
-                #[cfg(feature = "sqlite")]
-                Self::Sqlite { pool, .. } => {
-                    sqlx::query(rume_data::sql::SQLITE_SAGA_RELEASE_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                }
-                #[cfg(feature = "postgres")]
-                Self::Postgres { pool, .. } => {
-                    sqlx::query(rume_data::sql::PG_SAGA_RELEASE_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                }
-                #[cfg(feature = "mysql")]
-                Self::Mysql { pool, .. } => {
-                    sqlx::query(rume_data::sql::MYSQL_SAGA_RELEASE_CLAIM)
-                        .bind(&saga_id)
-                        .bind(&claim_token)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| storage_err(Some(&saga_id), e))?;
-                }
-            }
+            let sql = SagaSql::for_dialect(self.executor.sql_dialect());
+            self.executor
+                .execute_sql(
+                    sql.release_claim,
+                    vec![
+                        DbValue::from(saga_id.as_str()),
+                        DbValue::from(claim_token.as_str()),
+                    ],
+                )
+                .await
+                .map_err(|e| storage_err(Some(&saga_id), e))?;
             Ok(())
         })
     }
