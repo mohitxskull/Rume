@@ -251,6 +251,9 @@ impl<S: Store> JobHandler<AdvanceJob> for WorkflowWorker<S> {
 mod tests {
     use std::sync::Mutex;
 
+    // Why: needed for trait-method resolution on the MSRV toolchain;
+    // newer compilers resolve it without the import.
+    #[allow(unused_imports)]
     use rume_messaging::jobs::JobHandler as _;
     use serde::{Deserialize, Serialize};
 

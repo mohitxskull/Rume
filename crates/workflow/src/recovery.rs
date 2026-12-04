@@ -257,12 +257,23 @@ mod tests {
 
     impl WorkflowScheduler for RecordingScheduler {
         fn schedule(&self, job: AdvanceJob, delay: Duration) -> BoxFuture<'_, Result<(), String>> {
-            let fails = self
-                .remaining_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                    remaining.checked_sub(1)
-                })
-                .is_ok();
+            // Why: a compare-exchange loop instead of `fetch_update`, which
+            // newer compilers deprecate but the MSRV toolchain still requires.
+            let mut current = self.remaining_failures.load(Ordering::SeqCst);
+            let fails = loop {
+                if current == 0 {
+                    break false;
+                }
+                match self.remaining_failures.compare_exchange(
+                    current,
+                    current - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => current = actual,
+                }
+            };
             if !fails {
                 self.scheduled.lock().unwrap().push((job, delay));
             }

@@ -11,6 +11,18 @@ use crate::error::DocsError;
 use crate::index::{DocsIndex, MAX_RESPONSE_BYTES};
 use crate::tools;
 
+/// Maximum accepted JSON-RPC request size before parsing.
+///
+/// Bounds memory use for both stdio lines and HTTP bodies; larger frames get a
+/// JSON-RPC parse error instead of being deserialized.
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn parse_error(message: impl Into<String>) -> String {
+    Response::failure(Id::Null, &McpError::Parse(message.into()))
+        .into_value()
+        .to_string()
+}
+
 /// Outcome of one HTTP POST carrying a JSON-RPC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpReply {
@@ -51,6 +63,12 @@ impl DocsMcpServer {
     /// Returns `None` for notifications and batches made only of
     /// notifications.
     pub async fn handle_line(&self, line: &str) -> Option<String> {
+        if line.len() > MAX_REQUEST_BYTES {
+            return Some(parse_error("request exceeds MAX_REQUEST_BYTES"));
+        }
+        // Untrusted by design: this is a JSON-RPC front door. The dispatcher
+        // validates every method, parameter, and path after parsing, and all
+        // responses are bounded.
         let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
@@ -100,6 +118,11 @@ impl DocsMcpServer {
     /// Invalid JSON is classified as [`HttpReply::BadRequest`] so an HTTP
     /// transport can answer `400` while still returning a JSON-RPC parse error.
     pub async fn handle_http(&self, body: &str) -> HttpReply {
+        if body.len() > MAX_REQUEST_BYTES {
+            return HttpReply::BadRequest(parse_error("request exceeds MAX_REQUEST_BYTES"));
+        }
+        // Untrusted by design: HTTP JSON-RPC input. `handle_value` validates the
+        // envelope and every method/parameter, and responses are bounded.
         match serde_json::from_str::<Value>(body) {
             Err(error) => HttpReply::BadRequest(
                 Response::failure(Id::Null, &McpError::Parse(error.to_string()))

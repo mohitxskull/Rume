@@ -279,8 +279,7 @@ impl HealthChecks {
 
     /// Run all checks concurrently without cache interaction.
     async fn execute_checks(&self) -> HealthReport {
-        let mut handles: Vec<(String, tokio::task::JoinHandle<HealthCheckResult>)> =
-            Vec::with_capacity(self.checks.len());
+        let mut handles: Vec<(String, tokio::task::JoinHandle<HealthCheckResult>)> = Vec::new();
         for check in &self.checks {
             let name = check.name().to_string();
             let check = Arc::clone(check);
