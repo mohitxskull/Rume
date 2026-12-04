@@ -79,8 +79,37 @@ pub struct OpsAuth {
 
 #[derive(Clone)]
 enum OpsAuthSource {
-    Bearer(String),
+    Bearer(OpsToken),
     Custom(std::sync::Arc<dyn OpsAuthorizer>),
+}
+
+/// Ops bearer token that redacts itself in `Debug` and zeroizes on drop.
+///
+/// Why: `rume-app` has no direct `secrecy`/`zeroize` dependency, so this is
+/// the minimal in-crate equivalent of `SecretString`/`Zeroizing`.
+#[derive(Clone)]
+struct OpsToken(Vec<u8>);
+
+impl OpsToken {
+    fn new(token: impl Into<String>) -> Self {
+        Self(token.into().into_bytes())
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OpsToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for OpsToken {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
 }
 
 impl std::fmt::Debug for OpsAuth {
@@ -96,7 +125,7 @@ impl OpsAuth {
     /// Requires `Authorization: Bearer <token>`.
     pub fn bearer(token: impl Into<String>) -> Self {
         Self {
-            source: OpsAuthSource::Bearer(token.into()),
+            source: OpsAuthSource::Bearer(OpsToken::new(token)),
         }
     }
 
@@ -454,6 +483,18 @@ mod tests {
             .header(AUTHORIZATION, "Bearer secret-token")
             .body(Body::empty())
             .expect("request")
+    }
+
+    #[test]
+    fn bearer_token_is_redacted_in_debug() {
+        let auth = OpsAuth::bearer("super-secret-ops-token");
+        let rendered = format!("{auth:?}");
+        assert_eq!(rendered, "OpsAuth::Bearer(<redacted>)");
+        assert!(!rendered.contains("super-secret-ops-token"));
+
+        let token = OpsToken::new("another-secret");
+        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert_eq!(token.as_bytes(), b"another-secret");
     }
 
     #[test]

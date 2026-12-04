@@ -4,9 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use axum::http::{HeaderMap, Request as HttpRequest};
+use axum::http::Request as HttpRequest;
 use rume_foundation::RequestId;
 use rume_observability::TraceContext;
+use rume_observability::layer::extract_request_context;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
@@ -33,22 +34,11 @@ pub struct RumeTraceInterceptor;
 
 impl RumeTraceInterceptor {
     /// Extracts a [`TraceContext`] from gRPC [`MetadataMap`] if a valid `traceparent` is present.
+    ///
+    /// Delegates to the shared [`extract_request_context`] so gRPC and HTTP
+    /// validate W3C headers identically.
     pub fn extract_from_metadata(metadata: &MetadataMap) -> Option<TraceContext> {
-        let traceparent = metadata.get("traceparent")?.to_str().ok()?.trim();
-        if !TraceContext::is_valid_traceparent(traceparent) {
-            return None;
-        }
-        let tracestate = metadata
-            .get("tracestate")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        Some(TraceContext {
-            traceparent: traceparent.to_string(),
-            tracestate,
-        })
+        extract_request_context(&metadata.clone().into_headers()).trace
     }
 
     /// Injects a [`TraceContext`] into gRPC [`MetadataMap`].
@@ -64,13 +54,10 @@ impl RumeTraceInterceptor {
     }
 
     /// Extracts a validated [`RequestId`] from gRPC [`MetadataMap`] (`x-request-id`).
+    ///
+    /// Delegates to the shared [`extract_request_context`].
     pub fn extract_request_id(metadata: &MetadataMap) -> Option<RequestId> {
-        metadata
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| rume_observability::is_valid_request_id(s))
-            .map(RequestId::from)
+        extract_request_context(&metadata.clone().into_headers()).request_id
     }
 
     /// Injects a [`RequestId`] into gRPC [`MetadataMap`] (`x-request-id`).
@@ -96,32 +83,6 @@ impl Interceptor for RumeTraceInterceptor {
         req.extensions_mut().insert(request_id);
         Ok(req)
     }
-}
-
-fn extract_trace_context_from_headers(headers: &HeaderMap) -> Option<TraceContext> {
-    let traceparent = headers.get("traceparent")?.to_str().ok()?.trim();
-    if !TraceContext::is_valid_traceparent(traceparent) {
-        return None;
-    }
-    let tracestate = headers
-        .get("tracestate")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Some(TraceContext {
-        traceparent: traceparent.to_string(),
-        tracestate,
-    })
-}
-
-fn extract_request_id_from_headers(headers: &HeaderMap) -> Option<RequestId> {
-    headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| rume_observability::is_valid_request_id(s))
-        .map(RequestId::from)
 }
 
 /// Tower [`Layer`] that extracts W3C `traceparent`/`tracestate` and `x-request-id` from
@@ -162,18 +123,19 @@ where
         // Why: preserve `TraceContext` and `RequestId` already inserted by an outer
         // `ObservabilityLayer` before falling back to raw HTTP headers or generating fresh IDs
         // so HTTP-layer logs/spans and gRPC handler logs/spans correlate under one ID (`RC-07`).
+        let request_context = extract_request_context(req.headers());
         let tc = req
             .extensions()
             .get::<TraceContext>()
             .cloned()
             .or_else(TraceContext::current)
-            .or_else(|| extract_trace_context_from_headers(req.headers()))
+            .or(request_context.trace)
             .unwrap_or_else(TraceContext::generate);
         let request_id = req
             .extensions()
             .get::<RequestId>()
             .cloned()
-            .or_else(|| extract_request_id_from_headers(req.headers()))
+            .or(request_context.request_id)
             .unwrap_or_else(RequestId::generate);
 
         let span = tracing::info_span!(
@@ -272,5 +234,28 @@ mod tests {
             Some(outer_tp),
             "TraceContext::current() inside gRPC handler must match ObservabilityLayer"
         );
+    }
+
+    #[test]
+    fn metadata_extraction_matches_the_shared_header_context() {
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut metadata = MetadataMap::new();
+        metadata.insert("traceparent", traceparent.parse().unwrap());
+        metadata.insert("tracestate", "vendor=value".parse().unwrap());
+        metadata.insert("x-request-id", "req-123".parse().unwrap());
+
+        let shared = extract_request_context(&metadata.clone().into_headers());
+
+        assert_eq!(
+            RumeTraceInterceptor::extract_from_metadata(&metadata),
+            shared.trace.clone()
+        );
+        assert_eq!(
+            RumeTraceInterceptor::extract_request_id(&metadata),
+            shared.request_id.clone()
+        );
+        let trace = shared.trace.expect("valid traceparent");
+        assert_eq!(trace.traceparent, traceparent);
+        assert_eq!(trace.tracestate.as_deref(), Some("vendor=value"));
     }
 }
