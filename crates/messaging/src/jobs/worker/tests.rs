@@ -203,17 +203,17 @@ async fn worker_drain_while_dequeue_blocked_does_not_start_job_and_defers_withou
     });
 
     let worker = JobWorker::new(queue.clone(), Arc::new(registry));
+    let drain_worker = worker.clone();
     let handle = worker.start();
 
     // 1. Wait until the worker has entered dequeue_for and is actively suspended
     enter_rx.recv().await.expect("worker entered dequeue_for");
 
     // 2. Concurrently initiate drain
-    let drain_worker = worker.clone();
     let drain_task = tokio::spawn(async move { drain_worker.drain(Duration::from_secs(2)).await });
 
     // Wait deterministically until `drain` sets `is_stopping`
-    while !worker.is_stopping.load(Ordering::SeqCst) {
+    while !handle.is_stopping.load(Ordering::SeqCst) {
         tokio::task::yield_now().await;
     }
 
@@ -1874,7 +1874,8 @@ async fn worker_fast_completing_job_never_leaks_abort_handle() {
     let started = hanging_started.notified();
     tokio::pin!(started);
     started.as_mut().enable();
-    let handle = worker.start();
+    // The probe below inspects the live worker, so start a clone.
+    let handle = worker.clone().start();
 
     tokio::time::timeout(Duration::from_secs(5), started)
         .await
@@ -2753,6 +2754,7 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
         Duration::from_millis(10),
     );
 
+    let stopping = Arc::clone(&worker.is_stopping);
     let handle = worker.start();
 
     // Wait for the in-flight job to start and for at least one worker heartbeat.
@@ -2770,7 +2772,7 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
     });
 
     // Wait deterministically until drain has actually started before sampling the beats.
-    while !worker.is_stopping.load(Ordering::SeqCst) {
+    while !stopping.load(Ordering::SeqCst) {
         tokio::task::yield_now().await;
     }
     let beats_at_drain = heartbeat.beats.load(Ordering::SeqCst);

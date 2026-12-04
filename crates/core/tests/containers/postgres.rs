@@ -1628,7 +1628,8 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    let handle = worker.start();
+    // The assertions below inspect the worker after shutdown, so start a clone.
+    let handle = worker.clone().start();
 
     // Enqueue the long-running job
     queue

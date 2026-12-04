@@ -121,8 +121,8 @@ async fn test_workbench_deployment_validation_multi_instance_concurrent_tenants_
             Arc::clone(&idempotency_store) as Arc<dyn rume::jobs::IdempotencyStore>
         );
 
-    let worker1_handle = worker1.start();
-    let worker2_handle = worker2.start();
+    let worker1_handle = worker1.clone().start();
+    let worker2_handle = worker2.clone().start();
 
     // =========================================================================
     // 3. Multiple Outbox Relays Competing on SKIP LOCKED with Separate DB Pools
@@ -185,8 +185,12 @@ async fn test_workbench_deployment_validation_multi_instance_concurrent_tenants_
         }
     });
 
-    let _relay1_handle = relay1.start(Duration::from_millis(50));
-    let _relay2_handle = relay2.start(Duration::from_millis(50));
+    let _relay1_handle = relay1
+        .clone()
+        .start_with_interval(Duration::from_millis(50));
+    let _relay2_handle = relay2
+        .clone()
+        .start_with_interval(Duration::from_millis(50));
 
     // =========================================================================
     // 4. Two Application Instances with Multi-Tenant Routing and Independent Pools

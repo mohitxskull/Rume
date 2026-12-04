@@ -88,7 +88,7 @@ async fn job_success_and_retry_backoff() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     let job_id = queue
         .enqueue(SendEmailJob {
@@ -109,7 +109,7 @@ async fn job_success_and_retry_backoff() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
     assert_eq!(queue.dead_letter_count().await.unwrap(), 0);
 
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +149,7 @@ async fn fatal_failure_moves_immediately_to_dlq() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     queue
         .enqueue(FatalFailingJob {
@@ -166,7 +166,7 @@ async fn fatal_failure_moves_immediately_to_dlq() {
     assert_eq!(queue.dead_letter_count().await.unwrap(), 1);
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,7 +216,7 @@ async fn max_retries_exhausted_moves_to_dlq() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     queue.enqueue(AlwaysFailingJob).await.unwrap();
 
@@ -232,7 +232,7 @@ async fn max_retries_exhausted_moves_to_dlq() {
     assert_eq!(queue.dead_letter_count().await.unwrap(), 1);
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ async fn worker_graceful_drain_waits_for_in_flight_jobs() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     // Enqueue job that takes 80ms
     queue.enqueue(SlowJob { duration_ms: 80 }).await.unwrap();
@@ -288,7 +288,7 @@ async fn worker_graceful_drain_waits_for_in_flight_jobs() {
     assert_eq!(finished.load(Ordering::SeqCst), 0);
 
     // Initiate drain: should wait for in-flight job to finish
-    let drained = worker.drain(Duration::from_millis(300)).await;
+    let drained = worker_handle.try_shutdown(Duration::from_millis(300)).await;
     assert!(drained);
     assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
@@ -328,7 +328,7 @@ async fn worker_panic_does_not_leak_in_flight_count() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     queue.enqueue(PanickingJob).await.unwrap();
 
@@ -337,7 +337,7 @@ async fn worker_panic_does_not_leak_in_flight_count() {
 
     // Drain should succeed without hanging because RAII guard decremented in_flight_count.
     // Use a generous bounded wait: 200ms was too tight under loaded shared-container CI.
-    let drained = worker.drain(Duration::from_secs(5)).await;
+    let drained = worker_handle.try_shutdown(Duration::from_secs(5)).await;
     assert!(drained);
 
     // Durable queue invariant: panicked job must not be orphaned in 'in_flight'
@@ -386,7 +386,7 @@ async fn job_timeout_is_enforced() {
     registry.register(TimeoutJobHandler);
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     queue.enqueue(TimeoutJob).await.unwrap();
 
@@ -399,7 +399,7 @@ async fn job_timeout_is_enforced() {
     }
 
     assert_eq!(queue.dead_letter_count().await.unwrap(), 1);
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[tokio::test]
@@ -445,13 +445,13 @@ async fn worker_concurrency_is_bounded() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry)).with_concurrency(2);
-    worker.start();
+    let mut worker_handle = worker.start();
 
     for _ in 0..6 {
         queue.enqueue(BoundJob).await.unwrap();
     }
 
-    let drained = worker.drain(Duration::from_millis(600)).await;
+    let drained = worker_handle.try_shutdown(Duration::from_millis(600)).await;
     assert!(drained);
     assert!(
         max_observed.load(Ordering::SeqCst) <= 2,

@@ -30,8 +30,8 @@ pub struct OutboxRelay<R: OutboxRepository> {
     total_purged: Arc<AtomicU64>,
     last_error: Arc<RwLock<Option<String>>>,
     // Why: `watch::Sender<bool>` latches shutdown state (`false` -> `true`) so
-    // `start_sweeper` and `start_with_config` cannot miss a shutdown signal sent
-    // while `sweep_published` or `poll_and_dispatch` is in-flight.
+    // `start_sweeper` and `start` cannot miss a shutdown signal sent while
+    // `sweep_published` or `poll_and_dispatch` is in-flight.
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -485,15 +485,8 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         RelayHealthCheck::new(name, self.clone())
     }
 
-    /// Spawns the background polling loop using configured interval and batch size.
-    ///
-    /// ## Supervision & Health Guarantees
-    /// The returned [`tokio::task::JoinHandle`] supervises background task lifecycle (e.g., detecting panics
-    /// or explicitly aborting the polling task). The polling loop treats transient database or broker errors
-    /// as retryable conditions, continuing to poll without terminating the task.
-    ///
-    /// To monitor operational health, inspect [`OutboxRelay::status`] or register [`OutboxRelay::health_check`].
-    pub fn start_with_config(&self) -> tokio::task::JoinHandle<()> {
+    /// Spawns the background polling loop using the configured interval and batch size.
+    fn spawn_poll_loop(&self) -> tokio::task::JoinHandle<()> {
         let relay = self.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
@@ -533,36 +526,25 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         })
     }
 
-    /// Spawns the background polling loop with explicit interval.
+    /// Consumes the relay, starts its polling loop with the configured interval, and
+    /// returns a supervising handle.
     ///
-    /// Returns a [`tokio::task::JoinHandle`] enabling background task supervision and cancellation.
-    /// Prefer [`Self::start_owned`] when the relay is not needed afterwards: its
-    /// [`OutboxRelayHandle`] bounds drain plus join with one timeout budget.
-    pub fn start(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
-        let mut config = self.config.clone();
-        config.poll_interval = interval;
-        let mut relay = self.clone();
-        relay.config = config;
-        relay.start_with_config()
+    /// The handle owns the two-phase shutdown (stop polling, drain, join) under one
+    /// timeout budget. Starting is consuming, so a relay cannot be started twice;
+    /// clone it before starting if another owner is genuinely needed.
+    pub fn start(self) -> OutboxRelayHandle<R> {
+        let task = self.spawn_poll_loop();
+        OutboxRelayHandle::new(self, task)
     }
 
-    /// Consumes the relay, spawns the polling loop with explicit interval, and returns a
+    /// Consumes the relay, starts its polling loop with `interval`, and returns a
     /// supervising handle.
-    pub fn start_owned(self, interval: Duration) -> OutboxRelayHandle<R> {
+    pub fn start_with_interval(self, interval: Duration) -> OutboxRelayHandle<R> {
         let mut config = self.config.clone();
         config.poll_interval = interval;
         let mut relay = self;
         relay.config = config;
-        relay.into_handle()
-    }
-
-    /// Consumes the relay, spawns the polling loop with the configured interval, and
-    /// returns a supervising handle.
-    pub fn into_handle(self) -> OutboxRelayHandle<R> {
-        // Why: `start_with_config` only borrows the relay to spawn a clone; once the
-        // task exists, moving `self` into the handle lets shutdown drain and join it.
-        let task = self.start_with_config();
-        OutboxRelayHandle::new(self, task)
+        relay.start()
     }
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.

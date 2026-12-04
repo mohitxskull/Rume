@@ -47,7 +47,7 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
         Box::pin(async move {
             // Why: `OutboxRelayHandle` owns drain plus join under ONE absolute deadline;
             // applying `timeout` to each step separately could take up to `2 * timeout`.
-            let handle = relay.start_owned(interval);
+            let handle = relay.start_with_interval(interval);
             let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
             Ok(RuntimeHandle::monitored(
                 "outbox-relay",

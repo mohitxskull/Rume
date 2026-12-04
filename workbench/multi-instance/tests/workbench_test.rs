@@ -87,7 +87,7 @@ async fn test_workbench_full_lifecycle_multitenant_outbox_jobs_and_drain() {
     registry.register(notification_handler.clone());
 
     let worker = JobWorker::new(Arc::clone(&job_queue), Arc::new(registry));
-    let worker_handle = worker.start();
+    let worker_handle = worker.clone().start();
 
     // =========================================================================
     // 3. Outbox Relay Setup (Dispatches IssueCreatedEvent -> SendNotificationJob)
@@ -120,7 +120,7 @@ async fn test_workbench_full_lifecycle_multitenant_outbox_jobs_and_drain() {
             Ok(())
         }
     });
-    let _relay_handle = relay.start(Duration::from_millis(50));
+    let _relay_handle = relay.clone().start_with_interval(Duration::from_millis(50));
 
     // Verify initial relay health
     let relay_hc = relay.health_check("outbox_relay");

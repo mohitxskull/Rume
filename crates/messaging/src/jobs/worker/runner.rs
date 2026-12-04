@@ -273,23 +273,17 @@ impl<Q: JobQueue> JobWorker<Q> {
         self.lost_leases.load(Ordering::Relaxed)
     }
 
-    /// Spawns the background execution loop into the current async runtime.
+    /// Consumes the worker, spawns its background loops, and returns the supervising handle.
     ///
     /// Returns a [`WorkerHandle`] providing lifecycle supervision, status queries,
     /// and graceful awaitable shutdown across execution, heartbeat, and recovery tasks.
     ///
-    /// This borrows the worker so it stays usable (for example for
-    /// [`JobWorker::drain`]); [`JobWorker::start_owned`] is the consuming form.
-    pub fn start(&self) -> WorkerHandle {
-        self.clone().start_owned()
-    }
-
-    /// Consumes the worker, spawns its background loops, and returns the supervising handle.
-    ///
     /// The handle owns the two-phase shutdown: polling stops first, while worker
     /// heartbeats and abandoned-job recovery keep running until in-flight jobs
-    /// drain, then everything is stopped and joined.
-    pub fn start_owned(self) -> WorkerHandle {
+    /// drain, then everything is stopped and joined. Starting is consuming, so a
+    /// worker cannot be started twice; clone it before starting if another owner
+    /// is genuinely needed.
+    pub fn start(self) -> WorkerHandle {
         // Why: snapshot `worker_id` per `start()` invocation so cloning a running
         // `JobWorker` and calling `.with_worker_id(...)` on the clone never mutates
         // the live polling or heartbeat tasks of the already-started worker.
@@ -1365,7 +1359,7 @@ impl<Q: JobQueue> rume_foundation::runtime::RuntimeService for JobWorker<Q> {
         Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
     > {
         Box::pin(async move {
-            let handle = JobWorker::start(self);
+            let handle = self.clone().start();
             let (status_tx, status_rx) =
                 tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
             Ok(rume_foundation::runtime::RuntimeHandle::monitored(

@@ -229,7 +229,7 @@ async fn test_worker_idempotency_deduplication() {
     let worker =
         rume::jobs::JobWorker::new(std::sync::Arc::clone(&queue), std::sync::Arc::new(registry))
             .with_idempotency_store(idempotency_store);
-    worker.start();
+    let mut worker_handle = worker.start();
 
     // Enqueue job with same idempotency key twice
     queue
@@ -266,7 +266,7 @@ async fn test_worker_idempotency_deduplication() {
         1
     );
 
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
             Duration::from_millis(100),
         )
         .with_abandoned_recovery(Duration::from_millis(100));
-    worker1.start();
+    let mut worker1_handle = worker1.start();
 
     // Verify worker 1 registered heartbeat
     let mut alive = false;
@@ -348,5 +348,7 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
     assert_eq!(queue.dead_letter_count().await.unwrap(), 0);
 
-    let _ = worker1.drain(Duration::from_millis(200)).await;
+    let _ = worker1_handle
+        .try_shutdown(Duration::from_millis(200))
+        .await;
 }
