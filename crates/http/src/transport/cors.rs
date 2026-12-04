@@ -62,6 +62,12 @@ pub struct CorsConfig {
 
 impl CorsConfig {
     /// Creates a default fail-closed CORS configuration denying all cross-origin requests.
+    ///
+    /// ```
+    /// use rume_http::transport::CorsConfig;
+    ///
+    /// let _cors = CorsConfig::new().allow_origin("https://example.com");
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
