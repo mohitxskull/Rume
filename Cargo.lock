@@ -6040,6 +6040,7 @@ dependencies = [
  "rume-foundation",
  "rume-http",
  "rume-macros",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

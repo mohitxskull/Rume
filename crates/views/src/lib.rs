@@ -62,6 +62,7 @@ pub mod component;
 pub mod context;
 pub mod fragment;
 pub mod html;
+pub mod island;
 pub mod live;
 pub mod stream;
 pub mod view;
@@ -70,6 +71,7 @@ pub use component::{AsyncComponent, Component, ComponentFuture, ViewError};
 pub use context::ViewContext;
 pub use fragment::Fragment;
 pub use html::{Html, escape_attribute, escape_text};
+pub use island::{Island, IslandAssets, IslandError, MAX_ISLAND_NAME_LEN, render_island};
 #[cfg(feature = "live")]
 pub use live::RealtimeLiveSource;
 pub use live::{

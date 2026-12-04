@@ -9,6 +9,8 @@ description = "Typed, escaped HTML views, layouts, and head metadata for Rume."
 [dependencies]
 # Shared escaping and request identity primitives.
 rume-foundation.workspace = true
+# Island prop serialization.
+serde.workspace = true
 # `html!` markup macro.
 rume-macros = { path = "../macro", version = "=0.1.0" }
 # Streaming responses, SSE, and the `IntoResponse` adapter.
