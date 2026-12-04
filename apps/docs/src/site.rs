@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::DocsConfig;
-use crate::docs_mcp::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
+use crate::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
 use axum::Router;
 use axum::extract::{Extension, Path as AxumPath, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
@@ -131,7 +131,7 @@ impl DocsSite {
 
     /// Serves the stdio MCP transport over this site's index.
     pub async fn serve_stdio(&self) {
-        crate::docs_mcp::run_stdio(&self.mcp()).await;
+        crate::run_stdio(&self.mcp()).await;
     }
 
     fn absolute_url(&self, path: &str) -> String {

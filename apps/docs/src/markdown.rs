@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::docs_mcp::slugify;
+use crate::slugify;
 use rume_foundation::util::html::escape_html;
 
 /// Renders one Markdown document to HTML.

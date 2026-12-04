@@ -7,9 +7,9 @@ use rume_ai::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::docs_mcp::error::DocsError;
-use crate::docs_mcp::index::{DocsIndex, MAX_RESPONSE_BYTES};
-use crate::docs_mcp::tools;
+use crate::error::DocsError;
+use crate::index::{DocsIndex, MAX_RESPONSE_BYTES};
+use crate::tools;
 
 /// Outcome of one HTTP POST carrying a JSON-RPC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +236,7 @@ fn extract_id(value: &Value) -> Id {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docs_mcp::test_support::{fixture, version_fixture};
+    use crate::test_support::{fixture, version_fixture};
 
     fn server() -> (tempfile::TempDir, DocsMcpServer) {
         let (dir, index) = fixture();
@@ -342,10 +342,7 @@ mod tests {
             "tools/call",
             json!({ "name": "search_docs", "arguments": { "query": "routing", "version": "9.9.9" } }),
         );
-        assert_eq!(
-            response["error"]["code"],
-            crate::docs_mcp::error::VERSION_UNAVAILABLE
-        );
+        assert_eq!(response["error"]["code"], crate::error::VERSION_UNAVAILABLE);
         assert_eq!(response["error"]["data"]["requested"], "9.9.9");
         assert_eq!(response["error"]["data"]["available"][0], "0.1.0");
         assert!(response["error"]["data"]["help"].is_string());
@@ -401,10 +398,7 @@ mod tests {
                 "arguments": { "path": "crates/alpha/src/lib.rs", "version": "9.9" }
             }),
         );
-        assert_eq!(
-            unknown["error"]["code"],
-            crate::docs_mcp::error::VERSION_UNAVAILABLE
-        );
+        assert_eq!(unknown["error"]["code"], crate::error::VERSION_UNAVAILABLE);
         assert_eq!(unknown["error"]["data"]["available"], json!(["0.1", "0.2"]));
     }
 
@@ -416,10 +410,7 @@ mod tests {
             "tools/call",
             json!({ "name": "read_source", "arguments": { "path": ".env" } }),
         );
-        assert_eq!(
-            response["error"]["code"],
-            crate::docs_mcp::error::PATH_NOT_ALLOWED
-        );
+        assert_eq!(response["error"]["code"], crate::error::PATH_NOT_ALLOWED);
         assert!(response["error"]["data"]["path"].is_string());
     }
 
@@ -505,9 +496,6 @@ mod tests {
             panic!("tools/call must return JSON, got {reply:?}");
         };
         let response: Value = serde_json::from_str(&body).expect("JSON response");
-        assert_eq!(
-            response["error"]["code"],
-            crate::docs_mcp::error::PATH_NOT_ALLOWED
-        );
+        assert_eq!(response["error"]["code"], crate::error::PATH_NOT_ALLOWED);
     }
 }

@@ -3,8 +3,8 @@
 use rume_ai::ToolDef;
 use serde_json::{Map, Value, json};
 
-use crate::docs_mcp::error::DocsError;
-use crate::docs_mcp::index::{DEFAULT_SEARCH_LIMIT, DocsIndex, MAX_SEARCH_LIMIT, VersionIndex};
+use crate::error::DocsError;
+use crate::index::{DEFAULT_SEARCH_LIMIT, DocsIndex, MAX_SEARCH_LIMIT, VersionIndex};
 
 /// Every tool this server exposes, with its JSON Schema.
 pub fn catalog() -> Vec<ToolDef> {
@@ -169,7 +169,7 @@ pub fn call(
                 "total": results.len(),
                 "results": results,
             }));
-            crate::docs_mcp::index::finish(&mut value, &["results"]);
+            crate::index::finish(&mut value, &["results"]);
             value["returned"] = json!(value["results"].as_array().map(Vec::len).unwrap_or(0));
             Ok(value)
         }
@@ -208,7 +208,7 @@ pub fn call(
                 "total": results.len(),
                 "results": results,
             }));
-            crate::docs_mcp::index::finish(&mut value, &["results"]);
+            crate::index::finish(&mut value, &["results"]);
             value["returned"] = json!(value["results"].as_array().map(Vec::len).unwrap_or(0));
             Ok(value)
         }

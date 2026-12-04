@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::docs_mcp::error::DocsError;
-use crate::docs_mcp::frontmatter;
-pub use crate::docs_mcp::frontmatter::Frontmatter;
+use crate::error::DocsError;
+use crate::frontmatter;
+pub use crate::frontmatter::Frontmatter;
 
 /// Maximum serialized size of one tool response.
 pub const MAX_RESPONSE_BYTES: usize = 30 * 1024;
@@ -1620,7 +1620,7 @@ fn json_len(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docs_mcp::test_support::{fixture, version_fixture};
+    use crate::test_support::{fixture, version_fixture};
 
     #[test]
     fn sections_split_on_headings() {

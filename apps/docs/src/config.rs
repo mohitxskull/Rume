@@ -5,8 +5,8 @@
 
 use std::path::PathBuf;
 
-use crate::docs_mcp::{DocsError, DocsIndex, IndexConfig, McpOptions, VersionSource};
 use crate::site::DEFAULT_DOCS_VERSION;
+use crate::{DocsError, DocsIndex, IndexConfig, McpOptions, VersionSource};
 
 /// Configuration shared by the HTTP docs site and the stdio MCP.
 #[derive(Debug, Clone)]
