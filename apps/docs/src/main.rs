@@ -1,52 +1,38 @@
-//! `rume-docs`: serve the Rume documentation site.
-
-#![forbid(unsafe_code)]
-
-use std::path::PathBuf;
+//! `rume-docs`: serve the documentation site or the stdio docs MCP.
 
 use rume::Rume;
-use rume_docs_site::DocsSite;
+use rume_docs_site::{Command, DocsConfig, DocsSite, IndexConfig, parse_args, print_help};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("mcp") {
-        rume_docs_site::run_mcp(args.collect()).await;
-        return Ok(());
-    }
-    let root = std::env::var_os("DOCS_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(find_docs_root);
-    let version = std::env::var("RUME_DOCS_VERSION")
-        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
-    let sha = std::env::var("RUME_DOCS_SHA").unwrap_or_else(|_| "unknown".to_string());
-    let addr = std::env::var("DOCS_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
-    let versions = std::env::var("RUME_DOCS_VERSIONS").ok();
-    let base_url = std::env::var("RUME_DOCS_BASE_URL").ok();
+    let command = match parse_args(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(2);
+        }
+    };
 
-    let site = DocsSite::load(&root, version, sha)?
-        .with_versions_env(versions.as_deref())
-        .with_base_url(
-            base_url
-                .as_deref()
-                .unwrap_or(rume_docs_site::DEFAULT_BASE_URL),
-        );
-    rume_docs_site::mount(Rume::new(), site)
-        .bind(addr)
-        .run()
-        .await?;
+    let mut config = DocsConfig::from_env();
+    match command {
+        Command::Help => print_help(),
+        Command::Serve => {
+            let site = DocsSite::from_config(&config)?;
+            rume_docs_site::mount(Rume::new(), site)
+                .bind(config.addr)
+                .run()
+                .await?;
+        }
+        Command::Mcp(options) => {
+            config.index = IndexConfig::default();
+            config.apply_mcp_options(&options);
+            let site = DocsSite::from_config(&config)?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&site.mcp().tools())?);
+            } else {
+                site.serve_stdio().await;
+            }
+        }
+    }
     Ok(())
-}
-
-/// Finds the repository root by walking up until `docs/index.md` exists.
-fn find_docs_root() -> PathBuf {
-    let mut directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    loop {
-        if directory.join("docs").join("index.md").is_file() {
-            return directory;
-        }
-        if !directory.pop() {
-            return PathBuf::from(".");
-        }
-    }
 }

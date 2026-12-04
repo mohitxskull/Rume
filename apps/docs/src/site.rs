@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::DocsConfig;
 use crate::docs_mcp::{DocPage, DocsError, DocsIndex, DocsMcpServer, HttpReply, doc_slug};
 use axum::Router;
 use axum::extract::{Extension, Path as AxumPath, Query};
@@ -70,6 +71,13 @@ impl DocsSite {
         }
     }
 
+    /// Builds the shared index from `config` and wires version routing.
+    pub fn from_config(config: &DocsConfig) -> Result<Self, DocsError> {
+        Ok(Self::from_index(config.build_index()?)
+            .with_versions(config.version_labels())
+            .with_base_url(config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL)))
+    }
+
     /// The shared index backing pages and search.
     pub fn index(&self) -> &DocsIndex {
         &self.index
@@ -116,8 +124,14 @@ impl DocsSite {
         self.index.docs.iter().find(|page| page.slug == slug)
     }
 
-    fn mcp(&self) -> DocsMcpServer {
+    /// The MCP server backed by this site's index.
+    pub fn mcp(&self) -> DocsMcpServer {
         DocsMcpServer::from_shared(Arc::clone(&self.index))
+    }
+
+    /// Serves the stdio MCP transport over this site's index.
+    pub async fn serve_stdio(&self) {
+        crate::docs_mcp::run_stdio(&self.mcp()).await;
     }
 
     fn absolute_url(&self, path: &str) -> String {
@@ -131,7 +145,9 @@ fn parse_versions(raw: Option<&str>) -> Vec<String> {
     let mut versions: Vec<String> = Vec::new();
     for candidate in raw.unwrap_or_default().split(',') {
         let candidate = candidate.trim();
-        if !valid_version(candidate) || versions.iter().any(|version| version == candidate) {
+        if !crate::config::valid_version(candidate)
+            || versions.iter().any(|version| version == candidate)
+        {
             continue;
         }
         versions.push(candidate.to_string());
@@ -140,16 +156,6 @@ fn parse_versions(raw: Option<&str>) -> Vec<String> {
         versions.push(DEFAULT_DOCS_VERSION.to_string());
     }
     versions
-}
-
-fn valid_version(value: &str) -> bool {
-    !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value != "latest"
-        && !value.contains(['/', '\\', ','])
-        && !value.chars().any(char::is_control)
-        && !value.chars().any(char::is_whitespace)
 }
 
 /// Mounts the docs site routes on a Rume application builder.

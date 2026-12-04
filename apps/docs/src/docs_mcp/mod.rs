@@ -24,7 +24,7 @@ mod stdio;
 mod test_support;
 mod tools;
 
-pub use cli::run;
+pub use cli::{Command, McpOptions, parse, print_help};
 pub use error::DocsError;
 pub use index::{DocPage, DocsIndex, IndexConfig, VersionSource, doc_slug, slugify};
 pub use server::{DocsMcpServer, HttpReply};
