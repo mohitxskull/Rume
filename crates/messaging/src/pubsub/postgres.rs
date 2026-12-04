@@ -5,6 +5,8 @@ use sqlx::postgres::PgListener;
 
 use crate::pubsub::{BoxFuture, PubSub, PubSubError, PubSubMessage, PubSubSubscription};
 
+const PG_PUBSUB_NOTIFY: &str = include_str!("../../sql/postgres/pubsub_notify.sql");
+
 /// PostgreSQL [`PubSub`] backend using `pg_notify` and `PgListener`.
 #[derive(Debug, Clone)]
 pub struct PostgresPubSub {
@@ -56,7 +58,7 @@ impl PubSub for PostgresPubSub {
                     "postgres pg_notify payload must be valid UTF-8: {e}"
                 ))
             })?;
-            sqlx::query("SELECT pg_notify($1, $2)")
+            sqlx::query(PG_PUBSUB_NOTIFY)
                 .bind(topic)
                 .bind(payload_str)
                 .execute(&self.pool)

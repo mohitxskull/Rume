@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET status = $1, wake_at = NULL, error = $2, updated_at = $3, lease_token = NULL, leased_until = NULL WHERE id = $4 AND status NOT IN ('completed', 'failed', 'cancelled')

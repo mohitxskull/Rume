@@ -24,6 +24,44 @@ pub const WORKFLOW_MIGRATION_ID: &str = "20261203_001_rume_workflow_runs";
 /// Migration ID for the advance lease columns.
 pub const WORKFLOW_LEASE_MIGRATION_ID: &str = "20261204_001_rume_workflow_run_leases";
 
+const WORKFLOW_MIGRATION_DOWN: &str =
+    include_str!("../sql/common/workflow_runs_migration_down.sql");
+const PG_WORKFLOW_SCHEMA: &str = include_str!("../sql/postgres/workflow_runs_schema.sql");
+const MYSQL_WORKFLOW_SCHEMA: &str = include_str!("../sql/mysql/workflow_runs_schema.sql");
+const SQLITE_WORKFLOW_SCHEMA: &str = include_str!("../sql/sqlite/workflow_runs_schema.sql");
+const PG_WORKFLOW_LEASE_SCHEMA: &str =
+    include_str!("../sql/postgres/workflow_runs_lease_schema.sql");
+const MYSQL_WORKFLOW_LEASE_SCHEMA: &str =
+    include_str!("../sql/mysql/workflow_runs_lease_schema.sql");
+const SQLITE_WORKFLOW_LEASE_SCHEMA: &str =
+    include_str!("../sql/sqlite/workflow_runs_lease_schema.sql");
+const PG_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/postgres/workflow_runs_lease_down.sql");
+const MYSQL_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/mysql/workflow_runs_lease_down.sql");
+const SQLITE_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/sqlite/workflow_runs_lease_down.sql");
+const PG_WORKFLOW_INSERT: &str = include_str!("../sql/postgres/workflow_runs_insert.sql");
+const WORKFLOW_INSERT: &str = include_str!("../sql/common/workflow_runs_insert.sql");
+const PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
+    include_str!("../sql/postgres/workflow_runs_select_commit_state_for_update.sql");
+const MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
+    include_str!("../sql/mysql/workflow_runs_select_commit_state_for_update.sql");
+const SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE: &str =
+    include_str!("../sql/sqlite/workflow_runs_select_commit_state_for_update.sql");
+const PG_WORKFLOW_UPDATE: &str = include_str!("../sql/postgres/workflow_runs_update.sql");
+const WORKFLOW_UPDATE: &str = include_str!("../sql/common/workflow_runs_update.sql");
+const PG_WORKFLOW_CANCEL: &str = include_str!("../sql/postgres/workflow_runs_cancel.sql");
+const WORKFLOW_CANCEL: &str = include_str!("../sql/common/workflow_runs_cancel.sql");
+const PG_WORKFLOW_RETRY: &str = include_str!("../sql/postgres/workflow_runs_retry.sql");
+const WORKFLOW_RETRY: &str = include_str!("../sql/common/workflow_runs_retry.sql");
+const PG_WORKFLOW_PRUNE: &str = include_str!("../sql/postgres/workflow_runs_prune.sql");
+const WORKFLOW_PRUNE: &str = include_str!("../sql/common/workflow_runs_prune.sql");
+const PG_WORKFLOW_CLAIM_UPDATE: &str =
+    include_str!("../sql/postgres/workflow_runs_claim_update.sql");
+const WORKFLOW_CLAIM_UPDATE: &str = include_str!("../sql/common/workflow_runs_claim_update.sql");
+const PG_WORKFLOW_CLAIM_LEASE_UPDATE: &str =
+    include_str!("../sql/postgres/workflow_runs_claim_lease_update.sql");
+const WORKFLOW_CLAIM_LEASE_UPDATE: &str =
+    include_str!("../sql/common/workflow_runs_claim_lease_update.sql");
+
 /// Migration registry for the workflow tables, selected by dialect.
 pub fn migrator(dialect: &str) -> Migrator {
     Migrator::new()
@@ -33,7 +71,7 @@ pub fn migrator(dialect: &str) -> Migrator {
                 "Initialize Rume workflow runs",
                 schema_sql(dialect),
             )
-            .with_down("DROP TABLE IF EXISTS rume_workflow_runs;"),
+            .with_down(WORKFLOW_MIGRATION_DOWN),
         )
         .add_migration(
             Migration::from_sql(
@@ -47,54 +85,9 @@ pub fn migrator(dialect: &str) -> Migrator {
 
 fn schema_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            r#"CREATE TABLE IF NOT EXISTS rume_workflow_runs (
-  id VARCHAR(64) PRIMARY KEY,
-  name VARCHAR(255) NOT NULL,
-  input BYTEA NOT NULL,
-  status VARCHAR(32) NOT NULL,
-  entries TEXT NOT NULL,
-  output BYTEA NULL,
-  error TEXT NULL,
-  wake_at BIGINT NULL,
-  created_at BIGINT NOT NULL,
-  updated_at BIGINT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_status_wake ON rume_workflow_runs (status, wake_at);
-CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_name ON rume_workflow_runs (name);"#
-        }
-        "mysql" => {
-            r#"CREATE TABLE IF NOT EXISTS rume_workflow_runs (
-  id VARCHAR(64) PRIMARY KEY,
-  name VARCHAR(255) NOT NULL,
-  input LONGBLOB NOT NULL,
-  status VARCHAR(32) NOT NULL,
-  entries LONGTEXT NOT NULL,
-  output LONGBLOB NULL,
-  error TEXT NULL,
-  wake_at BIGINT NULL,
-  created_at BIGINT NOT NULL,
-  updated_at BIGINT NOT NULL,
-  INDEX idx_rume_workflow_runs_status_wake (status, wake_at),
-  INDEX idx_rume_workflow_runs_name (name)
-);"#
-        }
-        _ => {
-            r#"CREATE TABLE IF NOT EXISTS rume_workflow_runs (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  input BLOB NOT NULL,
-  status TEXT NOT NULL,
-  entries TEXT NOT NULL,
-  output BLOB NULL,
-  error TEXT NULL,
-  wake_at INTEGER NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_status_wake ON rume_workflow_runs (status, wake_at);
-CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_name ON rume_workflow_runs (name);"#
-        }
+        "postgres" => PG_WORKFLOW_SCHEMA,
+        "mysql" => MYSQL_WORKFLOW_SCHEMA,
+        _ => SQLITE_WORKFLOW_SCHEMA,
     }
 }
 
@@ -102,33 +95,17 @@ CREATE INDEX IF NOT EXISTS idx_rume_workflow_runs_name ON rume_workflow_runs (na
 // `WORKFLOW_MIGRATION_ID` checksum never changes on deployed databases.
 fn lease_schema_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            r#"ALTER TABLE rume_workflow_runs ADD COLUMN lease_token VARCHAR(64) NULL;
-ALTER TABLE rume_workflow_runs ADD COLUMN leased_until BIGINT NULL;"#
-        }
-        "mysql" => {
-            r#"ALTER TABLE rume_workflow_runs
-  ADD COLUMN lease_token VARCHAR(64) NULL,
-  ADD COLUMN leased_until BIGINT NULL;"#
-        }
-        _ => {
-            r#"ALTER TABLE rume_workflow_runs ADD COLUMN lease_token TEXT NULL;
-ALTER TABLE rume_workflow_runs ADD COLUMN leased_until INTEGER NULL;"#
-        }
+        "postgres" => PG_WORKFLOW_LEASE_SCHEMA,
+        "mysql" => MYSQL_WORKFLOW_LEASE_SCHEMA,
+        _ => SQLITE_WORKFLOW_LEASE_SCHEMA,
     }
 }
 
 fn lease_down_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS leased_until; ALTER TABLE rume_workflow_runs DROP COLUMN IF EXISTS lease_token;"
-        }
-        "mysql" => {
-            "ALTER TABLE rume_workflow_runs DROP COLUMN leased_until, DROP COLUMN lease_token;"
-        }
-        _ => {
-            "ALTER TABLE rume_workflow_runs DROP COLUMN leased_until; ALTER TABLE rume_workflow_runs DROP COLUMN lease_token;"
-        }
+        "postgres" => PG_WORKFLOW_LEASE_DOWN,
+        "mysql" => MYSQL_WORKFLOW_LEASE_DOWN,
+        _ => SQLITE_WORKFLOW_LEASE_DOWN,
     }
 }
 
@@ -136,12 +113,8 @@ const COLUMNS: &str = "id, name, input, status, entries, output, error, wake_at,
 
 fn insert_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
-        }
-        _ => {
-            "INSERT INTO rume_workflow_runs (id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        }
+        "postgres" => PG_WORKFLOW_INSERT,
+        _ => WORKFLOW_INSERT,
     }
 }
 
@@ -165,22 +138,16 @@ fn select_for_update_sql(dialect: &str) -> String {
 
 fn select_commit_state_for_update_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = $1 FOR UPDATE"
-        }
-        "mysql" => "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = ? FOR UPDATE",
-        _ => "SELECT entries, lease_token FROM rume_workflow_runs WHERE id = ?",
+        "postgres" => PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        "mysql" => MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        _ => SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
     }
 }
 
 fn update_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "UPDATE rume_workflow_runs SET entries = $1, status = $2, wake_at = $3, output = $4, error = $5, updated_at = $6, lease_token = NULL, leased_until = NULL WHERE id = $7"
-        }
-        _ => {
-            "UPDATE rume_workflow_runs SET entries = ?, status = ?, wake_at = ?, output = ?, error = ?, updated_at = ?, lease_token = NULL, leased_until = NULL WHERE id = ?"
-        }
+        "postgres" => PG_WORKFLOW_UPDATE,
+        _ => WORKFLOW_UPDATE,
     }
 }
 
@@ -223,34 +190,22 @@ fn list_sql(dialect: &str, filter: &RunFilter) -> (String, Vec<DbValue>) {
 
 fn cancel_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "UPDATE rume_workflow_runs SET status = $1, wake_at = NULL, error = $2, updated_at = $3, lease_token = NULL, leased_until = NULL WHERE id = $4 AND status NOT IN ('completed', 'failed', 'cancelled')"
-        }
-        _ => {
-            "UPDATE rume_workflow_runs SET status = ?, wake_at = NULL, error = ?, updated_at = ?, lease_token = NULL, leased_until = NULL WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')"
-        }
+        "postgres" => PG_WORKFLOW_CANCEL,
+        _ => WORKFLOW_CANCEL,
     }
 }
 
 fn retry_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "UPDATE rume_workflow_runs SET status = 'pending', wake_at = NULL, error = NULL, updated_at = $1 WHERE id = $2 AND status = 'failed'"
-        }
-        _ => {
-            "UPDATE rume_workflow_runs SET status = 'pending', wake_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = 'failed'"
-        }
+        "postgres" => PG_WORKFLOW_RETRY,
+        _ => WORKFLOW_RETRY,
     }
 }
 
 fn prune_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "DELETE FROM rume_workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at < $1"
-        }
-        _ => {
-            "DELETE FROM rume_workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at < ?"
-        }
+        "postgres" => PG_WORKFLOW_PRUNE,
+        _ => WORKFLOW_PRUNE,
     }
 }
 
@@ -275,23 +230,15 @@ fn claim_select_sql(dialect: &str) -> String {
 
 fn claim_update_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "UPDATE rume_workflow_runs SET wake_at = $1 WHERE id = $2 AND wake_at IS NOT NULL AND wake_at <= $3"
-        }
-        _ => {
-            "UPDATE rume_workflow_runs SET wake_at = ? WHERE id = ? AND wake_at IS NOT NULL AND wake_at <= ?"
-        }
+        "postgres" => PG_WORKFLOW_CLAIM_UPDATE,
+        _ => WORKFLOW_CLAIM_UPDATE,
     }
 }
 
 fn claim_lease_update_sql(dialect: &str) -> &'static str {
     match dialect {
-        "postgres" => {
-            "UPDATE rume_workflow_runs SET lease_token = $1, leased_until = $2 WHERE id = $3 AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= $4)"
-        }
-        _ => {
-            "UPDATE rume_workflow_runs SET lease_token = ?, leased_until = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= ?)"
-        }
+        "postgres" => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
+        _ => WORKFLOW_CLAIM_LEASE_UPDATE,
     }
 }
 

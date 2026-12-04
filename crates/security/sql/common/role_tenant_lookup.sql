@@ -1,0 +1,1 @@
+SELECT tenant_id FROM rume_roles WHERE id = ?

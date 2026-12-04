@@ -1,0 +1,1 @@
+SELECT entries, lease_token FROM rume_workflow_runs WHERE id = $1 FOR UPDATE

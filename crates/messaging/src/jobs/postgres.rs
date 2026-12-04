@@ -34,6 +34,12 @@ const JOBS_RENEW_LEASE_SQL: &str = rume_data::sql::PG_JOBS_RENEW_LEASE;
 const JOBS_LIST_DEAD_LETTERS_SQL: &str = rume_data::sql::PG_JOBS_LIST_DEAD_LETTERS;
 const JOBS_REPLAY_DEAD_LETTER_SQL: &str = rume_data::sql::PG_JOBS_REPLAY_DEAD_LETTER;
 const JOBS_PURGE_SQL: &str = rume_data::sql::PG_JOBS_PURGE;
+const PG_JOBS_DEQUEUE_IN_QUEUES: &str =
+    include_str!("../../sql/postgres/jobs_dequeue_in_queues.sql");
+const PG_JOBS_DEQUEUE_EXCLUDING_QUEUES: &str =
+    include_str!("../../sql/postgres/jobs_dequeue_excluding_queues.sql");
+const PG_JOBS_HAS_IN_FLIGHT_FOR_WORKERS: &str =
+    include_str!("../../sql/postgres/jobs_has_in_flight_for_workers.sql");
 
 /// Production PostgreSQL-backed implementation of [`JobQueue`].
 #[derive(Clone)]
@@ -201,31 +207,14 @@ impl JobQueue for PostgresJobQueue {
             let new_lease_token = Uuid::new_v4().to_string();
 
             let row: Option<PgRow> = if let Some(qs) = queue_filter {
-                sqlx::query(
-                    "UPDATE rume_jobs
-SET status = 'in_flight',
-    assigned_worker = $1,
-    attempt = attempt + 1,
-    lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $2,
-    lease_token = $3
-WHERE id IN (
-    SELECT id FROM rume_jobs
-    WHERE queue = ANY($4)
-      AND ((status = 'pending' AND available_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
-       OR (status = 'in_flight' AND lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
-    ORDER BY priority DESC, available_at ASC, created_at ASC
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-)
-RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_backoff_ms, backoff_factor, timeout_ms, idempotency_key, tenant_id, assigned_worker, available_at, lease_token, trace_context, queue, priority;",
-                )
-                .bind(&wid)
-                .bind(lease_duration_ms)
-                .bind(&new_lease_token)
-                .bind(qs)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| JobError::Fatal(e.to_string()))?
+                sqlx::query(PG_JOBS_DEQUEUE_IN_QUEUES)
+                    .bind(&wid)
+                    .bind(lease_duration_ms)
+                    .bind(&new_lease_token)
+                    .bind(qs)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| JobError::Fatal(e.to_string()))?
             } else {
                 sqlx::query(JOBS_CLAIM_SQL)
                     .bind(&wid)
@@ -312,31 +301,14 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
                 i64::try_from(self.default_lease_duration.as_millis()).unwrap_or(i64::MAX);
             let new_lease_token = Uuid::new_v4().to_string();
 
-            let row: Option<PgRow> = sqlx::query(
-                "UPDATE rume_jobs
-SET status = 'in_flight',
-    assigned_worker = $1,
-    attempt = attempt + 1,
-    lease_expires_at = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $2,
-    lease_token = $3
-WHERE id IN (
-    SELECT id FROM rume_jobs
-    WHERE NOT (queue = ANY($4))
-      AND ((status = 'pending' AND available_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
-       OR (status = 'in_flight' AND lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
-    ORDER BY priority DESC, available_at ASC, created_at ASC
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-)
-RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_backoff_ms, backoff_factor, timeout_ms, idempotency_key, tenant_id, assigned_worker, available_at, lease_token, trace_context, queue, priority;",
-            )
-            .bind(&wid)
-            .bind(lease_duration_ms)
-            .bind(&new_lease_token)
-            .bind(excluded)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
+            let row: Option<PgRow> = sqlx::query(PG_JOBS_DEQUEUE_EXCLUDING_QUEUES)
+                .bind(&wid)
+                .bind(lease_duration_ms)
+                .bind(&new_lease_token)
+                .bind(excluded)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             if let Some(r) = row {
                 let id: String = r.try_get(0).map_err(|e| JobError::Fatal(e.to_string()))?;
@@ -558,13 +530,11 @@ RETURNING id, name, payload, attempt, max_attempts, initial_backoff_ms, max_back
     ) -> BoxFuture<'_, Result<bool, JobError>> {
         let workers = worker_ids.to_vec();
         Box::pin(async move {
-            let row = sqlx::query(
-                "SELECT EXISTS(SELECT 1 FROM rume_jobs WHERE status = 'in_flight' AND assigned_worker = ANY($1))",
-            )
-            .bind(&workers)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
+            let row = sqlx::query(PG_JOBS_HAS_IN_FLIGHT_FOR_WORKERS)
+                .bind(&workers)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             let exists: bool = row.try_get(0).unwrap_or(false);
             Ok(exists)

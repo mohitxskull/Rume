@@ -8,6 +8,18 @@ use rume_data::persistence::row::{DbRow, FromRow};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction};
 use rume_http::routing::health::{HealthCheck, HealthStatus};
 
+const CONFORMANCE_TABLE_DDL: &str = include_str!("../sql/common/conformance_table.sql");
+const SQLITE_CONFORMANCE_TABLE_DDL: &str = include_str!("../sql/sqlite/conformance_table.sql");
+const MIGRATION_CHECKSUM_LOOKUP_SQL: &str =
+    include_str!("../sql/common/migration_checksum_lookup.sql");
+const CONFORMANCE_CLEAR_SQL: &str = include_str!("../sql/common/conformance_clear.sql");
+const CONFORMANCE_INSERT_SQL: &str = include_str!("../sql/common/conformance_insert.sql");
+const CONFORMANCE_SELECT_BY_ID_SQL: &str =
+    include_str!("../sql/common/conformance_select_by_id.sql");
+const CONFORMANCE_SELECT_TITLE_BY_ID_SQL: &str =
+    include_str!("../sql/common/conformance_select_title_by_id.sql");
+const CONFORMANCE_COUNT_SQL: &str = include_str!("../sql/common/conformance_count.sql");
+
 /// Typed row representation used in database conformance verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConformanceRecord {
@@ -95,39 +107,11 @@ where
     // 2. Migration Execution & Fail-Closed Checksum Verification
     // -------------------------------------------------------------------------
     let table_ddl = match dialect {
-        "postgres" => {
-            r#"
-            CREATE TABLE IF NOT EXISTS rume_conformance (
-                id VARCHAR(64) PRIMARY KEY,
-                title VARCHAR(255) NOT NULL,
-                counter BIGINT,
-                flag BOOLEAN NOT NULL,
-                payload TEXT
-            );
-            "#
-        }
-        "mysql" => {
-            r#"
-            CREATE TABLE IF NOT EXISTS rume_conformance (
-                id VARCHAR(64) PRIMARY KEY,
-                title VARCHAR(255) NOT NULL,
-                counter BIGINT,
-                flag BOOLEAN NOT NULL,
-                payload TEXT
-            );
-            "#
-        }
+        "postgres" => CONFORMANCE_TABLE_DDL,
+        "mysql" => CONFORMANCE_TABLE_DDL,
         _ => {
             // SQLite
-            r#"
-            CREATE TABLE IF NOT EXISTS rume_conformance (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                counter INTEGER,
-                flag INTEGER NOT NULL,
-                payload TEXT
-            );
-            "#
+            SQLITE_CONFORMANCE_TABLE_DDL
         }
     };
 
@@ -142,10 +126,7 @@ where
     // Verify migration recorded in rume_migrations
     let recorded_checksum: Option<String> = pool
         .query_scalar_params(
-            &format_query(
-                "SELECT checksum FROM rume_migrations WHERE id = $1",
-                dialect,
-            ),
+            &format_query(MIGRATION_CHECKSUM_LOOKUP_SQL, dialect),
             &[DbValue::Text("20261104000001".to_string())],
         )
         .await?;
@@ -171,19 +152,13 @@ where
     }
 
     // Clean test table for subsequent tests
-    pool.execute("DELETE FROM rume_conformance").await?;
+    pool.execute(CONFORMANCE_CLEAR_SQL).await?;
 
     // -------------------------------------------------------------------------
     // 3. Explicit Parameterized Transactions: Commit vs Rollback
     // -------------------------------------------------------------------------
-    let insert_sql = format_query(
-        "INSERT INTO rume_conformance (id, title, counter, flag, payload) VALUES ($1, $2, $3, $4, $5)",
-        dialect,
-    );
-    let select_by_id_sql = format_query(
-        "SELECT id, title, counter, flag, payload FROM rume_conformance WHERE id = $1",
-        dialect,
-    );
+    let insert_sql = format_query(CONFORMANCE_INSERT_SQL, dialect);
+    let select_by_id_sql = format_query(CONFORMANCE_SELECT_BY_ID_SQL, dialect);
 
     let row1 = ConformanceRecord {
         id: "rec_1".to_string(),
@@ -340,8 +315,7 @@ where
     let queries_per_worker = 50;
     let mut handles = Vec::with_capacity(concurrency);
 
-    let select_title_sql =
-        format_query("SELECT title FROM rume_conformance WHERE id = $1", dialect);
+    let select_title_sql = format_query(CONFORMANCE_SELECT_TITLE_BY_ID_SQL, dialect);
 
     for worker_idx in 0..concurrency {
         let pool_clone = pool.clone();
@@ -377,9 +351,7 @@ where
     }
 
     // Verify total inserted rows
-    let total_count: Option<String> = pool
-        .query_scalar("SELECT COUNT(*) FROM rume_conformance")
-        .await?;
+    let total_count: Option<String> = pool.query_scalar(CONFORMANCE_COUNT_SQL).await?;
     let expected_count = 2 + (concurrency * queries_per_worker); // rec_1, rec_nulls + concurrent
     assert_eq!(
         total_count.as_deref().and_then(|s| s.parse::<usize>().ok()),

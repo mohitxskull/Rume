@@ -16,6 +16,9 @@ use crate::auth::identity::AuthUser;
 use crate::auth::session::BoxFuture;
 use crate::tenant::model::Tenant;
 
+const PG_ROLE_TENANT_LOOKUP: &str = include_str!("../../sql/postgres/role_tenant_lookup.sql");
+const ROLE_TENANT_LOOKUP: &str = include_str!("../../sql/common/role_tenant_lookup.sql");
+
 /// A role definition with optional tenant scope and granted permissions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
@@ -444,9 +447,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 // so cross-tenant assignments fail closed instead of silently succeeding.
                 let lookup_stmt = select_sql(
                     dialect,
-                    "SELECT tenant_id FROM rume_roles WHERE id = $1",
-                    "SELECT tenant_id FROM rume_roles WHERE id = ?",
-                    "SELECT tenant_id FROM rume_roles WHERE id = ?",
+                    PG_ROLE_TENANT_LOOKUP,
+                    ROLE_TENANT_LOOKUP,
+                    ROLE_TENANT_LOOKUP,
                 );
                 let rows = self
                     .backend
