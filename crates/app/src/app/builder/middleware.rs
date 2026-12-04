@@ -68,8 +68,8 @@ where
     ///
     /// The closure wraps the router as a Tower layer. It is not applied yet:
     /// call [`use_middleware`](Self::use_middleware) to mark it for
-    /// application. Applied middleware wrap the router in
-    /// [`middleware_order`](Self::middleware_order) registration order.
+    /// application. Applied middleware wrap the router in middleware
+    /// registration order.
     ///
     /// Duplicate names are detected when the router is built via
     /// [`build_router`](Self::build_router), which returns a

@@ -404,9 +404,8 @@ impl MetricsRegistry {
 
     /// Records an HTTP request completion with method, status, and duration.
     ///
-    /// The method label is cardinality-bounded via [`http_method_label`]:
-    /// known methods are tracked individually and everything else is reported
-    /// under `OTHER`.
+    /// The method label is cardinality-bounded: known methods are tracked
+    /// individually and everything else is reported under `OTHER`.
     pub fn record_http_request(&self, method: &str, status: u16, duration: Duration) {
         let method = http_method_label(method);
         let status = status.to_string();

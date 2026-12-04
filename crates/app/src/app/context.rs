@@ -3,7 +3,7 @@
 //!
 //! Every Rume application is built with an [`AppContext`]. Handlers access env,
 //! config, paths, availability, health checks, and application state through
-//! [`State<AppContext<E, C, S>>`].
+//! [`State<AppContext<E, C, S>>`](axum::extract::State).
 
 use crate::app::paths::ProjectPaths;
 use crate::app::state::Availability;

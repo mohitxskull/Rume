@@ -24,8 +24,9 @@ pub type CancellableMessageDispatcher = Arc<
         + 'static,
 >;
 
-/// Builds a dispatcher closure that publishes [`OutboxMessage`]s to any [`BrokerPublisher`]
-/// with `message_id`, `event_type`, and W3C `traceparent`/`tracestate` headers.
+/// Builds a dispatcher closure that publishes [`OutboxMessage`]s to any
+/// [`BrokerPublisher`](crate::broker::BrokerPublisher) with `message_id`, `event_type`, and
+/// W3C `traceparent`/`tracestate` headers.
 pub fn broker_dispatcher(
     broker: Arc<dyn crate::broker::BrokerPublisher>,
 ) -> impl Fn(&OutboxMessage) -> BoxFuture<'static, Result<(), OutboxError>> + Send + Sync + 'static

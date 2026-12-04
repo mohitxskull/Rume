@@ -19,9 +19,9 @@ use crate::env::secrets::{is_secret_key, value_looks_sensitive};
 
 /// A resolved environment: the merged values plus where each one came from.
 ///
-/// Secret-typed values (detected via [`is_secret_key`](crate::env::secrets::is_secret_key))
+/// Secret-typed values (detected via [`is_secret_key`])
 /// are stored in [`secrecy::SecretBox`] and only exposed through
-/// [`expose_secret`](secrecy::SecretBox::expose_secret)
+/// [`SecretBox::expose_secret`](secrecy::SecretBox::expose_secret)
 /// at the final consumption point, never in logs or error responses.
 #[derive(Debug, Default)]
 pub struct ResolvedEnv {

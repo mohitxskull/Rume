@@ -140,7 +140,7 @@ pub struct HealthChecks {
 impl HealthChecks {
     /// Create a new empty health checks registry.
     ///
-    /// Default timeout is [`DEFAULT_TIMEOUT`] (5s) and caching is disabled.
+    /// Default timeout is 5 seconds and caching is disabled.
     pub fn new() -> Self {
         Self {
             checks: Vec::new(),
@@ -192,7 +192,7 @@ impl HealthChecks {
     /// Set the per-check timeout. A check that does not complete within this
     /// duration is marked [`HealthStatus::Failed`].
     ///
-    /// Default: [`DEFAULT_TIMEOUT`] (5 seconds).
+    /// Default: 5 seconds.
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = duration;
         self

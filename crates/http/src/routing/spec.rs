@@ -4,9 +4,9 @@
 //! parameter matchers, and name) that builds into data suitable for mounting
 //! on an Axum [`Router`](axum::routing::Router).
 //!
-//! Route parameter matchers declared with [`where_param`](Self::where_param)
+//! Route parameter matchers declared with [`where_param`](RouteSpec::where_param)
 //! are enforced at HTTP time by applying the returned
-//! [`ParamValidationLayer`](crate::routing::spec::ParamValidationLayer) to the
+//! [`ParamValidationLayer`] to the
 //! route's [`MethodRouter`](axum::routing::MethodRouter). This makes route
 //! declarations coherent: a declared `Matcher::Number` actually rejects
 //! non-numeric requests with a 400.
@@ -109,7 +109,7 @@ impl RouteSpec {
         self
     }
 
-    /// Alias for [`where_param`].
+    /// Alias for [`where_param`](Self::where_param).
     pub fn r#where(self, name: &str, matcher: Matcher) -> Self {
         self.where_param(name, matcher)
     }
@@ -178,7 +178,7 @@ impl RouteSpec {
     /// the returned metadata and calls
     /// [`crate::routing::RouteRegistry::register`] on their
     /// application-scoped [`crate::routing::RouteRegistry`] (available via
-    /// [`crate::app::AppContext::route_registry`]) when the route is mounted.
+    /// `AppContext::route_registry`) when the route is mounted.
     /// Building a route without mounting it therefore never pollutes any
     /// registry.
     pub fn build(self) -> (String, Method, Vec<(String, Matcher)>, Option<String>) {

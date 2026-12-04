@@ -28,8 +28,8 @@ mod tools;
 pub use error::DocsError;
 pub use index::{
     CrateNode, DEFAULT_SEARCH_LIMIT, DocPage, DocSection, DocsIndex, Frontmatter,
-    MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, SOURCE_ALLOWLIST, SourceFile,
-    VersionIndex, VersionSource, doc_slug, slugify,
+    MAX_CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_SEARCH_LIMIT, MAX_SOURCE_FILE_BYTES,
+    SOURCE_ALLOWLIST, SourceFile, VersionIndex, VersionSource, doc_slug, slugify,
 };
 pub use server::{DocsMcpServer, HttpReply};
 pub use stdio::{run_stdio, serve};

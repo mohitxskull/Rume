@@ -1,9 +1,9 @@
 //! Background worker runner, handler registry, and graceful drain lifecycle.
 //!
 //! The module tree is split into:
-//! - [`registry`]: [`JobRegistry`] — typed job handler registration and dispatch.
-//! - [`runner`]: [`JobWorker`] — the queue polling, job execution, and graceful drain loop.
-//! - [`heartbeat`]: the per-job lease-heartbeat plumbing used by `JobWorker::execute_job`.
+//! - `registry`: [`JobRegistry`] — typed job handler registration and dispatch.
+//! - `runner`: [`JobWorker`] — the queue polling, job execution, and graceful drain loop.
+//! - `heartbeat`: the per-job lease-heartbeat plumbing used by `JobWorker::execute_job`.
 //!
 //! [`JobRegistry`], [`JobWorker`], [`WorkerStatus`], and [`WorkerHandle`] are re-exported here.
 
