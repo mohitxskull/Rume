@@ -35,6 +35,18 @@ struct TenantPost {
     title: String,
 }
 
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "factory_posts", crate = "rume_data::model")]
+struct FactoryPost {
+    #[key]
+    #[default]
+    id: i64,
+    name: String,
+    #[default]
+    active: bool,
+    note: Option<String>,
+}
+
 #[test]
 fn model_derive_generates_metadata_columns_and_typed_query() {
     assert_eq!(Post::TABLE, "posts");
@@ -188,4 +200,39 @@ fn tenant_models_require_and_apply_scope() {
     assert!(insert.sql.contains("\"tenant_id\""), "{}", insert.sql);
 
     assert!(TenantScope::<TenantPost>::new("bad tenant").is_err());
+}
+
+#[tokio::test]
+async fn factories_build_defaults_and_create_rows() {
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let built = FactoryPost::factory().with_name("built".into()).build();
+    assert_eq!(
+        built,
+        FactoryPost {
+            id: 0,
+            name: "built".into(),
+            active: false,
+            note: None,
+        }
+    );
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    backend
+        .execute(
+            "CREATE TABLE factory_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, note TEXT)",
+        )
+        .await
+        .expect("schema");
+
+    let created = FactoryPost::factory()
+        .with_name("created".into())
+        .create(&backend)
+        .await
+        .expect("create");
+    assert_eq!(created.id, 1);
+    assert_eq!(created.name, "created");
+    assert!(!created.active);
+    assert_eq!(created.note, None);
 }

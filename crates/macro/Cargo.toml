@@ -16,7 +16,8 @@ syn = { version = "3.0.10", features = ["full", "extra-traits"] }
 walkdir.workspace = true
 
 [dev-dependencies]
-rume-data = { workspace = true, features = ["model"] }
+rume-data = { workspace = true, features = ["model", "sqlite"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 trybuild = "1.0.125"
