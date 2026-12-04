@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 
 use super::store::{ExecutionClaimGuard, InMemorySagaStore, SagaRecord, SagaStatus, SagaStore};
+use crate::lease::{LeaseHeartbeatGuard, run_cancellable};
 use crate::saga::error::SagaError;
 use crate::saga::step::{FunctionalStep, Step};
 
@@ -271,48 +272,41 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
         saga_id: &str,
         token: String,
     ) -> ExecutionClaimGuard {
-        let (claim_lost_tx, claim_lost_rx) = tokio::sync::watch::channel(false);
-        let renew_task = store.claim_ttl().map(|ttl| {
-            let store = Arc::clone(store);
-            let saga_id = saga_id.to_string();
-            let token = token.clone();
-            let interval = (ttl / 3).max(std::time::Duration::from_millis(50));
-            // Why: Renew lease-backed execution claims periodically while long-running steps
-            // execute (>60s) so the active worker stays fenced and another worker cannot
-            // steal the lease mid-step. On explicit claim loss (`Ok(false)`), signal
-            // `claim_lost_tx` so in-flight step execution cancels immediately (`RC-23`).
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                // Consume the immediate first tick so we wait one interval before renewing.
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    match store.renew_execution(&saga_id, &token).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = claim_lost_tx.send(true);
-                            tracing::warn!(
-                                saga_id = %saga_id,
-                                "saga execution claim lost or expired; cancelling in-flight step and stopping renewal loop"
-                            );
-                            break;
-                        }
-                        Err(err) => {
-                            // Why: a single transient DB/Redis blip must not permanently abort
-                            // lease renewal while the step is still running; retry on the next
-                            // tick and only break on explicit claim loss (`Ok(false)`) or guard
-                            // cancellation.
-                            tracing::warn!(
-                                saga_id = %saga_id,
-                                error = %err,
-                                "transient error renewing saga execution claim; retrying on next tick"
-                            );
-                        }
-                    }
-                }
+        struct ClaimRenewer {
+            store: Arc<dyn SagaStore>,
+            saga_id: String,
+            token: String,
+            ttl: std::time::Duration,
+        }
+
+        impl crate::lease::LeaseRenewer for ClaimRenewer {
+            type Error = SagaError;
+
+            fn lease_ttl(&self) -> std::time::Duration {
+                self.ttl
+            }
+
+            fn renew(&self) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+                let store = Arc::clone(&self.store);
+                let saga_id = self.saga_id.clone();
+                let token = self.token.clone();
+                async move { store.renew_execution(&saga_id, &token).await }
+            }
+        }
+
+        // Why: renew lease-backed execution claims at ttl/3 while long-running steps
+        // execute so the active worker stays fenced. The shared guard signals claim
+        // loss so in-flight step execution cancels immediately (`RC-23`).
+        let (claim_lost_rx, renew_task) = match store.claim_ttl() {
+            Some(ttl) => LeaseHeartbeatGuard::spawn(ClaimRenewer {
+                store: Arc::clone(store),
+                saga_id: saga_id.to_string(),
+                token: token.clone(),
+                ttl,
             })
-        });
+            .into_parts(),
+            None => (tokio::sync::watch::channel(false).1, None),
+        };
         ExecutionClaimGuard {
             store: Some(Arc::clone(store)),
             saga_id: saga_id.to_string(),
@@ -950,7 +944,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                     tracing::Instrument::instrument(fut, step_span).await
                 }
             };
-            let res = match run_cancellable_on_claim_loss(step_exec, claim_lost).await {
+            let res = match run_cancellable(step_exec, claim_lost).await {
                 Some(outcome) => outcome,
                 None => {
                     return Err(SagaRecoveryError::new(
@@ -1141,7 +1135,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                     tracing::Instrument::instrument(fut, comp_span).await
                 }
             };
-            let comp_res = match run_cancellable_on_claim_loss(comp_exec, claim_lost).await {
+            let comp_res = match run_cancellable(comp_exec, claim_lost).await {
                 Some(outcome) => outcome,
                 None => {
                     return Err(SagaRecoveryError::new(
@@ -1553,31 +1547,6 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
         }
         res
     }
-}
-
-/// Polls `fut` to completion unless `claim_lost` transitions to `true`, in which case `fut`
-/// is dropped immediately and `None` is returned (`RC-23`).
-async fn run_cancellable_on_claim_loss<F, T>(
-    fut: F,
-    claim_lost: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    let Some(rx) = claim_lost else {
-        return Some(fut.await);
-    };
-    let mut rx = rx.clone();
-    if *rx.borrow() {
-        return None;
-    }
-    tokio::pin!(fut);
-    let lost = tokio::select! {
-        biased;
-        res = rx.wait_for(|&lost| lost) => res.is_ok(),
-        outcome = &mut fut => return Some(outcome),
-    };
-    if lost { None } else { Some(fut.await) }
 }
 
 fn panic_message<'a>(payload: &'a Box<dyn std::any::Any + Send>, fallback: &'a str) -> &'a str {

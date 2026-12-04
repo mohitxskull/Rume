@@ -78,6 +78,14 @@ impl LeaseHeartbeatGuard {
     pub fn is_lost(&self) -> bool {
         *self.lost_rx.borrow()
     }
+
+    /// Consumes the guard, returning its loss receiver and renewal task handle.
+    ///
+    /// The caller becomes responsible for aborting the task; the guard's own
+    /// `Drop` no longer aborts it.
+    pub fn into_parts(mut self) -> (watch::Receiver<bool>, Option<JoinHandle<()>>) {
+        (self.lost_rx.clone(), self.task.take())
+    }
 }
 
 impl Drop for LeaseHeartbeatGuard {
