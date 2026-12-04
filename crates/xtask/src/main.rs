@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use std::env;
 
 use crate::commands::{
-    audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, quick::run_quick,
-    test::run_test,
+    audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, layering::run_layering,
+    quick::run_quick, test::run_test,
 };
 use crate::util::workspace_root;
 
@@ -60,6 +60,9 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
+
+    /// Verify that framework crates never depend on extensions
+    Layering,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Features => run_features()?,
         Commands::Doc => run_doc()?,
         Commands::Audit { strict } => run_audit(strict)?,
+        Commands::Layering => run_layering()?,
     }
 
     Ok(())

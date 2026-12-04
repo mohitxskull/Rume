@@ -226,16 +226,9 @@ and `review-sql`.
 
 ## `docs:mcp`
 
-```bash
-rume docs:mcp [--source <repo-root>] [--version <ver>] [--sha <sha>]
-```
-
-Alias: `docs-mcp`. Runs the read-only docs/source MCP server over stdio,
-indexing the docs tree and allowlisted source from `--source` (defaults to the
-current directory). `--version` defaults to `RUME_DOCS_VERSION` or the CLI
-version; `--sha` defaults to `RUME_DOCS_SHA` or `unknown`. The standalone
-`rume-docs-mcp` binary adds `--json` and multi-version indexing via
-`RUME_DOCS_VERSIONS` (`label=path,...`).
+Moved to the `rume-docs-mcp` extension binary. Run `rume-docs-mcp` directly
+(see [Extensions → Docs MCP](../extensions/docs-mcp.md)); the framework CLI no
+longer embeds docs infrastructure.
 
 ## `ai:rules`
 

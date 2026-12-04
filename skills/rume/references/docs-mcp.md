@@ -1,9 +1,9 @@
 # Docs MCP (documentation and source)
 
-Status: **shipped locally** as `rume docs:mcp` (stdio). The hosted public
+Status: **shipped locally** as the `rume-docs-mcp` extension (stdio). The hosted public
 endpoint at `https://rume.dev/docs/mcp` is **planned** (not yet shipped).
 
-`rume docs:mcp` indexes the docs tree and allowlisted source from a checkout
+`rume-docs-mcp` indexes the docs tree and allowlisted source from a checkout
 and serves them over stdio. The planned hosted server would be remote MCP over
 Streamable HTTP at `https://rume.dev/docs/mcp` (final host may change):
 stateless, read-only, rate-limited, serving Rume documentation and source
@@ -32,10 +32,9 @@ the project MCP (`references/project-mcp.md`).
 - Default: latest stable. Every response echoes the version and git SHA used.
 - Unknown version: the server returns a structured error listing available
   versions; choose one and retry.
-- Contributors/offline: `rume docs:mcp --source .` serves the working checkout
-  (`--version` and `--sha` label the responses). The standalone `rume-docs-mcp`
-  binary additionally indexes multiple versions from `RUME_DOCS_VERSIONS`
-  (`label=path,...`).
+- Contributors/offline: `rume-docs-mcp --source .` serves the working checkout
+  (`--version` and `--sha` label the responses). It also indexes multiple
+  versions from `RUME_DOCS_VERSIONS` (`label=path,...`).
 
 ## Tools
 

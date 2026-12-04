@@ -106,19 +106,6 @@ pub enum Commands {
         #[arg(long)]
         compact: bool,
     },
-    /// Run the read-only docs/source MCP server over stdio.
-    #[command(name = "docs:mcp", alias = "docs-mcp")]
-    DocsMcp {
-        /// Repository root to index (defaults to the current directory).
-        #[arg(long)]
-        source: Option<std::path::PathBuf>,
-        /// Rume version to serve (defaults to RUME_DOCS_VERSION or the CLI version).
-        #[arg(long)]
-        version: Option<String>,
-        /// Source identifier echoed in every response (defaults to RUME_DOCS_SHA or "unknown").
-        #[arg(long)]
-        sha: Option<String>,
-    },
     /// Run a local MCP server for the current project (stdio by default, optional HTTP).
     Mcp {
         /// Print the MCP tool/resource catalog as JSON and exit.
@@ -625,50 +612,6 @@ mod tests {
                 assert!(!no_run);
             }
             _ => panic!("expected the package test command"),
-        }
-    }
-
-    #[test]
-    fn parses_docs_mcp_flags() {
-        let cli = Cli::try_parse_from([
-            "rume",
-            "docs:mcp",
-            "--source",
-            "docs",
-            "--version",
-            "0.1.0",
-            "--sha",
-            "abc123",
-        ])
-        .expect("docs:mcp command parses");
-        match cli.command {
-            Some(Commands::DocsMcp {
-                source,
-                version,
-                sha,
-            }) => {
-                assert_eq!(source, Some(std::path::PathBuf::from("docs")));
-                assert_eq!(version.as_deref(), Some("0.1.0"));
-                assert_eq!(sha.as_deref(), Some("abc123"));
-            }
-            _ => panic!("expected the docs:mcp command"),
-        }
-    }
-
-    #[test]
-    fn docs_mcp_defaults_to_the_current_directory() {
-        let cli = Cli::try_parse_from(["rume", "docs:mcp"]).expect("docs:mcp command parses");
-        match cli.command {
-            Some(Commands::DocsMcp {
-                source,
-                version,
-                sha,
-            }) => {
-                assert!(source.is_none());
-                assert!(version.is_none());
-                assert!(sha.is_none());
-            }
-            _ => panic!("expected the docs:mcp command"),
         }
     }
 

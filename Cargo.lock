@@ -5780,7 +5780,6 @@ dependencies = [
  "redis",
  "rume",
  "rume-ai",
- "rume-docs-mcp",
  "serde",
  "serde_json",
  "sqlparser",

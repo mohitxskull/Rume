@@ -31,9 +31,14 @@ documents may change. Paths below are relative to the docs/ directory.
 - [Runtime and services](guides/runtime-and-services.md): RuntimeService, RuntimeSupervisor, process roles, service bindings, and the HTTP service client.
 - [Ops surface](guides/ops.md): The protected read-only /_ops endpoints, capabilities, and fail-closed authentication.
 - [Dev dashboard](guides/dev-dashboard.md): The rume dev supervisor, dashboard and dev endpoints, infrastructure provisioning, --fresh, and stale namespace GC.
-- [MCP servers](guides/mcp.md): The project MCP (rume mcp, stdio or Streamable HTTP), docs/source MCP (rume docs:mcp), AI rule/context/prompt commands, installable skill, and shipped vs planned tools.
+- [MCP servers](guides/mcp.md): The project MCP (rume mcp, stdio or Streamable HTTP), AI rule/context/prompt commands, installable skill, and shipped vs planned tools.
 - [Testing](guides/testing.md): TestApp, TestServer, fluent TestClient, assertion suite, lifecycle-aware tests, and deterministic practices.
 - [Observability](guides/observability.md): Tracing, OpenTelemetry export, Prometheus metrics, and health probes.
+
+## Extensions
+
+- [Extensions](extensions/index.md): Official crates built on Rume, the one-way dependency contract, and independent versioning.
+- [Docs MCP](extensions/docs-mcp.md): The standalone rume-docs-mcp server, multi-version indexing, and its tools.
 
 ## Reference
 
