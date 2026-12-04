@@ -39,7 +39,8 @@ mod condition;
 mod query;
 mod write;
 
-pub use column::{Column, Order, OrderDirection};
+pub use crate::persistence::{OffsetPage, OffsetPageRequest};
+pub use column::{Aggregate, AggregateKind, Column, Order, OrderDirection};
 pub use condition::Condition;
 pub use query::ModelQuery;
 pub use write::{ModelCreate, ModelUpdate, fetch_by_key};

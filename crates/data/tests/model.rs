@@ -96,6 +96,24 @@ fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
          ORDER BY `posts`.`published_at` DESC, `posts`.`id` ASC LIMIT ?"
     );
     assert_eq!(mysql.params, sqlite.params);
+
+    let paged = Post::query()
+        .order_by(Post::id.asc())
+        .limit(2)
+        .offset(4)
+        .build(SqlDialect::Sqlite)
+        .expect("paged SQL");
+    assert_eq!(
+        paged.sql,
+        "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
+         ORDER BY \"posts\".\"id\" ASC LIMIT ? OFFSET ?"
+    );
+    assert_eq!(paged.params, vec![DbValue::Int(2), DbValue::Int(4)]);
+
+    assert!(
+        Post::query().offset(1).build(SqlDialect::Sqlite).is_err(),
+        "OFFSET without LIMIT must fail closed"
+    );
 }
 
 #[test]
@@ -207,6 +225,56 @@ mod sqlite {
             .await
             .expect("count posts");
         assert_eq!(count, 3);
+
+        assert!(
+            Post::query()
+                .filter(Post::id.eq(1))
+                .exists(&backend)
+                .await
+                .expect("exists")
+        );
+        assert!(
+            !Post::query()
+                .filter(Post::id.eq(99))
+                .exists(&backend)
+                .await
+                .expect("missing")
+        );
+
+        let sum: Option<i64> = Post::query()
+            .aggregate(&backend, Post::views.sum())
+            .await
+            .expect("sum");
+        assert_eq!(sum, Some(65));
+
+        let avg: Option<f64> = Post::query()
+            .aggregate(&backend, Post::views.avg())
+            .await
+            .expect("avg");
+        assert!((avg.expect("avg") - 16.25).abs() < f64::EPSILON);
+
+        let max: Option<i64> = Post::query()
+            .filter(Post::published_at.is_not_null())
+            .aggregate(&backend, Post::views.max())
+            .await
+            .expect("max");
+        assert_eq!(max, Some(30));
+
+        let page = Post::query()
+            .order_by(Post::id.asc())
+            .paginate(&backend, rume_data::model::OffsetPageRequest::new(2, 2))
+            .await
+            .expect("page");
+        assert_eq!(page.total, 4);
+        assert_eq!(page.page, 2);
+        assert_eq!(page.per_page, 2);
+        assert_eq!(page.total_pages, 2);
+        assert!(page.has_prev);
+        assert!(!page.has_next);
+        assert_eq!(
+            page.items.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
 
         let in_list = Post::query()
             .filter(Post::id.is_in([1_i64, 4]))

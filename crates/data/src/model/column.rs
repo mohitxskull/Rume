@@ -6,6 +6,89 @@ use crate::persistence::backend::DbValue;
 
 use super::condition::{CompareOp, Condition};
 
+/// Aggregate function kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateKind {
+    /// `COUNT(column)`
+    Count,
+    /// `COUNT(DISTINCT column)`
+    CountDistinct,
+    /// `SUM(column)`
+    Sum,
+    /// `AVG(column)`
+    Avg,
+    /// `MIN(column)`
+    Min,
+    /// `MAX(column)`
+    Max,
+}
+
+impl AggregateKind {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::CountDistinct => "COUNT(DISTINCT",
+            Self::Sum => "SUM",
+            Self::Avg => "AVG",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+/// An aggregate expression over one typed column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aggregate {
+    table: &'static str,
+    column: &'static str,
+    kind: AggregateKind,
+}
+
+impl Aggregate {
+    /// The table the aggregate reads.
+    pub const fn table(&self) -> &'static str {
+        self.table
+    }
+
+    /// The column the aggregate reads.
+    pub const fn column(&self) -> &'static str {
+        self.column
+    }
+
+    /// The aggregate function.
+    pub const fn kind(&self) -> AggregateKind {
+        self.kind
+    }
+
+    /// Renders the aggregate expression for `dialect`.
+    pub fn render(
+        &self,
+        dialect: crate::persistence::builder::SqlDialect,
+        out: &mut String,
+    ) -> Result<(), crate::persistence::error::PersistenceError> {
+        let table = super::condition::quote_ident(dialect, self.table)?;
+        let column = super::condition::quote_ident(dialect, self.column)?;
+        match self.kind {
+            AggregateKind::CountDistinct => {
+                out.push_str("COUNT(DISTINCT ");
+                out.push_str(&table);
+                out.push('.');
+                out.push_str(&column);
+                out.push(')');
+            }
+            kind => {
+                out.push_str(kind.as_sql());
+                out.push('(');
+                out.push_str(&table);
+                out.push('.');
+                out.push_str(&column);
+                out.push(')');
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A typed column belonging to a model table.
 ///
 /// The generic parameter is the Rust type of the column's values, so comparing
@@ -39,6 +122,44 @@ impl<T> Column<T> {
     /// Returns the SQL column name.
     pub const fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Builds `COUNT(column)`.
+    pub fn count(self) -> Aggregate {
+        self.aggregate(AggregateKind::Count)
+    }
+
+    /// Builds `COUNT(DISTINCT column)`.
+    pub fn count_distinct(self) -> Aggregate {
+        self.aggregate(AggregateKind::CountDistinct)
+    }
+
+    /// Builds `SUM(column)`.
+    pub fn sum(self) -> Aggregate {
+        self.aggregate(AggregateKind::Sum)
+    }
+
+    /// Builds `AVG(column)`.
+    pub fn avg(self) -> Aggregate {
+        self.aggregate(AggregateKind::Avg)
+    }
+
+    /// Builds `MIN(column)`.
+    pub fn min(self) -> Aggregate {
+        self.aggregate(AggregateKind::Min)
+    }
+
+    /// Builds `MAX(column)`.
+    pub fn max(self) -> Aggregate {
+        self.aggregate(AggregateKind::Max)
+    }
+
+    fn aggregate(self, kind: AggregateKind) -> Aggregate {
+        Aggregate {
+            table: self.table,
+            column: self.name,
+            kind,
+        }
     }
 
     /// Builds `column = value`, or `column IS NULL` when the value is SQL NULL.
