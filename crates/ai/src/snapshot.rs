@@ -9,6 +9,14 @@ use serde_json::Value;
 /// optionally attaches the OpenAPI spec and merged configuration. Configuration
 /// values are redacted the moment they enter the snapshot, so a secret can never
 /// reach a resource or tool result.
+///
+/// ```
+/// use rume_ai::ProjectSnapshot;
+/// use rume_manifest::{Manifest, ProjectInfo};
+///
+/// let snapshot = ProjectSnapshot::new(Manifest::new(ProjectInfo::new("my-app")));
+/// assert_eq!(snapshot.manifest().project.name, "my-app");
+/// ```
 #[derive(Debug, Clone)]
 pub struct ProjectSnapshot {
     manifest: Manifest,

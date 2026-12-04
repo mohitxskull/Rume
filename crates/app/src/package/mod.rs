@@ -214,6 +214,24 @@ pub struct PackageContext {
 /// serves traffic. A boot error aborts startup.
 pub trait RumePackage: Send + Sync + 'static {
     /// Unique package name (used in diagnostics and config provenance).
+    ///
+    /// ```
+    /// use rume_app::package::RumePackage;
+    ///
+    /// struct Audit;
+    ///
+    /// impl RumePackage for Audit {
+    ///     fn name(&self) -> &'static str {
+    ///         "audit"
+    ///     }
+    ///
+    ///     fn version(&self) -> &'static str {
+    ///         "0.1.0"
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(Audit.name(), "audit");
+    /// ```
     fn name(&self) -> &'static str;
 
     /// Package version.

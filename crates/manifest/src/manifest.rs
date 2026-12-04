@@ -33,6 +33,14 @@ pub struct MigrationsInfo {
 }
 
 /// The versioned, redacted description of a Rume application.
+///
+/// ```
+/// use rume_manifest::{Manifest, ProjectInfo};
+///
+/// let mut manifest = Manifest::new(ProjectInfo::new("my-app"));
+/// manifest.normalize();
+/// assert_eq!(manifest.project.name, "my-app");
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     /// Schema version (`major.minor.patch`).

@@ -169,6 +169,17 @@ pub struct Saga<Ctx: Send + Sync + 'static> {
 
 impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
     /// Creates a new saga workflow with the given name.
+    ///
+    /// ```
+    /// use rume_enterprise::saga::{Saga, SagaError};
+    ///
+    /// let saga = Saga::<()>::new("checkout").step(
+    ///     "charge",
+    ///     |_ctx| async { Ok::<_, SagaError>(()) },
+    ///     |_ctx| async { Ok::<_, SagaError>(()) },
+    /// );
+    /// assert_eq!(saga.name(), "checkout");
+    /// ```
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
