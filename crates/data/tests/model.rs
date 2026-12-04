@@ -1,6 +1,9 @@
 #![cfg(feature = "model")]
 
-use rume_data::model::{Column, DbRow, DbValue, FromRow, Model, PersistenceError, SqlDialect};
+use rume_data::model::{
+    Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, Model, ModelFuture,
+    PersistenceError, SqlDialect,
+};
 
 #[derive(Debug, PartialEq)]
 struct Post {
@@ -44,6 +47,58 @@ impl Post {
     const title: Column<String> = Column::new("posts", "title");
     const views: Column<i64> = Column::new("posts", "views");
     const published_at: Column<Option<String>> = Column::new("posts", "published_at");
+}
+
+#[derive(Debug, PartialEq)]
+struct TenantPost {
+    id: i64,
+    tenant_id: String,
+    title: String,
+}
+
+impl FromRow for TenantPost {
+    fn from_row(row: &DbRow) -> Result<Self, PersistenceError> {
+        Ok(Self {
+            id: row.get("id")?,
+            tenant_id: row.get("tenant_id")?,
+            title: row.get("title")?,
+        })
+    }
+}
+
+impl Model for TenantPost {
+    const TABLE: &'static str = "tenant_posts";
+    const COLUMNS: &'static [&'static str] = &["id", "tenant_id", "title"];
+    const PRIMARY_KEY: &'static str = "id";
+    const TENANT_COLUMN: Option<&'static str> = Some("tenant_id");
+    type Key = i64;
+
+    fn tenant_condition(tenant_id: &str) -> Option<Condition> {
+        Some(TenantPost::tenant_id.eq(tenant_id.to_string()))
+    }
+
+    fn find_by_key<'a, B>(
+        backend: &'a B,
+        key: Self::Key,
+    ) -> ModelFuture<'a, Result<Option<Self>, PersistenceError>>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        Box::pin(async move {
+            TenantPost::query()
+                .filter(TenantPost::id.eq(key))
+                .unscoped()
+                .first(backend)
+                .await
+        })
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl TenantPost {
+    const id: Column<i64> = Column::new("tenant_posts", "id");
+    const tenant_id: Column<String> = Column::new("tenant_posts", "tenant_id");
+    const title: Column<String> = Column::new("tenant_posts", "title");
 }
 
 fn sample_query() -> rume_data::model::ModelQuery<Post> {
@@ -337,5 +392,78 @@ mod sqlite {
             .expect("fetch")
             .expect("exists");
         assert_eq!(fetched.title, "Updated");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn tenant_scope_is_enforced_and_filters_rows_on_sqlite() {
+        use rume_data::model::TenantScope;
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        backend
+            .execute(
+                "CREATE TABLE tenant_posts (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, \
+                 title TEXT NOT NULL)",
+            )
+            .await
+            .expect("schema");
+        for (id, tenant, title) in [(1_i64, "acme", "a"), (2, "globex", "b"), (3, "acme", "c")] {
+            backend
+                .execute_params(
+                    "INSERT INTO tenant_posts (id, tenant_id, title) VALUES (?, ?, ?)",
+                    &[
+                        DbValue::Int(id),
+                        DbValue::Text(tenant.into()),
+                        DbValue::Text(title.into()),
+                    ],
+                )
+                .await
+                .expect("insert");
+        }
+
+        let err = TenantPost::query()
+            .get(&backend)
+            .await
+            .expect_err("unscoped query must fail");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+        let scope = TenantScope::<TenantPost>::new("acme").expect("scope");
+        let posts = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .order_by(TenantPost::id.asc())
+            .get(&backend)
+            .await
+            .expect("rows");
+        assert_eq!(
+            posts.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        let filtered = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .filter(TenantPost::title.eq("a".to_string()))
+            .get(&backend)
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.len(), 1);
+
+        let count = TenantPost::query()
+            .for_tenant(&scope)
+            .expect("scoped")
+            .count(&backend)
+            .await
+            .expect("count");
+        assert_eq!(count, 2);
+
+        let all = TenantPost::query()
+            .unscoped()
+            .order_by(TenantPost::id.asc())
+            .get(&backend)
+            .await
+            .expect("all rows");
+        assert_eq!(all.len(), 3);
     }
 }

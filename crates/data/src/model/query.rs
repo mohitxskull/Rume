@@ -22,6 +22,7 @@ pub struct ModelQuery<M: Model> {
     orders: Vec<Order>,
     limit: Option<u64>,
     offset: Option<u64>,
+    tenant_scope_satisfied: bool,
     marker: PhantomData<fn() -> M>,
 }
 
@@ -33,6 +34,7 @@ impl<M: Model> ModelQuery<M> {
             orders: Vec::new(),
             limit: None,
             offset: None,
+            tenant_scope_satisfied: false,
             marker: PhantomData,
         }
     }
@@ -68,8 +70,42 @@ impl<M: Model> ModelQuery<M> {
         self
     }
 
+    /// Adds the tenant predicate for a tenant-scoped model.
+    ///
+    /// # Errors
+    /// Returns an error when the model declares no tenant column.
+    pub fn for_tenant(mut self, scope: &super::TenantScope<M>) -> Result<Self, PersistenceError> {
+        let condition = M::tenant_condition(scope.tenant_id()).ok_or_else(|| {
+            PersistenceError::QueryFailed(format!("model '{}' has no tenant column", M::TABLE))
+        })?;
+        self.filters.push(condition);
+        self.tenant_scope_satisfied = true;
+        Ok(self)
+    }
+
+    /// Explicitly bypasses the tenant-scope requirement.
+    ///
+    /// Intended for administrative jobs and migrations. The caller owns the
+    /// isolation decision.
+    #[must_use]
+    pub fn unscoped(mut self) -> Self {
+        self.tenant_scope_satisfied = true;
+        self
+    }
+
+    fn require_tenant_scope(&self) -> Result<(), PersistenceError> {
+        if M::TENANT_COLUMN.is_some() && !self.tenant_scope_satisfied {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope: call for_tenant(...) or unscoped()",
+                M::TABLE
+            )));
+        }
+        Ok(())
+    }
+
     /// Compiles this query for `dialect` without executing it.
     pub fn build(&self, dialect: SqlDialect) -> Result<BuiltQuery, PersistenceError> {
+        self.require_tenant_scope()?;
         if M::COLUMNS.is_empty() {
             return Err(PersistenceError::QueryFailed(format!(
                 "model '{}' declares no columns",
@@ -146,6 +182,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<u64, PersistenceError> {
+        self.require_tenant_scope()?;
         let dialect = SqlDialect::from_str_name(backend.dialect())?;
         let mut sql = String::from("SELECT COUNT(*) FROM ");
         sql.push_str(&quote_ident(dialect, M::TABLE)?);
@@ -170,6 +207,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<bool, PersistenceError> {
+        self.require_tenant_scope()?;
         let dialect = SqlDialect::from_str_name(backend.dialect())?;
 
         let mut sql = String::from("SELECT EXISTS(SELECT 1 FROM ");
@@ -196,6 +234,7 @@ impl<M: Model> ModelQuery<M> {
         V: std::str::FromStr,
         V::Err: std::fmt::Display,
     {
+        self.require_tenant_scope()?;
         if aggregate.table() != M::TABLE {
             return Err(PersistenceError::QueryFailed(format!(
                 "aggregate references table '{}' but the query targets '{}'",
@@ -305,6 +344,7 @@ impl<M: Model> Clone for ModelQuery<M> {
             orders: self.orders.clone(),
             limit: self.limit,
             offset: self.offset,
+            tenant_scope_satisfied: self.tenant_scope_satisfied,
             marker: PhantomData,
         }
     }

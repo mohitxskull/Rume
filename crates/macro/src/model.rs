@@ -24,6 +24,7 @@ struct FieldAttrs {
     key: bool,
     column: Option<String>,
     default: bool,
+    tenant: bool,
 }
 
 struct ModelField {
@@ -32,6 +33,7 @@ struct ModelField {
     column: String,
     key: bool,
     default: bool,
+    tenant: bool,
 }
 
 fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
@@ -113,10 +115,28 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             column,
             key: field_attrs.key,
             default: field_attrs.default,
+            tenant: field_attrs.tenant,
         });
     }
 
     let keys: Vec<&ModelField> = fields.iter().filter(|field| field.key).collect();
+
+    let tenants: Vec<&ModelField> = fields.iter().filter(|field| field.tenant).collect();
+    if tenants.len() > 1 {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "Model allows at most one #[tenant] field",
+        ));
+    }
+    if let Some(field) = tenants.first()
+        && !is_string(&field.ty)
+    {
+        return Err(syn::Error::new_spanned(
+            &field.ident,
+            "Model #[tenant] field must be String",
+        ));
+    }
+
     let primary_key = match keys.as_slice() {
         [key] => key,
         [] => {
@@ -140,6 +160,39 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     let pk_ident = &primary_key.ident;
     let pk_column = &primary_key.column;
     let pk_ty = &primary_key.ty;
+
+    let tenant = tenants.first().copied();
+    let tenant_model = tenant
+        .map(|field| {
+            let ident = &field.ident;
+            let column = &field.column;
+            quote! {
+                const TENANT_COLUMN: ::core::option::Option<&'static str> =
+                    ::core::option::Option::Some(#column);
+
+                fn tenant_condition(
+                    tenant_id: &str,
+                ) -> ::core::option::Option<#crate_path::Condition> {
+                    ::core::option::Option::Some(Self::#ident.eq(tenant_id.to_string()))
+                }
+            }
+        })
+        .unwrap_or_default();
+    let tenant_create = tenant
+        .map(|field| {
+            let ident = &field.ident;
+            quote! {
+                /// Sets the tenant column from an explicit scope.
+                pub fn for_tenant(
+                    mut self,
+                    scope: &#crate_path::TenantScope<#struct_ident>,
+                ) -> Self {
+                    self = self.#ident(scope.tenant_id().to_string());
+                    self
+                }
+            }
+        })
+        .unwrap_or_default();
 
     let column_consts = fields.iter().map(|field| {
         let ident = &field.ident;
@@ -297,6 +350,8 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 self.inner.build_insert(dialect)
             }
 
+            #tenant_create
+
             #(#create_setters)*
 
             /// Executes the insert and returns the stored row.
@@ -360,6 +415,8 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             const COLUMNS: &'static [&'static str] = &[#(#columns),*];
             const PRIMARY_KEY: &'static str = #pk_column;
             type Key = #pk_ty;
+
+            #tenant_model
 
             fn find_by_key<'a, B>(
                 backend: &'a B,
@@ -434,6 +491,8 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
             parsed.key = true;
         } else if attr.path().is_ident("default") {
             parsed.default = true;
+        } else if attr.path().is_ident("tenant") {
+            parsed.tenant = true;
         } else if attr.path().is_ident("column") {
             let lit: LitStr = attr.parse_args()?;
             parsed.column = Some(lit.value());
@@ -452,6 +511,19 @@ fn is_option(ty: &Type) -> bool {
                     .segments
                     .last()
                     .is_some_and(|segment| segment.ident == "Option")
+    )
+}
+
+fn is_string(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(path)
+            if path.qself.is_none()
+                && path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "String")
     )
 }
 

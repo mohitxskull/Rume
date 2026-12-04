@@ -25,6 +25,16 @@ struct NewPost {
     tags: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "tenant_posts", crate = "rume_data::model")]
+struct TenantPost {
+    #[key]
+    id: i64,
+    #[tenant]
+    tenant_id: String,
+    title: String,
+}
+
 #[test]
 fn model_derive_generates_metadata_columns_and_typed_query() {
     assert_eq!(Post::TABLE, "posts");
@@ -140,4 +150,42 @@ fn fill_derive_sets_matching_and_renamed_columns() {
             DbValue::Text("Filled".into())
         ]
     );
+}
+
+#[test]
+fn tenant_models_require_and_apply_scope() {
+    use rume_data::model::TenantScope;
+
+    assert_eq!(
+        <TenantPost as rume_data::model::Model>::TENANT_COLUMN,
+        Some("tenant_id")
+    );
+    let scope = TenantScope::<TenantPost>::new("acme").expect("scope");
+
+    let err = TenantPost::query()
+        .build(SqlDialect::Sqlite)
+        .expect_err("unscoped query must fail");
+    assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+    let query = TenantPost::query()
+        .for_tenant(&scope)
+        .expect("scoped")
+        .build(SqlDialect::Sqlite)
+        .expect("SQL");
+    assert!(
+        query.sql.contains("\"tenant_posts\".\"tenant_id\" = ?"),
+        "{}",
+        query.sql
+    );
+    assert_eq!(query.params, vec![DbValue::Text("acme".into())]);
+
+    let insert = TenantPost::create()
+        .id(1)
+        .title("x")
+        .for_tenant(&scope)
+        .build_insert(SqlDialect::Sqlite)
+        .expect("insert");
+    assert!(insert.sql.contains("\"tenant_id\""), "{}", insert.sql);
+
+    assert!(TenantScope::<TenantPost>::new("bad tenant").is_err());
 }

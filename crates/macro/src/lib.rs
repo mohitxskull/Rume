@@ -804,7 +804,7 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 
 /// Derives the typed `Model` surface: table metadata, typed columns, `query`,
 /// `find`, and `FromRow` hydration.
-#[proc_macro_derive(Model, attributes(model, key, column, default))]
+#[proc_macro_derive(Model, attributes(model, key, column, default, tenant))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     model::expand(input)
 }

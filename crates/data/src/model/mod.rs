@@ -30,6 +30,7 @@
 //! ```
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 
 use serde::de::DeserializeOwned;
@@ -57,6 +58,49 @@ pub use rume_foundation::error::AppError;
 /// Boxed future returned by [`Model::find_by_key`].
 pub type ModelFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Explicit tenant scope for queries on a tenant-scoped model.
+///
+/// Constructing one validates the tenant ID. Pass it to
+/// [`ModelQuery::for_tenant`] so the tenant predicate is added in exactly one
+/// place:
+///
+/// ```ignore
+/// let scope = TenantScope::<Post>::new("acme")?;
+/// let posts = Post::query().for_tenant(&scope)?.get(&backend).await?;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantScope<M: Model> {
+    tenant_id: String,
+    marker: PhantomData<fn() -> M>,
+}
+
+impl<M: Model> TenantScope<M> {
+    /// Creates a validated tenant scope.
+    pub fn new(tenant_id: impl Into<String>) -> Result<Self, PersistenceError> {
+        let tenant_id = tenant_id.into();
+        let valid = !tenant_id.is_empty()
+            && tenant_id.len() <= 128
+            && tenant_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if !valid {
+            return Err(PersistenceError::QueryFailed(
+                "invalid tenant ID: expected 1-128 ASCII letters, digits, '-', '_', or '.'"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            tenant_id,
+            marker: PhantomData,
+        })
+    }
+
+    /// The tenant ID carried by this scope.
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 /// Maps a persistence failure to an opaque 500 while logging the real cause.
 pub fn persistence_to_app_error(err: PersistenceError) -> AppError {
     tracing::error!(error = %err, "model persistence operation failed");
@@ -80,6 +124,15 @@ pub trait Model: FromRow + Sized + 'static {
 
     /// Primary key type.
     type Key: Clone + Send + Into<DbValue> + DeserializeOwned;
+
+    /// Column holding the tenant ID, when the model is tenant-scoped.
+    const TENANT_COLUMN: Option<&'static str> = None;
+
+    /// Builds the tenant predicate for `tenant_id`, when tenant-scoped.
+    fn tenant_condition(tenant_id: &str) -> Option<Condition> {
+        let _ = tenant_id;
+        None
+    }
 
     /// Finds a row by primary key.
     fn find_by_key<'a, B>(
