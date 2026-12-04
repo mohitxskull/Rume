@@ -184,14 +184,21 @@ impl TestClock {
     /// Both the wall clock and the monotonic reading advance together.
     pub fn advance(&self, by: Duration) {
         let delta = chrono::Duration::from_std(by).unwrap_or(chrono::Duration::MAX);
+        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+
+        // Why: hold the wall-clock lock while updating the monotonic counter so a
+        // reader (which locks for wall time) can never observe the wall clock
+        // advanced without the matching monotonic advance. `saturating_add`
+        // prevents the counter from wrapping for extreme durations.
         let mut guard = self.now.lock();
         *guard = guard
             .checked_add_signed(delta)
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        drop(guard);
-
-        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-        self.monotonic.fetch_add(nanos, Ordering::SeqCst);
+        let _ = self
+            .monotonic
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_add(nanos))
+            });
     }
 }
 
@@ -246,6 +253,7 @@ where
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use proptest::prelude::*;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(seconds, 0)
@@ -268,6 +276,34 @@ mod tests {
         let clock = TestClock::frozen_at(DateTime::<Utc>::MAX_UTC);
         clock.advance(Duration::from_secs(u64::MAX / 2));
         assert_eq!(clock.now(), DateTime::<Utc>::MAX_UTC);
+    }
+
+    #[test]
+    fn monotonic_advance_saturates_at_u64_max() {
+        let clock = TestClock::frozen_at(at(0));
+        clock.advance(Duration::from_nanos(u64::MAX));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(clock.monotonic_now().as_nanos(), u64::MAX);
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_advances_never_rewind_and_match_saturating_sum(
+            steps in prop::collection::vec(0u64..=u64::MAX, 1..50),
+        ) {
+            let clock = TestClock::frozen_at(at(0));
+            let mut previous = clock.monotonic_now();
+            for step in steps {
+                clock.advance(Duration::from_nanos(step));
+                let current = clock.monotonic_now();
+                prop_assert!(current >= previous);
+                prop_assert_eq!(
+                    current.as_nanos(),
+                    previous.as_nanos().saturating_add(step)
+                );
+                previous = current;
+            }
+        }
     }
 
     #[test]

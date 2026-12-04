@@ -103,23 +103,29 @@ pub fn current() -> Option<Arc<dyn RandomSource>> {
     CURRENT_RANDOM_SOURCE.try_with(Arc::clone).ok()
 }
 
-fn source() -> Arc<dyn RandomSource> {
-    current().unwrap_or_else(|| Arc::new(SystemRandomSource))
+/// Runs `f` against the scoped source, or a zero-allocation system source.
+fn with_source<R>(f: impl FnOnce(&dyn RandomSource) -> R) -> R {
+    // Why: the production fast path must not allocate an `Arc` per call. A failed
+    // `try_with` means no scope is installed, so use the zero-sized system source.
+    match CURRENT_RANDOM_SOURCE.try_with(Arc::clone) {
+        Ok(source) => f(source.as_ref()),
+        Err(_) => f(&SystemRandomSource),
+    }
 }
 
 /// Returns a random UUID v4 from the scoped source (or OS entropy).
 pub fn uuid_v4() -> Uuid {
-    source().uuid_v4()
+    with_source(|source| source.uuid_v4())
 }
 
 /// Returns the next 64 random bits from the scoped source (or OS entropy).
 pub fn next_u64() -> u64 {
-    source().next_u64()
+    with_source(|source| source.next_u64())
 }
 
 /// Fills `dest` with random bytes from the scoped source (or OS entropy).
 pub fn fill_bytes(dest: &mut [u8]) {
-    source().fill_bytes(dest);
+    with_source(|source| source.fill_bytes(dest));
 }
 
 #[cfg(test)]
@@ -141,6 +147,13 @@ mod tests {
 
         assert_eq!(run(42).await, run(42).await);
         assert_ne!(run(42).await, run(43).await);
+    }
+
+    #[test]
+    fn seeded_sources_are_reproducible_and_seed_dependent() {
+        let draw = |seed| TestRandomSource::seeded(seed).uuid_v4();
+        assert_eq!(draw(11), draw(11));
+        assert_ne!(draw(11), draw(12));
     }
 
     #[test]
