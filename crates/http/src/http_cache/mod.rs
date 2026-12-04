@@ -19,6 +19,13 @@ use tower::{Layer, Service};
 const MAX_CACHEABLE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Configuration for [`HttpCacheLayer`].
+///
+/// ```
+/// use rume_http::http_cache::HttpCacheConfig;
+///
+/// let config = HttpCacheConfig::default();
+/// assert_eq!(config.ttl, std::time::Duration::from_secs(60));
+/// ```
 #[derive(Debug, Clone)]
 pub struct HttpCacheConfig {
     /// Time-to-live for cached responses in the backend.

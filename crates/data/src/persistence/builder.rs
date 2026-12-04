@@ -52,6 +52,13 @@ impl SqlDialect {
 
 /// A compiled, parameterized SQL statement ready for execution via [`DatabasePool`] or
 /// [`DatabaseTransaction`].
+///
+/// ```
+/// use rume_data::persistence::{DbValue, builder::BuiltQuery};
+///
+/// let query = BuiltQuery::new("SELECT * FROM posts WHERE id = $1", vec![DbValue::Int(7)]);
+/// assert_eq!(query.params.len(), 1);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltQuery {
     /// Parameterized SQL string with dialect-appropriate placeholders.
