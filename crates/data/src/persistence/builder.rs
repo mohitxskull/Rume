@@ -16,6 +16,25 @@ use crate::persistence::row::{DbRow, FromRow};
 
 pub use rume_foundation::sql::SqlDialect;
 
+/// Expands `len` bind placeholders for an `IN (...)` list.
+///
+/// `start_idx` is the 1-based index of the first placeholder, typically
+/// `params.len() + 1`. PostgreSQL yields `$N, $N+1, ...`; MySQL and SQLite
+/// yield `?, ?, ...`. An empty list expands to an empty string.
+///
+/// ```
+/// use rume_data::persistence::{SqlDialect, expand_in_placeholders};
+///
+/// assert_eq!(expand_in_placeholders(SqlDialect::Postgres, 2, 3), "$2, $3, $4");
+/// assert_eq!(expand_in_placeholders(SqlDialect::Sqlite, 2, 3), "?, ?, ?");
+/// ```
+pub fn expand_in_placeholders(dialect: SqlDialect, start_idx: usize, len: usize) -> String {
+    (0..len)
+        .map(|offset| dialect.placeholder(start_idx.saturating_add(offset)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A compiled, parameterized SQL statement ready for execution via [`DatabasePool`] or
 /// [`DatabaseTransaction`].
 ///
@@ -426,5 +445,20 @@ mod tests {
         );
         assert_eq!("mysql".parse::<SqlDialect>().unwrap(), SqlDialect::MySql);
         assert!("oracle".parse::<SqlDialect>().is_err());
+    }
+
+    #[test]
+    fn expand_in_placeholders_matches_each_dialect() {
+        assert_eq!(
+            expand_in_placeholders(SqlDialect::Postgres, 1, 3),
+            "$1, $2, $3"
+        );
+        assert_eq!(expand_in_placeholders(SqlDialect::Postgres, 4, 2), "$4, $5");
+        assert_eq!(expand_in_placeholders(SqlDialect::MySql, 1, 3), "?, ?, ?");
+        assert_eq!(expand_in_placeholders(SqlDialect::Sqlite, 1, 3), "?, ?, ?");
+        // Empty lists render no placeholders for every dialect.
+        for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+            assert_eq!(expand_in_placeholders(dialect, 7, 0), "");
+        }
     }
 }

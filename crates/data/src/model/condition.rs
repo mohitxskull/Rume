@@ -3,7 +3,7 @@
 use std::ops::{BitAnd, BitOr, Not};
 
 use crate::persistence::backend::DbValue;
-use crate::persistence::builder::SqlDialect;
+use crate::persistence::builder::{SqlDialect, expand_in_placeholders};
 use crate::persistence::error::PersistenceError;
 use crate::persistence::validate_sql_identifier;
 
@@ -235,13 +235,12 @@ impl Condition {
                 }
                 write_qualified(out, dialect, table, column)?;
                 out.push_str(if *negated { " NOT IN (" } else { " IN (" });
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    write_placeholder(out, dialect, params.len());
-                    params.push(value.clone());
-                }
+                out.push_str(&expand_in_placeholders(
+                    dialect,
+                    params.len().saturating_add(1),
+                    values.len(),
+                ));
+                params.extend(values.iter().cloned());
                 out.push(')');
                 Ok(())
             }
@@ -331,5 +330,68 @@ impl Not for Condition {
 
     fn not(self) -> Self::Output {
         self.negate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(condition: &Condition, dialect: SqlDialect) -> (String, Vec<DbValue>) {
+        let mut params = Vec::new();
+        let mut out = String::new();
+        condition
+            .render(dialect, &mut params, &mut out)
+            .expect("condition renders");
+        (out, params)
+    }
+
+    fn ids() -> Vec<DbValue> {
+        vec![DbValue::Int(1), DbValue::Int(2), DbValue::Int(3)]
+    }
+
+    #[test]
+    fn in_list_renders_one_placeholder_per_value_per_dialect() {
+        let condition = Condition::column_in("posts", "id", ids());
+
+        assert_eq!(
+            render(&condition, SqlDialect::Postgres).0,
+            "\"posts\".\"id\" IN ($1, $2, $3)"
+        );
+        assert_eq!(
+            render(&condition, SqlDialect::MySql).0,
+            "`posts`.`id` IN (?, ?, ?)"
+        );
+        assert_eq!(
+            render(&condition, SqlDialect::Sqlite).0,
+            "\"posts\".\"id\" IN (?, ?, ?)"
+        );
+    }
+
+    #[test]
+    fn in_list_continues_the_bound_parameter_index() {
+        let condition = Condition::compare("posts", "views", CompareOp::Gt, DbValue::Int(10)).and(
+            Condition::column_in("posts", "id", vec![DbValue::Int(1), DbValue::Int(2)]),
+        );
+
+        let (sql, params) = render(&condition, SqlDialect::Postgres);
+        assert_eq!(
+            sql,
+            "(\"posts\".\"views\" > $1 AND \"posts\".\"id\" IN ($2, $3))"
+        );
+        assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn empty_in_list_renders_constant_predicate_without_params() {
+        let condition = Condition::column_in("posts", "id", Vec::new());
+        let (sql, params) = render(&condition, SqlDialect::Postgres);
+        assert_eq!(sql, "1 = 0");
+        assert!(params.is_empty());
+
+        let negated = Condition::in_list("posts", "id", Vec::new(), true);
+        let (sql, params) = render(&negated, SqlDialect::Sqlite);
+        assert_eq!(sql, "1 = 1");
+        assert!(params.is_empty());
     }
 }
