@@ -47,6 +47,16 @@ struct FactoryPost {
     note: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Model)]
+#[model(table = "comments", crate = "rume_data::model")]
+struct Comment {
+    #[key]
+    id: i64,
+    body: String,
+    #[belongs_to(column = "post_id")]
+    post: rume_data::model::BelongsTo<Post>,
+}
+
 #[test]
 fn model_derive_generates_metadata_columns_and_typed_query() {
     assert_eq!(Post::TABLE, "posts");
@@ -235,4 +245,71 @@ async fn factories_build_defaults_and_create_rows() {
     assert_eq!(created.name, "created");
     assert!(!created.active);
     assert_eq!(created.note, None);
+}
+
+#[test]
+fn belongs_to_hydrates_the_foreign_key_column() {
+    let row = DbRow::new(
+        vec!["id".into(), "body".into(), "post_id".into()],
+        vec![DbValue::Int(1), DbValue::Text("hi".into()), DbValue::Int(7)],
+    );
+
+    let comment = <Comment as FromRow>::from_row(&row).expect("hydrate comment");
+    assert_eq!(
+        comment,
+        Comment {
+            id: 1,
+            body: "hi".into(),
+            post: rume_data::model::BelongsTo::from_value(DbValue::Int(7)),
+        }
+    );
+    assert_eq!(Comment::COLUMNS, &["id", "body", "post_id"]);
+}
+
+#[tokio::test]
+async fn belongs_to_loads_the_related_row() {
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    backend
+        .execute(
+            "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL, \
+             is_admin INTEGER NOT NULL, views INTEGER NOT NULL, body TEXT)",
+        )
+        .await
+        .expect("schema");
+    backend
+        .execute_params(
+            "INSERT INTO posts (id, title, is_admin, views, body) VALUES (?, ?, ?, ?, ?)",
+            &[
+                DbValue::Int(7),
+                DbValue::Text("Hello".into()),
+                DbValue::Bool(false),
+                DbValue::Int(3),
+                DbValue::Null,
+            ],
+        )
+        .await
+        .expect("seed");
+
+    let comment = Comment {
+        id: 1,
+        body: "hi".into(),
+        post: rume_data::model::BelongsTo::from_value(DbValue::Int(7)),
+    };
+    let loaded = comment
+        .post
+        .load(&backend)
+        .await
+        .expect("load")
+        .expect("post exists");
+    assert_eq!(loaded.id, 7);
+    assert_eq!(loaded.title, "Hello");
+
+    let unset = Comment {
+        id: 2,
+        body: "x".into(),
+        post: rume_data::model::BelongsTo::unset(),
+    };
+    assert!(unset.post.load(&backend).await.expect("unset").is_none());
 }

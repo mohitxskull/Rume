@@ -38,12 +38,14 @@ use serde::de::DeserializeOwned;
 mod column;
 mod condition;
 mod query;
+mod relationship;
 mod write;
 
 pub use crate::persistence::{OffsetPage, OffsetPageRequest};
 pub use column::{Aggregate, AggregateKind, Column, Order, OrderDirection};
 pub use condition::Condition;
 pub use query::ModelQuery;
+pub use relationship::BelongsTo;
 pub use write::{ModelCreate, ModelUpdate, fetch_by_key};
 
 // Re-exported so derive-generated code and downstream models can reference the
@@ -123,7 +125,7 @@ pub trait Model: FromRow + Sized + 'static {
     const PRIMARY_KEY: &'static str;
 
     /// Primary key type.
-    type Key: Clone + Send + Into<DbValue> + DeserializeOwned;
+    type Key: Clone + Send + Into<DbValue> + FromDbValue + DeserializeOwned;
 
     /// Column holding the tenant ID, when the model is tenant-scoped.
     const TENANT_COLUMN: Option<&'static str> = None;
