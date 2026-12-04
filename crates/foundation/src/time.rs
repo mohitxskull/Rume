@@ -27,16 +27,77 @@
 //! ```
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use parking_lot::Mutex;
 
-/// A wall-clock source.
+/// A monotonic instant used for elapsed-time math.
+///
+/// Unlike [`DateTime<Utc>`] it never jumps when the wall clock is adjusted, and
+/// unlike a bare [`std::time::Instant`] it can be produced by an injectable
+/// [`Clock`], so tests advance it deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonotonicInstant(u64);
+
+impl MonotonicInstant {
+    /// The clock origin.
+    pub const ZERO: Self = Self(0);
+
+    /// Nanoseconds since the origin.
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    /// Elapsed time since `earlier`, saturating at zero.
+    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    }
+
+    /// Elapsed time since `earlier`, or `None` if `earlier` is later.
+    pub fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+    }
+}
+
+impl std::ops::Add<Duration> for MonotonicInstant {
+    type Output = Self;
+
+    fn add(self, rhs: Duration) -> Self {
+        let nanos = u64::try_from(rhs.as_nanos()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_add(nanos))
+    }
+}
+
+impl std::ops::Sub for MonotonicInstant {
+    type Output = Duration;
+
+    fn sub(self, rhs: Self) -> Duration {
+        self.saturating_duration_since(rhs)
+    }
+}
+
+static MONOTONIC_ORIGIN: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+fn system_monotonic() -> MonotonicInstant {
+    let nanos = MONOTONIC_ORIGIN.elapsed().as_nanos();
+    MonotonicInstant(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+/// A wall-clock and monotonic time source.
 pub trait Clock: std::fmt::Debug + Send + Sync + 'static {
     /// Current UTC instant.
     fn now(&self) -> DateTime<Utc>;
+
+    /// Monotonic reading since an unspecified origin.
+    ///
+    /// Defaults to the process monotonic clock; [`TestClock`] overrides it so
+    /// advancing the test clock advances both readings in lockstep.
+    fn monotonic_now(&self) -> MonotonicInstant {
+        system_monotonic()
+    }
 
     /// Current UTC date.
     fn today(&self) -> NaiveDate {
@@ -62,12 +123,18 @@ impl Clock for SystemClock {
 ///
 /// let clock = TestClock::frozen_at(DateTime::from_timestamp(0, 0).unwrap());
 /// let start = clock.now();
+/// let mono_start = clock.monotonic_now();
 /// clock.advance(std::time::Duration::from_secs(60));
 /// assert_eq!((clock.now() - start).num_seconds(), 60);
+/// assert_eq!(
+///     clock.monotonic_now().saturating_duration_since(mono_start),
+///     std::time::Duration::from_secs(60)
+/// );
 /// ```
 #[derive(Debug, Clone)]
 pub struct TestClock {
     now: Arc<Mutex<DateTime<Utc>>>,
+    monotonic: Arc<AtomicU64>,
 }
 
 impl TestClock {
@@ -75,6 +142,7 @@ impl TestClock {
     pub fn frozen_at(at: DateTime<Utc>) -> Self {
         Self {
             now: Arc::new(Mutex::new(at)),
+            monotonic: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -83,24 +151,42 @@ impl TestClock {
         *self.now.lock()
     }
 
-    /// Sets the current instant.
+    /// Returns the current monotonic reading.
+    pub fn monotonic_now(&self) -> MonotonicInstant {
+        MonotonicInstant(self.monotonic.load(Ordering::SeqCst))
+    }
+
+    /// Sets the current wall-clock instant.
+    ///
+    /// The monotonic reading is intentionally unchanged: it never moves
+    /// backwards, and only [`advance`](Self::advance) moves it forward.
     pub fn set(&self, at: DateTime<Utc>) {
         *self.now.lock() = at;
     }
 
     /// Advances the clock by `by`, saturating at the representable maximum.
+    ///
+    /// Both the wall clock and the monotonic reading advance together.
     pub fn advance(&self, by: Duration) {
         let delta = chrono::Duration::from_std(by).unwrap_or(chrono::Duration::MAX);
         let mut guard = self.now.lock();
         *guard = guard
             .checked_add_signed(delta)
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        drop(guard);
+
+        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        self.monotonic.fetch_add(nanos, Ordering::SeqCst);
     }
 }
 
 impl Clock for TestClock {
     fn now(&self) -> DateTime<Utc> {
         Self::now(self)
+    }
+
+    fn monotonic_now(&self) -> MonotonicInstant {
+        Self::monotonic_now(self)
     }
 }
 
@@ -118,6 +204,16 @@ pub fn now() -> DateTime<Utc> {
     try_clock()
         .map(|clock| clock.now())
         .unwrap_or_else(Utc::now)
+}
+
+/// Returns the monotonic reading from the scoped clock, or the system clock.
+///
+/// Use this instead of [`std::time::Instant::now`] for timeouts, leases, rate
+/// limits, and backoff so tests can advance time with [`TestClock`].
+pub fn monotonic_now() -> MonotonicInstant {
+    try_clock()
+        .map(|clock| clock.monotonic_now())
+        .unwrap_or_else(system_monotonic)
 }
 
 /// Runs `future` with `clock` installed as the task-local clock.
@@ -157,6 +253,22 @@ mod tests {
         let clock = TestClock::frozen_at(DateTime::<Utc>::MAX_UTC);
         clock.advance(Duration::from_secs(u64::MAX / 2));
         assert_eq!(clock.now(), DateTime::<Utc>::MAX_UTC);
+    }
+
+    #[test]
+    fn monotonic_advances_with_the_wall_clock_and_never_rewinds() {
+        let clock = TestClock::frozen_at(at(1_000));
+        let start = clock.monotonic_now();
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            clock.monotonic_now().saturating_duration_since(start),
+            Duration::from_secs(5)
+        );
+
+        // Setting the wall clock back must not rewind monotonic time.
+        let before = clock.monotonic_now();
+        clock.set(at(0));
+        assert_eq!(clock.monotonic_now(), before);
     }
 
     #[tokio::test]
