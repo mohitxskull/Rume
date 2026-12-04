@@ -31,10 +31,10 @@ chrono = { workspace = true, features = ["clock"] }
 redis.workspace = true
 syn.workspace = true
 walkdir.workspace = true
+tempfile.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
 testcontainers-modules = { workspace = true, features = ["nats", "rabbitmq"] }
 
 [dev-dependencies]
 cargo_metadata = "0.23.1"
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -299,6 +299,13 @@ pub(crate) trait PackageTestRunner {
     ) -> Result<CommandOutcome, String>;
 
     fn migrations_check(&self, migrations: &Path) -> Result<MigrationsReport, String>;
+
+    fn smoke_app(
+        &self,
+        package_root: &Path,
+        dependency: &RumeDependency,
+        no_run: bool,
+    ) -> Result<CommandOutcome, String>;
 }
 
 struct ProcessRunner;
@@ -358,15 +365,150 @@ impl PackageTestRunner for ProcessRunner {
             }),
         }
     }
+
+    fn smoke_app(
+        &self,
+        package_root: &Path,
+        dependency: &RumeDependency,
+        no_run: bool,
+    ) -> Result<CommandOutcome, String> {
+        let package_root = package_root
+            .canonicalize()
+            .map_err(|err| format!("failed to resolve package path: {err}"))?;
+
+        if !has_package_entry_point(&package_root) {
+            return Err(
+                "no `pub fn package()` entry point in src/ (add one to enable the smoke test)"
+                    .to_string(),
+            );
+        }
+
+        let package_name = package_crate_name(&package_root)?;
+        let app = tempfile::TempDir::new()
+            .map_err(|err| format!("failed to create temporary app: {err}"))?;
+        write_smoke_app(app.path(), &package_root, &package_name, dependency)?;
+
+        let mut command = Command::new("cargo");
+        command
+            .arg("test")
+            .current_dir(app.path())
+            // Reuse the package's dependency artifacts instead of a cold target.
+            .env("CARGO_TARGET_DIR", package_root.join("target"));
+        if no_run {
+            command.arg("--no-run");
+        }
+
+        let status = command
+            .status()
+            .map_err(|err| format!("failed to execute the ephemeral app: {err}"))?;
+        Ok(CommandOutcome {
+            success: status.success(),
+            code: status.code(),
+        })
+    }
+}
+
+/// Whether any Rust source under `src/` exports the smoke-test entry point.
+pub(crate) fn has_package_entry_point(package_root: &Path) -> bool {
+    walkdir::WalkDir::new(package_root.join("src"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("rs")
+        })
+        .any(|entry| {
+            fs::read_to_string(entry.path())
+                .map(|source| source.contains("pub fn package"))
+                .unwrap_or(false)
+        })
+}
+
+fn package_crate_name(package_root: &Path) -> Result<String, String> {
+    let manifest = read_manifest(&package_root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read package manifest: {err}"))?;
+    manifest
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "package manifest has no [package].name".to_string())
+}
+
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Writes an ephemeral app that boots the package through `rume-testing`'s
+/// builder path and runs its health checks.
+pub(crate) fn write_smoke_app(
+    app_root: &Path,
+    package_root: &Path,
+    package_name: &str,
+    dependency: &RumeDependency,
+) -> Result<(), String> {
+    fs::create_dir_all(app_root.join("src"))
+        .map_err(|err| format!("failed to create app source dir: {err}"))?;
+
+    let rume_dependency = match (&dependency.path, &dependency.version) {
+        (Some(path), _) => format!(
+            "rume = {{ path = {}, features = [\"testing\", \"sqlite\"] }}",
+            toml_string(path)
+        ),
+        (None, Some(version)) => format!(
+            "rume = {{ version = {}, features = [\"testing\", \"sqlite\"] }}",
+            toml_string(version)
+        ),
+        (None, None) => format!(
+            "rume = {{ version = {}, features = [\"testing\", \"sqlite\"] }}",
+            toml_string(env!("CARGO_PKG_VERSION"))
+        ),
+    };
+
+    let manifest = format!(
+        "[package]\nname = \"rume-package-smoke\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\n{rume_dependency}\n{} = {{ path = {} }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt\"] }}\n",
+        package_name,
+        toml_string(&package_root.display().to_string())
+    );
+    fs::write(app_root.join("Cargo.toml"), manifest)
+        .map_err(|err| format!("failed to write app manifest: {err}"))?;
+
+    let ident = package_name.replace('-', "_");
+    let source = format!(
+        r#"#[tokio::test]
+async fn package_boots() {{
+    let parts = rume::Rume::new()
+        .package({ident}::package())
+        .into_test_parts()
+        .expect("package app builds");
+
+    let report = parts.ctx.health_checks.run().await;
+    assert!(
+        report.is_healthy,
+        "package health checks must be healthy: {{report:?}}"
+    );
+}}
+"#
+    );
+    fs::write(app_root.join("src/lib.rs"), source)
+        .map_err(|err| format!("failed to write app source: {err}"))
+}
+
+/// Outcome of the ephemeral-app smoke test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SmokeReport {
+    Ran(CommandOutcome),
+    Skipped(String),
 }
 
 /// Everything `rume package test` learned and did for one package.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PackageTestReport {
     pub(crate) root: PathBuf,
     pub(crate) version: VersionCheck,
     pub(crate) test: CommandOutcome,
     pub(crate) migrations: Option<MigrationsReport>,
+    pub(crate) smoke: SmokeReport,
 }
 
 pub fn run_test(path: Option<&str>, bin: Option<&str>, no_run: bool) {
@@ -376,8 +518,14 @@ pub fn run_test(path: Option<&str>, bin: Option<&str>, no_run: bool) {
     match execute_test(&ProcessRunner, &root, bin, no_run) {
         Ok(report) => {
             print_test_report(&report, no_run);
-            if !report.test.success {
-                std::process::exit(report.test.code.unwrap_or(1));
+            let smoke_failed =
+                matches!(&report.smoke, SmokeReport::Ran(outcome) if !outcome.success);
+            if !report.test.success || smoke_failed {
+                let code = match &report.smoke {
+                    SmokeReport::Ran(outcome) if !outcome.success => outcome.code,
+                    _ => report.test.code,
+                };
+                std::process::exit(code.unwrap_or(1));
             }
         }
         Err(err) => {
@@ -439,11 +587,21 @@ pub(crate) fn execute_test(
         None
     };
 
+    let smoke = if test.success {
+        match runner.smoke_app(root, &dependency, no_run) {
+            Ok(outcome) => SmokeReport::Ran(outcome),
+            Err(reason) => SmokeReport::Skipped(reason),
+        }
+    } else {
+        SmokeReport::Skipped("package tests failed".to_string())
+    };
+
     Ok(PackageTestReport {
         root: root.to_path_buf(),
         version,
         test,
         migrations,
+        smoke,
     })
 }
 
@@ -496,6 +654,19 @@ fn print_test_report(report: &PackageTestReport, no_run: bool) {
                 );
             }
         }
+    }
+
+    match &report.smoke {
+        SmokeReport::Ran(outcome) if outcome.success => {
+            println!("  ephemeral app: package booted and health checks passed");
+        }
+        SmokeReport::Ran(outcome) => println!(
+            "  ephemeral app: failed (exit code {})",
+            outcome
+                .code
+                .map_or_else(|| "signal".to_string(), |code| code.to_string())
+        ),
+        SmokeReport::Skipped(reason) => println!("  ephemeral app: skipped ({reason})"),
     }
 
     if report.test.success {
@@ -773,6 +944,7 @@ mod tests {
 
         let lib = fs::read_to_string(root.join("src/lib.rs")).expect("lib.rs");
         assert!(lib.contains("impl RumePackage for RumeBilling"));
+        assert!(lib.contains("pub fn package"));
         assert!(lib.contains("fn register"));
         assert!(lib.contains("registrar.health_check(RumeBillingHealth)"));
         assert!(lib.contains("mod tests"));
@@ -982,6 +1154,8 @@ rume = { workspace = true }
     struct StubRunner {
         cargo_calls: std::cell::RefCell<Vec<(Option<String>, bool)>>,
         migrations_calls: std::cell::RefCell<usize>,
+        smoke_calls: std::cell::RefCell<usize>,
+        smoke: std::cell::RefCell<Option<Result<CommandOutcome, String>>>,
         cargo_success: bool,
         migrations: MigrationsReport,
     }
@@ -1021,6 +1195,19 @@ rume = { workspace = true }
             *self.migrations_calls.borrow_mut() += 1;
             Ok(self.migrations.clone())
         }
+
+        fn smoke_app(
+            &self,
+            _package_root: &Path,
+            _dependency: &RumeDependency,
+            _no_run: bool,
+        ) -> Result<CommandOutcome, String> {
+            *self.smoke_calls.borrow_mut() += 1;
+            self.smoke.borrow().clone().unwrap_or(Ok(CommandOutcome {
+                success: true,
+                code: Some(0),
+            }))
+        }
     }
 
     fn package_with_manifest(manifest: &str) -> tempfile::TempDir {
@@ -1054,6 +1241,68 @@ rume = { workspace = true }
         let report = execute_test(&runner, dir.path(), None, false).expect("package test succeeds");
         assert_eq!(*runner.migrations_calls.borrow(), 1);
         assert_eq!(report.migrations.expect("migrations report").files, 1);
+    }
+
+    #[test]
+    fn smoke_app_runs_after_successful_tests_and_can_skip() {
+        let dir = package_with_manifest("[dependencies]\nrume = \"0.1.0\"\n");
+        let runner = StubRunner::passing();
+        let report = execute_test(&runner, dir.path(), None, false).expect("package test");
+        assert_eq!(*runner.smoke_calls.borrow(), 1);
+        assert!(matches!(report.smoke, SmokeReport::Ran(_)));
+
+        let runner = StubRunner::passing();
+        *runner.smoke.borrow_mut() = Some(Err("no entry point".to_string()));
+        let report = execute_test(&runner, dir.path(), None, false).expect("package test");
+        assert!(
+            matches!(report.smoke, SmokeReport::Skipped(reason) if reason.contains("no entry point"))
+        );
+    }
+
+    #[test]
+    fn smoke_app_is_not_attempted_when_package_tests_fail() {
+        let dir = package_with_manifest("[dependencies]\nrume = \"0.1.0\"\n");
+        let runner = StubRunner {
+            cargo_success: false,
+            ..StubRunner::default()
+        };
+        let report = execute_test(&runner, dir.path(), None, false).expect("package test");
+        assert_eq!(*runner.smoke_calls.borrow(), 0);
+        assert!(matches!(report.smoke, SmokeReport::Skipped(_)));
+    }
+
+    #[test]
+    fn detects_entry_point_and_writes_a_bootable_smoke_app() {
+        let package = tempfile::tempdir().expect("package dir");
+        fs::create_dir_all(package.path().join("src")).expect("src");
+        fs::write(package.path().join("src/lib.rs"), "pub fn package() {}").expect("lib");
+
+        assert!(has_package_entry_point(package.path()));
+
+        let app = tempfile::tempdir().expect("app dir");
+        write_smoke_app(
+            app.path(),
+            package.path(),
+            "rume-billing",
+            &RumeDependency {
+                version: Some("0.1.0".to_string()),
+                path: None,
+            },
+        )
+        .expect("smoke app");
+
+        let cargo = fs::read_to_string(app.path().join("Cargo.toml")).expect("manifest");
+        assert!(cargo.contains("rume = { version = \"0.1.0\""));
+        assert!(cargo.contains("rume-billing = { path ="));
+        assert!(cargo.contains("tokio = { version = \"1\""));
+
+        let source = fs::read_to_string(app.path().join("src/lib.rs")).expect("source");
+        assert!(source.contains("rume_billing::package()"));
+        assert!(source.contains("into_test_parts()"));
+        assert!(source.contains("health_checks.run()"));
+
+        fs::write(package.path().join("src/lib.rs"), "pub fn other() {}").expect("lib");
+        assert!(!has_package_entry_point(package.path()));
     }
 
     #[test]

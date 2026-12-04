@@ -40,6 +40,11 @@ impl RumePackage for {{struct_name}} {
     }
 }
 
+/// Entry point used by `rume package test` to boot an ephemeral app.
+pub fn package() -> impl RumePackage {
+    {{struct_name}}::new()
+}
+
 /// Sample health check contributed by the package.
 #[derive(Debug)]
 struct {{struct_name}}Health;
