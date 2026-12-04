@@ -236,6 +236,41 @@ fn escape_js_string(value: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Scalar UI document skeleton (see `crates/http/templates/openapi/scalar.html`).
+const SCALAR_TEMPLATE: &str = include_str!("../../templates/openapi/scalar.html");
+
+/// Swagger UI document skeleton (see `crates/http/templates/openapi/swagger-ui.html`).
+const SWAGGER_UI_TEMPLATE: &str = include_str!("../../templates/openapi/swagger-ui.html");
+
+/// Fills `{{name}}` placeholders in `template` with pre-escaped values in a single pass.
+///
+/// Why: chained `str::replace` calls would rescan already-substituted values, so an
+/// untrusted value containing template syntax could expand a second time. A single
+/// pass guarantees every dynamic value is inserted verbatim, and callers stay
+/// responsible for escaping each value for its HTML/JS context.
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = &after[..end];
+        if let Some((_, value)) = values.iter().find(|(name, _)| *name == key) {
+            out.push_str(value);
+            rest = &after[end + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Renders a safe HTML5 document for the configured OpenAPI documentation UI.
 ///
 /// Escapes `title`, `spec_url`, `script_url`, and `stylesheet_url` for their
@@ -270,26 +305,13 @@ pub fn openapi_docs_html(config: &OpenApiDocsConfig) -> String {
             });
             let script_sri = sri_attrs(effective_script_sri);
 
-            format!(
-                concat!(
-                    "<!doctype html>\n",
-                    "<html lang=\"en\">\n",
-                    "<head>\n",
-                    "  <meta charset=\"utf-8\" />\n",
-                    "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n",
-                    "  <title>{title}</title>\n",
-                    "</head>\n",
-                    "<body>\n",
-                    "  <script id=\"api-reference\" data-url=\"{spec_url}\"></script>\n",
-                    "  <script src=\"{script_url}\"{script_sri}></script>\n",
-                    "</body>\n",
-                    "</html>\n",
-                ),
-                title = title,
-                spec_url = spec_url,
-                script_url = script_url,
-                script_sri = script_sri,
-            )
+            let values = [
+                ("title", &*title),
+                ("spec_url", &*spec_url),
+                ("script_url", &*script_url),
+                ("script_sri", script_sri.as_str()),
+            ];
+            render_template(SCALAR_TEMPLATE, &values)
         }
         OpenApiUi::SwaggerUi => {
             let spec_url_js = escape_js_string(safe_spec_url);
@@ -312,37 +334,15 @@ pub fn openapi_docs_html(config: &OpenApiDocsConfig) -> String {
             let script_sri = sri_attrs(effective_script_sri);
             let stylesheet_sri = sri_attrs(effective_stylesheet_sri);
 
-            format!(
-                concat!(
-                    "<!doctype html>\n",
-                    "<html lang=\"en\">\n",
-                    "<head>\n",
-                    "  <meta charset=\"utf-8\" />\n",
-                    "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n",
-                    "  <title>{title}</title>\n",
-                    "  <link rel=\"stylesheet\" href=\"{stylesheet_url}\"{stylesheet_sri} />\n",
-                    "</head>\n",
-                    "<body>\n",
-                    "  <div id=\"swagger-ui\"></div>\n",
-                    "  <script src=\"{script_url}\"{script_sri}></script>\n",
-                    "  <script>\n",
-                    "    window.onload = function () {{\n",
-                    "      SwaggerUIBundle({{\n",
-                    "        url: {spec_url_js},\n",
-                    "        dom_id: \"#swagger-ui\",\n",
-                    "      }});\n",
-                    "    }};\n",
-                    "  </script>\n",
-                    "</body>\n",
-                    "</html>\n",
-                ),
-                title = title,
-                stylesheet_url = stylesheet_url,
-                stylesheet_sri = stylesheet_sri,
-                script_url = script_url,
-                script_sri = script_sri,
-                spec_url_js = spec_url_js,
-            )
+            let values = [
+                ("title", &*title),
+                ("stylesheet_url", &*stylesheet_url),
+                ("stylesheet_sri", stylesheet_sri.as_str()),
+                ("script_url", &*script_url),
+                ("script_sri", script_sri.as_str()),
+                ("spec_url_js", spec_url_js.as_str()),
+            ];
+            render_template(SWAGGER_UI_TEMPLATE, &values)
         }
     }
 }
@@ -399,8 +399,20 @@ mod tests {
     use crate::openapi::docs::{
         DEFAULT_SCALAR_SCRIPT_URL, DEFAULT_SWAGGER_UI_SCRIPT_URL,
         DEFAULT_SWAGGER_UI_STYLESHEET_URL, OpenApiDocsConfig, OpenApiUi, openapi_docs_html,
-        openapi_docs_routes,
+        openapi_docs_routes, render_template,
     };
+
+    #[test]
+    fn render_template_substitutes_in_a_single_pass() {
+        let rendered = render_template(
+            "<title>{{title}}</title><script src=\"{{script_url}}\"></script>",
+            &[("title", "{{script_url}}"), ("script_url", "/app.js")],
+        );
+        assert_eq!(
+            rendered,
+            "<title>{{script_url}}</title><script src=\"/app.js\"></script>"
+        );
+    }
 
     #[test]
     fn openapi_docs_default_renders_scalar_with_pinned_cdn() {
