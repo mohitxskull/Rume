@@ -57,6 +57,7 @@
 //! 5. Do not nest steps or sleep inside a step.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod engine;
 mod entry;

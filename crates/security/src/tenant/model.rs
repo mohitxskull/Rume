@@ -40,6 +40,7 @@ impl Tenant {
 pub struct TenantContext<T = Tenant>(pub T);
 
 impl<T> TenantContext<T> {
+    /// Returns the wrapped tenant value.
     pub fn into_inner(self) -> T {
         self.0
     }
@@ -77,6 +78,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + Sync> FromRequestParts<S> for T
 pub struct OptionalTenant<T = Tenant>(pub Option<T>);
 
 impl<T> OptionalTenant<T> {
+    /// Returns the optional tenant value.
     pub fn into_inner(self) -> Option<T> {
         self.0
     }

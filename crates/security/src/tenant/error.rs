@@ -29,7 +29,12 @@ pub enum TenantError {
 
     /// A tenant has exceeded its tiered quota limit.
     #[error("tenant '{tenant_id}' exceeded quota limit of {limit}")]
-    QuotaExceeded { tenant_id: String, limit: usize },
+    QuotaExceeded {
+        /// The tenant that exceeded its quota.
+        tenant_id: String,
+        /// The limit that was exceeded.
+        limit: usize,
+    },
 }
 
 impl From<TenantError> for AppError {

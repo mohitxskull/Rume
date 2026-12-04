@@ -122,6 +122,7 @@ impl<F> DynamicPoolExporter<F>
 where
     F: Fn() -> PoolStatus + Send + Sync + 'static,
 {
+    /// Creates an exporter named `name` that reads pool status from `status_fn`.
     pub fn new(name: impl Into<String>, status_fn: F) -> Self {
         Self {
             name: name.into(),

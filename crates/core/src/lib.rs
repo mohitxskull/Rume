@@ -17,6 +17,7 @@
 //!   *Contract:* Active design iteration. May change across versions based on validation workloads without formal deprecation windows.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub use rume_app::app;
 pub use rume_data::cache;

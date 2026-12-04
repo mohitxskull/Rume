@@ -1,6 +1,7 @@
 //! Testing helpers and declarative test harness for Rume applications.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod app;
 pub mod assertions;

@@ -37,7 +37,12 @@ pub enum CsrfConfigError {
     #[error(
         "CSRF HMAC secret must be at least {min} bytes (got {actual}); supply a high-entropy shared key or use with_random_secret()"
     )]
-    SecretTooShort { min: usize, actual: usize },
+    SecretTooShort {
+        /// Minimum accepted secret length.
+        min: usize,
+        /// Length of the supplied secret.
+        actual: usize,
+    },
 }
 
 fn now_epoch_secs() -> u64 {

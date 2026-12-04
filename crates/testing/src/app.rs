@@ -176,6 +176,7 @@ impl<S> TestAppBuilder<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    /// Creates a builder around `state`.
     pub fn new(state: S) -> Self {
         Self {
             state,
@@ -184,11 +185,13 @@ where
         }
     }
 
+    /// Replaces the router under test.
     pub fn router(mut self, router: impl Into<Router<S>>) -> Self {
         self.router = router.into();
         self
     }
 
+    /// Adds one route to the router under test.
     pub fn route(mut self, path: &str, method_router: axum::routing::MethodRouter<S>) -> Self {
         self.router = self.router.route(path, method_router);
         self
@@ -209,6 +212,7 @@ where
         self
     }
 
+    /// Builds the test app.
     pub async fn build(self) -> TestApp {
         let cleanup = self.cleanup;
         let router = self.router.with_state(self.state);

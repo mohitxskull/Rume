@@ -1,6 +1,7 @@
 //! Procedural macros for Rume persistence: SQL asset embedding and migration discovery.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -119,6 +119,7 @@ where
 
 /// Trait for extracting a policy resource from an HTTP request.
 pub trait PolicyResource: Sized + 'static {
+    /// Returns whether `user` may access this resource under `policy`.
     fn is_authorized<P: Policy<AuthUser, Self>>(
         policy: &P,
         user: &AuthUser,

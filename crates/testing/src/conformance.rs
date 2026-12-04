@@ -11,10 +11,15 @@ use rume_http::routing::health::{HealthCheck, HealthStatus};
 /// Typed row representation used in database conformance verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConformanceRecord {
+    /// Row identifier.
     pub id: String,
+    /// Row title.
     pub title: String,
+    /// Optional counter value.
     pub counter: Option<i64>,
+    /// Boolean flag.
     pub flag: bool,
+    /// Optional JSON payload.
     pub payload: Option<String>,
 }
 

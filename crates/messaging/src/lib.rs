@@ -1,6 +1,7 @@
 //! Domain events, transactional outbox, and background job queues for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod broker;
 pub mod cron;

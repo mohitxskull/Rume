@@ -15,6 +15,7 @@
 //! identifier.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod error;
 mod frontmatter;

@@ -22,6 +22,7 @@
 //! text that is escaped through [`IntoContent`].
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod attrs;
 mod dialog;

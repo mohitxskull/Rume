@@ -1,6 +1,7 @@
 //! Unified OpenTelemetry observability layer (traces, logs, W3C context, and metrics).
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod layer;
 pub mod metrics;

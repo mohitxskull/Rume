@@ -1,6 +1,7 @@
 //! Authentication, authorization, security hardening, and multi-tenancy primitives for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod auth;
 pub mod flags;

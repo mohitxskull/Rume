@@ -2,6 +2,7 @@
 //! `AppError` mapping for Rume.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod client;
 pub mod error;
