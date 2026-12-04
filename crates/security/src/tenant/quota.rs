@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use rume_data::cache::error::CacheError;
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 
 /// Pinned boxed future for quota operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -168,7 +169,7 @@ pub trait TenantQuotaStore: Send + Sync + 'static {
     fn reset<'a>(&'a self, tenant_id: &'a str) -> BoxFuture<'a, Result<(), CacheError>>;
 }
 
-type TenantKeyStore = std::collections::HashMap<String, Option<tokio::time::Instant>>;
+type TenantKeyStore = std::collections::HashMap<String, Option<MonotonicInstant>>;
 type TenantKeyRegistry =
     std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, TenantKeyStore>>>;
 
@@ -184,7 +185,7 @@ impl InMemoryTenantQuotaStore {
         Self::default()
     }
 
-    fn prune_expired_inline(tenant_keys: &mut TenantKeyStore, now: tokio::time::Instant) {
+    fn prune_expired_inline(tenant_keys: &mut TenantKeyStore, now: MonotonicInstant) {
         tenant_keys.retain(|_, expires_at| match expires_at {
             Some(exp) => *exp > now,
             None => true,
@@ -210,7 +211,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
         let tid = tenant_id.to_string();
         Box::pin(async move {
             let mut map = self.keys.write().await;
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             if let Some(tenant_map) = map.get_mut(&tid) {
                 Self::prune_expired_inline(tenant_map, now);
                 if let Some(first_key) = tenant_map.keys().next().cloned() {
@@ -236,7 +237,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
         Box::pin(async move {
             validate_ttl(ttl)?;
             let mut map = self.keys.write().await;
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expires_at = ttl.map(|d| now + d);
             if let Some(tenant_map) = map.get_mut(&tid) {
                 Self::prune_expired_inline(tenant_map, now);
@@ -276,7 +277,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
         Box::pin(async move {
             validate_ttl(ttl)?;
             let mut map = self.keys.write().await;
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expires_at = ttl.map(|d| now + d);
             if let Some(tenant_map) = map.get_mut(&tid) {
                 Self::prune_expired_inline(tenant_map, now);
@@ -312,7 +313,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
         let k = key.to_string();
         Box::pin(async move {
             let mut map = self.keys.write().await;
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             if let Some(tenant_map) = map.get_mut(&tid) {
                 Self::prune_expired_inline(tenant_map, now);
                 tenant_map.remove(&k);
@@ -327,7 +328,7 @@ impl TenantQuotaStore for InMemoryTenantQuotaStore {
     fn count<'a>(&'a self, tenant_id: &'a str) -> BoxFuture<'a, Result<usize, CacheError>> {
         let tid = tenant_id.to_string();
         Box::pin(async move {
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let (active, needs_prune) = {
                 let map = self.keys.read().await;
                 if let Some(tenant_map) = map.get(&tid) {
@@ -687,48 +688,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_acquire_lease_and_release_lease_never_evicts_replacement_lease() {
-        tokio::time::pause();
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let store = InMemoryTenantQuotaStore::new();
+            let tenant = "tenant-lease-isolation";
 
-        let store = InMemoryTenantQuotaStore::new();
-        let tenant = "tenant-lease-isolation";
+            // 1. Request A acquires lease_a with a short 20ms TTL at max_keys=1
+            let lease_a = store
+                .acquire_lease(tenant, 1, Duration::from_millis(20))
+                .await
+                .unwrap()
+                .expect("lease_a should be acquired");
 
-        // 1. Request A acquires lease_a with a short 20ms TTL at max_keys=1
-        let lease_a = store
-            .acquire_lease(tenant, 1, Duration::from_millis(20))
-            .await
-            .unwrap()
-            .expect("lease_a should be acquired");
+            // 2. Lease A expires while request A is still running
+            clock.advance(Duration::from_millis(30));
 
-        // 2. Lease A expires while request A is still running
-        tokio::time::advance(Duration::from_millis(30)).await;
-
-        // 3. Request B acquires replacement lease_b with 60s TTL
-        let lease_b = store
-            .acquire_lease(tenant, 1, Duration::from_secs(60))
-            .await
-            .unwrap()
-            .expect("lease_b should be acquired after lease_a expired");
-
-        // 4. Late completion of request A releases lease_a -> must be a no-op
-        store.release_lease(tenant, &lease_a).await.unwrap();
-        assert_eq!(
-            store.count(tenant).await.unwrap(),
-            1,
-            "releasing expired lease_a must not evict active lease_b"
-        );
-
-        // 5. Third request is still blocked while lease_b is active
-        assert!(
-            store
+            // 3. Request B acquires replacement lease_b with 60s TTL
+            let lease_b = store
                 .acquire_lease(tenant, 1, Duration::from_secs(60))
                 .await
                 .unwrap()
-                .is_none()
-        );
+                .expect("lease_b should be acquired after lease_a expired");
 
-        // 6. Releasing lease_b frees the slot
-        store.release_lease(tenant, &lease_b).await.unwrap();
-        assert_eq!(store.count(tenant).await.unwrap(), 0);
+            // 4. Late completion of request A releases lease_a -> must be a no-op
+            store.release_lease(tenant, &lease_a).await.unwrap();
+            assert_eq!(
+                store.count(tenant).await.unwrap(),
+                1,
+                "releasing expired lease_a must not evict active lease_b"
+            );
+
+            // 5. Third request is still blocked while lease_b is active
+            assert!(
+                store
+                    .acquire_lease(tenant, 1, Duration::from_secs(60))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 6. Releasing lease_b frees the slot
+            store.release_lease(tenant, &lease_b).await.unwrap();
+            assert_eq!(store.count(tenant).await.unwrap(), 0);
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -153,7 +153,7 @@ impl LeaderElector for RedisLeaderElector {
             // both the election term and the effective retained TTL (`max(PTTL, requested_ttl)`)
             // from Lua so `expires_at` reflects the actual retained Redis lease without post-RTT
             // inflation.
-            let pre_rtt = std::time::Instant::now();
+            let pre_rtt = rume_foundation::time::monotonic_now();
             let (ttl_ms, _) = conservative_lease_deadline(ttl);
 
             let mut conn = self

@@ -1,10 +1,10 @@
 //! Circuit breaker pattern implementation and Tower middleware.
 
 use parking_lot::RwLock;
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::Instant;
 
 use axum::body::Body;
 use axum::http::{Request, Response};
@@ -55,7 +55,7 @@ struct CircuitInner {
     state: CircuitState,
     consecutive_failures: u32,
     consecutive_successes: u32,
-    opened_at: Option<Instant>,
+    opened_at: Option<MonotonicInstant>,
     half_open_in_flight: bool,
     half_open_generation: u64,
     active_half_open_permit: Option<u64>,
@@ -107,7 +107,7 @@ impl Drop for TrialPermit {
                     // hanging probe; re-opening enforces the `reset_timeout` cooldown (`P2-10`).
                     inner.state = CircuitState::Open;
                     inner.consecutive_successes = 0;
-                    inner.opened_at = Some(Instant::now());
+                    inner.opened_at = Some(monotonic_now());
                 }
             }
         }
@@ -175,7 +175,7 @@ impl CircuitBreaker {
                     inner.half_open_generation = generation;
                     inner.active_half_open_permit = Some(generation);
                     inner.half_open_in_flight = true;
-                    inner.opened_at = Some(Instant::now());
+                    inner.opened_at = Some(monotonic_now());
                     Some(TrialPermit {
                         breaker: self.clone(),
                         generation: Some(generation),
@@ -209,7 +209,7 @@ impl CircuitBreaker {
                 } else {
                     inner.state = CircuitState::Open;
                     inner.consecutive_successes = 0;
-                    inner.opened_at = Some(Instant::now());
+                    inner.opened_at = Some(monotonic_now());
                 }
             }
             None => {
@@ -220,7 +220,7 @@ impl CircuitBreaker {
                         inner.consecutive_failures += 1;
                         if inner.consecutive_failures >= self.config.failure_threshold {
                             inner.state = CircuitState::Open;
-                            inner.opened_at = Some(Instant::now());
+                            inner.opened_at = Some(monotonic_now());
                         }
                     }
                 }
@@ -232,11 +232,11 @@ impl CircuitBreaker {
     fn try_transition_to_half_open(inner: &mut CircuitInner, reset_timeout: Duration) {
         if inner.state == CircuitState::Open
             && let Some(opened) = inner.opened_at
-            && opened.elapsed() >= reset_timeout
+            && monotonic_now().saturating_duration_since(opened) >= reset_timeout
         {
             inner.state = CircuitState::HalfOpen;
             inner.consecutive_successes = 0;
-            inner.opened_at = Some(Instant::now()); // mark HalfOpen entry time
+            inner.opened_at = Some(monotonic_now()); // mark HalfOpen entry time
             inner.half_open_in_flight = false;
             inner.active_half_open_permit = None;
         }
@@ -274,13 +274,13 @@ impl CircuitBreaker {
                 inner.consecutive_failures += 1;
                 if inner.consecutive_failures >= self.config.failure_threshold {
                     inner.state = CircuitState::Open;
-                    inner.opened_at = Some(Instant::now());
+                    inner.opened_at = Some(monotonic_now());
                 }
             }
             CircuitState::HalfOpen => {
                 inner.state = CircuitState::Open;
                 inner.consecutive_successes = 0;
-                inner.opened_at = Some(Instant::now());
+                inner.opened_at = Some(monotonic_now());
             }
             CircuitState::Open => {}
         }
@@ -374,6 +374,7 @@ where
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+    use rume_foundation::time::TestClock;
     use std::future::Future;
     use std::pin::Pin;
     use tokio::sync::Notify;
@@ -407,100 +408,108 @@ mod tests {
     #[tokio::test]
     async fn half_open_pending_trial_blocks_concurrent_requests_even_after_reset_timeout() {
         tokio::time::pause();
-        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
-            failure_threshold: 1,
-            success_threshold: 1,
-            reset_timeout: Duration::from_millis(40),
-            count_cancellation_as_failure: false,
-        });
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                reset_timeout: Duration::from_millis(40),
+                count_cancellation_as_failure: false,
+            });
 
-        breaker.on_failure();
-        assert_eq!(breaker.state(), CircuitState::Open);
+            breaker.on_failure();
+            assert_eq!(breaker.state(), CircuitState::Open);
 
-        tokio::time::advance(Duration::from_millis(50)).await;
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+            clock.advance(Duration::from_millis(50));
+            assert_eq!(breaker.state(), CircuitState::HalfOpen);
 
-        // Even after HalfOpen itself has lasted longer than reset_timeout,
-        // a pending trial must hold the slot until it completes or drops.
-        tokio::time::advance(Duration::from_millis(50)).await;
+            // Even after HalfOpen itself has lasted longer than reset_timeout,
+            // a pending trial must hold the slot until it completes or drops.
+            clock.advance(Duration::from_millis(50));
 
-        let gate = Arc::new(Notify::new());
-        let mut svc = CircuitBreakerService::new(
-            ControlledService {
-                gate: Arc::clone(&gate),
-            },
-            breaker.clone(),
-        );
+            let gate = Arc::new(Notify::new());
+            let mut svc = CircuitBreakerService::new(
+                ControlledService {
+                    gate: Arc::clone(&gate),
+                },
+                breaker.clone(),
+            );
 
-        let mut trial_fut = tokio::spawn({
-            let req = Request::builder().body(Body::empty()).unwrap();
-            svc.call(req)
-        });
-        // Poll once so the trial acquires its HalfOpen permit and awaits the gate.
-        tokio::task::yield_now().await;
+            let mut trial_fut = tokio::spawn({
+                let req = Request::builder().body(Body::empty()).unwrap();
+                svc.call(req)
+            });
+            // Poll once so the trial acquires its HalfOpen permit and awaits the gate.
+            tokio::task::yield_now().await;
 
-        // A second request arriving after another reset_timeout must still be rejected.
-        tokio::time::advance(Duration::from_millis(50)).await;
-        let second_req = Request::builder().body(Body::empty()).unwrap();
-        let second_resp = svc.call(second_req).await.unwrap();
-        assert_eq!(second_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // A second request arriving after another reset_timeout must still be rejected.
+            clock.advance(Duration::from_millis(50));
+            let second_req = Request::builder().body(Body::empty()).unwrap();
+            let second_resp = svc.call(second_req).await.unwrap();
+            assert_eq!(second_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // Dropping/aborting the pending trial releases the slot immediately when
-        // `count_cancellation_as_failure` is `false`.
-        trial_fut.abort();
-        let _ = (&mut trial_fut).await;
+            // Dropping/aborting the pending trial releases the slot immediately when
+            // `count_cancellation_as_failure` is `false`.
+            trial_fut.abort();
+            let _ = (&mut trial_fut).await;
 
-        // Now a new trial is admitted immediately without waiting for reset_timeout.
-        gate.notify_one();
-        let third_req = Request::builder().body(Body::empty()).unwrap();
-        let third_resp = svc.call(third_req).await.unwrap();
-        assert_eq!(third_resp.status(), StatusCode::OK);
-        assert_eq!(breaker.state(), CircuitState::Closed);
+            // Now a new trial is admitted immediately without waiting for reset_timeout.
+            gate.notify_one();
+            let third_req = Request::builder().body(Body::empty()).unwrap();
+            let third_resp = svc.call(third_req).await.unwrap();
+            assert_eq!(third_resp.status(), StatusCode::OK);
+            assert_eq!(breaker.state(), CircuitState::Closed);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn cancelled_half_open_probe_reopens_circuit_by_default() {
         tokio::time::pause();
-        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
-            failure_threshold: 1,
-            success_threshold: 1,
-            reset_timeout: Duration::from_millis(40),
-            ..Default::default()
-        });
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                reset_timeout: Duration::from_millis(40),
+                ..Default::default()
+            });
 
-        // Open -> wait reset_timeout -> HalfOpen.
-        breaker.on_failure();
-        assert_eq!(breaker.state(), CircuitState::Open);
-        tokio::time::advance(Duration::from_millis(50)).await;
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+            // Open -> wait reset_timeout -> HalfOpen.
+            breaker.on_failure();
+            assert_eq!(breaker.state(), CircuitState::Open);
+            clock.advance(Duration::from_millis(50));
+            assert_eq!(breaker.state(), CircuitState::HalfOpen);
 
-        let gate = Arc::new(Notify::new());
-        let mut svc = CircuitBreakerService::new(
-            ControlledService {
-                gate: Arc::clone(&gate),
-            },
-            breaker.clone(),
-        );
+            let gate = Arc::new(Notify::new());
+            let mut svc = CircuitBreakerService::new(
+                ControlledService {
+                    gate: Arc::clone(&gate),
+                },
+                breaker.clone(),
+            );
 
-        // Simulate an outer TimeoutLayer cancelling a hanging HalfOpen probe.
-        let req = Request::builder().body(Body::empty()).unwrap();
-        let timed_out = tokio::time::timeout(Duration::from_millis(10), svc.call(req)).await;
-        assert!(timed_out.is_err(), "hanging probe should time out");
+            // Simulate an outer TimeoutLayer cancelling a hanging HalfOpen probe.
+            let req = Request::builder().body(Body::empty()).unwrap();
+            let timed_out = tokio::time::timeout(Duration::from_millis(10), svc.call(req)).await;
+            assert!(timed_out.is_err(), "hanging probe should time out");
 
-        // Circuit must be re-opened (NOT left in HalfOpen admitting unlimited hanging probes).
-        assert_eq!(breaker.state(), CircuitState::Open);
-        let immediate_req = Request::builder().body(Body::empty()).unwrap();
-        let immediate_resp = svc.call(immediate_req).await.unwrap();
-        assert_eq!(immediate_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Circuit must be re-opened (NOT left in HalfOpen admitting unlimited hanging probes).
+            assert_eq!(breaker.state(), CircuitState::Open);
+            let immediate_req = Request::builder().body(Body::empty()).unwrap();
+            let immediate_resp = svc.call(immediate_req).await.unwrap();
+            assert_eq!(immediate_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // After reset_timeout elapses, a new probe is admitted and closes the circuit on success.
-        tokio::time::advance(Duration::from_millis(50)).await;
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        gate.notify_one();
-        let recovery_req = Request::builder().body(Body::empty()).unwrap();
-        let recovery_resp = svc.call(recovery_req).await.unwrap();
-        assert_eq!(recovery_resp.status(), StatusCode::OK);
-        assert_eq!(breaker.state(), CircuitState::Closed);
+            // After reset_timeout elapses, a new probe is admitted and closes the circuit on success.
+            clock.advance(Duration::from_millis(50));
+            assert_eq!(breaker.state(), CircuitState::HalfOpen);
+            gate.notify_one();
+            let recovery_req = Request::builder().body(Body::empty()).unwrap();
+            let recovery_resp = svc.call(recovery_req).await.unwrap();
+            assert_eq!(recovery_resp.status(), StatusCode::OK);
+            assert_eq!(breaker.state(), CircuitState::Closed);
+        })
+        .await;
     }
 
     #[tokio::test]

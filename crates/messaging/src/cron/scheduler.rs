@@ -241,6 +241,8 @@ async fn run_election_loop(
     // Why: renew at 1/3 of lease TTL (minimum 10ms) so transient jitter does not expire
     // leadership before the next renewal, while short test TTLs still fail over quickly.
     let renew_interval = (lease_ttl / 3).max(Duration::from_millis(10));
+    // Why: these local deadlines bound `tokio::time::timeout`, so they stay on
+    // `tokio::time::Instant` and are not routed through the injectable `Clock`.
     let mut leader_deadline: Option<Instant> = None;
 
     loop {
@@ -567,7 +569,7 @@ mod tests {
                 role: role.to_string(),
                 candidate_id: candidate_id.to_string(),
                 term: 1,
-                expires_at: Some(std::time::Instant::now() + ttl),
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
             };
             Box::pin(async move { Ok(Some(lease)) })
         }
@@ -582,7 +584,7 @@ mod tests {
                 role: role.to_string(),
                 candidate_id: candidate_id.to_string(),
                 term: 1,
-                expires_at: Some(std::time::Instant::now() + ttl),
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
             };
             Box::pin(async move { Ok(Some(lease)) })
         }

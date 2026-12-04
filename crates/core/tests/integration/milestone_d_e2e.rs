@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
@@ -100,7 +100,7 @@ impl LeaderElector for InMemoryLeaderElector {
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let mut leases = self.leases.lock().expect("lock");
-            let now = Instant::now();
+            let now = rume_foundation::time::monotonic_now();
             let next_term = match leases.get(role) {
                 Some(existing) if !existing.is_expired() => {
                     if existing.candidate_id == candidate_id {
@@ -128,7 +128,7 @@ impl LeaderElector for InMemoryLeaderElector {
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let mut leases = self.leases.lock().expect("lock");
-            let now = Instant::now();
+            let now = rume_foundation::time::monotonic_now();
             if let Some(existing) = leases.get_mut(role)
                 && !existing.is_expired()
                 && existing.candidate_id == candidate_id

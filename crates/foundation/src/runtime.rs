@@ -316,6 +316,9 @@ impl RuntimeHandles {
     /// Each service gets the time remaining before the deadline, so the whole
     /// drain is bounded by `timeout` rather than `timeout × services`.
     pub async fn shutdown(mut self, timeout: Duration) -> RuntimeShutdownReport {
+        // Why: this deadline bounds `tokio::time::timeout`, so it deliberately stays on
+        // real monotonic time instead of the injectable `Clock` (which tokio timers
+        // do not observe); mixing the two would desynchronize the shared budget.
         let deadline = Instant::now() + timeout;
         let mut outcomes = Vec::with_capacity(self.handles.len());
 

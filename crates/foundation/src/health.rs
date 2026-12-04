@@ -8,7 +8,9 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::{MonotonicInstant, monotonic_now};
 
 use serde::Serialize;
 use tokio::time::timeout;
@@ -155,7 +157,7 @@ pub struct HealthChecks {
     names: HashSet<String>,
     timeout: Duration,
     cache_ttl: Option<Duration>,
-    cache: Arc<RwLock<BTreeMap<String, (Instant, HealthCheckResult)>>>,
+    cache: Arc<RwLock<BTreeMap<String, (MonotonicInstant, HealthCheckResult)>>>,
     singleflight:
         Arc<tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<HealthReport>>>>>,
     observer: Option<Arc<dyn HealthCheckObserver>>,
@@ -247,7 +249,7 @@ impl HealthChecks {
     /// registered check has a fresh result strictly within `ttl` (`elapsed < ttl`),
     /// marking each returned check with `cached: true`.
     fn get_cached_report(&self, ttl: Duration) -> Option<HealthReport> {
-        let now = Instant::now();
+        let now = monotonic_now();
         let cache = self.cache.read();
         if self.checks.is_empty() {
             return None;
@@ -255,7 +257,7 @@ impl HealthChecks {
         let all_cached = self.checks.iter().all(|check| {
             cache
                 .get(check.name())
-                .is_some_and(|(instant, _)| now.duration_since(*instant) < ttl)
+                .is_some_and(|(instant, _)| now.saturating_duration_since(*instant) < ttl)
         });
         if all_cached {
             let checks = self
@@ -294,11 +296,14 @@ impl HealthChecks {
             handles.push((
                 name.clone(),
                 tokio::spawn(async move {
-                    let start = Instant::now();
+                    let start = monotonic_now();
                     match timeout(timeout_duration, check.run()).await {
                         Ok(mut result) => {
                             if result.duration_ms.is_none() {
-                                result.duration_ms = Some(start.elapsed().as_millis() as u64);
+                                result.duration_ms = Some(
+                                    monotonic_now().saturating_duration_since(start).as_millis()
+                                        as u64,
+                                );
                             }
                             result
                         }
@@ -308,7 +313,9 @@ impl HealthChecks {
                             message: format!("health check timed out after {:?}", timeout_duration),
                             meta: BTreeMap::new(),
                             cached: false,
-                            duration_ms: Some(start.elapsed().as_millis() as u64),
+                            duration_ms: Some(
+                                monotonic_now().saturating_duration_since(start).as_millis() as u64,
+                            ),
                         },
                     }
                 }),
@@ -412,7 +419,7 @@ impl HealthChecks {
                 {
                     let mut cache = self.cache.write();
                     for result in &report.checks {
-                        cache.insert(result.name.clone(), (Instant::now(), result.clone()));
+                        cache.insert(result.name.clone(), (monotonic_now(), result.clone()));
                     }
                 }
 
@@ -616,30 +623,33 @@ mod tests {
         assert!(!r2.checks[0].cached);
 
         // Positive TTL returns cached=true within TTL and re-runs once expired.
-        let runs = Arc::new(AtomicUsize::new(0));
-        let short_ttl = HealthChecks::new()
-            .cache_ttl(Some(Duration::from_millis(40)))
-            .register(CountingCheck {
-                name: "db",
-                runs: Arc::clone(&runs),
-            });
-        let first = short_ttl.run().await;
-        assert!(!first.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // A TestClock makes expiry deterministic regardless of process uptime.
+        let clock = Arc::new(crate::time::TestClock::frozen_at(
+            chrono::DateTime::from_timestamp(0, 0).expect("valid instant"),
+        ));
+        crate::time::scope(clock.clone(), async {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let short_ttl = HealthChecks::new()
+                .cache_ttl(Some(Duration::from_millis(40)))
+                .register(CountingCheck {
+                    name: "db",
+                    runs: Arc::clone(&runs),
+                });
+            let first = short_ttl.run().await;
+            assert!(!first.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-        let cached = short_ttl.run().await;
-        assert!(cached.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+            let cached = short_ttl.run().await;
+            assert!(cached.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-        // Backdate the cached timestamp past TTL instead of sleeping so expiry is deterministic.
-        {
-            let mut cache = short_ttl.cache.write();
-            let entry = cache.get_mut("db").expect("cached entry for db");
-            entry.0 = Instant::now() - Duration::from_secs(10);
-        }
-        let expired = short_ttl.run().await;
-        assert!(!expired.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+            // Advance the scoped clock past TTL instead of sleeping.
+            clock.advance(Duration::from_secs(10));
+            let expired = short_ttl.run().await;
+            assert!(!expired.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+        })
+        .await;
     }
 
     #[tokio::test]

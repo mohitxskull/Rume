@@ -39,7 +39,7 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = Instant::now();
+                let now = rume_foundation::time::monotonic_now();
                 let next_term = match leases.get(role) {
                     Some(existing) if !existing.is_expired() => {
                         if existing.candidate_id == candidate_id {
@@ -68,7 +68,7 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = Instant::now();
+                let now = rume_foundation::time::monotonic_now();
                 if let Some(existing) = leases.get_mut(role)
                     && !existing.is_expired()
                     && existing.candidate_id == candidate_id
@@ -311,7 +311,7 @@ mod tests {
                     if !self.acquired.swap(true, Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         // Once leadership is lost after stalled renew, refuse re-acquisition.
@@ -510,7 +510,7 @@ mod tests {
                     if self.allow_leader.load(Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         Ok(None)
@@ -528,7 +528,7 @@ mod tests {
                     if self.allow_leader.load(Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         Ok(None)

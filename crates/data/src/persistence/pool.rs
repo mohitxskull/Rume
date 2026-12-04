@@ -391,6 +391,8 @@ impl<B: DatabaseBackend> DatabasePool<B> {
     pub async fn close_and_drain(&self, timeout: Duration) -> bool {
         self.is_closed.store(true, Ordering::SeqCst);
         self.semaphore.close();
+        // Why: the drain loop and final close use `tokio::time::sleep`/`timeout`, so the
+        // deadline stays on `tokio::time::Instant` rather than the injectable `Clock`.
         let start = tokio::time::Instant::now();
         while self.active_connections.load(Ordering::SeqCst) > 0
             || self.in_flight_transactions.load(Ordering::SeqCst) > 0

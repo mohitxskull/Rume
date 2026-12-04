@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
+
 use crate::cache::error::CacheError;
 
 /// Pinned boxed future type alias for async cache operations.
@@ -65,7 +67,7 @@ pub trait CacheBackend: Debug + Send + Sync + 'static {
 }
 
 type CacheMap = std::sync::Arc<
-    tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, Option<tokio::time::Instant>)>>,
+    tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, Option<MonotonicInstant>)>>,
 >;
 
 #[derive(Debug, Default)]
@@ -151,7 +153,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn get(&self, key: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((val, expires_at)) = map.get(&key) {
@@ -174,7 +176,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| tokio::time::Instant::now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -197,10 +199,10 @@ impl CacheBackend for InMemoryCacheBackend {
             // the newly written value (`RC-34`).
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = tokio::time::Instant::now();
-            // Why: use `checked_add` so huge TTLs (e.g. `Duration::MAX`) never panic
-            // on `Instant` overflow; an unrepresentably distant expiry is treated as no TTL.
-            let expires_at = ttl.and_then(|t| now.checked_add(t));
+            let now = monotonic_now();
+            // Why: `MonotonicInstant` addition saturates, so huge TTLs (e.g.
+            // `Duration::MAX`) never panic on overflow.
+            let expires_at = ttl.map(|t| now + t);
             tag_index.remove_key(&key);
             map.insert(key, (value, expires_at));
             Ok(())
@@ -223,8 +225,8 @@ impl CacheBackend for InMemoryCacheBackend {
             // the synchronous inserts so cancellation can never publish mismatched state.
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = tokio::time::Instant::now();
-            let expires_at = ttl.and_then(|t| now.checked_add(t));
+            let now = monotonic_now();
+            let expires_at = ttl.map(|t| now + t);
             tag_index.remove_key(&key);
             map.insert(key.clone(), (value, expires_at));
             for tag in tags_vec {
@@ -253,7 +255,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn exists(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((_, expires_at)) = map.get(&key) {
@@ -273,7 +275,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| tokio::time::Instant::now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -300,7 +302,7 @@ impl CacheBackend for InMemoryCacheBackend {
             for key in keys {
                 if let Some((_, expires_at)) = map.remove(&key) {
                     if let Some(exp) = expires_at
-                        && tokio::time::Instant::now() >= exp
+                        && monotonic_now() >= exp
                     {
                         continue;
                     }
@@ -456,5 +458,25 @@ mod tests {
         assert_eq!(backend.get("k").await.unwrap(), Some(b"v4".to_vec()));
         assert_eq!(backend.invalidate_tag("tag_2").await.unwrap(), 1);
         assert_eq!(backend.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_is_driven_by_the_scoped_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let backend = InMemoryCacheBackend::new();
+            backend
+                .set("k", b"v".to_vec(), Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            assert_eq!(backend.get("k").await.unwrap(), Some(b"v".to_vec()));
+
+            clock.advance(Duration::from_secs(6));
+            assert_eq!(backend.get("k").await.unwrap(), None);
+            assert!(!backend.exists("k").await.unwrap());
+        })
+        .await;
     }
 }

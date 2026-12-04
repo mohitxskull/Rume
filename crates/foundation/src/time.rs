@@ -60,6 +60,12 @@ impl MonotonicInstant {
     pub fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
         self.0.checked_sub(earlier.0).map(Duration::from_nanos)
     }
+
+    /// Adds `duration`, returning `None` on overflow instead of saturating.
+    pub fn checked_add(self, duration: Duration) -> Option<Self> {
+        let nanos = u64::try_from(duration.as_nanos()).ok()?;
+        self.0.checked_add(nanos).map(Self)
+    }
 }
 
 impl std::ops::Add<Duration> for MonotonicInstant {
@@ -76,6 +82,15 @@ impl std::ops::Sub for MonotonicInstant {
 
     fn sub(self, rhs: Self) -> Duration {
         self.saturating_duration_since(rhs)
+    }
+}
+
+impl std::ops::Sub<Duration> for MonotonicInstant {
+    type Output = Self;
+
+    fn sub(self, rhs: Duration) -> Self {
+        let nanos = u64::try_from(rhs.as_nanos()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_sub(nanos))
     }
 }
 
@@ -253,6 +268,29 @@ mod tests {
         let clock = TestClock::frozen_at(DateTime::<Utc>::MAX_UTC);
         clock.advance(Duration::from_secs(u64::MAX / 2));
         assert_eq!(clock.now(), DateTime::<Utc>::MAX_UTC);
+    }
+
+    #[test]
+    fn monotonic_instant_arithmetic_is_checked_and_saturating() {
+        let five = MonotonicInstant::ZERO + Duration::from_secs(5);
+        assert_eq!(
+            five.saturating_duration_since(MonotonicInstant::ZERO),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            five - Duration::from_secs(2),
+            MonotonicInstant::ZERO + Duration::from_secs(3)
+        );
+        assert_eq!(
+            MonotonicInstant::ZERO - Duration::from_secs(1),
+            MonotonicInstant::ZERO,
+            "subtraction saturates at the origin"
+        );
+        assert!(MonotonicInstant::ZERO.checked_add(Duration::MAX).is_none());
+        assert_eq!(
+            (MonotonicInstant::ZERO + Duration::from_secs(2)).as_nanos(),
+            2_000_000_000
+        );
     }
 
     #[test]

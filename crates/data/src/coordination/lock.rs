@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
+
 use crate::coordination::error::CoordinationError;
 
 /// Future type alias for coordination operations.
@@ -21,7 +23,7 @@ pub struct LockGuard {
     /// Monotonically increasing fencing token.
     pub fencing_token: u64,
     /// Expiration timestamp of the lease.
-    pub expires_at: Option<std::time::Instant>,
+    pub expires_at: Option<MonotonicInstant>,
 }
 
 impl LockGuard {
@@ -40,7 +42,7 @@ impl LockGuard {
     }
 
     /// Attaches an expiration timestamp.
-    pub fn with_expires_at(mut self, expires_at: std::time::Instant) -> Self {
+    pub fn with_expires_at(mut self, expires_at: MonotonicInstant) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -48,7 +50,7 @@ impl LockGuard {
     /// Advances `expires_at` monotonically to at least `candidate`, never shortening
     /// an existing longer deadline.
     #[cfg(any(test, feature = "postgres", feature = "redis"))]
-    pub(crate) fn advance_expires_at(&mut self, candidate: std::time::Instant) {
+    pub(crate) fn advance_expires_at(&mut self, candidate: MonotonicInstant) {
         self.expires_at = Some(match self.expires_at {
             Some(prev) => prev.max(candidate),
             None => candidate,
@@ -58,44 +60,53 @@ impl LockGuard {
     /// Checks if this lock guard's lease has expired according to monotonic clock.
     pub fn is_expired(&self) -> bool {
         self.expires_at
-            .map(|exp| std::time::Instant::now() >= exp)
+            .map(|exp| monotonic_now() >= exp)
             .unwrap_or(false)
     }
 
     /// Returns the remaining duration before expiration, or None if already expired or unbounded.
     pub fn time_remaining(&self) -> Option<Duration> {
         self.expires_at
-            .and_then(|exp| exp.checked_duration_since(std::time::Instant::now()))
+            .and_then(|exp| exp.checked_duration_since(monotonic_now()))
     }
 }
 
-/// Safe upper bound fallback when `Instant::checked_add` overflows on extreme durations.
+/// Safe upper bound fallback when monotonic addition overflows on extreme durations.
 #[cfg(any(test, feature = "postgres", feature = "redis"))]
 const MAX_SAFE_LEASE_FALLBACK: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// Adds `duration` to `base` without panicking on `Instant` overflow, falling back
+/// Adds `duration` to `base` without panicking on monotonic overflow, falling back
 /// to a safe 1-year clamped bound (or `base` if even that overflows).
 #[cfg(any(test, feature = "postgres", feature = "redis"))]
 pub(crate) fn checked_lease_deadline(
-    base: std::time::Instant,
+    base: MonotonicInstant,
     duration: Duration,
-) -> std::time::Instant {
-    base.checked_add(duration)
-        .or_else(|| base.checked_add(MAX_SAFE_LEASE_FALLBACK))
-        .unwrap_or(base)
+) -> MonotonicInstant {
+    let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    if base.as_nanos().checked_add(nanos).is_some() {
+        base + duration
+    } else if base
+        .as_nanos()
+        .checked_add(u64::try_from(MAX_SAFE_LEASE_FALLBACK.as_nanos()).unwrap_or(u64::MAX))
+        .is_some()
+    {
+        base + MAX_SAFE_LEASE_FALLBACK
+    } else {
+        base
+    }
 }
 
 /// Computes the effective millisecond TTL (`>= 1`) and a conservative local deadline
 /// captured before dispatching a backend lease operation.
 #[cfg(any(test, feature = "postgres", feature = "redis"))]
-pub(crate) fn conservative_lease_deadline(ttl: Duration) -> (u64, std::time::Instant) {
+pub(crate) fn conservative_lease_deadline(ttl: Duration) -> (u64, MonotonicInstant) {
     // Why: clamp `ttl_ms` to `MAX_SAFE_LEASE_FALLBACK` (1 year, well below `i64::MAX / 2`)
     // so extreme durations such as `Duration::MAX` cannot overflow Postgres `BIGINT`
     // (`epoch_ms + ttl_ms`) or Redis `PX` millisecond limits (`RC-18`).
     let ttl_ms = ttl
         .as_millis()
         .clamp(1, MAX_SAFE_LEASE_FALLBACK.as_millis()) as u64;
-    let deadline = checked_lease_deadline(std::time::Instant::now(), Duration::from_millis(ttl_ms));
+    let deadline = checked_lease_deadline(monotonic_now(), Duration::from_millis(ttl_ms));
     (ttl_ms, deadline)
 }
 
@@ -149,7 +160,7 @@ mod tests {
                 let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(Some(
                     LockGuard::new(resource, "lease-1", token)
-                        .with_expires_at(std::time::Instant::now() + ttl),
+                        .with_expires_at(monotonic_now() + ttl),
                 ))
             })
         }
@@ -227,10 +238,10 @@ mod tests {
 
     #[test]
     fn precomputed_conservative_deadline_expires_if_reply_is_delayed() {
-        let before = std::time::Instant::now();
+        let before = monotonic_now();
         let (ttl_ms, candidate) =
             conservative_lease_deadline(Duration::from_millis(10) + Duration::from_micros(900));
-        let after = std::time::Instant::now();
+        let after = monotonic_now();
         assert_eq!(ttl_ms, 10, "sub-millisecond fraction must truncate");
         assert!(
             candidate >= before + Duration::from_millis(ttl_ms)
@@ -238,10 +249,9 @@ mod tests {
             "candidate must lie between before+ttl_ms and after+ttl_ms"
         );
 
-        // Simulate a pre-RTT deadline captured 25ms before the remote reply arrives.
-        let delayed_pre_rtt_candidate = before - Duration::from_millis(15);
-        let mut guard =
-            LockGuard::new("res", "lease-1", 1).with_expires_at(before - Duration::from_millis(30));
+        // Simulate a pre-RTT deadline captured before the remote reply arrives.
+        let delayed_pre_rtt_candidate = MonotonicInstant::ZERO;
+        let mut guard = LockGuard::new("res", "lease-1", 1).with_expires_at(MonotonicInstant::ZERO);
         guard.advance_expires_at(delayed_pre_rtt_candidate);
 
         assert!(
@@ -250,9 +260,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn lease_expiry_is_driven_by_the_scoped_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let guard = LockGuard::new("res", "lease-1", 1)
+                .with_expires_at(monotonic_now() + Duration::from_secs(5));
+            assert!(!guard.is_expired());
+            assert!(guard.time_remaining().is_some());
+
+            clock.advance(Duration::from_secs(6));
+            assert!(guard.is_expired());
+            assert_eq!(guard.time_remaining(), None);
+        })
+        .await;
+    }
+
     #[test]
     fn checked_lease_deadline_does_not_panic_on_duration_max() {
-        let now = std::time::Instant::now();
+        let now = monotonic_now();
         let deadline = checked_lease_deadline(now, Duration::MAX);
         assert!(deadline >= now);
     }
@@ -265,6 +293,6 @@ mod tests {
             "ttl_ms ({ttl_ms}) must stay safely below i64::MAX / 2"
         );
         assert_eq!(ttl_ms, MAX_SAFE_LEASE_FALLBACK.as_millis() as u64);
-        assert!(deadline >= std::time::Instant::now());
+        assert!(deadline >= monotonic_now());
     }
 }

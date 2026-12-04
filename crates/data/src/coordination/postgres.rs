@@ -257,7 +257,7 @@ impl LeaderElector for PostgresLeaderElector {
             // Why: Capture `pre_rtt` before dispatching `LEADER_RENEW_SQL` (`RC-01`) and read the
             // retained `remaining_ms` from `RETURNING term, remaining_ms` so `expires_at` reflects
             // the monotonic `GREATEST(expires_at, now + $1)` lease without post-RTT inflation.
-            let pre_rtt = std::time::Instant::now();
+            let pre_rtt = rume_foundation::time::monotonic_now();
             let (ttl_ms, _) = conservative_lease_deadline(ttl);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
 
