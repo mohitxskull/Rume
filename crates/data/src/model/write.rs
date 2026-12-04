@@ -15,7 +15,7 @@ use crate::persistence::builder::{BuiltQuery, SqlDialect};
 use crate::persistence::error::PersistenceError;
 
 use super::Model;
-use super::condition::quote_ident;
+use super::condition::{CompareOp, Condition, quote_ident};
 
 /// MySQL query returning the auto-increment key of the last inserted row.
 const MYSQL_LAST_INSERT_ID: &str = include_str!("../../sql/mysql/last_insert_id.sql");
@@ -42,6 +42,7 @@ fn validate_columns<M: Model>(
 pub struct ModelCreate<M: Model> {
     values: BTreeMap<&'static str, DbValue>,
     required: BTreeSet<&'static str>,
+    unscoped: bool,
     marker: PhantomData<fn() -> M>,
 }
 
@@ -51,6 +52,7 @@ impl<M: Model> ModelCreate<M> {
         Self {
             values: BTreeMap::new(),
             required: required.into_iter().collect(),
+            unscoped: false,
             marker: PhantomData,
         }
     }
@@ -58,6 +60,33 @@ impl<M: Model> ModelCreate<M> {
     /// Sets a column value.
     pub fn set(mut self, column: &'static str, value: impl Into<DbValue>) -> Self {
         self.values.insert(column, value.into());
+        self
+    }
+
+    /// Populates the tenant column from `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when the model declares no tenant column.
+    pub fn for_tenant(mut self, scope: &super::TenantScope<M>) -> Result<Self, PersistenceError> {
+        scope.condition()?;
+        let Some(column) = M::TENANT_COLUMN else {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' has no tenant column",
+                M::TABLE
+            )));
+        };
+        self.values
+            .insert(column, DbValue::Text(scope.tenant_id().to_string()));
+        Ok(self)
+    }
+
+    /// Explicitly bypasses the tenant-column requirement for inserts.
+    ///
+    /// Intended for administrative jobs and migrations. The caller owns the
+    /// isolation decision.
+    #[must_use]
+    pub fn unscoped(mut self) -> Self {
+        self.unscoped = true;
         self
     }
 
@@ -83,6 +112,19 @@ impl<M: Model> ModelCreate<M> {
                 "no columns to insert for model '{}'",
                 M::TABLE
             )));
+        }
+        if let Some(tenant_column) = M::TENANT_COLUMN
+            && !self.unscoped
+        {
+            match self.values.get(tenant_column) {
+                Some(DbValue::Null) | None => {
+                    return Err(PersistenceError::QueryFailed(format!(
+                        "model '{}' requires tenant column '{tenant_column}' for inserts: set it or call unscoped()",
+                        M::TABLE
+                    )));
+                }
+                Some(_) => {}
+            }
         }
 
         let mut sql = String::from("INSERT INTO ");
@@ -189,6 +231,8 @@ pub struct ModelUpdate<M: Model> {
     key_column: &'static str,
     key: DbValue,
     values: BTreeMap<&'static str, DbValue>,
+    tenant_id: Option<String>,
+    tenant_checked: bool,
     marker: PhantomData<fn() -> M>,
 }
 
@@ -199,6 +243,8 @@ impl<M: Model> ModelUpdate<M> {
             key_column,
             key: key.into(),
             values: BTreeMap::new(),
+            tenant_id: None,
+            tenant_checked: false,
             marker: PhantomData,
         }
     }
@@ -206,6 +252,27 @@ impl<M: Model> ModelUpdate<M> {
     /// Sets a column value.
     pub fn set(mut self, column: &'static str, value: impl Into<DbValue>) -> Self {
         self.values.insert(column, value.into());
+        self
+    }
+
+    /// Adds the tenant predicate for `scope` to the update.
+    ///
+    /// # Errors
+    /// Returns an error when the model declares no tenant column.
+    pub fn for_tenant(mut self, scope: &super::TenantScope<M>) -> Result<Self, PersistenceError> {
+        scope.condition()?;
+        self.tenant_id = Some(scope.tenant_id().to_string());
+        self.tenant_checked = true;
+        Ok(self)
+    }
+
+    /// Explicitly bypasses the tenant-scope requirement for updates.
+    ///
+    /// Intended for administrative jobs and migrations. The caller owns the
+    /// isolation decision.
+    #[must_use]
+    pub fn unscoped(mut self) -> Self {
+        self.tenant_checked = true;
         self
     }
 
@@ -218,11 +285,17 @@ impl<M: Model> ModelUpdate<M> {
                 M::TABLE
             )));
         }
+        if M::TENANT_COLUMN.is_some() && !self.tenant_checked {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope for updates: call for_tenant(...) or unscoped()",
+                M::TABLE
+            )));
+        }
 
         let mut sql = String::from("UPDATE ");
         sql.push_str(&quote_ident(dialect, M::TABLE)?);
         sql.push_str(" SET ");
-        let mut params = Vec::with_capacity(self.values.len() + 1);
+        let mut params = Vec::with_capacity(self.values.len() + 2);
         for (index, (column, value)) in self.values.iter().enumerate() {
             if index > 0 {
                 sql.push_str(", ");
@@ -238,6 +311,12 @@ impl<M: Model> ModelUpdate<M> {
         push_placeholder(&mut sql, dialect, params.len());
         params.push(self.key.clone());
 
+        if let Some(tenant_id) = &self.tenant_id {
+            let condition = super::tenant_condition::<M>(tenant_id)?;
+            sql.push_str(" AND ");
+            condition.render(dialect, &mut params, &mut sql)?;
+        }
+
         Ok(BuiltQuery::new(sql, params))
     }
 
@@ -250,9 +329,19 @@ impl<M: Model> ModelUpdate<M> {
         let query = self.build_update(dialect)?;
         backend.execute_params(&query.sql, &query.params).await?;
 
-        fetch_by_key::<M, B>(backend, self.key.clone())
-            .await?
-            .ok_or_else(|| PersistenceError::QueryFailed("updated row not found".to_string()))
+        let row = match &self.tenant_id {
+            Some(tenant_id) => {
+                let key =
+                    Condition::compare(M::TABLE, self.key_column, CompareOp::Eq, self.key.clone());
+                M::query()
+                    .with_tenant_id(tenant_id)?
+                    .filter(key)
+                    .first(backend)
+                    .await?
+            }
+            None => fetch_by_key::<M, B>(backend, self.key.clone()).await?,
+        };
+        row.ok_or_else(|| PersistenceError::QueryFailed("updated row not found".to_string()))
     }
 }
 

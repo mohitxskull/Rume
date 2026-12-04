@@ -113,6 +113,28 @@ impl<M: Model> TenantScope<M> {
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+
+    /// Builds the tenant predicate for this scope.
+    ///
+    /// Fails closed when `M` declares no tenant column. This is the single
+    /// choke point shared by queries, writes, and relationships.
+    pub(crate) fn condition(&self) -> Result<Condition, PersistenceError> {
+        tenant_condition::<M>(self.tenant_id())
+    }
+}
+
+/// Builds the tenant predicate for `M`, failing closed when it has no tenant column.
+pub(crate) fn tenant_condition<M: Model>(tenant_id: &str) -> Result<Condition, PersistenceError> {
+    if let Some(condition) = M::tenant_condition(tenant_id) {
+        return Ok(condition);
+    }
+    Err(PersistenceError::QueryFailed(match M::TENANT_COLUMN {
+        Some(column) => format!(
+            "model '{}' declares tenant column '{column}' but provides no tenant condition",
+            M::TABLE
+        ),
+        None => format!("model '{}' has no tenant column", M::TABLE),
+    }))
 }
 
 /// Maps a persistence failure to an opaque 500 while logging the real cause.

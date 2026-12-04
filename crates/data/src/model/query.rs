@@ -101,10 +101,18 @@ impl<M: Model> ModelQuery<M> {
     /// # Errors
     /// Returns an error when the model declares no tenant column.
     pub fn for_tenant(mut self, scope: &super::TenantScope<M>) -> Result<Self, PersistenceError> {
-        let condition = M::tenant_condition(scope.tenant_id()).ok_or_else(|| {
-            PersistenceError::QueryFailed(format!("model '{}' has no tenant column", M::TABLE))
-        })?;
+        let condition = scope.condition()?;
         self.filters.push(condition);
+        self.tenant_scope_satisfied = true;
+        Ok(self)
+    }
+
+    /// Applies the tenant predicate for `tenant_id` and marks the scope satisfied.
+    ///
+    /// Shared by `for_tenant` and internal callers (writes, relationships) that
+    /// already hold a validated tenant ID.
+    pub(crate) fn with_tenant_id(mut self, tenant_id: &str) -> Result<Self, PersistenceError> {
+        self.filters.push(super::tenant_condition::<M>(tenant_id)?);
         self.tenant_scope_satisfied = true;
         Ok(self)
     }

@@ -99,6 +99,9 @@ impl<T: Model> BelongsTo<T> {
 
     /// Loads the related model by primary key.
     ///
+    /// Fails closed for tenant-scoped targets: use [`Self::load_for_tenant`] so
+    /// the query carries the tenant predicate.
+    ///
     /// Performs one query per call; use eager loading to batch.
     pub async fn load<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
     where
@@ -107,8 +110,43 @@ impl<T: Model> BelongsTo<T> {
         if !self.is_set() {
             return Ok(None);
         }
+        if T::TENANT_COLUMN.is_some() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope: call load_for_tenant(...)",
+                T::TABLE
+            )));
+        }
         let key = T::Key::from_db_value(&self.key)?;
         T::find_by_key(backend, key).await
+    }
+
+    /// Loads the related model by primary key within `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when `T` declares no tenant column.
+    pub async fn load_for_tenant<B>(
+        &self,
+        backend: &B,
+        scope: &super::TenantScope<T>,
+    ) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let key = T::Key::from_db_value(&self.key)?;
+        let key_condition = super::condition::Condition::compare(
+            T::TABLE,
+            T::PRIMARY_KEY,
+            super::condition::CompareOp::Eq,
+            key.into(),
+        );
+        T::query()
+            .for_tenant(scope)?
+            .filter(key_condition)
+            .first(backend)
+            .await
     }
 }
 

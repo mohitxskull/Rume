@@ -1,8 +1,8 @@
 #![cfg(feature = "model")]
 
 use rume_data::model::{
-    Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, Model, ModelFuture,
-    PersistenceError, SqlDialect,
+    BelongsTo, Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, Model, ModelCreate,
+    ModelFuture, ModelUpdate, PersistenceError, SqlDialect, TenantScope,
 };
 
 #[derive(Debug, PartialEq)]
@@ -465,5 +465,167 @@ mod sqlite {
             .await
             .expect("all rows");
         assert_eq!(all.len(), 3);
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn tenant_posts_backend() -> rume_data::persistence::SqliteBackend {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        backend
+            .execute(
+                "CREATE TABLE tenant_posts (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, \
+                 title TEXT NOT NULL)",
+            )
+            .await
+            .expect("schema");
+        for (id, tenant, title) in [(1_i64, "acme", "a"), (2, "globex", "b")] {
+            backend
+                .execute_params(
+                    "INSERT INTO tenant_posts (id, tenant_id, title) VALUES (?, ?, ?)",
+                    &[
+                        DbValue::Int(id),
+                        DbValue::Text(tenant.into()),
+                        DbValue::Text(title.into()),
+                    ],
+                )
+                .await
+                .expect("insert");
+        }
+        backend
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn tenant_scoped_updates_require_scope_and_match_the_tenant() {
+        let backend = tenant_posts_backend().await;
+
+        let err = ModelUpdate::<TenantPost>::new("id", 1_i64)
+            .set("title", "no-scope")
+            .build_update(SqlDialect::Sqlite)
+            .expect_err("tenant-scoped update must require a scope");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+        let acme = TenantScope::<TenantPost>::new("acme").expect("scope");
+        let globex = TenantScope::<TenantPost>::new("globex").expect("scope");
+
+        let mismatched = ModelUpdate::<TenantPost>::new("id", 1_i64)
+            .set("title", "hijacked")
+            .for_tenant(&globex)
+            .expect("scope accepted")
+            .execute(&backend)
+            .await
+            .expect_err("mismatched tenant must update zero rows");
+        assert!(
+            mismatched.to_string().contains("updated row not found"),
+            "{mismatched}"
+        );
+
+        let stored = backend
+            .query_scalar("SELECT title FROM tenant_posts WHERE id = 1")
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(stored, "a", "mismatched tenant must not modify the row");
+
+        let updated = ModelUpdate::<TenantPost>::new("id", 1_i64)
+            .set("title", "scoped")
+            .for_tenant(&acme)
+            .expect("scope accepted")
+            .execute(&backend)
+            .await
+            .expect("matching tenant updates");
+        assert_eq!(updated.title, "scoped");
+
+        let admin = ModelUpdate::<TenantPost>::new("id", 2_i64)
+            .set("title", "admin")
+            .unscoped()
+            .execute(&backend)
+            .await
+            .expect("unscoped update");
+        assert_eq!(admin.title, "admin");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn belongs_to_load_fails_closed_for_tenant_models_and_scopes_loads() {
+        let backend = tenant_posts_backend().await;
+        let handle = BelongsTo::<TenantPost>::from_value(DbValue::Int(1));
+
+        let err = handle
+            .load(&backend)
+            .await
+            .expect_err("tenant-scoped relationship must fail closed");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+        let acme = TenantScope::<TenantPost>::new("acme").expect("scope");
+        let globex = TenantScope::<TenantPost>::new("globex").expect("scope");
+
+        let loaded = handle
+            .load_for_tenant(&backend, &acme)
+            .await
+            .expect("load")
+            .expect("row");
+        assert_eq!(loaded.id, 1);
+        assert!(
+            handle
+                .load_for_tenant(&backend, &globex)
+                .await
+                .expect("load")
+                .is_none(),
+            "a relationship must not cross tenant boundaries"
+        );
+
+        // Non-tenant models keep the plain load path.
+        let unset = BelongsTo::<Post>::unset();
+        assert!(
+            unset
+                .load(&backend)
+                .await
+                .expect("unset loads nothing")
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn create_requires_tenant_column_or_unscoped() {
+        let backend = tenant_posts_backend().await;
+        let acme = TenantScope::<TenantPost>::new("acme").expect("scope");
+
+        let err = ModelCreate::<TenantPost>::new(["title"])
+            .set("title", "missing")
+            .build_insert(SqlDialect::Sqlite)
+            .expect_err("missing tenant column must fail");
+        assert!(err.to_string().contains("requires tenant column"), "{err}");
+
+        let null_err = ModelCreate::<TenantPost>::new(["title"])
+            .set("tenant_id", DbValue::Null)
+            .set("title", "null")
+            .build_insert(SqlDialect::Sqlite)
+            .expect_err("NULL tenant column must fail");
+        assert!(
+            null_err.to_string().contains("requires tenant column"),
+            "{null_err}"
+        );
+
+        // `unscoped` is the explicit escape hatch.
+        assert!(
+            ModelCreate::<TenantPost>::new(["title"])
+                .set("title", "admin")
+                .unscoped()
+                .build_insert(SqlDialect::Sqlite)
+                .is_ok()
+        );
+
+        let created = ModelCreate::<TenantPost>::new(["id", "title"])
+            .set("id", 3_i64)
+            .set("title", "scoped")
+            .for_tenant(&acme)
+            .expect("tenant set")
+            .execute(&backend)
+            .await
+            .expect("insert");
+        assert_eq!(created.tenant_id, "acme");
     }
 }
