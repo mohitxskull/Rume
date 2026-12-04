@@ -47,10 +47,9 @@
 //!
 //! # gRPC
 //!
-//! A tonic transport is intentionally not part of this slice. The HTTP adapter
-//! proves the propagation and error-mapping contract; a gRPC transport can
-//! implement the same trait over `tonic::transport::Channel` with the existing
-//! [`rume_grpc`] trace interceptor once the contract DTOs are shared.
+//! `rume_grpc::GrpcTransport` implements the same propagation and error-mapping
+//! contract over tonic; bind its client adapter for an API trait like any other
+//! implementation.
 
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
@@ -67,6 +66,15 @@ pub enum ServiceError {
     Missing { service: &'static str },
     /// The same API trait was bound more than once.
     Duplicate { service: &'static str },
+    /// No implementation exists for the requested transport.
+    UnsupportedTransport {
+        /// API trait.
+        service: &'static str,
+        /// Transport name.
+        transport: &'static str,
+        /// Optional redacted detail.
+        detail: Option<String>,
+    },
 }
 
 impl fmt::Display for ServiceError {
@@ -77,6 +85,17 @@ impl fmt::Display for ServiceError {
             }
             Self::Duplicate { service } => {
                 write!(f, "service '{service}' is bound more than once")
+            }
+            Self::UnsupportedTransport {
+                service,
+                transport,
+                detail,
+            } => {
+                write!(f, "service '{service}' has no {transport} transport")?;
+                if let Some(detail) = detail {
+                    write!(f, " ({detail})")?;
+                }
+                Ok(())
             }
         }
     }
@@ -283,5 +302,9 @@ where
     }
 }
 
+mod config;
+pub use config::{
+    GrpcServiceConfig, ServiceConfig, ServiceConfigError, ServiceFactory, ServiceTransport,
+};
 #[cfg(test)]
 mod tests;

@@ -505,6 +505,32 @@ where
         self
     }
 
+    /// Builds and binds a service from a typed [`crate::service::ServiceConfig`].
+    ///
+    /// The caller's [`crate::service::ServiceFactory`] chooses the concrete
+    /// implementation for the configured transport (`inproc`, `http`, or
+    /// `grpc`). Parsing errors are the caller's; binding errors are deferred to
+    /// preflight like [`Self::bind_service`].
+    pub fn bind_service_from_config<A, F>(
+        mut self,
+        config: crate::service::ServiceConfig,
+        factory: F,
+    ) -> Self
+    where
+        A: ?Sized + Send + Sync + 'static,
+        F: crate::service::ServiceFactory<A>,
+    {
+        if let Err(err) = self
+            .ctx
+            .services
+            .register_from_config::<A, F>(&config, factory)
+            && self.service_error.is_none()
+        {
+            self.service_error = Some(err);
+        }
+        self
+    }
+
     /// Installs a package, registering its contributions in installation order.
     ///
     /// The package's `register` hook runs immediately; its `boot` hook runs once
