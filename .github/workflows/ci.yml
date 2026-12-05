@@ -103,44 +103,46 @@ jobs:
         # combinations (Postgres, MySQL, SQLite, Redis) to verify feature-flag isolation and prevent
         # accidental implicit feature coupling.
         include:
-          - package: rume
+          - args: "-p rume"
             name: "rume (all features: postgres, mysql, sqlite, redis)"
             features: "--all-features"
-          - package: rume
+          - args: "-p rume"
             name: "rume (sqlite isolated)"
             features: "--no-default-features --features sqlite,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (postgres isolated)"
             features: "--no-default-features --features postgres,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (mysql isolated)"
             features: "--no-default-features --features mysql,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (redis isolated)"
             features: "--no-default-features --features redis,testing"
-          - package: rume-cli
+          - args: "-p rume-cli"
             name: "rume-cli"
             features: ""
-          - package: rume-macros
+          - args: "-p rume-macros"
             name: "rume-macros"
             features: ""
             # trybuild snapshots are compiler-version specific; keep this job
             # on the toolchain the .stderr files were generated with.
             toolchain: "1.99.1"
-          - package: workbench-simple-api
+          - args: "-p workbench-simple-api"
             name: "workbench-simple-api"
             features: ""
-          - package: workbench-modular-monolith
+          - args: "-p workbench-modular-monolith"
             name: "workbench-modular-monolith"
             features: ""
-          - package: workbench
+          - args: "-p workbench"
             name: "workbench (multi-instance cluster tests)"
             features: ""
-          - package: "rume-foundation -p rume-observability -p rume-data -p rume-messaging -p rume-security -p rume-http -p rume-enterprise -p rume-app -p rume-testing -p rume-grpc -p rume-graphql"
-            name: "workspace crates (unit tests, all features)"
+          # Everything without a dedicated entry above. Expressed as the
+          # workspace minus those packages so a newly added crate is tested
+          # automatically instead of silently drifting out of the matrix.
+          - args: "--workspace --exclude rume --exclude rume-cli --exclude rume-macros --exclude rume-crash --exclude xtask --exclude workbench --exclude workbench-simple-api --exclude workbench-modular-monolith"
+            name: "workspace crates (all features, all targets)"
             features: "--all-features"
-            targets: "--lib"
-          - package: "rume-crash -p xtask"
+          - args: "-p rume-crash -p xtask"
             name: "rume-crash & xtask"
             features: ""
     services:
@@ -187,7 +189,7 @@ jobs:
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Build and test ${{ matrix.name }}
-        run: cargo test -p ${{ matrix.package }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }}
+        run: cargo test ${{ matrix.args }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }}
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/workbench
           REDIS_URL: redis://localhost:6379
