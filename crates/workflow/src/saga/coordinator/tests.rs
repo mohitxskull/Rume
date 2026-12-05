@@ -477,6 +477,52 @@ async fn resume_rejects_mismatched_saga_name_and_unknown_step() {
 }
 
 #[tokio::test]
+async fn synchronous_step_panic_still_compensates_completed_steps() {
+    let store = Arc::new(InMemorySagaStore::new());
+    let compensated = Arc::new(Mutex::new(Vec::<String>::new()));
+    let comp = Arc::clone(&compensated);
+
+    let saga = Saga::<()>::new("sync_panic")
+        .with_store(store)
+        .step(
+            "first",
+            |_| async { Ok(()) },
+            move |_| {
+                let comp = Arc::clone(&comp);
+                async move {
+                    comp.lock().unwrap().push("first".to_string());
+                    Ok(())
+                }
+            },
+        )
+        .step(
+            "boom",
+            |_| {
+                // Panics while the future is being constructed, before any
+                // await point.
+                panic!("constructor panic");
+                #[allow(unreachable_code)]
+                async {
+                    Ok(())
+                }
+            },
+            |_| async { Ok(()) },
+        );
+
+    let report = saga.run(()).await.expect("panic is contained");
+    assert_eq!(
+        *compensated.lock().unwrap(),
+        vec!["first".to_string()],
+        "a synchronous panic must not skip compensation of completed steps"
+    );
+    assert!(
+        matches!(report.status, SagaStatus::Compensated { .. }),
+        "expected Compensated, got {:?}",
+        report.status
+    );
+}
+
+#[tokio::test]
 async fn compensation_retains_all_errors_and_prunes_terminal_records() {
     let store = Arc::new(InMemorySagaStore::new().with_max_retained_terminal(1));
     let saga = Arc::new(
