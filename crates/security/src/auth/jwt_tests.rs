@@ -284,6 +284,12 @@ async fn jwt_verifier_verifies_hs256_rs256_and_es256_tokens_and_rejects_tampered
 async fn jwt_verifier_round_trips_rs384_rs512_and_es384() {
     let now = 1_700_000_000;
     let claims = json!({ "sub": "alice", "exp": now + 300 });
+    let tamper = |token: &str| {
+        let mut token = token.to_string();
+        let last = token.pop().expect("non-empty token");
+        token.push(if last == 'A' { 'B' } else { 'A' });
+        token
+    };
 
     let (rs384_jwk, rs384_signer) = generate_rsa_jwk_and_signer_sha384("rsa-384");
     let rs384_verifier = JwtVerifier::from_jwk_set(
@@ -307,6 +313,10 @@ async fn jwt_verifier_round_trips_rs384_rs512_and_es384() {
             .as_deref(),
         Some("alice")
     );
+    assert!(matches!(
+        rs384_verifier.verify(&tamper(&rs384_tok), now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
 
     let (rs512_jwk, rs512_signer) = generate_rsa_jwk_and_signer_sha512("rsa-512");
     let rs512_verifier = JwtVerifier::from_jwk_set(
@@ -330,6 +340,10 @@ async fn jwt_verifier_round_trips_rs384_rs512_and_es384() {
             .as_deref(),
         Some("alice")
     );
+    assert!(matches!(
+        rs512_verifier.verify(&tamper(&rs512_tok), now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
 
     let (es384_jwk, es384_signer) = generate_es384_jwk_and_signer("ec-384");
     let es384_verifier = JwtVerifier::from_jwk_set(

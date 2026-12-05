@@ -72,8 +72,13 @@ const INVALIDATE_TAG_MEMBERS_SCRIPT_SRC: &str = r#"
             still_current = (current == expected)
         end
         if still_current then
-            redis.call('UNLINK', value_key, gen_key)
-            table.insert(deleted, value_key)
+            -- Only report the value when this script actually removed it: an
+            -- already-expired legacy member must not count as deleted.
+            local removed = redis.call('UNLINK', value_key)
+            redis.call('UNLINK', gen_key)
+            if removed > 0 then
+                table.insert(deleted, value_key)
+            end
         end
     end
     return deleted
@@ -700,6 +705,11 @@ mod tests {
             "the generation must be read in the same atomic script as the delete"
         );
         assert!(INVALIDATE_TAG_MEMBERS_SCRIPT_SRC.contains("current == expected"));
+        assert!(
+            INVALIDATE_TAG_MEMBERS_SCRIPT_SRC.contains("local removed = redis.call('UNLINK'")
+                && INVALIDATE_TAG_MEMBERS_SCRIPT_SRC.contains("removed > 0"),
+            "the deleted-key report must reflect UNLINK's actual count"
+        );
     }
 
     #[test]

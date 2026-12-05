@@ -8,7 +8,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Path, WebSocketUpgrade};
 use axum::response::Response;
 
-use crate::broadcast::presence::PresenceConnections;
+use crate::broadcast::presence::{PresenceConnections, PresenceReleaseGuard};
 use crate::realtime::auth::{RealtimeAuth, SocketId};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv, RealtimeSubscription};
 
@@ -66,9 +66,13 @@ async fn handle_ws_socket(
     presence: Option<Arc<PresenceConnections>>,
 ) {
     let _conn_guard = hub.track_connection();
-    if let Some(connections) = &presence {
+    // Why: release on drop, not at the end of the loop. An aborted or panicked
+    // WS task would otherwise leak an attached socket that `reap()` exempts
+    // from both TTL and capacity eviction forever.
+    let _presence_guard = presence.as_ref().map(|connections| {
         connections.attach(&socket_id);
-    }
+        PresenceReleaseGuard::new(Arc::clone(connections), socket_id.clone())
+    });
     let hb_interval = hub.config().heartbeat_interval();
     let hb_timeout = hub.config().heartbeat_timeout();
 
@@ -174,11 +178,5 @@ async fn handle_ws_socket(
                 Some(Ok(_)) => {}
             }
         }
-    }
-
-    if let Some(connections) = presence {
-        // Why: release is synchronous state bookkeeping plus a queue send; the
-        // supervised presence cleanup service performs the async store leave.
-        connections.release_socket(&socket_id);
     }
 }

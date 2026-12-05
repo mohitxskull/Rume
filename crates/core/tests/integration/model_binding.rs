@@ -177,9 +177,12 @@ async fn eager_loads_attach_global_targets_to_tenant_scoped_parents() {
     orders[0]
         .plan
         .with_loaded(|plan| assert_eq!(plan.expect("global plan").id, 1));
-    orders[0]
-        .items
-        .with_loaded(|items| assert_eq!(items.len(), 2, "global has-many target"));
+    orders[0].items.with_loaded(|items| {
+        assert_eq!(items.len(), 2, "global has-many target");
+        let mut ids: Vec<i64> = items.iter().map(|item| item.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11], "the parent must own exactly its items");
+    });
     orders[0]
         .receipt
         .with_loaded(|receipt| assert_eq!(receipt.expect("global has-one target").id, 20));

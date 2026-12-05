@@ -539,26 +539,19 @@ where
 
         Box::pin(async move {
             let method = req.method();
-            let session_binding = match derive_session_binding(&req, &config) {
-                Ok(binding) => binding,
-                Err(CsrfBindingError::ConflictingSessionCookies) => {
-                    let err = AppError::Public {
-                        status: StatusCode::FORBIDDEN,
-                        code: "CSRF_SESSION_COOKIE_CONFLICT",
-                        message: "Conflicting session cookies; refusing CSRF binding".into(),
-                    };
-                    return Ok(err.into_response());
-                }
-            };
 
             // Safe HTTP methods do not mutate state and are exempt from CSRF
             if matches!(
                 *method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
             ) {
+                // Why: a binding conflict (tossed duplicate session cookie) must
+                // never block or lock out a safe request; it only disables cookie
+                // injection because there is no trustworthy binding to sign.
+                let session_binding = derive_session_binding(&req, &config).ok();
                 // If auto_inject_cookie is enabled, ensure the client has a valid cookie token
                 let mut token_to_inject = None;
-                if config.auto_inject_cookie {
+                if let (true, Some(binding)) = (config.auto_inject_cookie, session_binding) {
                     // Why: cap candidate CSRF cookies before HMAC verification on safe methods
                     // too, matching the mutating-method branch so a `GET` carrying thousands of
                     // forged CSRF cookies cannot trigger unbounded HMAC work.
@@ -573,10 +566,10 @@ where
                             (name == config.cookie_name).then_some(value)
                         })
                         .take(MAX_CSRF_COOKIE_CANDIDATES)
-                        .any(|value| config.verify_token_for_session(value, &session_binding));
+                        .any(|value| config.verify_token_for_session(value, &binding));
 
                     if !has_valid_cookie {
-                        token_to_inject = Some(config.generate_token_for_session(&session_binding));
+                        token_to_inject = Some(config.generate_token_for_session(&binding));
                     }
                 }
 
@@ -604,6 +597,19 @@ where
                     return inner.call(req).await;
                 }
             }
+
+            // Fail closed only for non-exempt, mutating requests.
+            let session_binding = match derive_session_binding(&req, &config) {
+                Ok(binding) => binding,
+                Err(CsrfBindingError::ConflictingSessionCookies) => {
+                    let err = AppError::Public {
+                        status: StatusCode::FORBIDDEN,
+                        code: "CSRF_SESSION_COOKIE_CONFLICT",
+                        message: "Conflicting session cookies; refusing CSRF binding".into(),
+                    };
+                    return Ok(err.into_response());
+                }
+            };
 
             // Extract token from request header
             let Some(header_val) = req.headers().get(&config.header_name) else {
@@ -923,6 +929,70 @@ mod tests {
             StatusCode::FORBIDDEN,
             "conflicting session cookies must never downgrade to the anonymous binding"
         );
+    }
+
+    #[tokio::test]
+    async fn test_csrf_conflicting_cookies_do_not_block_safe_or_exempt_requests() {
+        use axum::Router;
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let app = Router::new()
+            .route("/safe", get(|| async { StatusCode::OK }))
+            .route("/logout", post(|| async { StatusCode::OK }))
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::with_config(
+                CsrfConfig::base()
+                    .with_secret(secret)
+                    .expect("secret")
+                    .exempt("/logout"),
+            ));
+        let tossed = "rume_session=victim; rume_session=tossed";
+
+        // A tossed cookie must not lock a user out of safe navigation...
+        let safe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/safe")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe.status(), StatusCode::OK);
+
+        // ...or of an exempt route such as logout.
+        let logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/logout")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::OK);
+
+        // A non-exempt mutation still fails closed.
+        let mutate = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mutate.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

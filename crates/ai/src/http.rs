@@ -268,16 +268,22 @@ fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Respons
             return Some(StatusCode::FORBIDDEN.into_response());
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let Ok(origin) = origin.to_str() else {
-            return Some(StatusCode::FORBIDDEN.into_response());
-        };
-        let Some(host_authority) = host_authority.as_ref() else {
-            return Some(StatusCode::FORBIDDEN.into_response());
-        };
-        if !origin_matches_authority(origin, host_authority) {
-            return Some(StatusCode::FORBIDDEN.into_response());
+    if let Some(host_authority) = host_authority.as_ref() {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some() {
+                // Why: multiple Origin values are ambiguous; never pick one.
+                return Some(StatusCode::FORBIDDEN.into_response());
+            }
+            let Ok(origin) = origin.to_str() else {
+                return Some(StatusCode::FORBIDDEN.into_response());
+            };
+            if !origin_matches_authority(origin, host_authority, !state.allow_remote) {
+                return Some(StatusCode::FORBIDDEN.into_response());
+            }
         }
+    } else if headers.contains_key(header::ORIGIN) {
+        return Some(StatusCode::FORBIDDEN.into_response());
     }
     None
 }
@@ -318,17 +324,34 @@ fn is_loopback_authority(authority: &axum::http::uri::Authority) -> bool {
             .unwrap_or(false)
 }
 
-fn origin_matches_authority(origin: &str, host: &axum::http::uri::Authority) -> bool {
+fn origin_matches_authority(
+    origin: &str,
+    host: &axum::http::uri::Authority,
+    require_plain_http: bool,
+) -> bool {
     let Ok(uri) = origin.parse::<axum::http::Uri>() else {
         return false;
     };
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    let scheme = uri.scheme_str();
+    // Why: a loopback listener is plain HTTP; an `https` Origin cannot be
+    // same-origin with it even when both omit an explicit port.
+    if require_plain_http && scheme != Some("http") {
         return false;
     }
-    let Some(origin) = uri.authority() else {
+    if !matches!(scheme, Some("http" | "https")) {
+        return false;
+    }
+    // An Origin is a scheme + authority only; a path or query is malformed.
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
         return false;
     };
-    if origin.as_str().contains('@') || !origin.host().eq_ignore_ascii_case(host.host()) {
+    let Some(origin) = parse_authority(authority.as_str()) else {
+        return false;
+    };
+    if !origin.host().eq_ignore_ascii_case(host.host()) {
         return false;
     }
     // Why: ports are part of the origin. A missing port means the scheme
@@ -887,16 +910,47 @@ mod tests {
     }
 
     #[test]
-    fn origin_comparison_is_port_sensitive() {
+    fn origin_comparison_is_port_and_scheme_sensitive() {
         let host = parse_authority("127.0.0.1:9401").expect("authority");
-        assert!(origin_matches_authority("http://127.0.0.1:9401", &host));
+        assert!(origin_matches_authority(
+            "http://127.0.0.1:9401",
+            &host,
+            true
+        ));
         assert!(
-            !origin_matches_authority("http://127.0.0.1:8080", &host),
+            !origin_matches_authority("http://127.0.0.1:8080", &host, true),
             "another local port is a different origin"
         );
-        assert!(!origin_matches_authority("http://127.0.0.1", &host));
-        assert!(!origin_matches_authority("null", &host));
-        assert!(!origin_matches_authority("ftp://127.0.0.1:9401", &host));
+        assert!(!origin_matches_authority("http://127.0.0.1", &host, true));
+        assert!(
+            !origin_matches_authority("https://127.0.0.1:9401", &host, true),
+            "a plain-HTTP listener cannot share an https origin"
+        );
+        assert!(!origin_matches_authority(
+            "http://127.0.0.1:9401/x",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority(
+            "http://127.0.0.1:9401?q=1",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority(
+            "http://user@127.0.0.1:9401",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority("null", &host, true));
+        assert!(!origin_matches_authority(
+            "ftp://127.0.0.1:9401",
+            &host,
+            true
+        ));
+
+        let bare = parse_authority("127.0.0.1").expect("authority");
+        assert!(origin_matches_authority("http://127.0.0.1", &bare, true));
+        assert!(!origin_matches_authority("https://127.0.0.1", &bare, true));
     }
 
     #[test]
@@ -923,6 +977,17 @@ mod tests {
             )
             .is_some()
         );
+        // Multiple Origin headers are ambiguous and rejected.
+        let mut multiple = headers(&[(header::HOST, b"127.0.0.1:9401")]);
+        multiple.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9401"),
+        );
+        multiple.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert!(reject_cross_origin(&state, &multiple).is_some());
         // Same-origin loopback is accepted.
         assert!(
             reject_cross_origin(

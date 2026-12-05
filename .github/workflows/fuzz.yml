@@ -48,7 +48,9 @@ jobs:
       - name: Run cargo-fuzz smoke pass
         env:
           DURATION_SECS: ${{ inputs.duration_secs || '30' }}
-        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="${DURATION_SECS}"
+        # Why the seed dir: `fuzz/corpus/` is gitignored, so a fresh checkout
+        # would otherwise start every target from an empty corpus.
+        run: cargo +nightly fuzz run "${{ matrix.target }}" "fuzz/seeds/${{ matrix.target }}" -- -max_total_time="${DURATION_SECS}"
       - name: Upload crashing fuzz artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

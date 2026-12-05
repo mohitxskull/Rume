@@ -137,7 +137,7 @@ fn render_resource_metrics(
                 .cmp(b.labels())
                 .then_with(|| a.sort_tiebreaker().cmp(b.sort_tiebreaker()))
         });
-        family.samples = dedupe_samples(std::mem::take(&mut family.samples));
+        family.samples = dedupe_samples(std::mem::take(&mut family.samples), family.metric_type);
 
         if !family.description.is_empty() {
             let escaped = escape_help(&family.description);
@@ -185,7 +185,7 @@ fn render_resource_metrics(
 /// Distinct OTel datapoints can sanitize to identical label sets (or lose all
 /// their `__*` labels), and duplicate `(name, labels)` lines are invalid
 /// exposition. Scalar values are summed; duplicate histograms keep the first.
-fn dedupe_samples(samples: Vec<Sample>) -> Vec<Sample> {
+fn dedupe_samples(samples: Vec<Sample>, metric_type: MetricType) -> Vec<Sample> {
     let mut seen: BTreeMap<(String, Vec<(String, String)>), usize> = BTreeMap::new();
     let mut out: Vec<Sample> = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -202,8 +202,18 @@ fn dedupe_samples(samples: Vec<Sample>) -> Vec<Sample> {
                     value: duplicate, ..
                 },
             ) => {
-                if let (Ok(first), Ok(second)) = (value.parse::<f64>(), duplicate.parse::<f64>()) {
-                    *value = (first + second).to_string();
+                // Why: only counters are additive. Summing colliding gauges
+                // would fabricate a value, and `to_string` emits lowercase
+                // `inf`, which is invalid exposition.
+                if metric_type == MetricType::Counter
+                    && let (Ok(first), Ok(second)) =
+                        (value.parse::<f64>(), duplicate.parse::<f64>())
+                {
+                    *value = format_f64(first + second);
+                } else {
+                    tracing::warn!(
+                        "dropping a duplicate non-counter series after label sanitization"
+                    );
                 }
             }
             (Sample::Histogram { .. }, Sample::Histogram { .. }) => {
@@ -939,48 +949,47 @@ mod tests {
 
     #[test]
     fn duplicate_series_are_collapsed_after_label_sanitization() {
-        let samples = vec![
-            Sample::Scalar {
-                name: "requests_total".into(),
-                labels: vec![],
-                value: "2".into(),
-            },
-            Sample::Scalar {
-                name: "requests_total".into(),
-                labels: vec![],
-                value: "3".into(),
-            },
-            Sample::Scalar {
-                name: "requests_total".into(),
-                labels: vec![("route".into(), "/a".into())],
-                value: "1".into(),
-            },
-            Sample::Histogram {
-                name: "latency".into(),
-                labels: vec![],
-                buckets: vec![("1".into(), 1)],
-                sum: "1".into(),
-                count: 1,
-            },
-            Sample::Histogram {
-                name: "latency".into(),
-                labels: vec![],
-                buckets: vec![("1".into(), 2)],
-                sum: "2".into(),
-                count: 2,
-            },
-        ];
+        let scalar = |value: &str| Sample::Scalar {
+            name: "requests".into(),
+            labels: vec![],
+            value: value.into(),
+        };
 
-        let deduped = dedupe_samples(samples);
-        assert_eq!(deduped.len(), 3);
+        // Counters are additive and formatted like every other float.
+        let deduped = dedupe_samples(vec![scalar("2"), scalar("3")], MetricType::Counter);
+        assert_eq!(deduped.len(), 1);
         match &deduped[0] {
-            Sample::Scalar { value, .. } => assert_eq!(value, "5", "colliding scalars are summed"),
+            Sample::Scalar { value, .. } => assert_eq!(value, "5", "colliding counters are summed"),
             other => panic!("expected scalar, got {other:?}"),
         }
-        match &deduped[2] {
-            Sample::Histogram { count, .. } => {
-                assert_eq!(*count, 1, "the first histogram series wins");
-            }
+
+        // Infinities must render in Prometheus form, not Rust's lowercase `inf`.
+        let deduped = dedupe_samples(vec![scalar("inf"), scalar("1")], MetricType::Counter);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "+Inf"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+
+        // Gauges are not additive: the duplicate is dropped and the first wins.
+        let deduped = dedupe_samples(vec![scalar("50"), scalar("50")], MetricType::Gauge);
+        assert_eq!(deduped.len(), 1);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "50"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+
+        // Histogram duplicates keep the first series.
+        let histogram = |count: u64| Sample::Histogram {
+            name: "latency".into(),
+            labels: vec![],
+            buckets: vec![("1".into(), count)],
+            sum: count.to_string(),
+            count,
+        };
+        let deduped = dedupe_samples(vec![histogram(1), histogram(2)], MetricType::Histogram);
+        assert_eq!(deduped.len(), 1);
+        match &deduped[0] {
+            Sample::Histogram { count, .. } => assert_eq!(*count, 1),
             other => panic!("expected histogram, got {other:?}"),
         }
     }

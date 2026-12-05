@@ -6,6 +6,8 @@ pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
     // feature-gated test, and --lib skips the tests/ integration targets.
     // Why exclude rume: its Docker-backed `containers` target must not run
     // unless requested, so the facade's targets are selected explicitly below.
+    // Why exclude workbench: its Compose system test needs a release binary and
+    // a full stack; that qualification is owned by the dedicated CI job.
     run(
         "cargo",
         &[
@@ -13,6 +15,8 @@ pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
             "--workspace",
             "--exclude",
             "rume",
+            "--exclude",
+            "workbench",
             "--all-features",
             "--all-targets",
         ],

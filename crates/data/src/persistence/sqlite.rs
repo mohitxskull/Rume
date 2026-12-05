@@ -158,23 +158,31 @@ fn bind_sqlite_params<'q>(
     query
 }
 
-fn extract_sqlite_scalar(row: &SqliteRow) -> Option<String> {
+fn extract_sqlite_scalar(row: &SqliteRow) -> Result<Option<String>, PersistenceError> {
+    // Why: SQLite's String decoder maps NULL to "", so NULL must be detected
+    // before any type attempt or it would masquerade as an empty string.
+    if sqlx::ValueRef::is_null(&row.try_get_raw(0).map_err(map_sqlx_error)?) {
+        return Ok(None);
+    }
     if let Ok(val) = row.try_get::<String, _>(0) {
-        return Some(val);
+        return Ok(Some(val));
     }
     if let Ok(val) = row.try_get::<i64, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<i32, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<f64, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<bool, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
-    None
+    Err(PersistenceError::DecodeError {
+        column: "0".to_string(),
+        message: "unsupported column type for query_scalar".to_string(),
+    })
 }
 
 impl DatabaseBackend for SqliteBackend {
@@ -232,7 +240,7 @@ impl DatabaseBackend for SqliteBackend {
                 .await
                 .map_err(map_sqlx_error)?;
 
-            Ok(row.and_then(|r| extract_sqlite_scalar(&r)))
+            row.map(|r| extract_sqlite_scalar(&r)).unwrap_or(Ok(None))
         })
     }
 
@@ -467,7 +475,7 @@ impl DatabaseTransaction for SqliteTransaction {
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(map_sqlx_error)?;
-            Ok(row.and_then(|r| extract_sqlite_scalar(&r)))
+            row.map(|r| extract_sqlite_scalar(&r)).unwrap_or(Ok(None))
         })
     }
 

@@ -216,6 +216,14 @@ async fn audit_logger_round_trip<B: DatabaseBackend + Clone>(backend: Arc<B>) {
         .expect("read metadata")
         .expect("metadata row");
     assert!(
+        metadata.contains("\"token\""),
+        "non-secret metadata keys must be preserved: {metadata}"
+    );
+    assert!(
+        metadata.contains("[redacted]"),
+        "the secret value must be replaced by the redaction marker: {metadata}"
+    );
+    assert!(
         !metadata.contains("super-secret"),
         "secret metadata must be redacted before storage: {metadata}"
     );

@@ -50,6 +50,10 @@ pub async fn sql_batch_store_round_trip<B: DatabaseBackend>(backend: B) {
     store.release_then_claim(&id).await.expect("release then");
     assert!(store.try_claim_then(&id).await.expect("claim then again"));
     assert!(store.try_claim_finally(&id).await.expect("claim finally"));
+    store
+        .release_finally_claim(&id)
+        .await
+        .expect("release finally");
 
     let after_success = store
         .record_job_success(&id, "job-1")
@@ -73,6 +77,36 @@ pub async fn sql_batch_store_round_trip<B: DatabaseBackend>(backend: B) {
     assert_eq!(after_failure.pending_jobs, 0);
     assert_eq!(after_failure.failed_jobs, 1);
     assert_eq!(after_failure.status, BatchStatus::Failed);
+
+    // Cancel is a no-op on a terminal batch.
+    store.cancel(&id).await.expect("cancel terminal batch");
+    assert_eq!(
+        store
+            .load_batch(&id)
+            .await
+            .expect("load terminal")
+            .expect("batch exists")
+            .status,
+        BatchStatus::Failed,
+        "cancel must not resurrect a finished batch"
+    );
+
+    // All-success reaches the completed terminal state.
+    let completed_id = BatchId("conf-completed".to_string());
+    store
+        .create_batch(batch("conf-completed"))
+        .await
+        .expect("create completed batch");
+    store
+        .record_job_success(&completed_id, "job-1")
+        .await
+        .expect("first success");
+    let completed = store
+        .record_job_success(&completed_id, "job-2")
+        .await
+        .expect("second success");
+    assert_eq!(completed.status, BatchStatus::Completed);
+    assert_eq!(completed.pending_jobs, 0);
 
     // Cancel only transitions a running batch.
     let cancel_id = BatchId("conf-cancel".to_string());
