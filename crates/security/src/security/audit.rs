@@ -6,7 +6,6 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use thiserror::Error;
-use uuid::Uuid;
 
 /// Status outcome of an audited event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +52,7 @@ impl AuditRecord {
         let timestamp_ms = rume_foundation::time::now().timestamp_millis().max(0) as u64;
 
         Self {
-            id: Uuid::new_v4().to_string(),
+            id: rume_foundation::id::uuid_v4().to_string(),
             timestamp_ms,
             actor_id: None,
             action: action.into(),
@@ -103,6 +102,16 @@ pub type AuditFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AuditError>> +
 
 use rume_data::persistence::backend::DatabaseBackend;
 
+/// Returns the append-only audit-log migrations for `dialect`.
+///
+/// The audit schema is owned by `rume-data` (shared across crates); this wrapper
+/// keeps the subsystem reachable from the security module that uses it.
+pub fn migrations(
+    dialect: rume_data::persistence::SqlDialect,
+) -> Vec<rume_data::persistence::migration::Migration> {
+    rume_data::persistence::migration::audit_migrations(dialect)
+}
+
 /// Trait implemented by audit log sinks (database, syslog, Kafka).
 pub trait AuditLogger: Debug + Send + Sync + 'static {
     /// Records an audit log event.
@@ -117,23 +126,23 @@ pub struct SqlAuditLogger<B: DatabaseBackend> {
 
 impl<B: DatabaseBackend> SqlAuditLogger<B> {
     /// Schema DDL for audit log table in PostgreSQL.
-    pub const POSTGRES_SCHEMA: &'static str = rume_data::sql::PG_AUDIT_SCHEMA;
+    pub const POSTGRES_SCHEMA: &'static str = crate::sql::PG_AUDIT_SCHEMA;
     /// Schema DDL for audit log table in MySQL.
-    pub const MYSQL_SCHEMA: &'static str = rume_data::sql::MYSQL_AUDIT_SCHEMA;
+    pub const MYSQL_SCHEMA: &'static str = crate::sql::MYSQL_AUDIT_SCHEMA;
     /// Schema DDL for audit log table in SQLite.
-    pub const SQLITE_SCHEMA: &'static str = rume_data::sql::SQLITE_AUDIT_SCHEMA;
+    pub const SQLITE_SCHEMA: &'static str = crate::sql::SQLITE_AUDIT_SCHEMA;
 
     /// Count query for total recorded audit logs.
-    pub const AUDIT_COUNT_SQL: &'static str = rume_data::sql::AUDIT_COUNT_SQL;
+    pub const AUDIT_COUNT_SQL: &'static str = crate::sql::AUDIT_COUNT_SQL;
 
     /// Returns the schema DDL for the specified dialect.
     // Why: Removed the unused generic `SCHEMA` alias because audit table DDL is
     // dialect-specific and callers must resolve it via `schema_for_dialect`.
-    pub fn schema_for_dialect(dialect: &str) -> &'static str {
+    pub fn schema_for_dialect(dialect: rume_data::persistence::SqlDialect) -> &'static str {
         match dialect {
-            "mysql" => Self::MYSQL_SCHEMA,
-            "sqlite" => Self::SQLITE_SCHEMA,
-            _ => Self::POSTGRES_SCHEMA,
+            rume_data::persistence::SqlDialect::Postgres => Self::POSTGRES_SCHEMA,
+            rume_data::persistence::SqlDialect::MySql => Self::MYSQL_SCHEMA,
+            rume_data::persistence::SqlDialect::Sqlite => Self::SQLITE_SCHEMA,
         }
     }
 
@@ -142,14 +151,14 @@ impl<B: DatabaseBackend> SqlAuditLogger<B> {
         Self { backend }
     }
 
-    /// Initializes the audit log database table using dialect-specific DDL.
-    pub async fn init_table(&self) -> Result<(), AuditError> {
-        let schema = Self::schema_for_dialect(self.backend.dialect());
-        self.backend
-            .execute(schema)
+    /// Runs the audit-log migrations and returns a logger over `backend`.
+    pub async fn from_migrated(backend: B) -> Result<Self, AuditError> {
+        rume_data::persistence::migration::Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(&backend)
             .await
             .map_err(|e| AuditError::Sink(e.to_string()))?;
-        Ok(())
+        Ok(Self::new(backend))
     }
 
     /// Returns the underlying database backend.

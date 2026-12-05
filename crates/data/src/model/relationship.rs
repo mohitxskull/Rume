@@ -99,6 +99,9 @@ impl<T: Model> BelongsTo<T> {
 
     /// Loads the related model by primary key.
     ///
+    /// Fails closed for tenant-scoped targets: use [`Self::load_for_tenant`] so
+    /// the query carries the tenant predicate.
+    ///
     /// Performs one query per call; use eager loading to batch.
     pub async fn load<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
     where
@@ -107,8 +110,43 @@ impl<T: Model> BelongsTo<T> {
         if !self.is_set() {
             return Ok(None);
         }
+        if T::TENANT_COLUMN.is_some() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope: call load_for_tenant(...)",
+                T::TABLE
+            )));
+        }
         let key = T::Key::from_db_value(&self.key)?;
         T::find_by_key(backend, key).await
+    }
+
+    /// Loads the related model by primary key within `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when `T` declares no tenant column.
+    pub async fn load_for_tenant<B>(
+        &self,
+        backend: &B,
+        scope: &super::TenantScope<T>,
+    ) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let key = T::Key::from_db_value(&self.key)?;
+        let key_condition = super::condition::Condition::compare(
+            T::TABLE,
+            T::PRIMARY_KEY,
+            super::condition::CompareOp::Eq,
+            key.into(),
+        );
+        T::query()
+            .for_tenant(scope)?
+            .filter(key_condition)
+            .first(backend)
+            .await
     }
 }
 
@@ -204,7 +242,18 @@ impl<T: Model> HasMany<T> {
     }
 
     /// Loads every child row.
+    ///
+    /// Fails closed for tenant-scoped targets: use [`Self::load_for_tenant`] so
+    /// the query carries the tenant predicate.
     pub async fn load<B>(&self, backend: &B) -> Result<Vec<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        self.ensure_unscoped_target("load_for_tenant")?;
+        self.load_unscoped(backend).await
+    }
+
+    async fn load_unscoped<B>(&self, backend: &B) -> Result<Vec<T>, PersistenceError>
     where
         B: DatabaseBackend + ?Sized,
     {
@@ -220,8 +269,46 @@ impl<T: Model> HasMany<T> {
         T::query().filter(condition).get(backend).await
     }
 
+    /// Loads every child row within `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when `T` declares no tenant column.
+    pub async fn load_for_tenant<B>(
+        &self,
+        backend: &B,
+        scope: &super::TenantScope<T>,
+    ) -> Result<Vec<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(Vec::new());
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query()
+            .for_tenant(scope)?
+            .filter(condition)
+            .get(backend)
+            .await
+    }
+
     /// Loads the first child row.
+    ///
+    /// Fails closed for tenant-scoped targets: use [`Self::first_for_tenant`].
     pub async fn first<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        self.ensure_unscoped_target("first_for_tenant")?;
+        self.first_unscoped(backend).await
+    }
+
+    async fn first_unscoped<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
     where
         B: DatabaseBackend + ?Sized,
     {
@@ -235,6 +322,44 @@ impl<T: Model> HasMany<T> {
             self.handle.parent_key.clone(),
         );
         T::query().filter(condition).first(backend).await
+    }
+
+    /// Loads the first child row within `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when `T` declares no tenant column.
+    pub async fn first_for_tenant<B>(
+        &self,
+        backend: &B,
+        scope: &super::TenantScope<T>,
+    ) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query()
+            .for_tenant(scope)?
+            .filter(condition)
+            .first(backend)
+            .await
+    }
+
+    fn ensure_unscoped_target(&self, tenant_method: &str) -> Result<(), PersistenceError> {
+        if T::TENANT_COLUMN.is_some() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope: call {tenant_method}(...)",
+                T::TABLE
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -329,7 +454,40 @@ impl<T: Model> HasOne<T> {
     }
 
     /// Loads the child row.
+    ///
+    /// Fails closed for tenant-scoped targets: use [`Self::load_for_tenant`] so
+    /// the query carries the tenant predicate.
     pub async fn load<B>(&self, backend: &B) -> Result<Option<T>, PersistenceError>
+    where
+        B: DatabaseBackend + ?Sized,
+    {
+        if T::TENANT_COLUMN.is_some() {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' requires tenant scope: call load_for_tenant(...)",
+                T::TABLE
+            )));
+        }
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let condition = super::condition::Condition::compare(
+            T::TABLE,
+            self.handle.foreign_key,
+            super::condition::CompareOp::Eq,
+            self.handle.parent_key.clone(),
+        );
+        T::query().filter(condition).first(backend).await
+    }
+
+    /// Loads the child row within `scope`.
+    ///
+    /// # Errors
+    /// Returns an error when `T` declares no tenant column.
+    pub async fn load_for_tenant<B>(
+        &self,
+        backend: &B,
+        scope: &super::TenantScope<T>,
+    ) -> Result<Option<T>, PersistenceError>
     where
         B: DatabaseBackend + ?Sized,
     {
@@ -342,7 +500,11 @@ impl<T: Model> HasOne<T> {
             super::condition::CompareOp::Eq,
             self.handle.parent_key.clone(),
         );
-        T::query().filter(condition).first(backend).await
+        T::query()
+            .for_tenant(scope)?
+            .filter(condition)
+            .first(backend)
+            .await
     }
 }
 

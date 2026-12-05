@@ -36,7 +36,7 @@ fn sql_assets_and_migrations_compile_and_load() {
     assert!(!queries::items::LIST.sql.is_empty());
 
     // Conventional migrations chained with Rume core
-    let pg_migrator = migrator("postgres");
+    let pg_migrator = migrator(rume::persistence::SqlDialect::Postgres);
     assert!(
         pg_migrator
             .migrations()
@@ -50,7 +50,7 @@ fn sql_assets_and_migrations_compile_and_load() {
             .any(|m| m.id.contains("rume_core"))
     );
 
-    let sqlite_migrator = migrator("sqlite");
+    let sqlite_migrator = migrator(rume::persistence::SqlDialect::Sqlite);
     assert!(
         sqlite_migrator
             .migrations()
@@ -71,7 +71,7 @@ async fn database_repository_operations_in_test_transaction() {
         .await
         .expect("sqlite test fixture");
 
-    let sqlite_migrator = migrator("sqlite");
+    let sqlite_migrator = migrator(rume::persistence::SqlDialect::Sqlite);
     sqlite_migrator
         .run_pending(fixture.backend())
         .await

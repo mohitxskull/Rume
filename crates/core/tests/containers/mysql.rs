@@ -13,9 +13,9 @@ use rume::persistence::{
 use crate::common;
 
 // Why: Tests in this module share one MySQL server container (`shared_mysql()`), and
-// `GET_LOCK('rume_migrations_lock', 60)` is server-global across databases; serializing tests
+// `GET_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'), 60)` is server-global across databases; serializing tests
 // that acquire or inspect `rume_migrations_lock` prevents parallel test runs from racing on
-// `IS_FREE_LOCK('rume_migrations_lock')` (revisit if tests use per-test containers or
+// `IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))` (revisit if tests use per-test containers or
 // schema-scoped lock names).
 static MYSQL_MIGRATION_TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -43,7 +43,7 @@ async fn test_mysql_unified_database_conformance_suite() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, config) = start_mysql_node().await;
     let pool = DatabasePool::new(backend, config.with_max_connections(16));
-    rume::testing::verify_database_conformance(&pool, "mysql")
+    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::MySql)
         .await
         .expect("mysql database conformance suite must pass");
     pool.close_async().await;
@@ -51,6 +51,7 @@ async fn test_mysql_unified_database_conformance_suite() {
 
 #[tokio::test]
 async fn test_mysql_pool_lifecycle_and_ping() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, config) = start_mysql_node().await;
 
     backend.ping().await.expect("ping successful");
@@ -62,6 +63,7 @@ async fn test_mysql_pool_lifecycle_and_ping() {
 
 #[tokio::test]
 async fn test_mysql_execute_and_query_scalar() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     backend
@@ -94,6 +96,7 @@ async fn test_mysql_execute_and_query_scalar() {
 
 #[tokio::test]
 async fn test_mysql_transaction_commit_and_rollback() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     backend
@@ -132,6 +135,7 @@ async fn test_mysql_transaction_commit_and_rollback() {
 
 #[tokio::test]
 async fn test_mysql_transaction_drop_auto_rollback() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     backend
@@ -160,6 +164,7 @@ async fn test_mysql_transaction_drop_auto_rollback() {
 
 #[tokio::test]
 async fn test_mysql_transactional_outbox_atomicity() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     backend
@@ -206,6 +211,7 @@ async fn test_mysql_transactional_outbox_atomicity() {
 
 #[tokio::test]
 async fn test_mysql_outbox_claims_skip_locked_and_lease() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     let backend = Arc::new(backend);
@@ -258,6 +264,7 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
 
 #[tokio::test]
 async fn test_mysql_outbox_expired_claim_recovery() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     let msg = OutboxMessage::new(
@@ -298,6 +305,7 @@ async fn test_mysql_outbox_expired_claim_recovery() {
 
 #[tokio::test]
 async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
     backend
         .init_outbox_table()
@@ -336,6 +344,7 @@ async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims
 
 #[tokio::test]
 async fn test_mysql_parameterized_transaction_and_native_escape_hatch() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (_node, backend, _config) = start_mysql_node().await;
 
     backend
@@ -441,7 +450,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
     // Use an independent MysqlBackend pool so MySQL's same-session recursive GET_LOCK cannot mask a leaked lock.
     let probe_backend = MysqlBackend::new(&config).expect("independent mysql probe backend");
     let is_free = probe_backend
-        .query_scalar("SELECT IS_FREE_LOCK('rume_migrations_lock')")
+        .query_scalar("SELECT IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))")
         .await
         .expect("check IS_FREE_LOCK")
         .expect("IS_FREE_LOCK present");
@@ -454,7 +463,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
         .await
         .expect("begin tx on independent session to probe lock");
     let lock_res = tx_lock
-        .query_scalar("SELECT GET_LOCK('rume_migrations_lock', 0)")
+        .query_scalar("SELECT GET_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'), 0)")
         .await
         .expect("acquire named lock")
         .expect("lock result present");
@@ -463,7 +472,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
         "independent session must be able to acquire named lock after run_pending"
     );
     tx_lock
-        .execute("SELECT RELEASE_LOCK('rume_migrations_lock')")
+        .execute("SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))")
         .await
         .expect("release lock");
     tx_lock.commit().await.expect("commit probe tx");
@@ -488,7 +497,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
 
     // 6. Named lock must be released after rollback (verified from independent session)
     let is_free2 = probe_backend
-        .query_scalar("SELECT IS_FREE_LOCK('rume_migrations_lock')")
+        .query_scalar("SELECT IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))")
         .await
         .expect("check IS_FREE_LOCK")
         .expect("IS_FREE_LOCK present");
@@ -501,7 +510,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
         .await
         .expect("begin tx on independent session to probe lock");
     let lock_res2 = tx_lock2
-        .query_scalar("SELECT GET_LOCK('rume_migrations_lock', 0)")
+        .query_scalar("SELECT GET_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'), 0)")
         .await
         .expect("acquire named lock")
         .expect("lock result present");
@@ -510,7 +519,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
         "independent session must be able to acquire named lock after rollback_last"
     );
     tx_lock2
-        .execute("SELECT RELEASE_LOCK('rume_migrations_lock')")
+        .execute("SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))")
         .await
         .expect("release lock");
     tx_lock2.commit().await.expect("commit probe tx");
@@ -580,7 +589,7 @@ async fn mysql_per_migration_records_prior_migration_when_later_migration_fails(
     // Lock must be released synchronously before returning the error, verified from an independent session.
     let probe_backend = MysqlBackend::new(&config).expect("independent mysql probe backend");
     let is_free = probe_backend
-        .query_scalar("SELECT IS_FREE_LOCK('rume_migrations_lock')")
+        .query_scalar("SELECT IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))")
         .await
         .expect("check IS_FREE_LOCK")
         .expect("IS_FREE_LOCK present");
@@ -592,6 +601,7 @@ async fn mysql_per_migration_records_prior_migration_when_later_migration_fails(
 
 #[tokio::test]
 async fn test_mysql_transaction_raw_no_param_and_error_classification() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     use rume::persistence::PersistenceError;
 
     let (_node, backend, _config) = start_mysql_node().await;

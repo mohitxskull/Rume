@@ -75,7 +75,7 @@ pub struct CreateItemRequest {
 }
 
 pub fn migrator() -> Migrator {
-    rume::embed_migrations!("migrations").with_rume_core("sqlite")
+    rume::embed_migrations!("migrations").with_rume_core(rume::persistence::SqlDialect::Sqlite)
 }
 
 /// Generated gRPC types for the items service.
@@ -123,8 +123,7 @@ pub fn realtime_signer() -> RealtimeTicketSigner {
 pub async fn build_app(
     pool: DatabasePool<SqliteBackend>,
 ) -> Result<Router, rume::workflow::StoreError> {
-    let workflow_store = SqlWorkflowStore::new(pool.backend_arc());
-    workflow_store.ensure_schema().await?;
+    let workflow_store = SqlWorkflowStore::from_migrated(pool.backend_arc()).await?;
     let hub = RealtimeHub::new(RealtimeConfig::default());
     let state = AppState {
         pool,

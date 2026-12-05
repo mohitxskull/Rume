@@ -22,11 +22,21 @@
 //!
 //! Rume categorizes its subsystem APIs into explicit stability tiers with concrete pre-1.0 contracts:
 //!
-//! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, typed configuration, RFC 9457 error contracts, and module composition (`app`, `config`, `env`, `error`, `module`, `routing`, `util`).
+//! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, routing, typed configuration,
+//!   RFC 9457 error contracts, and module composition
+//!   (`app`, `config`, `env`, `error`, `module`, `routing`, `transport`, `util`, `time`).
 //!   *Contract:* Frozen API contracts. Breaking changes require major or exceptional minor transitions with explicit migration pathways.
-//! - **Evolving (Tier 2)**: Persistence, caching, resilience, background jobs, transactional outbox, and security headers (`persistence`, `cache`, `resilience`, `jobs`, `outbox`, `security`, `auth`).
+//! - **Evolving (Tier 2)**: Persistence, caching, resilience, realtime transport, background jobs,
+//!   messaging, observability, and web security
+//!   (`persistence`, `cache`, `sql`, `redis`, `storage`, `coordination`, `resilience`, `client`,
+//!   `http_cache`, `static_files`, `upload`, `validation`, `pagination`, `realtime`, `jobs`,
+//!   `outbox`, `cron`, `events`, `pubsub`, `broker`, `mailer`, `webhooks`, `metrics`,
+//!   `prometheus`, `redaction`, `security`, `auth`, `flags`, `metering`, `manifest`).
 //!   *Contract:* Controlled evolution. Backwards-compatible across minor iterations with deprecation notices before API retirement.
-//! - **Experimental (Tier 3)**: Enterprise SAML/SCIM, sagas, and distributed multi-tenant coordination (`enterprise`, `saga`, `coordination`, `tenant`).
+//! - **Experimental (Tier 3)**: Workflow/saga orchestration, enterprise SAML/SCIM, GraphQL/gRPC
+//!   adapters, distributed multi-tenant coordination, typed models, OpenAPI, and UI/views
+//!   (`workflow`, `saga`, `enterprise`, `graphql`, `grpc`, `tenant`, `model`, `openapi`, `ui`,
+//!   `views`, `testing`).
 //!   *Contract:* Active design iteration. May change across versions based on validation workloads without formal deprecation windows.
 
 #![forbid(unsafe_code)]
@@ -36,10 +46,11 @@ pub use rume_app::app;
 pub use rume_data::cache;
 pub use rume_data::coordination;
 pub use rume_data::persistence;
+#[cfg(feature = "redis")]
+pub use rume_data::redis;
 pub use rume_data::sql;
 pub use rume_data::storage;
 pub use rume_enterprise::enterprise;
-pub use rume_enterprise::saga;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
 pub use rume_foundation::error;
@@ -54,14 +65,18 @@ pub use rume_grpc as grpc;
 pub use rume_http::client;
 pub use rume_http::http_cache;
 pub use rume_http::pagination;
+#[cfg(feature = "workflow")]
+pub use rume_workflow::saga;
 /// Real-time WebSocket/SSE transport plus presence migration registration.
 pub mod realtime {
-    pub use rume_http::broadcast::presence::{RUME_PRESENCE_MIGRATION_ID, presence_migration};
-    pub use rume_http::realtime::*;
+    pub use rume_realtime::broadcast::presence::{
+        RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
+    };
+    pub use rume_realtime::realtime::*;
 }
-pub use rume_http::resilience;
 #[cfg(feature = "scim")]
-pub use rume_http::scim;
+pub use rume_enterprise::enterprise::scim::http as scim;
+pub use rume_http::resilience;
 pub use rume_http::static_files;
 #[cfg(feature = "tls")]
 pub use rume_http::tls;
@@ -98,10 +113,8 @@ pub mod prelude;
 /// Optional typed model/query layer with the `Model` derive.
 #[cfg(feature = "model")]
 pub mod model {
-    mod binding;
-
-    pub use binding::ModelPath;
     pub use rume_data::model::*;
+    pub use rume_http::routing::ModelPath;
     pub use rume_macros::{Fill, Model};
 }
 
@@ -160,9 +173,12 @@ mod tests {
 
     #[test]
     fn presence_migration_is_registered_through_the_facade() {
-        for dialect in ["postgres", "mysql", "sqlite"] {
-            let migration = realtime::presence_migration(dialect)
-                .unwrap_or_else(|| panic!("{dialect} presence migration"));
+        for dialect in [
+            persistence::SqlDialect::Postgres,
+            persistence::SqlDialect::MySql,
+            persistence::SqlDialect::Sqlite,
+        ] {
+            let migration = realtime::presence_migration(dialect);
             assert_eq!(migration.id, realtime::RUME_PRESENCE_MIGRATION_ID);
             let migrator = persistence::migration::Migrator::new().add_migration(migration);
             assert_eq!(migrator.migrations().len(), 1);
@@ -171,7 +187,6 @@ mod tests {
                 realtime::RUME_PRESENCE_MIGRATION_ID
             );
         }
-        assert!(realtime::presence_migration("oracle").is_none());
     }
 
     #[cfg(feature = "sqlite")]
@@ -181,7 +196,7 @@ mod tests {
             .await
             .expect("sqlite in-memory backend");
         let migrator = persistence::migration::Migrator::new().add_migration(
-            realtime::presence_migration("sqlite").expect("sqlite presence migration"),
+            realtime::presence_migration(persistence::SqlDialect::Sqlite),
         );
         let summary = migrator
             .run_pending(&backend)

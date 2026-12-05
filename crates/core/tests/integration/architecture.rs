@@ -108,7 +108,9 @@ impl Module for FailingModule {
     }
 
     fn register_health_checks(&self, checks: &mut rume::routing::HealthChecks) {
-        checks.add(FailingDbCheck);
+        checks
+            .add(FailingDbCheck)
+            .expect("health check registration should succeed");
     }
 }
 

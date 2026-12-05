@@ -2,25 +2,29 @@
 
 use std::sync::Arc;
 
-use rume_data::persistence::{DatabaseBackend, DbRow, DbValue};
-use rume_data::sql;
+use crate::sql;
+use rume_data::persistence::migration::{Migration, Migrator};
+use rume_data::persistence::{DatabaseBackend, DbRow, DbValue, SqlDialect};
 
 use super::eval::{
     EvaluationContext, FeatureFlag, RolloutPercentage, TargetingRule, evaluate_flag,
 };
 use super::store::{BoxFuture, FeatureFlagStore, FlagError};
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
+/// Migration identifier for the feature flags table.
+pub const FEATURE_FLAGS_MIGRATION_ID: &str = "20261204_103_rume_feature_flags";
+
+/// Returns the feature-flag schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        FEATURE_FLAGS_MIGRATION_ID,
+        "Initialize Rume feature flags table",
+        dialect.select(
+            sql::PG_FEATURE_FLAGS_SCHEMA,
+            sql::MYSQL_FEATURE_FLAGS_SCHEMA,
+            sql::SQLITE_FEATURE_FLAGS_SCHEMA,
+        ),
+    )]
 }
 
 fn composite_id(tenant_id: Option<&str>, key: &str) -> String {
@@ -70,19 +74,14 @@ impl<B: DatabaseBackend> SqlFeatureFlags<B> {
         Self { backend }
     }
 
-    /// Ensures the `rume_feature_flags` schema exists on the underlying backend.
-    pub async fn ensure_schema(&self) -> Result<(), FlagError> {
-        let ddl = select_sql(
-            self.backend.dialect(),
-            sql::PG_FEATURE_FLAGS_SCHEMA,
-            sql::MYSQL_FEATURE_FLAGS_SCHEMA,
-            sql::SQLITE_FEATURE_FLAGS_SCHEMA,
-        );
-        self.backend
-            .execute(ddl)
+    /// Runs the feature-flag migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, FlagError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(backend.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| FlagError::Store(e.to_string()))
+            .map_err(|e| FlagError::Store(e.to_string()))?;
+        Ok(Self::new(backend))
     }
 }
 
@@ -92,8 +91,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
             let id = composite_id(flag.tenant_id.as_deref(), &flag.key);
             let rules_json = serde_json::to_string(&flag.rules)
                 .map_err(|e| FlagError::Serialization(e.to_string()))?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_UPSERT,
                 sql::MYSQL_FEATURE_FLAGS_UPSERT,
                 sql::SQLITE_FEATURE_FLAGS_UPSERT,
@@ -121,8 +119,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
     ) -> BoxFuture<'a, Result<Option<FeatureFlag>, FlagError>> {
         Box::pin(async move {
             let id = composite_id(tenant_id, key);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_GET,
                 sql::MYSQL_FEATURE_FLAGS_GET,
                 sql::SQLITE_FEATURE_FLAGS_GET,
@@ -143,8 +140,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         Box::pin(async move {
             let rows = match tenant_id {
                 Some(tid) => {
-                    let stmt = select_sql(
-                        self.backend.dialect(),
+                    let stmt = self.backend.dialect().select(
                         sql::PG_FEATURE_FLAGS_LIST_TENANT,
                         sql::MYSQL_FEATURE_FLAGS_LIST_TENANT,
                         sql::SQLITE_FEATURE_FLAGS_LIST_TENANT,
@@ -155,8 +151,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
                         .map_err(|e| FlagError::Store(e.to_string()))?
                 }
                 None => {
-                    let stmt = select_sql(
-                        self.backend.dialect(),
+                    let stmt = self.backend.dialect().select(
                         sql::PG_FEATURE_FLAGS_LIST_GLOBAL,
                         sql::MYSQL_FEATURE_FLAGS_LIST_GLOBAL,
                         sql::SQLITE_FEATURE_FLAGS_LIST_GLOBAL,
@@ -178,8 +173,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
     ) -> BoxFuture<'a, Result<bool, FlagError>> {
         Box::pin(async move {
             let id = composite_id(tenant_id, key);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_DELETE,
                 sql::MYSQL_FEATURE_FLAGS_DELETE,
                 sql::SQLITE_FEATURE_FLAGS_DELETE,
@@ -243,8 +237,9 @@ mod tests {
         use rume_data::persistence::sqlite::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let flags = SqlFeatureFlags::new(Arc::clone(&backend));
-        flags.ensure_schema().await.unwrap();
+        let flags = SqlFeatureFlags::from_migrated(Arc::clone(&backend))
+            .await
+            .unwrap();
 
         let f1 = FeatureFlag::new("global_checkout", true);
         flags.upsert_flag(f1).await.unwrap();

@@ -83,6 +83,23 @@ rume db rollback
 rume db seed --path seeds --only users,roles
 ```
 
+## Choosing a query path
+
+Two paths, with a clear boundary:
+
+- **Runtime-composed SQL** (filters, ordering, pagination, dynamic columns,
+  aggregates, tenant predicates, `IN` lists) is built with `sea-query`
+  statements and rendered through the dialect-aware `Dynamic*` wrappers in
+  `persistence::builder`. The typed model layer (`ModelQuery`, `ModelCreate`,
+  `ModelUpdate`) is the reference implementation.
+- **Fixed SQL and DDL** live in `.sql` assets loaded with
+  `include_str!`/`sql_assets!`.
+
+Hand-written SQL strings are reserved for what `sea-query` cannot express
+cleanly (backend DDL, locking clauses, dialect-specific upsert,
+`BEGIN IMMEDIATE`). Identifiers are validated before quoting and values are
+always bound parameters.
+
 ## Compile-time SQL assets
 
 ```rust

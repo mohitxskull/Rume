@@ -13,6 +13,7 @@ use crate::outbox::repository::OutboxRepository;
 
 use super::config::{OutboxRelayConfig, OutboxSweeperConfig};
 use super::dispatcher::{CancellableMessageDispatcher, broker_dispatcher};
+use super::handle::OutboxRelayHandle;
 use super::health::RelayHealthCheck;
 use super::result::RelayPollResult;
 use super::status::RelayStatus;
@@ -29,8 +30,8 @@ pub struct OutboxRelay<R: OutboxRepository> {
     total_purged: Arc<AtomicU64>,
     last_error: Arc<RwLock<Option<String>>>,
     // Why: `watch::Sender<bool>` latches shutdown state (`false` -> `true`) so
-    // `start_sweeper` and `start_with_config` cannot miss a shutdown signal sent
-    // while `sweep_published` or `poll_and_dispatch` is in-flight.
+    // `start_sweeper` and `start` cannot miss a shutdown signal sent while
+    // `sweep_published` or `poll_and_dispatch` is in-flight.
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -484,18 +485,15 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         RelayHealthCheck::new(name, self.clone())
     }
 
-    /// Spawns the background polling loop using configured interval and batch size.
-    ///
-    /// ## Supervision & Health Guarantees
-    /// The returned [`tokio::task::JoinHandle`] supervises background task lifecycle (e.g., detecting panics
-    /// or explicitly aborting the polling task). The polling loop treats transient database or broker errors
-    /// as retryable conditions, continuing to poll without terminating the task.
-    ///
-    /// To monitor operational health, inspect [`OutboxRelay::status`] or register [`OutboxRelay::health_check`].
-    pub fn start_with_config(&self) -> tokio::task::JoinHandle<()> {
+    /// Spawns the background polling loop using the configured interval and batch size.
+    fn spawn_poll_loop(
+        &self,
+        guard: Option<rume_foundation::runtime::RuntimeTaskGuard>,
+    ) -> tokio::task::JoinHandle<()> {
         let relay = self.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
+            let _guard = guard;
             let interval = relay.config.poll_interval;
             let batch = relay.config.batch_size;
             while !*shutdown_rx.borrow() {
@@ -532,15 +530,36 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         })
     }
 
-    /// Spawns the background polling loop with explicit interval.
+    /// Consumes the relay, starts its polling loop with the configured interval, and
+    /// returns a supervising handle.
     ///
-    /// Returns a [`tokio::task::JoinHandle`] enabling background task supervision and cancellation.
-    pub fn start(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+    /// The handle owns the two-phase shutdown (stop polling, drain, join) under one
+    /// timeout budget. Starting is consuming, so a relay cannot be started twice;
+    /// clone it before starting if another owner is genuinely needed.
+    pub fn start(self) -> OutboxRelayHandle<R> {
+        let task = self.spawn_poll_loop(None);
+        OutboxRelayHandle::new(self, task)
+    }
+
+    /// Consumes the relay, starts its polling loop with `interval`, and returns a
+    /// supervising handle.
+    pub fn start_with_interval(self, interval: Duration) -> OutboxRelayHandle<R> {
+        self.start_with_interval_guarded(interval, None)
+    }
+
+    /// Starts the polling loop with `interval`, reporting its fate through
+    /// `guard` when one is supplied.
+    pub(crate) fn start_with_interval_guarded(
+        self,
+        interval: Duration,
+        guard: Option<rume_foundation::runtime::RuntimeTaskGuard>,
+    ) -> OutboxRelayHandle<R> {
         let mut config = self.config.clone();
         config.poll_interval = interval;
-        let mut relay = self.clone();
+        let mut relay = self;
         relay.config = config;
-        relay.start_with_config()
+        let task = relay.spawn_poll_loop(guard);
+        OutboxRelayHandle::new(relay, task)
     }
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.
@@ -650,14 +669,181 @@ impl<R: OutboxRepository> OutboxRelay<R> {
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.
     ///
-    /// Returns `true` if all pending messages were drained, or `false` on timeout or repository error.
-    pub async fn drain(&self, timeout: Duration) -> bool {
-        match self.try_drain(timeout).await {
-            Ok(drained) => drained,
+    /// Returns the typed [`DrainOutcome`] so a timeout is never confused with a
+    /// fatal failure: [`DrainOutcome::Drained`] on success,
+    /// [`DrainOutcome::TimedOut`] when the budget elapsed, or
+    /// [`DrainOutcome::Failed`] carrying the repository/dispatch error (which is
+    /// also logged). Use [`DrainOutcome::into_error`] to recover the error.
+    pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
+        match self.try_drain_outcome(timeout).await {
+            Ok(outcome) => outcome,
             Err(err) => {
                 tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
-                false
+                DrainOutcome::Failed(err)
             }
         }
+    }
+
+    /// Requests shutdown and drains within `timeout`, returning the typed
+    /// outcome or the fatal error itself.
+    pub async fn try_drain_outcome(&self, timeout: Duration) -> Result<DrainOutcome, OutboxError> {
+        self.try_drain(timeout).await.map(|drained| {
+            if drained {
+                DrainOutcome::Drained
+            } else {
+                DrainOutcome::TimedOut
+            }
+        })
+    }
+}
+
+/// Outcome of [`OutboxRelay::drain`] / [`OutboxRelay::try_drain_outcome`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// Every pending message was dispatched.
+    Drained,
+    /// The timeout elapsed before the outbox was empty; messages may remain.
+    TimedOut,
+    /// A fatal repository or dispatch error occurred.
+    Failed(OutboxError),
+}
+
+impl DrainOutcome {
+    /// Returns `true` only when the relay fully drained.
+    pub fn is_drained(&self) -> bool {
+        matches!(self, Self::Drained)
+    }
+
+    /// Returns the fatal error, if any, without discarding it.
+    pub fn into_error(self) -> Option<OutboxError> {
+        match self {
+            Self::Failed(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbox::message::OutboxMessage;
+    use crate::outbox::repository::{BoxFuture, OutboxRepository};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Repository whose pending count always fails, standing in for a fatal DB error.
+    #[derive(Debug)]
+    struct FailingRepo;
+
+    impl OutboxRepository for FailingRepo {
+        fn save(&self, _msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fetch_pending(
+            &self,
+            _limit: usize,
+        ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn claim_pending_with_lease(
+            &self,
+            _limit: usize,
+            _lease_duration_secs: u64,
+        ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn mark_published(
+            &self,
+            _id: &str,
+            _lease_token: &str,
+        ) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn mark_failed_with_max_retries(
+            &self,
+            _id: &str,
+            _lease_token: &str,
+            _error: String,
+            _max_retries: u32,
+        ) -> BoxFuture<'_, Result<(), OutboxError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn pending_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+            Box::pin(async { Err(OutboxError::Repository("connection lost".into())) })
+        }
+
+        fn published_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_preserves_fatal_repository_error() {
+        let relay = OutboxRelay::new(Arc::new(FailingRepo), |_msg| async { Ok(()) });
+        let outcome = relay.drain(Duration::from_millis(50)).await;
+        assert!(!outcome.is_drained());
+        match outcome.into_error() {
+            Some(OutboxError::Repository(message)) => {
+                assert!(message.contains("connection lost"));
+            }
+            other => panic!("fatal repository error must be preserved, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_reports_drained_for_empty_outbox() {
+        #[derive(Debug)]
+        struct EmptyRepo;
+        impl OutboxRepository for EmptyRepo {
+            fn save(&self, _msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn fetch_pending(
+                &self,
+                _limit: usize,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn claim_pending_with_lease(
+                &self,
+                _limit: usize,
+                _lease_duration_secs: u64,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn mark_published(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn mark_failed_with_max_retries(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+                _error: String,
+                _max_retries: u32,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pending_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn published_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+        }
+
+        let relay = OutboxRelay::new(Arc::new(EmptyRepo), |_msg| async { Ok(()) });
+        let outcome = relay.drain(Duration::from_millis(50)).await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert!(outcome.is_drained());
+        assert!(outcome.into_error().is_none());
     }
 }

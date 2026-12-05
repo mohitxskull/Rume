@@ -177,9 +177,9 @@ async fn outbox_relay_graceful_drain_on_shutdown() {
         }
     });
 
-    // Drain should process remaining messages and return true
+    // Drain should process remaining messages and report a clean drain
     let drained = relay.drain(Duration::from_millis(300)).await;
-    assert!(drained);
+    assert!(drained.is_drained());
     assert_eq!(dispatched.load(Ordering::SeqCst), 2);
     assert_eq!(repo.pending_count().await.unwrap(), 0);
 }
@@ -297,8 +297,12 @@ async fn outbox_relay_drain_fails_closed_when_pending_count_errors() {
 
     let drain_result = relay.drain(Duration::from_millis(50)).await;
     assert!(
-        !drain_result,
-        "drain must return false when repository errors"
+        !drain_result.is_drained(),
+        "drain must not report success when repository errors"
+    );
+    assert!(
+        matches!(drain_result.into_error(), Some(OutboxError::Repository(_))),
+        "drain must surface the fatal repository error"
     );
 }
 

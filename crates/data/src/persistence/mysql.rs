@@ -294,8 +294,8 @@ impl DatabaseBackend for MysqlBackend {
         })
     }
 
-    fn dialect(&self) -> &'static str {
-        "mysql"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::MySql
     }
 
     fn mysql_migration_pool(&self) -> Option<&sqlx::MySqlPool> {
@@ -328,8 +328,8 @@ impl Debug for MysqlTransaction {
 }
 
 impl DatabaseTransaction for MysqlTransaction {
-    fn dialect(&self) -> &'static str {
-        "mysql"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::MySql
     }
 
     fn execute_params(

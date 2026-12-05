@@ -472,8 +472,8 @@ pub use realtime_source::RealtimeLiveSource;
 mod realtime_source {
     use std::fmt;
 
-    use rume_http::realtime::hub::RealtimeSubscription;
-    use rume_http::realtime::{RealtimeError, RealtimeEvent, RealtimeHub, RealtimeRecv};
+    use rume_realtime::realtime::hub::RealtimeSubscription;
+    use rume_realtime::realtime::{RealtimeError, RealtimeEvent, RealtimeHub, RealtimeRecv};
 
     use super::{LiveEvent, LiveRecvFuture, LiveRegistry, LiveSource};
 
@@ -906,7 +906,7 @@ mod tests {
     #[cfg(feature = "live")]
     #[tokio::test]
     async fn realtime_source_maps_target_field_and_ignores_other_events() {
-        use rume_http::realtime::{RealtimeConfig, RealtimeEvent, RealtimeHub};
+        use rume_realtime::realtime::{RealtimeConfig, RealtimeEvent, RealtimeHub};
 
         let hub = RealtimeHub::new(RealtimeConfig::default());
         let mut registry = LiveRegistry::new();

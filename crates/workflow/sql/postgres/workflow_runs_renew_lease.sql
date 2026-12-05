@@ -1,0 +1,1 @@
+UPDATE rume_workflow_runs SET leased_until = $1 WHERE id = $2 AND lease_token = $3 AND leased_until > $4

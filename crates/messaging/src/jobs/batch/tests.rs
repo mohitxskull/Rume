@@ -146,13 +146,16 @@ async fn job_batch_skips_then_and_fires_finally_on_failure() {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_batch_store_tracks_lifecycle_and_dispatches_callbacks_to_queue() {
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+    let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let queue = crate::jobs::SqliteJobQueue::new(pool.clone());
-    queue.init_schema().await.expect("init jobs schema");
-    let store = SqlBatchStore::Sqlite(pool);
-    store.init_schema().await.expect("init batches schema");
+    let queue = crate::jobs::SqliteJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("init jobs schema");
+    let store =
+        SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
+            .await
+            .expect("init batches schema");
 
     let batch = BatchBuilder::new("sql-batch")
         .add_job(WorkItem { id: 1 })
@@ -551,11 +554,13 @@ async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims()
         }
     }
 
-    let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+    let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let store = SqlBatchStore::Sqlite(pool);
-    store.init_schema().await.expect("init batches schema");
+    let store =
+        SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
+            .await
+            .expect("init batches schema");
 
     let batch = BatchBuilder::new("rc14-dedup-split")
         .add_job(WorkItem { id: 1 })

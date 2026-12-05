@@ -55,9 +55,8 @@ pub(crate) async fn collect_checks() -> DoctorOutput {
     let env_result = match env::ResolvedEnv::load() {
         Ok(resolved) => {
             let file_vars = resolved
-                .sources
-                .values()
-                .filter(|source| source.as_str() != "process env")
+                .entries()
+                .filter(|(_, entry)| entry.source() != "process env")
                 .count();
             if file_vars == 0 {
                 "no file-defined variables (process env only)".to_string()
@@ -111,11 +110,11 @@ pub(crate) async fn collect_checks() -> DoctorOutput {
     let (port_result, port_ok) = match env::ResolvedEnv::load() {
         Ok(resolved) => {
             let port = resolved
-                .get("PORT")
+                .expose_value("PORT")
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or(3333);
             let host = resolved
-                .get("HOST")
+                .expose_value("HOST")
                 .and_then(|value| value.parse::<std::net::IpAddr>().ok())
                 .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
 
@@ -216,7 +215,7 @@ fn render(output: DoctorOutput, format: &str) {
 }
 
 fn check_migration_safety() -> DoctorCheck {
-    use crate::commands::sql_lint::{LintDialect, LintSeverity};
+    use crate::commands::sql_lint::{LintSeverity, lint_dialect_from_url, lint_dialect_label};
 
     let path = Path::new("migrations");
     if !path.is_dir() {
@@ -230,8 +229,7 @@ fn check_migration_safety() -> DoctorCheck {
     let dialect = crate::commands::db::resolve_db_url()
         .ok()
         .flatten()
-        .map(|url| LintDialect::from_url(&url))
-        .unwrap_or(LintDialect::Generic);
+        .and_then(|url| lint_dialect_from_url(&url));
 
     match crate::commands::sql_check::lint_path(path, dialect) {
         Ok(findings) => {
@@ -247,11 +245,11 @@ fn check_migration_safety() -> DoctorCheck {
                 .len();
 
             let status = if findings.is_empty() {
-                format!("clean ({dialect_name})", dialect_name = dialect.as_str())
+                format!("clean ({})", lint_dialect_label(dialect))
             } else {
                 format!(
-                    "{errors} error(s), {warnings} warning(s) across {files} file(s) ({dialect_name})",
-                    dialect_name = dialect.as_str()
+                    "{errors} error(s), {warnings} warning(s) across {files} file(s) ({})",
+                    lint_dialect_label(dialect)
                 )
             };
 
@@ -419,7 +417,7 @@ fn check_redis_connectivity() -> DoctorCheck {
     // process environment via `dotenvy::dotenv()`.
     let redis_url = rume::env::ResolvedEnv::load()
         .ok()
-        .and_then(|env| env.get("REDIS_URL").map(str::to_string))
+        .and_then(|env| env.expose_value("REDIS_URL").map(str::to_string))
         .or_else(|| std::env::var("REDIS_URL").ok());
 
     let Some(url) = redis_url else {

@@ -8,7 +8,9 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::time::{MonotonicInstant, monotonic_now};
 
 use serde::Serialize;
 use tokio::time::timeout;
@@ -155,7 +157,7 @@ pub struct HealthChecks {
     names: HashSet<String>,
     timeout: Duration,
     cache_ttl: Option<Duration>,
-    cache: Arc<RwLock<BTreeMap<String, (Instant, HealthCheckResult)>>>,
+    cache: Arc<RwLock<BTreeMap<String, (MonotonicInstant, HealthCheckResult)>>>,
     singleflight:
         Arc<tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<HealthReport>>>>>,
     observer: Option<Arc<dyn HealthCheckObserver>>,
@@ -177,16 +179,13 @@ impl HealthChecks {
         }
     }
 
-    /// Register a health check.
+    /// Register a health check, returning an error if its name is already taken.
     ///
-    /// # Panics
-    ///
-    /// Panics if a check with the same name is already registered. Health
-    /// check names must be unique because the result cache keys on name —
-    /// a duplicate name would let one check's result overwrite another's.
-    pub fn register(mut self, check: impl HealthCheck + 'static) -> Self {
-        self.add(check);
-        self
+    /// Health check names must be unique because the result cache keys on
+    /// name — a duplicate name would let one check's result overwrite another's.
+    pub fn register(mut self, check: impl HealthCheck + 'static) -> Result<Self, String> {
+        self.try_add(check)?;
+        Ok(self)
     }
 
     /// Add a health check by mutable reference, returning an error if a check
@@ -202,15 +201,9 @@ impl HealthChecks {
         Ok(())
     }
 
-    /// Add a health check by mutable reference.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a check with the same name is already registered.
-    pub fn add(&mut self, check: impl HealthCheck + 'static) {
-        if let Err(msg) = self.try_add(check) {
-            panic!("{msg}");
-        }
+    /// Add a health check by mutable reference, returning an error on a duplicate name.
+    pub fn add(&mut self, check: impl HealthCheck + 'static) -> Result<(), String> {
+        self.try_add(check)
     }
 
     /// Set the per-check timeout. A check that does not complete within this
@@ -247,7 +240,7 @@ impl HealthChecks {
     /// registered check has a fresh result strictly within `ttl` (`elapsed < ttl`),
     /// marking each returned check with `cached: true`.
     fn get_cached_report(&self, ttl: Duration) -> Option<HealthReport> {
-        let now = Instant::now();
+        let now = monotonic_now();
         let cache = self.cache.read();
         if self.checks.is_empty() {
             return None;
@@ -255,18 +248,25 @@ impl HealthChecks {
         let all_cached = self.checks.iter().all(|check| {
             cache
                 .get(check.name())
-                .is_some_and(|(instant, _)| now.duration_since(*instant) < ttl)
+                .is_some_and(|(instant, _)| now.saturating_duration_since(*instant) < ttl)
         });
         if all_cached {
             let checks = self
                 .checks
                 .iter()
                 .map(|check| {
+                    // Why: `all_cached` above guarantees an entry, but a
+                    // cache lookup must never be able to panic the health
+                    // endpoint. Fall back to a failed result if it vanished.
                     let mut result = cache
                         .get(check.name())
-                        .expect("cached result present")
-                        .1
-                        .clone();
+                        .map(|(_, result)| result.clone())
+                        .unwrap_or_else(|| {
+                            HealthCheckResult::failed(
+                                check.name(),
+                                "cached result missing for registered check",
+                            )
+                        });
                     result.cached = true;
                     result
                 })
@@ -287,11 +287,14 @@ impl HealthChecks {
             handles.push((
                 name.clone(),
                 tokio::spawn(async move {
-                    let start = Instant::now();
+                    let start = monotonic_now();
                     match timeout(timeout_duration, check.run()).await {
                         Ok(mut result) => {
                             if result.duration_ms.is_none() {
-                                result.duration_ms = Some(start.elapsed().as_millis() as u64);
+                                result.duration_ms = Some(
+                                    monotonic_now().saturating_duration_since(start).as_millis()
+                                        as u64,
+                                );
                             }
                             result
                         }
@@ -301,7 +304,9 @@ impl HealthChecks {
                             message: format!("health check timed out after {:?}", timeout_duration),
                             meta: BTreeMap::new(),
                             cached: false,
-                            duration_ms: Some(start.elapsed().as_millis() as u64),
+                            duration_ms: Some(
+                                monotonic_now().saturating_duration_since(start).as_millis() as u64,
+                            ),
                         },
                     }
                 }),
@@ -405,7 +410,7 @@ impl HealthChecks {
                 {
                     let mut cache = self.cache.write();
                     for result in &report.checks {
-                        cache.insert(result.name.clone(), (Instant::now(), result.clone()));
+                        cache.insert(result.name.clone(), (monotonic_now(), result.clone()));
                     }
                 }
 
@@ -521,10 +526,12 @@ mod tests {
 
     #[tokio::test]
     async fn foundation_health_checks_aggregates_worst_status() {
-        let ok_only = HealthChecks::new().register(StaticCheck {
-            name: "db",
-            status: HealthStatus::Ok,
-        });
+        let ok_only = HealthChecks::new()
+            .register(StaticCheck {
+                name: "db",
+                status: HealthStatus::Ok,
+            })
+            .expect("health check registration should succeed");
         let report = ok_only.run().await;
         assert!(report.is_healthy);
         assert_eq!(report.status, "ok");
@@ -534,10 +541,12 @@ mod tests {
                 name: "db",
                 status: HealthStatus::Ok,
             })
+            .expect("health check registration should succeed")
             .register(StaticCheck {
                 name: "cache",
                 status: HealthStatus::Warning,
-            });
+            })
+            .expect("health check registration should succeed");
         let report = warned.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "warning");
@@ -547,10 +556,12 @@ mod tests {
                 name: "db",
                 status: HealthStatus::Warning,
             })
+            .expect("health check registration should succeed")
             .register(StaticCheck {
                 name: "queue",
                 status: HealthStatus::Failed,
-            });
+            })
+            .expect("health check registration should succeed");
         let report = failed.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "error");
@@ -601,7 +612,8 @@ mod tests {
             .register(CountingCheck {
                 name: "db",
                 runs: Arc::clone(&zero_runs),
-            });
+            })
+            .expect("health check registration should succeed");
         let r1 = zero_ttl.run().await;
         let r2 = zero_ttl.run().await;
         assert_eq!(zero_runs.load(Ordering::SeqCst), 2);
@@ -609,30 +621,34 @@ mod tests {
         assert!(!r2.checks[0].cached);
 
         // Positive TTL returns cached=true within TTL and re-runs once expired.
-        let runs = Arc::new(AtomicUsize::new(0));
-        let short_ttl = HealthChecks::new()
-            .cache_ttl(Some(Duration::from_millis(40)))
-            .register(CountingCheck {
-                name: "db",
-                runs: Arc::clone(&runs),
-            });
-        let first = short_ttl.run().await;
-        assert!(!first.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // A TestClock makes expiry deterministic regardless of process uptime.
+        let clock = Arc::new(crate::time::TestClock::frozen_at(
+            chrono::DateTime::from_timestamp(0, 0).expect("valid instant"),
+        ));
+        crate::time::scope(clock.clone(), async {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let short_ttl = HealthChecks::new()
+                .cache_ttl(Some(Duration::from_millis(40)))
+                .register(CountingCheck {
+                    name: "db",
+                    runs: Arc::clone(&runs),
+                })
+                .expect("health check registration should succeed");
+            let first = short_ttl.run().await;
+            assert!(!first.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-        let cached = short_ttl.run().await;
-        assert!(cached.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+            let cached = short_ttl.run().await;
+            assert!(cached.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-        // Backdate the cached timestamp past TTL instead of sleeping so expiry is deterministic.
-        {
-            let mut cache = short_ttl.cache.write();
-            let entry = cache.get_mut("db").expect("cached entry for db");
-            entry.0 = Instant::now() - Duration::from_secs(10);
-        }
-        let expired = short_ttl.run().await;
-        assert!(!expired.checks[0].cached);
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+            // Advance the scoped clock past TTL instead of sleeping.
+            clock.advance(Duration::from_secs(10));
+            let expired = short_ttl.run().await;
+            assert!(!expired.checks[0].cached);
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -693,7 +709,8 @@ mod tests {
                     first_started: Arc::clone(&first_started),
                     second_started: Arc::clone(&second_started),
                     release_second: Arc::clone(&release_second),
-                }),
+                })
+                .expect("health check registration should succeed"),
         );
 
         // Deterministically drive L1, F1, and F2 with explicit single-step polls so both
@@ -797,7 +814,8 @@ mod tests {
                     runs: Arc::clone(&runs),
                     started: Arc::clone(&started),
                     release: Arc::clone(&release),
-                }),
+                })
+                .expect("health check registration should succeed"),
         );
 
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

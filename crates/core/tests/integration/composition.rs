@@ -522,7 +522,9 @@ impl Module for MonitoredModule {
     }
 
     fn register_health_checks(&self, checks: &mut HealthChecks) {
-        checks.add(DatabaseHealthCheck);
+        checks
+            .add(DatabaseHealthCheck)
+            .expect("health check registration should succeed");
     }
 
     fn register_routes(&self, router: Router) -> Router {

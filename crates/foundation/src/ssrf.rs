@@ -1,9 +1,10 @@
 //! Canonical RFC 6890 SSRF IP and hostname validation.
 //!
-//! Pure `std::net` checks with zero extra dependencies, shared across outbound
-//! HTTP surfaces (OAuth2/OIDC discovery, JWKS fetching, outbound webhooks).
+//! Pure `std::net` checks plus a shared DNS resolver wrapper, used by every
+//! outbound HTTP surface (OAuth2/OIDC discovery, JWKS fetching, outbound
+//! webhooks, and the instrumented client) so SSRF pinning has one choke point.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Returns `true` if `ip` falls within any RFC 6890 special-purpose IPv4 range
 /// that must not be targeted by server-side outbound requests.
@@ -190,6 +191,60 @@ pub fn is_forbidden_host(host: &str) -> bool {
     validate_host(host).is_err()
 }
 
+/// DNS resolver wrapper that rejects resolved addresses in RFC 6890
+/// special-purpose ranges (loopback, link-local, private, ...).
+///
+/// Why: `reqwest::dns::Resolve` is defined by `reqwest`, which this leaf crate
+/// does not depend on; HTTP clients adapt [`Self::resolve`] to their resolver
+/// trait. Resolving and filtering here keeps the SSRF decision itself in one
+/// place instead of duplicated per transport.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SsrfSafeDnsResolver;
+
+impl SsrfSafeDnsResolver {
+    /// Resolves `host` and returns its addresses only when every one is publicly routable.
+    ///
+    /// # Errors
+    /// Returns the underlying resolution error, [`std::io::ErrorKind::AddrNotAvailable`]
+    /// when the host resolves to nothing, and [`std::io::ErrorKind::PermissionDenied`]
+    /// when any resolved address is in a forbidden range.
+    pub async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+        let addrs = tokio::net::lookup_host((host, 0)).await?;
+        filter_resolved_addrs(host, addrs)
+    }
+}
+
+/// Filters `addrs` resolved for `host`, rejecting an empty answer or any forbidden IP.
+///
+/// # Errors
+/// Returns [`std::io::ErrorKind::AddrNotAvailable`] for an empty answer and
+/// [`std::io::ErrorKind::PermissionDenied`] if any address is forbidden by
+/// [`is_forbidden_ip`].
+pub fn filter_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let addrs: Vec<SocketAddr> = addrs.into_iter().collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    for addr in &addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "SSRF protection blocked resolved private/internal IP {} for '{host}'",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +367,50 @@ mod tests {
                 "expected host {allowed:?} to be allowed"
             );
         }
+    }
+
+    #[test]
+    fn filter_resolved_addrs_rejects_loopback_link_local_and_private() {
+        let addr = |raw: &str| -> SocketAddr { raw.parse().unwrap() };
+
+        for blocked in [
+            "127.0.0.1:80",
+            "[::1]:80",
+            "169.254.169.254:80",
+            "[fe80::1]:80",
+            "10.0.0.1:80",
+            "192.168.1.1:80",
+            "[fd00::1]:80",
+        ] {
+            let err = filter_resolved_addrs("blocked.example", [addr(blocked)])
+                .expect_err(&format!("expected {blocked} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("SSRF protection"), "{err}");
+        }
+
+        // Why: one forbidden address among several must reject the whole answer so a
+        // multi-A-record host cannot smuggle a private target past the filter.
+        let mixed = filter_resolved_addrs(
+            "mixed.example",
+            [addr("93.184.216.34:80"), addr("127.0.0.1:80")],
+        );
+        assert!(mixed.is_err());
+
+        let allowed =
+            filter_resolved_addrs("public.example", [addr("93.184.216.34:443")]).expect("public");
+        assert_eq!(allowed.len(), 1);
+
+        let empty = filter_resolved_addrs("empty.example", std::iter::empty()).expect_err("empty");
+        assert_eq!(empty.kind(), std::io::ErrorKind::AddrNotAvailable);
+    }
+
+    #[tokio::test]
+    async fn ssrf_safe_dns_resolver_rejects_loopback_hostnames() {
+        let err = SsrfSafeDnsResolver
+            .resolve("localhost")
+            .await
+            .expect_err("localhost must resolve to loopback and be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

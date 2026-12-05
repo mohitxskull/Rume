@@ -114,9 +114,17 @@ where
 /// `TenantMembershipLayer::strict()`), `require_tenant_id` is `true`, so an authenticated user
 /// without any tenant attribute is also rejected with 403 Forbidden. Callers that explicitly
 /// support global tenantless identities can opt in via [`TenantMembershipLayer::allow_unassigned`].
+///
+/// Requests that reach the layer without a resolved [`Tenant`](crate::tenant::model::Tenant)
+/// extension or without an [`AuthUser`](crate::auth::identity::AuthUser) extension also fail
+/// closed by default: a missing user is rejected with 401 Unauthorized and a missing tenant
+/// with 403 Forbidden. Callers that intentionally stack the layer where those extensions may
+/// be absent can opt into the previous pass-through behavior with
+/// [`TenantMembershipLayer::allow_missing_extensions`].
 #[derive(Clone, Debug)]
 pub struct TenantMembershipLayer {
     require_tenant_id: bool,
+    require_extensions: bool,
 }
 
 impl Default for TenantMembershipLayer {
@@ -135,6 +143,7 @@ impl TenantMembershipLayer {
         // explicitly desired.
         Self {
             require_tenant_id: true,
+            require_extensions: true,
         }
     }
 
@@ -142,6 +151,7 @@ impl TenantMembershipLayer {
     pub fn strict() -> Self {
         Self {
             require_tenant_id: true,
+            require_extensions: true,
         }
     }
 
@@ -151,7 +161,20 @@ impl TenantMembershipLayer {
     pub fn allow_unassigned() -> Self {
         Self {
             require_tenant_id: false,
+            require_extensions: true,
         }
+    }
+
+    /// Opts out of the fail-closed extension checks.
+    ///
+    /// By default a request without an [`AuthUser`](crate::auth::identity::AuthUser) is
+    /// rejected with 401 Unauthorized and one without a resolved
+    /// [`Tenant`](crate::tenant::model::Tenant) with 403 Forbidden. With this opt-in the
+    /// layer passes such requests through unchanged, which is only appropriate when the
+    /// layer is stacked somewhere those extensions are intentionally absent.
+    pub fn allow_missing_extensions(mut self) -> Self {
+        self.require_extensions = false;
+        self
     }
 }
 
@@ -162,6 +185,7 @@ impl<S> Layer<S> for TenantMembershipLayer {
         TenantMembershipService {
             inner,
             require_tenant_id: self.require_tenant_id,
+            require_extensions: self.require_extensions,
         }
     }
 }
@@ -171,6 +195,7 @@ impl<S> Layer<S> for TenantMembershipLayer {
 pub struct TenantMembershipService<S> {
     inner: S,
     require_tenant_id: bool,
+    require_extensions: bool,
 }
 
 impl<S> Service<Request<Body>> for TenantMembershipService<S>
@@ -190,12 +215,28 @@ where
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let require_tenant_id = self.require_tenant_id;
+        let require_extensions = self.require_extensions;
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         Box::pin(async move {
             let tenant = req.extensions().get::<crate::tenant::model::Tenant>();
             let user = req.extensions().get::<crate::auth::identity::AuthUser>();
+
+            if require_extensions {
+                if user.is_none() {
+                    tracing::warn!(
+                        "Tenant membership authorization rejected: authenticated user missing"
+                    );
+                    return Ok(AppError::Unauthorized.into_response());
+                }
+                if tenant.is_none() {
+                    tracing::warn!(
+                        "Tenant membership authorization rejected: resolved tenant missing"
+                    );
+                    return Ok(AppError::Forbidden.into_response());
+                }
+            }
 
             if let (Some(tenant), Some(user)) = (tenant, user) {
                 let user_tenant = user
@@ -570,87 +611,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tenant_quota_layer_enforces_tier_limits() {
-        tokio::time::pause();
-
-        let store = Arc::new(crate::tenant::quota::InMemoryTenantQuotaStore::new());
-        use crate::tenant::quota::TenantQuotaStore;
-        let policy = TieredQuotaPolicy {
-            free_limit: 2,
-            pro_limit: 10,
-            enterprise_limit: 100,
-        };
-
+    async fn test_tenant_membership_missing_extensions_fail_closed() {
         let app = Router::new()
-            .route("/api/data", get(ok_handler))
-            .layer(TenantQuotaLayer::new(store.clone()).with_policy(policy));
+            .route("/test", get(ok_handler))
+            .layer(TenantMembershipLayer::new());
 
-        // 1. Free tenant makes 2 requests -> both succeed with headers
-        for _ in 0..2 {
-            let mut req = Request::builder()
+        // Neither extension: the unauthenticated user check wins.
+        let req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Tenant resolved but no authenticated user.
+        let mut req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(Tenant::new("acme", "acme"));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated user but no resolved tenant.
+        let mut req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(AuthUser::new("user-1").with_tenant_id("acme"));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_tenant_membership_allow_missing_extensions_passes_through() {
+        let app = Router::new()
+            .route("/test", get(ok_handler))
+            .layer(TenantMembershipLayer::new().allow_missing_extensions());
+
+        let req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_tenant_quota_layer_enforces_tier_limits() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        rume_foundation::time::scope(clock.clone(), async move {
+            tokio::time::pause();
+
+            let store = Arc::new(crate::tenant::quota::InMemoryTenantQuotaStore::new());
+            use crate::tenant::quota::TenantQuotaStore;
+            let policy = TieredQuotaPolicy {
+                free_limit: 2,
+                pro_limit: 10,
+                enterprise_limit: 100,
+            };
+
+            let app = Router::new()
+                .route("/api/data", get(ok_handler))
+                .layer(TenantQuotaLayer::new(store.clone()).with_policy(policy));
+
+            // 1. Free tenant makes 2 requests -> both succeed with headers
+            for _ in 0..2 {
+                let mut req = Request::builder()
+                    .uri("/api/data")
+                    .body(Body::empty())
+                    .unwrap();
+                let tenant = Tenant::new("tenant_free", "tenant-free");
+                req.extensions_mut().insert(tenant);
+
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                assert_eq!(res.headers().get("x-quota-limit").unwrap(), "2");
+                assert_eq!(res.headers().get("x-quota-tier").unwrap(), "free");
+            }
+
+            // 2. 3rd sequential request within the 60s window is rejected with 429
+            let mut req_overflow = Request::builder()
                 .uri("/api/data")
                 .body(Body::empty())
                 .unwrap();
-            let tenant = Tenant::new("tenant_free", "tenant-free");
-            req.extensions_mut().insert(tenant);
+            req_overflow
+                .extensions_mut()
+                .insert(Tenant::new("tenant_free", "tenant-free"));
 
-            let res = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(res.status(), StatusCode::OK);
-            assert_eq!(res.headers().get("x-quota-limit").unwrap(), "2");
-            assert_eq!(res.headers().get("x-quota-tier").unwrap(), "free");
-        }
+            let res_overflow = app.clone().oneshot(req_overflow).await.unwrap();
+            assert_eq!(res_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                res_overflow
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .unwrap(),
+                "60"
+            );
 
-        // 2. 3rd sequential request within the 60s window is rejected with 429
-        let mut req_overflow = Request::builder()
-            .uri("/api/data")
-            .body(Body::empty())
-            .unwrap();
-        req_overflow
-            .extensions_mut()
-            .insert(Tenant::new("tenant_free", "tenant-free"));
+            // 3. Quota count remains 2 until window expires
+            let count = store.count("tenant_free").await.unwrap();
+            assert_eq!(
+                count, 2,
+                "sliding-window admissions must be retained until window expiry"
+            );
 
-        let res_overflow = app.clone().oneshot(req_overflow).await.unwrap();
-        assert_eq!(res_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            res_overflow
-                .headers()
-                .get(axum::http::header::RETRY_AFTER)
-                .unwrap(),
-            "60"
-        );
+            // 4. Pro tenant can still make requests up to pro_limit
+            let mut req_pro = Request::builder()
+                .uri("/api/data")
+                .body(Body::empty())
+                .unwrap();
+            let mut pro_tenant = Tenant::new("tenant_pro", "tenant-pro");
+            pro_tenant.metadata.insert("tier".into(), "pro".into());
+            req_pro.extensions_mut().insert(pro_tenant);
 
-        // 3. Quota count remains 2 until window expires
-        let count = store.count("tenant_free").await.unwrap();
-        assert_eq!(
-            count, 2,
-            "sliding-window admissions must be retained until window expiry"
-        );
+            let res_pro = app.clone().oneshot(req_pro).await.unwrap();
+            assert_eq!(res_pro.status(), StatusCode::OK);
+            assert_eq!(res_pro.headers().get("x-quota-limit").unwrap(), "10");
+            assert_eq!(res_pro.headers().get("x-quota-tier").unwrap(), "pro");
 
-        // 4. Pro tenant can still make requests up to pro_limit
-        let mut req_pro = Request::builder()
-            .uri("/api/data")
-            .body(Body::empty())
-            .unwrap();
-        let mut pro_tenant = Tenant::new("tenant_pro", "tenant-pro");
-        pro_tenant.metadata.insert("tier".into(), "pro".into());
-        req_pro.extensions_mut().insert(pro_tenant);
+            // 5. After the 60s window elapses, free tenant can make requests again
+            clock.advance(Duration::from_secs(61));
+            let mut req_after_window = Request::builder()
+                .uri("/api/data")
+                .body(Body::empty())
+                .unwrap();
+            req_after_window
+                .extensions_mut()
+                .insert(Tenant::new("tenant_free", "tenant-free"));
 
-        let res_pro = app.clone().oneshot(req_pro).await.unwrap();
-        assert_eq!(res_pro.status(), StatusCode::OK);
-        assert_eq!(res_pro.headers().get("x-quota-limit").unwrap(), "10");
-        assert_eq!(res_pro.headers().get("x-quota-tier").unwrap(), "pro");
-
-        // 5. After the 60s window elapses, free tenant can make requests again
-        tokio::time::advance(Duration::from_secs(61)).await;
-        let mut req_after_window = Request::builder()
-            .uri("/api/data")
-            .body(Body::empty())
-            .unwrap();
-        req_after_window
-            .extensions_mut()
-            .insert(Tenant::new("tenant_free", "tenant-free"));
-
-        let res_after = app.clone().oneshot(req_after_window).await.unwrap();
-        assert_eq!(res_after.status(), StatusCode::OK);
+            let res_after = app.clone().oneshot(req_after_window).await.unwrap();
+            assert_eq!(res_after.status(), StatusCode::OK);
+        })
+        .await;
     }
 }

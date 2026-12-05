@@ -21,6 +21,7 @@ parking_lot.workspace = true
 # `clock` is required for `SystemClock` (`Utc::now`) in the injectable clock.
 chrono = { workspace = true, features = ["clock"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+rand.workspace = true
 schemars = { version = "1.2.3", optional = true, features = ["derive"] }
 
 [features]

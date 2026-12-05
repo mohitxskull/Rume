@@ -26,7 +26,7 @@ tracing.workspace = true
 # JSON patch payloads (escaped independently of the HTML context).
 serde_json.workspace = true
 # RealtimeHub bridge for live fragments (feature `live`).
-rume-http = { workspace = true, optional = true }
+rume-realtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Paused-clock timeout tests and the async test runtime.
@@ -34,6 +34,6 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt", "sync"] }
 
 [features]
 default = ["live"]
-# Bridge live fragments to `rume-http`'s RealtimeHub. Disable with
+# Bridge live fragments to `rume-realtime`'s RealtimeHub. Disable with
 # `default-features = false` for a lean, transport-agnostic build.
-live = ["dep:rume-http"]
+live = ["dep:rume-realtime"]

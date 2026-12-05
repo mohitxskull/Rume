@@ -5697,6 +5697,7 @@ dependencies = [
  "rume-manifest",
  "rume-messaging",
  "rume-observability",
+ "rume-realtime",
  "rume-security",
  "rume-testing",
  "rume-ui",
@@ -5731,6 +5732,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "rume-foundation",
  "rume-manifest",
  "serde",
  "serde_json",
@@ -5750,6 +5752,7 @@ dependencies = [
  "rume-http",
  "rume-manifest",
  "rume-observability",
+ "rume-realtime",
  "rume-security",
  "rust-embed",
  "rustls",
@@ -5859,9 +5862,9 @@ dependencies = [
 name = "rume-enterprise"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bergshamra",
  "chrono",
- "deadpool-redis",
  "futures-util",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5872,11 +5875,13 @@ dependencies = [
  "rume-foundation",
  "rume-observability",
  "saml-rs",
+ "secrecy",
  "serde",
  "serde_json",
- "sqlx",
+ "subtle",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -5892,6 +5897,7 @@ dependencies = [
  "figment",
  "parking_lot 0.13.0",
  "proptest",
+ "rand 0.10.4",
  "schemars 1.2.3",
  "secrecy",
  "serde",
@@ -5940,7 +5946,6 @@ name = "rume-http"
 version = "0.1.0"
 dependencies = [
  "axum",
- "deadpool-redis",
  "futures-util",
  "garde",
  "hex",
@@ -5953,7 +5958,6 @@ dependencies = [
  "redis",
  "reqwest",
  "rume-data",
- "rume-enterprise",
  "rume-foundation",
  "rume-messaging",
  "rume-observability",
@@ -6008,7 +6012,6 @@ dependencies = [
  "async-nats",
  "chrono",
  "croner",
- "deadpool-redis",
  "futures-util",
  "hex",
  "hmac 0.13.0",
@@ -6017,6 +6020,7 @@ dependencies = [
  "minijinja",
  "opentelemetry",
  "opentelemetry_sdk",
+ "proptest",
  "redis",
  "reqwest",
  "rume-data",
@@ -6057,13 +6061,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rume-realtime"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "parking_lot 0.13.0",
+ "redis",
+ "reqwest",
+ "rume-data",
+ "rume-foundation",
+ "rume-messaging",
+ "rume-observability",
+ "rume-security",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rume-security"
 version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
  "base64 0.23.1",
- "deadpool-redis",
  "ecdsa",
  "hex",
  "hmac 0.13.0",
@@ -6081,7 +6107,6 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "signature 3.0.0",
- "sqlx",
  "subtle",
  "thiserror",
  "tokio",
@@ -6126,8 +6151,8 @@ dependencies = [
  "axum",
  "futures-util",
  "rume-foundation",
- "rume-http",
  "rume-macros",
+ "rume-realtime",
  "serde",
  "serde_json",
  "thiserror",
@@ -6140,13 +6165,17 @@ name = "rume-workflow"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
+ "redis",
  "rume-data",
  "rume-foundation",
  "rume-messaging",
+ "rume-observability",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

@@ -24,6 +24,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use futures_util::stream::{self, StreamExt};
+use rume_foundation::error::{ExposeSecret, SecretString};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -37,9 +38,9 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Interval between SSE keep-alive comments.
 pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// A bearer token that never appears in `Debug` output.
+/// A bearer token that never appears in `Debug` output and is zeroized on drop.
 #[derive(Clone)]
-pub struct McpToken(String);
+pub struct McpToken(SecretString);
 
 impl McpToken {
     /// Validates and wraps an HTTP bearer token.
@@ -57,12 +58,16 @@ impl McpToken {
                     .to_string(),
             );
         }
-        Ok(Self(token))
+        Ok(Self(SecretString::from(token)))
     }
 
     /// Constant-time comparison against a presented token.
     fn matches(&self, candidate: &str) -> bool {
-        self.0.as_bytes().ct_eq(candidate.as_bytes()).into()
+        self.0
+            .expose_secret()
+            .as_bytes()
+            .ct_eq(candidate.as_bytes())
+            .into()
     }
 }
 
@@ -425,6 +430,23 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("JSON body")
+    }
+
+    #[test]
+    fn mcp_token_debug_never_exposes_the_secret() {
+        let secret = "super-secret-bearer";
+        let token = McpToken::new(secret).expect("valid token");
+        assert_eq!(format!("{token:?}"), "McpToken([redacted])");
+
+        let config = HttpTransportConfig::new(
+            "127.0.0.1:9401".parse().expect("address"),
+            Some(secret.to_string()),
+            false,
+            false,
+        )
+        .expect("valid config");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret), "{debug}");
     }
 
     #[tokio::test]

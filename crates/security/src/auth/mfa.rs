@@ -1,7 +1,7 @@
 //! Multi-factor authentication: RFC 6238 TOTP, recovery codes, and WebAuthn hook.
 
 use hmac::{Hmac, KeyInit, Mac};
-use rand::Rng;
+
 use rume_foundation::util::safe_equal;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -95,7 +95,7 @@ impl TotpSecret {
     pub fn generate(config: TotpConfig) -> Result<Self, AuthError> {
         Self::validate_config(&config)?;
         let mut bytes = vec![0u8; 20];
-        rand::rng().fill_bytes(&mut bytes);
+        rume_foundation::id::fill_bytes(&mut bytes);
         Ok(Self {
             bytes: Zeroizing::new(bytes),
             config,
@@ -258,16 +258,15 @@ impl RecoveryCodeSet {
 
     /// Generates `count` recovery codes, returning `(self, plaintext_codes)`.
     pub fn generate(count: usize) -> (Self, Vec<String>) {
-        let mut rng = rand::rng();
         let mut salt = [0u8; 16];
-        rng.fill_bytes(&mut salt);
+        rume_foundation::id::fill_bytes(&mut salt);
 
         let mut hashed_codes = Vec::with_capacity(count);
         let mut plaintext_codes = Vec::with_capacity(count);
         let mut raw = [0u8; 12];
 
         for _ in 0..count {
-            rng.fill_bytes(&mut raw);
+            rume_foundation::id::fill_bytes(&mut raw);
             let chars: Vec<char> = raw
                 .iter()
                 .map(|b| RECOVERY_ALPHABET[(b & 0x1f) as usize] as char)

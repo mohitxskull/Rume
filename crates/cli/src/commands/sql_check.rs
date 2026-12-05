@@ -5,9 +5,10 @@
 //! comments (`/* ... */`), line comments (`--`), `#` comments, and dialect-aware placeholders
 //! (`$N` for PostgreSQL, `?` for SQLite/MySQL).
 
-use crate::commands::sql_lint::{self, LintDialect, LintSeverity};
+use crate::commands::sql_lint::{self, LintSeverity};
 use crate::ui::table::TableBuilder;
 use console::style;
+use rume::persistence::SqlDialect;
 use serde::Serialize;
 use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -40,7 +41,7 @@ pub async fn run(
     path_str: &str,
     format: &str,
     is_json: bool,
-    target_dialect: Option<&str>,
+    target_dialect: Option<SqlDialect>,
     db_dry_run: bool,
     production: bool,
     strict: bool,
@@ -120,10 +121,7 @@ pub async fn run(
         let final_res = match val_res {
             Ok((statements, _tokens, effective_dialect)) => {
                 if production {
-                    lints = sql_lint::lint_statements(
-                        &statements,
-                        LintDialect::from_name(effective_dialect),
-                    );
+                    lints = sql_lint::lint_statements(&statements, effective_dialect);
                 }
                 if let Some((handle, _db_dialect)) = &db_handle {
                     // Why: inspect the parsed `sqlparser` AST instead of raw string
@@ -323,10 +321,10 @@ pub async fn run(
     }
 }
 
-fn resolve_target_dialect<'a>(
-    cli_dialect: Option<&'a str>,
-    db_dialect: Option<&'a str>,
-) -> Option<&'a str> {
+fn resolve_target_dialect(
+    cli_dialect: Option<SqlDialect>,
+    db_dialect: Option<SqlDialect>,
+) -> Option<SqlDialect> {
     cli_dialect.or(db_dialect)
 }
 
@@ -367,22 +365,15 @@ fn collect_sql_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String>
 /// Reuses the same file collection and `sqlparser` validation as `rume sql:check`.
 pub(crate) fn lint_path(
     path: &Path,
-    dialect: LintDialect,
+    dialect: Option<SqlDialect>,
 ) -> Result<Vec<(PathBuf, sql_lint::Lint)>, String> {
     let files = collect_target_sql_files(path)?;
-    // Why: `Generic` means "unknown"; passing it as an explicit target would
-    // disable path-based dialect inference (e.g. `migrations/postgres/...`).
-    let target = match dialect {
-        LintDialect::Generic => None,
-        other => Some(other.as_str()),
-    };
 
     let mut findings = Vec::new();
     for file in files {
-        let (statements, _tokens, effective_dialect) =
-            validate_sql_file(&file, target).map_err(|err| format!("{}: {err}", file.display()))?;
-        let effective = LintDialect::from_name(effective_dialect);
-        for lint in sql_lint::lint_statements(&statements, effective) {
+        let (statements, _tokens, effective_dialect) = validate_sql_file(&file, dialect)
+            .map_err(|err| format!("{}: {err}", file.display()))?;
+        for lint in sql_lint::lint_statements(&statements, effective_dialect) {
             findings.push((file.clone(), lint));
         }
     }
@@ -430,17 +421,21 @@ fn is_safe_explainable_dml(statements: &[sqlparser::ast::Statement]) -> bool {
     )
 }
 
-type ValidatedSql<'a> = (Vec<sqlparser::ast::Statement>, Vec<Token>, Option<&'a str>);
+type ValidatedSql = (
+    Vec<sqlparser::ast::Statement>,
+    Vec<Token>,
+    Option<SqlDialect>,
+);
 
 /// Validate a single SQL file using `sqlparser-rs`.
 ///
 /// Performs comment-aware syntax parsing, an emptiness check, and dialect-aware placeholder
 /// validation. Comments (`--`, `#`, `/* */`) are tokenized as [`Token::Whitespace`] variants by
 /// `sqlparser-rs`, so placeholders appearing inside comments are never flagged.
-fn validate_sql_file<'a>(
+fn validate_sql_file(
     path: &Path,
-    target_dialect: Option<&'a str>,
-) -> Result<ValidatedSql<'a>, String> {
+    target_dialect: Option<SqlDialect>,
+) -> Result<ValidatedSql, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("cannot read file: {e}"))?;
 
     // Resolve the effective dialect: an explicit `--dialect` flag wins, otherwise infer from the
@@ -448,10 +443,12 @@ fn validate_sql_file<'a>(
     // Why: the dialect drives both syntax parsing and the per-dialect placeholder rules.
     let effective_dialect = target_dialect.or_else(|| infer_dialect_from_path(path));
     let dialect: Box<dyn Dialect> = match effective_dialect {
-        Some("postgres") => Box::new(PostgreSqlDialect {}),
-        Some("sqlite") => Box::new(SQLiteDialect {}),
-        Some("mysql") => Box::new(MySqlDialect {}),
-        _ => Box::new(GenericDialect {}), // Why: permissive fallback when the dialect is unknown
+        Some(SqlDialect::Postgres) => Box::new(PostgreSqlDialect {}),
+        Some(SqlDialect::Sqlite) => Box::new(SQLiteDialect {}),
+        Some(SqlDialect::MySql) => Box::new(MySqlDialect {}),
+        // Why: permissive fallback when the dialect is unknown; this is not a
+        // fourth SQL dialect, just sqlparser's generic grammar.
+        None => Box::new(GenericDialect {}),
     };
 
     // Dialect-aware placeholder validation using the resolved dialect's lexer so
@@ -477,7 +474,7 @@ fn validate_sql_file<'a>(
             // Why: PostgreSqlDialect tokenizes bare `?` as `Token::Question` (the JSONB operator)
             // rather than `Token::Placeholder`. When `parse_sql` succeeds, `?` was a valid infix
             // JSONB operator; when it fails specifically at `found: ?`, it was a `?` placeholder.
-            if effective_dialect == Some("postgres")
+            if effective_dialect == Some(SqlDialect::Postgres)
                 && tokens.iter().any(|t| matches!(t, Token::Question))
                 && msg.contains("found: ?")
             {
@@ -509,23 +506,24 @@ fn validate_sql_file<'a>(
 }
 
 /// Enforce the per-dialect placeholder rule over already-tokenized SQL.
-fn validate_placeholders(tokens: &[Token], dialect: Option<&str>) -> Result<(), String> {
+fn validate_placeholders(tokens: &[Token], dialect: Option<SqlDialect>) -> Result<(), String> {
     for token in tokens {
         match token {
             Token::Placeholder(value) => {
                 let is_dollar_style = value.starts_with('$');
                 match dialect {
-                    Some("postgres") if !is_dollar_style => {
+                    Some(SqlDialect::Postgres) if !is_dollar_style => {
                         return Err(
                             "PostgreSQL query uses '?' parameter placeholder instead of '$1, $2, ...'"
                                 .to_string(),
                         );
                     }
-                    Some(dialect_name @ "sqlite") | Some(dialect_name @ "mysql")
+                    Some(dialect_name @ (SqlDialect::Sqlite | SqlDialect::MySql))
                         if is_dollar_style =>
                     {
                         return Err(format!(
-                            "{dialect_name} query uses PostgreSQL-style '$N' parameter placeholder instead of '?'"
+                            "{} query uses PostgreSQL-style '$N' parameter placeholder instead of '?'",
+                            dialect_name.as_str()
                         ));
                     }
                     _ => {}
@@ -535,7 +533,7 @@ fn validate_placeholders(tokens: &[Token], dialect: Option<&str>) -> Result<(), 
             // unquoted `Token::Word` rather than `Token::Placeholder`. Reject unquoted `$N`
             // tokens in MySQL so PostgreSQL-style parameters are still caught.
             Token::Word(word)
-                if dialect == Some("mysql")
+                if dialect == Some(SqlDialect::MySql)
                     && word.quote_style.is_none()
                     && word.value.starts_with('$')
                     && word.value.len() > 1
@@ -552,15 +550,15 @@ fn validate_placeholders(tokens: &[Token], dialect: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-fn infer_dialect_from_path(path: &Path) -> Option<&'static str> {
+fn infer_dialect_from_path(path: &Path) -> Option<SqlDialect> {
     for comp in path.components() {
         let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
         if s == "postgres" || s == "postgresql" || s == "pg" {
-            return Some("postgres");
+            return Some(SqlDialect::Postgres);
         } else if s == "sqlite" || s == "sqlite3" {
-            return Some("sqlite");
+            return Some(SqlDialect::Sqlite);
         } else if s == "mysql" || s == "mariadb" {
-            return Some("mysql");
+            return Some(SqlDialect::MySql);
         }
     }
     None
@@ -580,8 +578,8 @@ mod tests {
     fn production_lints_flag_locking_migration_ddl() {
         let temp = write_temp("CREATE INDEX idx_users_email ON users (email);");
         let (statements, _tokens, dialect) =
-            validate_sql_file(temp.path(), Some("postgres")).expect("valid SQL");
-        let lints = sql_lint::lint_statements(&statements, LintDialect::from_name(dialect));
+            validate_sql_file(temp.path(), Some(SqlDialect::Postgres)).expect("valid SQL");
+        let lints = sql_lint::lint_statements(&statements, dialect);
         assert_eq!(lints.len(), 1);
         assert_eq!(lints[0].rule, "pg:create-index-lock");
         assert_eq!(lints[0].severity, LintSeverity::Error);
@@ -591,25 +589,25 @@ mod tests {
     #[test]
     fn sql_check_accepts_postgres_dollar_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = $1;");
-        assert!(validate_sql_file(temp.path(), Some("postgres")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::Postgres)).is_ok());
     }
 
     #[test]
     fn sql_check_accepts_sqlite_question_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = ?;");
-        assert!(validate_sql_file(temp.path(), Some("sqlite")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::Sqlite)).is_ok());
     }
 
     #[test]
     fn sql_check_accepts_mysql_question_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = ?;");
-        assert!(validate_sql_file(temp.path(), Some("mysql")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::MySql)).is_ok());
     }
 
     #[test]
     fn sql_check_rejects_postgres_question_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = ?;");
-        let err = validate_sql_file(temp.path(), Some("postgres")).unwrap_err();
+        let err = validate_sql_file(temp.path(), Some(SqlDialect::Postgres)).unwrap_err();
         assert!(
             err.contains("PostgreSQL query uses '?' parameter placeholder"),
             "unexpected error: {err}"
@@ -619,7 +617,7 @@ mod tests {
     #[test]
     fn sql_check_rejects_sqlite_dollar_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = $1;");
-        let err = validate_sql_file(temp.path(), Some("sqlite")).unwrap_err();
+        let err = validate_sql_file(temp.path(), Some(SqlDialect::Sqlite)).unwrap_err();
         assert!(
             err.contains("sqlite query uses PostgreSQL-style '$N' parameter placeholder"),
             "unexpected error: {err}"
@@ -629,7 +627,7 @@ mod tests {
     #[test]
     fn sql_check_rejects_mysql_dollar_placeholder() {
         let temp = write_temp("SELECT * FROM users WHERE id = $1;");
-        let err = validate_sql_file(temp.path(), Some("mysql")).unwrap_err();
+        let err = validate_sql_file(temp.path(), Some(SqlDialect::MySql)).unwrap_err();
         assert!(
             err.contains("mysql query uses PostgreSQL-style '$N' parameter placeholder"),
             "unexpected error: {err}"
@@ -640,7 +638,7 @@ mod tests {
     fn sql_check_ignores_placeholder_in_line_comment() {
         // `?` inside a `--` comment must not be flagged for postgres (which expects `$N`).
         let temp = write_temp("-- WHERE id = ?\nSELECT * FROM users;");
-        assert!(validate_sql_file(temp.path(), Some("postgres")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::Postgres)).is_ok());
     }
 
     #[test]
@@ -648,20 +646,20 @@ mod tests {
         // `$1` inside a `#` comment must not be flagged for mysql (which supports `#` comments and
         // rejects `$1` placeholders).
         let temp = write_temp("# WHERE id = $1\nSELECT * FROM users;");
-        assert!(validate_sql_file(temp.path(), Some("mysql")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::MySql)).is_ok());
     }
 
     #[test]
     fn sql_check_accepts_mysql_escaped_single_quote() {
         let temp = write_temp("SELECT 'it\\'s ready';");
-        assert!(validate_sql_file(temp.path(), Some("mysql")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::MySql)).is_ok());
     }
 
     #[test]
     fn sql_check_accepts_postgres_jsonb_question_operators() {
         let q = write_temp("SELECT payload ? 'active' FROM events;");
         let (stmts, _tokens, _dialect) =
-            validate_sql_file(q.path(), Some("postgres")).expect("jsonb ? parses");
+            validate_sql_file(q.path(), Some(SqlDialect::Postgres)).expect("jsonb ? parses");
         assert!(
             is_safe_explainable_dml(&stmts),
             "PostgreSQL JSONB `?` operator must remain eligible for live EXPLAIN"
@@ -669,7 +667,8 @@ mod tests {
 
         let q_param = write_temp("SELECT payload ? 'active' FROM events WHERE id = $1;");
         let (stmts_p, _tokens_p, _dialect_p) =
-            validate_sql_file(q_param.path(), Some("postgres")).expect("parameterized jsonb");
+            validate_sql_file(q_param.path(), Some(SqlDialect::Postgres))
+                .expect("parameterized jsonb");
         assert!(
             !is_safe_explainable_dml(&stmts_p),
             "parameterized PostgreSQL query must be skipped from EXPLAIN"
@@ -677,41 +676,42 @@ mod tests {
 
         let q_sqlite_named = write_temp("-- lookup\nSELECT :id;");
         let (stmts_named, _, _) =
-            validate_sql_file(q_sqlite_named.path(), Some("sqlite")).expect("sqlite named param");
+            validate_sql_file(q_sqlite_named.path(), Some(SqlDialect::Sqlite))
+                .expect("sqlite named param");
         assert!(
             !is_safe_explainable_dml(&stmts_named),
             "SQLite named placeholder `:id` must be excluded from EXPLAIN"
         );
 
         let q_mysql_match = write_temp("SELECT MATCH(body) AGAINST (?) FROM articles;");
-        let (stmts_match, _, _) =
-            validate_sql_file(q_mysql_match.path(), Some("mysql")).expect("mysql match against");
+        let (stmts_match, _, _) = validate_sql_file(q_mysql_match.path(), Some(SqlDialect::MySql))
+            .expect("mysql match against");
         assert!(
             !is_safe_explainable_dml(&stmts_match),
             "MySQL MATCH ... AGAINST (?) placeholder must be excluded from EXPLAIN"
         );
 
         let q_pipe = write_temp("SELECT payload ?| array['a', 'b'] FROM events;");
-        assert!(validate_sql_file(q_pipe.path(), Some("postgres")).is_ok());
+        assert!(validate_sql_file(q_pipe.path(), Some(SqlDialect::Postgres)).is_ok());
 
         let q_and = write_temp("SELECT payload ?& array['a', 'b'] FROM events;");
-        assert!(validate_sql_file(q_and.path(), Some("postgres")).is_ok());
+        assert!(validate_sql_file(q_and.path(), Some(SqlDialect::Postgres)).is_ok());
     }
 
     #[test]
     fn sql_check_rejects_malformed_mysql_div_without_panicking() {
         let malformed = write_temp("SELECT 1 DIV ;");
-        assert!(validate_sql_file(malformed.path(), Some("mysql")).is_err());
+        assert!(validate_sql_file(malformed.path(), Some(SqlDialect::MySql)).is_err());
 
         let valid = write_temp("SELECT 10 DIV 2;");
-        assert!(validate_sql_file(valid.path(), Some("mysql")).is_ok());
+        assert!(validate_sql_file(valid.path(), Some(SqlDialect::MySql)).is_ok());
     }
 
     #[test]
     fn sql_check_ignores_placeholder_in_block_comment() {
         // `$1` inside a `/* */` comment must not be flagged for sqlite (which rejects `$1`).
         let temp = write_temp("/* WHERE id = $1 */\nSELECT * FROM users;");
-        assert!(validate_sql_file(temp.path(), Some("sqlite")).is_ok());
+        assert!(validate_sql_file(temp.path(), Some(SqlDialect::Sqlite)).is_ok());
     }
 
     #[test]
@@ -753,24 +753,24 @@ mod tests {
         let files = collect_target_sql_files(&single)
             .expect("single .sql file path should be collected directly");
         assert_eq!(files, vec![single.clone()]);
-        assert!(validate_sql_file(&files[0], Some("postgres")).is_ok());
+        assert!(validate_sql_file(&files[0], Some(SqlDialect::Postgres)).is_ok());
     }
 
     #[test]
     fn sql_check_honors_db_dialect_when_cli_dialect_is_absent() {
         assert_eq!(
-            resolve_target_dialect(None, Some("postgres")),
-            Some("postgres")
+            resolve_target_dialect(None, Some(SqlDialect::Postgres)),
+            Some(SqlDialect::Postgres)
         );
         assert_eq!(
-            resolve_target_dialect(Some("mysql"), Some("postgres")),
-            Some("mysql")
+            resolve_target_dialect(Some(SqlDialect::MySql), Some(SqlDialect::Postgres)),
+            Some(SqlDialect::MySql)
         );
         assert_eq!(resolve_target_dialect(None, None), None);
 
         // Verify that honoring the db dialect catches dialect-mismatched placeholders.
         let temp = write_temp("SELECT * FROM users WHERE id = ?;");
-        let effective = resolve_target_dialect(None, Some("postgres"));
+        let effective = resolve_target_dialect(None, Some(SqlDialect::Postgres));
         assert!(
             validate_sql_file(temp.path(), effective).is_err(),
             "postgres db dialect should reject '?' placeholder when --dialect is omitted"

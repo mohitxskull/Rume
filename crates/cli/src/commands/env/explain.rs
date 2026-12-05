@@ -22,35 +22,34 @@ pub fn run(key: &str, json: bool) {
         }
     };
 
-    // Look up the value without calling `resolved.get(key)` / `expose_secret()` so raw
-    // secret values never flow into CLI stdout/JSON output.
-    let (display_value, is_secret) = if resolved.secrets.contains_key(key) {
-        ("[redacted]".to_string(), true)
-    } else if let Some(v) = resolved.values.get(key) {
-        (redact_value(key, v), is_secret_key(key))
-    } else {
-        if json {
-            let err_json = serde_json::json!({
-                "error": format!("environment variable '{key}' is not defined")
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&err_json).unwrap_or_default()
-            );
-        } else {
-            eprintln!("error: environment variable '{key}' is not defined");
-            eprintln!("hint: check your .env files or process environment");
+    // Look up the entry without exposing secret plaintext, so raw secret values
+    // never flow into CLI stdout/JSON output.
+    let entry = resolved.entry(key);
+    let (display_value, is_secret) = match entry {
+        Some(entry) if entry.is_secret() => ("[redacted]".to_string(), true),
+        Some(entry) => (
+            redact_value(key, entry.as_plain().unwrap_or("")),
+            is_secret_key(key),
+        ),
+        None => {
+            if json {
+                let err_json = serde_json::json!({
+                    "error": format!("environment variable '{key}' is not defined")
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: environment variable '{key}' is not defined");
+                eprintln!("hint: check your .env files or process environment");
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
     };
 
-    let source = resolved
-        .sources
-        .get(key)
-        .map(String::as_str)
-        .unwrap_or("unknown");
-
-    let from_file = resolved.file_keys.contains(key);
+    let source = resolved.source(key).unwrap_or("unknown");
+    let from_file = resolved.is_from_file(key);
     let source_type = if from_file { "env file" } else { "process env" };
 
     if json {

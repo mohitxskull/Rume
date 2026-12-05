@@ -127,8 +127,11 @@ async fn realistic_enterprise_pipeline_end_to_end() {
         .connect(&pg_config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(PostgresJobQueue::new(pg_pool));
-    queue.init_schema().await.expect("init jobs schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pg_pool)
+            .await
+            .expect("init jobs schema"),
+    );
 
     let metrics = Arc::new(MetricsRegistry::new());
 
@@ -221,12 +224,12 @@ async fn realistic_enterprise_pipeline_end_to_end() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     // Deterministically await background job execution
     notify.notified().await;
 
-    let drained = worker.drain(Duration::from_secs(2)).await;
+    let drained = worker_handle.try_shutdown(Duration::from_secs(2)).await;
     assert!(
         drained,
         "worker must successfully process queued job and drain"
@@ -529,9 +532,12 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
 
     // Initialize PostgreSQL job queue sharing the EXACT same database pool
     let pg_pool = pg_backend.pool().clone();
-    let queue =
-        Arc::new(PostgresJobQueue::new(pg_pool).with_lease_duration(Duration::from_millis(1500)));
-    queue.init_schema().await.expect("init jobs schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pg_pool)
+            .await
+            .expect("init jobs schema")
+            .with_lease_duration(Duration::from_millis(1500)),
+    );
 
     let pool = Arc::new(DatabasePool::new(
         (*pg_backend).clone(),
@@ -728,13 +734,13 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
-    worker.start();
+    let mut worker_handle = worker.start();
 
     // Await both duplicate job deliveries
     notify_fulfillment.notified().await;
     notify_fulfillment.notified().await;
 
-    assert!(worker.drain(Duration::from_secs(3)).await);
+    assert!(worker_handle.try_shutdown(Duration::from_secs(3)).await);
     assert_eq!(fulfillment_executions.load(Ordering::SeqCst), 2);
 
     // Verify database state: Exactly ONE fulfillment record exists despite duplicate delivery!
@@ -827,13 +833,15 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     });
 
     let drain_worker = JobWorker::new(Arc::clone(&queue), Arc::new(drain_registry));
-    drain_worker.start();
+    let mut drain_worker_handle = drain_worker.start();
 
     // Wait until handler has begun executing in-flight
     drain_started.notified().await;
 
     // Initiate graceful worker drain while job is in-flight
-    let worker_drained = drain_worker.drain(Duration::from_secs(3)).await;
+    let worker_drained = drain_worker_handle
+        .try_shutdown(Duration::from_secs(3))
+        .await;
     assert!(
         worker_drained,
         "worker must gracefully drain active in-flight jobs"
@@ -862,22 +870,14 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
             .expect("connect to isolated postgres"),
     );
 
-    // Initialize required schemas: outbox, jobs, leader election
-    pg_backend
-        .init_outbox_table()
+    // Initialize required schemas: outbox, jobs, leader election.
+    rume::persistence::migration::Migrator::new()
+        .add_migrations(rume::persistence::migration::core_migrations(
+            rume::persistence::SqlDialect::Postgres,
+        ))
+        .run_pending_backend(pg_backend.as_ref())
         .await
-        .expect("init outbox table");
-    let queue = Arc::new(
-        PostgresJobQueue::new(pg_backend.pool().clone())
-            .with_lease_duration(Duration::from_millis(1500)),
-    );
-    queue.init_schema().await.expect("init jobs schema");
-
-    let leader_elector = PostgresLeaderElector::from_backend(&pg_backend);
-    leader_elector
-        .init_schema()
-        .await
-        .expect("init leader election schema");
+        .expect("init core schemas");
 
     let pool = Arc::new(DatabasePool::new(
         (*pg_backend).clone(),
@@ -1069,15 +1069,15 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     });
 
     let shutdown_worker = JobWorker::new(Arc::clone(&recovered_queue), Arc::new(shutdown_registry));
-    shutdown_worker.start();
+    let mut worker_handle = shutdown_worker.start();
 
     // Start background relay with observable join handle
-    let relay_handle = relay_2.start_with_config();
+    let relay_handle = relay_2.start();
 
     // Initiate concurrent graceful drain of worker, relay, and database pool
     let (worker_ok, relay_ok, pool_ok) = tokio::join!(
-        shutdown_worker.drain(Duration::from_secs(4)),
-        relay_2.drain(Duration::from_secs(4)),
+        worker_handle.try_shutdown(Duration::from_secs(4)),
+        relay_handle.shutdown(Duration::from_secs(4)),
         recovered_pool.close_and_drain(Duration::from_secs(4)),
     );
 
@@ -1090,7 +1090,4 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
         pool_ok,
         "pool must cleanly drain connections during shutdown"
     );
-
-    // Background relay task terminated cleanly
-    relay_handle.abort();
 }

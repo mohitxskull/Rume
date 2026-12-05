@@ -588,6 +588,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             #tenant_create
 
+            /// Explicitly bypasses tenant scoping (administrative use).
+            pub fn unscoped(mut self) -> Self {
+                self.inner = self.inner.unscoped();
+                self
+            }
+
             #(#create_setters)*
 
             /// Executes the insert and returns the stored row.
@@ -630,6 +636,21 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 dialect: #crate_path::SqlDialect,
             ) -> ::core::result::Result<#crate_path::BuiltQuery, #crate_path::PersistenceError> {
                 self.inner.build_update(dialect)
+            }
+
+            /// Scopes this update to `scope`'s tenant.
+            pub fn for_tenant(
+                mut self,
+                scope: &#crate_path::TenantScope<#struct_ident>,
+            ) -> ::core::result::Result<Self, #crate_path::PersistenceError> {
+                self.inner = self.inner.for_tenant(scope)?;
+                ::core::result::Result::Ok(self)
+            }
+
+            /// Explicitly bypasses tenant scoping (administrative use).
+            pub fn unscoped(mut self) -> Self {
+                self.inner = self.inner.unscoped();
+                self
             }
 
             #(#update_setters)*

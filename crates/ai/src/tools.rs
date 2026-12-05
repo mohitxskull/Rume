@@ -1,5 +1,6 @@
 //! Tool argument parsing and JSON schemas for the MCP catalog.
 
+use rume_foundation::SqlDialect;
 use serde_json::{Map, Value, json};
 
 use crate::error::McpError;
@@ -105,7 +106,7 @@ impl OpenApiExportArgs {
 pub struct SqlCheckArgs {
     /// SQL file or directory (host defaults when absent).
     pub path: Option<String>,
-    /// Target dialect: `postgres`, `sqlite`, or `mysql`.
+    /// Target dialect: `postgres`, `mysql`, or `sqlite`.
     pub dialect: Option<String>,
     /// Include migration-safety lint warnings, not just errors.
     pub production: Option<bool>,
@@ -117,10 +118,10 @@ impl SqlCheckArgs {
         deny_unknown(params, &["path", "dialect", "production"])?;
         let dialect = optional_string(params, "dialect")?;
         if let Some(dialect) = &dialect
-            && !matches!(dialect.as_str(), "postgres" | "sqlite" | "mysql")
+            && dialect.parse::<SqlDialect>().is_err()
         {
             return Err(McpError::InvalidParams(format!(
-                "unsupported dialect '{dialect}' (expected postgres, sqlite, or mysql)"
+                "unsupported dialect '{dialect}' (expected postgres, mysql, or sqlite)"
             )));
         }
         Ok(Self {
@@ -248,7 +249,7 @@ pub(crate) fn sql_check_schema() -> Value {
         "type": "object",
         "properties": {
             "path": { "type": "string", "description": "SQL file or directory (defaults to ./sql, then ./migrations)." },
-            "dialect": { "type": "string", "enum": ["postgres", "sqlite", "mysql"], "description": "Target SQL dialect (inferred from the path when omitted)." },
+            "dialect": { "type": "string", "enum": ["postgres", "mysql", "sqlite"], "description": "Target SQL dialect (inferred from the path when omitted)." },
             "production": { "type": "boolean", "description": "Include migration-safety lint warnings, not just errors." }
         },
         "additionalProperties": false

@@ -10,8 +10,8 @@ pub use dispatcher::{
 };
 pub use signer::sign_webhook_payload;
 pub use store::{
-    InMemoryWebhookDeliveryStore, SqlWebhookDeliveryStore, WebhookDeliveryRecord,
-    WebhookDeliveryStatus, WebhookDeliveryStore,
+    InMemoryWebhookDeliveryStore, SqlWebhookDeliveryStore, WEBHOOK_DELIVERIES_MIGRATION_ID,
+    WebhookDeliveryRecord, WebhookDeliveryStatus, WebhookDeliveryStore, migrations,
 };
 
 use secrecy::SecretString;
@@ -241,8 +241,9 @@ mod tests {
                 .await
                 .expect("sqlite in-memory"),
         );
-        let store = SqlWebhookDeliveryStore::new(backend);
-        store.ensure_schema().await.expect("ensure_schema");
+        let store = SqlWebhookDeliveryStore::from_migrated(backend)
+            .await
+            .expect("ensure_schema");
 
         let now = rume_foundation::time::now();
         let record = WebhookDeliveryRecord {

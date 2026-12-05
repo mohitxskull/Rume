@@ -128,17 +128,17 @@ async fn open_store() -> Box<dyn Store> {
     };
 
     match handle {
-        BackendHandle::Postgres(backend) => open(SqlWorkflowStore::new(Arc::new(backend))).await,
-        BackendHandle::Sqlite(backend) => open(SqlWorkflowStore::new(Arc::new(backend))).await,
-        BackendHandle::Mysql(backend) => open(SqlWorkflowStore::new(Arc::new(backend))).await,
+        BackendHandle::Postgres(backend) => open(Arc::new(backend)).await,
+        BackendHandle::Sqlite(backend) => open(Arc::new(backend)).await,
+        BackendHandle::Mysql(backend) => open(Arc::new(backend)).await,
     }
 }
 
-async fn open<B: DatabaseBackend>(store: SqlWorkflowStore<B>) -> Box<dyn Store> {
-    if let Err(err) = store.ensure_schema().await {
-        fail(&format!("failed to prepare the workflow schema: {err}"));
+async fn open<B: DatabaseBackend>(backend: Arc<B>) -> Box<dyn Store> {
+    match SqlWorkflowStore::from_migrated(backend).await {
+        Ok(store) => Box::new(store),
+        Err(err) => fail(&format!("failed to prepare the workflow schema: {err}")),
     }
-    Box::new(store)
 }
 
 fn fail(message: &str) -> ! {
@@ -371,6 +371,7 @@ mod tests {
     fn record() -> RunRecord {
         RunRecord {
             id: RunId::from("run-1"),
+            tenant_id: None,
             name: "users.onboard".to_string(),
             input: b"secret-input".to_vec(),
             status: RunStatus::Failed,

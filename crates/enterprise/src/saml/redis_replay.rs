@@ -57,26 +57,36 @@ impl<T: SamlReplayCache + 'static> AsyncSamlReplayCache for SyncReplayCacheAdapt
 #[cfg(feature = "redis")]
 #[derive(Debug, Clone)]
 pub struct RedisSamlReplayCache {
-    pool: deadpool_redis::Pool,
-    key_prefix: String,
+    pool: rume_data::redis::RedisPool,
+    namespace: rume_data::redis::RedisNamespace,
     max_clock_skew_secs: u64,
 }
 
 #[cfg(feature = "redis")]
 impl RedisSamlReplayCache {
     /// Creates a new [`RedisSamlReplayCache`] with default prefix `"rume:saml:replay:"` and 300s skew.
-    pub fn new(pool: deadpool_redis::Pool) -> Self {
+    pub fn new(pool: rume_data::redis::RedisPool) -> Self {
         Self {
             pool,
-            key_prefix: "rume:saml:replay:".to_string(),
+            namespace: rume_data::redis::RedisNamespace::new("rume:saml:replay")
+                .expect("the built-in SAML replay namespace is valid"),
             max_clock_skew_secs: 300,
         }
     }
 
-    /// Sets a custom Redis key prefix.
-    pub fn with_key_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.key_prefix = prefix.into();
+    /// Sets a custom key namespace.
+    pub fn with_namespace(mut self, namespace: rume_data::redis::RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Sets a custom Redis key prefix.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, SamlError> {
+        self.namespace = rume_data::redis::RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| SamlError::Malformed(e.to_string()))?;
+        Ok(self)
     }
 
     /// Sets the maximum clock skew in seconds.
@@ -87,7 +97,7 @@ impl RedisSamlReplayCache {
 
     /// Formats the Redis key for `assertion_id`.
     pub fn format_key(&self, assertion_id: &str) -> String {
-        format!("{}{}", self.key_prefix, assertion_id)
+        self.namespace.plain(assertion_id)
     }
 }
 
@@ -117,7 +127,7 @@ impl AsyncSamlReplayCache for RedisSamlReplayCache {
                 SamlError::Malformed(format!("redis replay cache connection failed: {e}"))
             })?;
 
-            let res: Option<String> = deadpool_redis::redis::cmd("SET")
+            let res: Option<String> = redis::cmd("SET")
                 .arg(&key)
                 .arg("1")
                 .arg("NX")

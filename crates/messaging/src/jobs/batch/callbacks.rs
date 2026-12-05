@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use uuid::Uuid;
+use rume_foundation::time::monotonic_now;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::{QueuedJob, RawJob};
@@ -55,7 +55,7 @@ impl JobBatch {
             && store.try_claim_then(&self.id).await?
         {
             let queued = QueuedJob {
-                id: Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 name,
                 queue: "default".to_string(),
                 priority: 0,
@@ -67,7 +67,7 @@ impl JobBatch {
                 tenant_id: None,
                 assigned_worker: None,
                 lease_token: None,
-                available_at: Instant::now(),
+                available_at: monotonic_now(),
                 lease_duration: Duration::from_secs(60),
                 trace_context: None,
             };
@@ -91,7 +91,7 @@ impl JobBatch {
             && store.try_claim_finally(&self.id).await?
         {
             let queued = QueuedJob {
-                id: Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 name,
                 queue: "default".to_string(),
                 priority: 0,
@@ -103,7 +103,7 @@ impl JobBatch {
                 tenant_id: None,
                 assigned_worker: None,
                 lease_token: None,
-                available_at: Instant::now(),
+                available_at: monotonic_now(),
                 lease_duration: Duration::from_secs(60),
                 trace_context: None,
             };

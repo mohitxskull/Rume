@@ -78,12 +78,14 @@ impl<J: Job> Job for CronIdempotentJob<J> {
     }
 }
 
+#[derive(Clone)]
 struct RegisteredCronJob {
     spec: CronJobSpec,
     handler: CronHandler,
 }
 
 /// Leader-elected cron scheduler ensuring each recurring job runs once per cluster.
+#[derive(Clone)]
 pub struct CronScheduler {
     elector: Arc<dyn LeaderElector>,
     role: String,
@@ -185,6 +187,17 @@ impl CronScheduler {
 
     /// Starts the leader-election loop and cron scheduling tasks.
     pub fn start(self) -> CronSchedulerHandle {
+        self.start_guarded(None)
+    }
+
+    /// Starts the loops, optionally reporting their fate into `status`.
+    ///
+    /// A task that panics or exits before shutdown publishes
+    /// [`RuntimeStatus::Failed`]; a requested shutdown publishes `Stopped`.
+    fn start_guarded(
+        self,
+        status: Option<watch::Sender<rume_foundation::runtime::RuntimeStatus>>,
+    ) -> CronSchedulerHandle {
         let (job_shutdown_tx, job_shutdown_rx) = watch::channel(false);
         let (election_shutdown_tx, mut election_shutdown_rx) = watch::channel(false);
         let (leader_tx, leader_rx) = watch::channel::<Option<Instant>>(None);
@@ -195,7 +208,14 @@ impl CronScheduler {
         let candidate_id = self.candidate_id;
         let lease_ttl = self.lease_ttl;
 
+        let election_guard = status.as_ref().map(|status| {
+            rume_foundation::runtime::RuntimeTaskGuard::new(
+                status.clone(),
+                election_shutdown_rx.clone(),
+            )
+        });
         let election_task = tokio::spawn(async move {
+            let _guard = election_guard;
             run_election_loop(
                 elector,
                 role,
@@ -210,7 +230,14 @@ impl CronScheduler {
         for job in self.jobs {
             let mut job_shutdown = job_shutdown_rx.clone();
             let mut job_leader = leader_rx.clone();
+            let job_guard = status.as_ref().map(|status| {
+                rume_foundation::runtime::RuntimeTaskGuard::new(
+                    status.clone(),
+                    job_shutdown.clone(),
+                )
+            });
             job_tasks.spawn(async move {
+                let _guard = job_guard;
                 run_job_loop(job, &mut job_leader, &mut job_shutdown).await;
             });
         }
@@ -241,6 +268,8 @@ async fn run_election_loop(
     // Why: renew at 1/3 of lease TTL (minimum 10ms) so transient jitter does not expire
     // leadership before the next renewal, while short test TTLs still fail over quickly.
     let renew_interval = (lease_ttl / 3).max(Duration::from_millis(10));
+    // Why: these local deadlines bound `tokio::time::timeout`, so they stay on
+    // `tokio::time::Instant` and are not routed through the injectable `Clock`.
     let mut leader_deadline: Option<Instant> = None;
 
     loop {
@@ -542,6 +571,43 @@ impl Drop for CronSchedulerHandle {
     }
 }
 
+impl rume_foundation::runtime::RuntimeService for CronScheduler {
+    fn name(&self) -> &'static str {
+        "cron"
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        rume_foundation::runtime::RuntimeRole::Scheduler
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        // Why: `CronScheduler::start` consumes the scheduler, so the supervised
+        // service starts a clone and hands its shutdown handle to the runtime.
+        let scheduler = self.clone();
+        Box::pin(async move {
+            let (status_tx, status_rx) =
+                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
+            let handle = scheduler.start_guarded(Some(status_tx.clone()));
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
+                "cron",
+                move |timeout| {
+                    Box::pin(async move {
+                        let drained = handle.shutdown(timeout).await.is_ok();
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
+                        drained
+                    })
+                },
+                status_rx,
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,7 +633,7 @@ mod tests {
                 role: role.to_string(),
                 candidate_id: candidate_id.to_string(),
                 term: 1,
-                expires_at: Some(std::time::Instant::now() + ttl),
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
             };
             Box::pin(async move { Ok(Some(lease)) })
         }
@@ -582,7 +648,7 @@ mod tests {
                 role: role.to_string(),
                 candidate_id: candidate_id.to_string(),
                 term: 1,
-                expires_at: Some(std::time::Instant::now() + ttl),
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
             };
             Box::pin(async move { Ok(Some(lease)) })
         }

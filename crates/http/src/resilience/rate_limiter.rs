@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::time::Instant;
 
 use axum::body::Body;
 use axum::http::header::HeaderName;
@@ -15,6 +14,7 @@ use tower::{Layer, Service};
 
 use crate::resilience::error::ResilienceError;
 use rume_foundation::error::AppError;
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 
 /// Configuration for rate limiting policies.
 #[derive(Debug, Clone)]
@@ -87,7 +87,7 @@ const NUM_SHARDS: usize = 16;
 
 #[derive(Debug, Default)]
 struct RateLimitEntry {
-    timestamps: Vec<Instant>,
+    timestamps: Vec<MonotonicInstant>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +130,7 @@ impl RateLimiter {
 
     /// Creates a cluster-wide distributed rate limiter backed by Redis.
     #[cfg(feature = "redis")]
-    pub fn redis(pool: deadpool_redis::Pool, config: RateLimitConfig) -> Self {
+    pub fn redis(pool: rume_data::redis::RedisPool, config: RateLimitConfig) -> Self {
         Self {
             config: config.clone(),
             backend: RateLimiterBackend::Redis(crate::resilience::redis::RedisRateLimiter::new(
@@ -161,12 +161,12 @@ impl RateLimiter {
         key: &str,
     ) -> Result<RateLimitStatus, ResilienceError> {
         let mut clients = Self::shard_for(shards, hasher_state, key).write();
-        let now = Instant::now();
+        let now = monotonic_now();
         // Why: never use `now.checked_sub(config.window).unwrap_or(now)` — when
         // monotonic uptime (or paused Tokio clock) is shorter than `config.window`,
         // `checked_sub` returns `None` and falling back to `now` makes `t > now`
         // false for every timestamp, bypassing rate limiting completely.
-        let in_window = |&t: &Instant| now.duration_since(t) < config.window;
+        let in_window = |&t: &MonotonicInstant| now.saturating_duration_since(t) < config.window;
 
         let target_key = if clients.contains_key(key) {
             // Active known identity: always enforce its recorded history.
@@ -209,7 +209,7 @@ impl RateLimiter {
 
         if entry.timestamps.len() >= config.max_requests as usize {
             let oldest = entry.timestamps.first().copied().unwrap_or(now);
-            let elapsed = now.duration_since(oldest);
+            let elapsed = now.saturating_duration_since(oldest);
             let retry_after = config.window.saturating_sub(elapsed).as_secs().max(1);
 
             return Err(ResilienceError::RateLimited {
@@ -269,12 +269,14 @@ impl RateLimiter {
     pub fn prune_expired(&self) {
         match &self.backend {
             RateLimiterBackend::InMemory { shards, .. } => {
-                let now = Instant::now();
+                let now = monotonic_now();
                 let window = self.config.window;
                 for shard in shards.iter() {
                     let mut clients = shard.write();
                     clients.retain(|_, entry| {
-                        entry.timestamps.retain(|&t| now.duration_since(t) < window);
+                        entry
+                            .timestamps
+                            .retain(|&t| now.saturating_duration_since(t) < window);
                         !entry.timestamps.is_empty()
                     });
                 }
@@ -582,13 +584,14 @@ fn fold_forwarded_headers(headers: &axum::http::HeaderMap) -> Result<Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rume_foundation::time::TestClock;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[tokio::test(start_paused = true)]
     async fn rate_limiter_enforces_limit_when_uptime_is_less_than_window() {
         let window = Duration::MAX;
         assert!(
-            Instant::now().checked_sub(window).is_none(),
+            std::time::Instant::now().checked_sub(window).is_none(),
             "precondition: Instant::now() - window must underflow to exercise the regression"
         );
         let limiter = RateLimiter::new(RateLimitConfig {
@@ -693,5 +696,30 @@ mod tests {
         // Builder canonicalizes trusted proxies too
         let cfg = RateLimitConfig::default().with_trusted_proxy(proxy_v6_mapped);
         assert_eq!(cfg.trusted_proxies, vec![proxy_v4]);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_is_driven_by_the_scoped_clock() {
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let limiter = RateLimiter::new(RateLimitConfig {
+                max_requests: 1,
+                window: Duration::from_secs(10),
+                ..RateLimitConfig::default()
+            });
+
+            assert!(limiter.check("client").is_ok());
+            assert!(matches!(
+                limiter.check("client"),
+                Err(ResilienceError::RateLimited { .. })
+            ));
+
+            clock.advance(Duration::from_secs(11));
+            assert!(
+                limiter.check("client").is_ok(),
+                "advancing the scoped clock must expire the sliding window"
+            );
+        })
+        .await;
     }
 }

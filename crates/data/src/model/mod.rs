@@ -46,7 +46,7 @@ pub use condition::Condition;
 pub use eager::{EagerLoad, EagerQuery};
 pub use query::ModelQuery;
 pub use relationship::{BelongsTo, HasMany, HasOne};
-pub use write::{ModelCreate, ModelUpdate, fetch_by_key};
+pub use write::{ModelCreate, ModelUpdate};
 
 // Re-exported so derive-generated code and downstream models can reference the
 // runtime surface through one stable path (e.g. `rume::model::DbRow`).
@@ -92,17 +92,7 @@ impl<M: Model> TenantScope<M> {
     /// Creates a validated tenant scope.
     pub fn new(tenant_id: impl Into<String>) -> Result<Self, PersistenceError> {
         let tenant_id = tenant_id.into();
-        let valid = !tenant_id.is_empty()
-            && tenant_id.len() <= 128
-            && tenant_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-        if !valid {
-            return Err(PersistenceError::QueryFailed(
-                "invalid tenant ID: expected 1-128 ASCII letters, digits, '-', '_', or '.'"
-                    .to_string(),
-            ));
-        }
+        validate_tenant_id(&tenant_id)?;
         Ok(Self {
             tenant_id,
             marker: PhantomData,
@@ -113,6 +103,48 @@ impl<M: Model> TenantScope<M> {
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+
+    /// Builds the tenant predicate for this scope.
+    ///
+    /// Fails closed when `M` declares no tenant column. This is the single
+    /// choke point shared by queries, writes, and relationships.
+    pub(crate) fn condition(&self) -> Result<Condition, PersistenceError> {
+        tenant_condition::<M>(self.tenant_id())
+    }
+}
+
+/// Validates a tenant ID: 1-128 ASCII letters, digits, `-`, `_`, or `.`.
+///
+/// This is the single choke point shared by [`TenantScope`] and the write
+/// builders, so a tenant set directly on an insert cannot bypass the scope's
+/// rules.
+pub(crate) fn validate_tenant_id(tenant_id: &str) -> Result<(), PersistenceError> {
+    let valid = !tenant_id.is_empty()
+        && tenant_id.len() <= 128
+        && tenant_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(PersistenceError::QueryFailed(
+            "invalid tenant ID: expected 1-128 ASCII letters, digits, '-', '_', or '.'".to_string(),
+        ))
+    }
+}
+
+/// Builds the tenant predicate for `M`, failing closed when it has no tenant column.
+pub(crate) fn tenant_condition<M: Model>(tenant_id: &str) -> Result<Condition, PersistenceError> {
+    if let Some(condition) = M::tenant_condition(tenant_id) {
+        return Ok(condition);
+    }
+    Err(PersistenceError::QueryFailed(match M::TENANT_COLUMN {
+        Some(column) => format!(
+            "model '{}' declares tenant column '{column}' but provides no tenant condition",
+            M::TABLE
+        ),
+        None => format!("model '{}' has no tenant column", M::TABLE),
+    }))
 }
 
 /// Maps a persistence failure to an opaque 500 while logging the real cause.

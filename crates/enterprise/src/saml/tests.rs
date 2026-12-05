@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod saml_parser_and_iso8601_proptests {
     use super::super::*;
+    use crate::saml::verify::ValidationRequirements;
     use proptest::prelude::*;
 
     proptest! {
@@ -156,8 +157,8 @@ mod saml_parser_and_iso8601_proptests {
         assert_eq!(assertion.issuer, "https://idp.example.com/sso");
         assert_eq!(assertion.subject, "alice@example.org");
         assert_eq!(
-            assertion.audiences,
-            vec!["https://sp.example.com/a&b?v=1".to_string()]
+            assertion.audiences().collect::<Vec<_>>(),
+            vec!["https://sp.example.com/a&b?v=1"]
         );
         assert_eq!(
             assertion.attributes.get("roles"),
@@ -259,8 +260,8 @@ mod saml_parser_and_iso8601_proptests {
             "Subject injected inside ds:Signature/ds:Object must be ignored"
         );
         assert_eq!(
-            assertion.audiences,
-            vec!["https://real-sp.example.com".to_string()],
+            assertion.audiences().collect::<Vec<_>>(),
+            vec!["https://real-sp.example.com"],
             "Audience injected inside ds:Signature/ds:Object must be ignored"
         );
         assert_eq!(
@@ -269,12 +270,12 @@ mod saml_parser_and_iso8601_proptests {
             "Attribute values injected inside ds:Signature/ds:Object must be ignored"
         );
         assert_eq!(
-            assertion.not_before,
+            assertion.not_before.map(|ts| ts.timestamp() as u64),
             Some(parse_iso8601_strict("2026-11-02T11:00:00Z").unwrap()),
             "NotBefore must come from the outer Conditions, not ds:Signature/ds:Object"
         );
         assert_eq!(
-            assertion.not_on_or_after,
+            assertion.not_on_or_after.map(|ts| ts.timestamp() as u64),
             Some(parse_iso8601_strict("2026-11-02T13:00:00Z").unwrap()),
             "NotOnOrAfter must come from the outer Conditions, not ds:Signature/ds:Object"
         );
@@ -337,8 +338,8 @@ mod saml_parser_and_iso8601_proptests {
         let assertion = SamlParser::parse_unverified(xml)
             .expect("valid assertion with Advice extension must parse");
         assert_eq!(
-            assertion.audiences,
-            vec!["https://real-sp.example.com".to_string()],
+            assertion.audiences().collect::<Vec<_>>(),
+            vec!["https://real-sp.example.com"],
             "Audience nested under Advice/ext:Payload must not override Assertion/Conditions/AudienceRestriction/Audience"
         );
     }
@@ -376,11 +377,11 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
 
         let assertion = SamlParser::parse_unverified(xml).expect("valid assertion");
-        assert_eq!(assertion.audiences.len(), 2);
+        assert_eq!(assertion.audiences().count(), 2);
 
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
         let replay_cache = InMemorySamlReplayCache::new();
-        let cfg = SamlValidationConfig {
+        let cfg = ValidationRequirements {
             expected_audience: Some("https://sp.example.com"),
             expected_issuer: Some("https://idp.example.com"),
             expected_destination: Some("https://sp.example.com/acs"),
@@ -388,32 +389,32 @@ mod saml_parser_and_iso8601_proptests {
             expected_in_response_to: Some("_req_42"),
             clock_skew_secs: 30,
             replay_cache: Some(&replay_cache),
-            ..Default::default()
+            ..ValidationRequirements::partial()
         };
-        SamlParser::validate_with_config(&assertion, now, &cfg).expect("first use succeeds");
+        SamlParser::validate_requirements(&assertion, now, &cfg).expect("first use succeeds");
 
         // Second use of the same assertion ID must fail with AssertionReplayed.
-        let replay_err = SamlParser::validate_with_config(&assertion, now, &cfg).unwrap_err();
+        let replay_err = SamlParser::validate_requirements(&assertion, now, &cfg).unwrap_err();
         assert!(matches!(replay_err, SamlError::AssertionReplayed(_)));
 
         // Wrong Recipient and wrong InResponseTo fail closed.
-        let bad_recipient = SamlParser::validate_with_config(
+        let bad_recipient = SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_recipient: Some("https://wrong.example.com/acs"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .unwrap_err();
         assert!(matches!(bad_recipient, SamlError::RecipientMismatch { .. }));
 
-        let bad_irt = SamlParser::validate_with_config(
+        let bad_irt = SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_in_response_to: Some("_req_999"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .unwrap_err();
@@ -436,12 +437,12 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let assertion = SamlParser::parse_unverified(xml).expect("valid escaped recipient");
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
-        SamlParser::validate_with_config(
+        SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_recipient: Some("https://sp.example/acs?a=1&b=2"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .expect("normalized &amp; in Recipient must match unescaped URL");
@@ -467,13 +468,13 @@ mod saml_parser_and_iso8601_proptests {
         let assertion = SamlParser::parse_unverified(xml).expect("valid assertion");
         assert_eq!(assertion.subject_confirmations.len(), 2);
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
-        SamlParser::validate_with_config(
+        SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_recipient: Some("https://sp.example/acs"),
                 expected_in_response_to: Some("_req_ok"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .expect("valid first bearer SubjectConfirmation must not be overwritten by second");
@@ -497,12 +498,12 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let assertion = SamlParser::parse_unverified(xml).expect("valid assertion");
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
-        let err = SamlParser::validate_with_config(
+        let err = SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_audience: Some("https://this-sp.example.com"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .unwrap_err();
@@ -528,12 +529,12 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let assertion = SamlParser::parse_unverified(xml).expect("valid assertion");
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
-        let err = SamlParser::validate_with_config(
+        let err = SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_in_response_to: Some("_req_forged"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .unwrap_err();
@@ -558,19 +559,22 @@ mod saml_parser_and_iso8601_proptests {
             </saml:Assertion>
         </samlp:Response>"#;
         let assertion = SamlParser::parse_unverified(xml).expect("valid assertion");
-        assert_eq!(assertion.not_on_or_after, Some(1000));
+        assert_eq!(
+            assertion.not_on_or_after.map(|ts| ts.timestamp() as u64),
+            Some(1000)
+        );
 
         let cache = InMemorySamlReplayCache::new();
-        let cfg = SamlValidationConfig {
+        let cfg = ValidationRequirements {
             clock_skew_secs: 30,
             replay_cache: Some(&cache),
-            ..Default::default()
+            ..ValidationRequirements::partial()
         };
-        SamlParser::validate_with_config(&assertion, 999, &cfg).expect("initial validation ok");
+        SamlParser::validate_requirements(&assertion, 999, &cfg).expect("initial validation ok");
 
         // Prune at exact NotOnOrAfter (1000): the entry must survive through 1000 + 30 = 1030.
         cache.prune_expired(1000);
-        let err = SamlParser::validate_with_config(&assertion, 1001, &cfg).unwrap_err();
+        let err = SamlParser::validate_requirements(&assertion, 1001, &cfg).unwrap_err();
         assert!(
             matches!(err, SamlError::AssertionReplayed(_)),
             "replay within skew window must still be rejected after pruning at not_on_or_after"
@@ -600,12 +604,12 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let assertion = SamlParser::parse_unverified(xml_excluded).expect("typed condition parses");
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
-        let err = SamlParser::validate_with_config(
+        let err = SamlParser::validate_requirements(
             &assertion,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_audience: Some("https://this-sp.example.com"),
-                ..Default::default()
+                ..ValidationRequirements::partial()
             },
         )
         .unwrap_err();
@@ -644,6 +648,10 @@ mod saml_parser_and_iso8601_proptests {
     fn subject_confirmation_requires_explicit_bearer_method_and_not_on_or_after_and_outer_in_response_to()
      {
         let now = parse_iso8601_strict("2025-06-01T00:00:00Z").unwrap();
+        let requirements = ValidationRequirements {
+            require_bearer_confirmation: true,
+            ..ValidationRequirements::partial()
+        };
 
         // Missing Method attribute on SubjectConfirmation must NOT be treated as bearer.
         let xml_no_method = r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_r_nm">
@@ -661,7 +669,7 @@ mod saml_parser_and_iso8601_proptests {
         let a_no_method = SamlParser::parse_unverified(xml_no_method).expect("parses");
         assert!(a_no_method.subject_confirmations.is_empty());
         assert!(matches!(
-            SamlParser::validate_with_config(&a_no_method, now, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(&a_no_method, now, &requirements),
             Err(SamlError::Malformed(_))
         ));
 
@@ -680,7 +688,7 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let a_hok = SamlParser::parse_unverified(xml_hok).expect("parses");
         assert!(matches!(
-            SamlParser::validate_with_config(&a_hok, now, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(&a_hok, now, &requirements),
             Err(SamlError::Malformed(_))
         ));
 
@@ -699,7 +707,7 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let a_no_exp = SamlParser::parse_unverified(xml_no_exp).expect("parses");
         assert!(matches!(
-            SamlParser::validate_with_config(&a_no_exp, now, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(&a_no_exp, now, &requirements),
             Err(SamlError::MissingExpirationCondition)
         ));
 
@@ -719,13 +727,12 @@ mod saml_parser_and_iso8601_proptests {
             </saml:Assertion>
         </samlp:Response>"#;
         let a_second_valid = SamlParser::parse_unverified(xml_second_valid).expect("parses");
-        SamlParser::validate_with_config(
+        SamlParser::validate_requirements(
             &a_second_valid,
             now,
-            &SamlValidationConfig {
+            &ValidationRequirements {
                 expected_recipient: Some("https://sp.example/acs"),
-                ..Default::default()
-            },
+                ..ValidationRequirements::partial()},
         )
         .expect("a second valid bearer SubjectConfirmation must succeed when the first lacks NotOnOrAfter");
 
@@ -744,12 +751,12 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let a_missing_outer = SamlParser::parse_unverified(xml_missing_outer_irt).expect("parses");
         assert!(matches!(
-            SamlParser::validate_with_config(
+            SamlParser::validate_requirements(
                 &a_missing_outer,
                 now,
-                &SamlValidationConfig {
+                &ValidationRequirements {
                     expected_in_response_to: Some("_req_ok"),
-                    ..Default::default()
+                    ..ValidationRequirements::partial()
                 }
             ),
             Err(SamlError::InResponseToMismatch { .. })
@@ -823,12 +830,12 @@ mod saml_parser_and_iso8601_proptests {
         let assertion = SamlParser::parse_unverified(xml).expect("parses fractional seconds");
         // At 1000.000s, NotBefore=1000.900s is still in the future.
         assert!(matches!(
-            SamlParser::validate_with_config(&assertion, 1000, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(&assertion, 1000, &ValidationRequirements::partial()),
             Err(SamlError::NotYetValid { .. })
         ));
         // At 1001.000s, SCD NotOnOrAfter=1000.900s has passed.
         assert!(matches!(
-            SamlParser::validate_with_config(&assertion, 1001, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(&assertion, 1001, &ValidationRequirements::partial()),
             Err(SamlError::Expired { .. })
         ));
 
@@ -844,10 +851,14 @@ mod saml_parser_and_iso8601_proptests {
             <saml:Conditions NotBefore="1970-01-01T00:00:01Z" NotOnOrAfter="1970-01-01T00:16:40.900Z"/>
         </saml:Assertion>"#;
         let assertion2 = SamlParser::parse_unverified(xml2).expect("parses");
-        SamlParser::validate_with_config(&assertion2, 1000, &SamlValidationConfig::default())
+        SamlParser::validate_requirements(&assertion2, 1000, &ValidationRequirements::partial())
             .expect("1000.000s is before 1000.900s");
         assert!(matches!(
-            SamlParser::validate_with_config(&assertion2, 1001, &SamlValidationConfig::default()),
+            SamlParser::validate_requirements(
+                &assertion2,
+                1001,
+                &ValidationRequirements::partial()
+            ),
             Err(SamlError::Expired { .. })
         ));
     }
@@ -951,17 +962,14 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"##;
         let no_ctx = SamlParser::parse_signed(xml_no_context, &AcceptVerifier).expect("parses");
         assert!(!no_ctx.has_authn_statement);
+        let full_cfg = SamlValidationConfig::new(
+            "https://sp.example",
+            "https://idp.example.com",
+            "https://sp.example/acs",
+            &cache,
+        );
         assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &no_ctx,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
+            SamlParser::validate_browser_sso(&no_ctx, 500, &full_cfg),
             Err(SamlError::Malformed(_))
         ));
 
@@ -988,16 +996,7 @@ mod saml_parser_and_iso8601_proptests {
             SamlParser::parse_signed(xml_empty_context, &AcceptVerifier).expect("parses");
         assert!(!empty_ctx.has_authn_statement);
         assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &empty_ctx,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
+            SamlParser::validate_browser_sso(&empty_ctx, 500, &full_cfg),
             Err(SamlError::Malformed(_))
         ));
 
@@ -1022,102 +1021,19 @@ mod saml_parser_and_iso8601_proptests {
             </saml:Assertion>
         </samlp:Response>"##;
 
-        // 2. Unverified assertion must be rejected by `validate_browser_sso`.
-        let unverified = SamlParser::parse_unverified(xml_full).expect("parses unverified");
-        assert!(unverified.has_authn_statement);
-        assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &unverified,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
-            Err(SamlError::MissingSignatureVerifier)
-        ));
-
         let full = SamlParser::parse_signed(xml_full, &AcceptVerifier).expect("parses signed");
         assert!(full.has_authn_statement);
-
-        // 3. Missing audience fails closed.
-        assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &full,
-                500,
-                &SamlValidationConfig {
-                    expected_issuer: Some("https://idp.example.com"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
-            Err(SamlError::Malformed(_))
-        ));
-        // 3b. Missing issuer fails closed (`RC-14`).
-        assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &full,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
-            Err(SamlError::Malformed(_))
-        ));
-        // 4. Missing recipient fails closed.
-        assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &full,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_issuer: Some("https://idp.example.com"),
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
-            Err(SamlError::Malformed(_))
-        ));
-        // 5. Missing replay cache fails closed.
-        assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &full,
-                500,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_issuer: Some("https://idp.example.com"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    ..Default::default()
-                },
-            ),
-            Err(SamlError::Malformed(_))
-        ));
 
         // 6. Mixed-skew shared replay cache: Validator A (skew 0) validates at 999,
         // `prune_expired(1000)` runs, then Validator B (skew 30) attempts replay at 1001
         // and must still be rejected as `AssertionReplayed`.
-        let cfg_skew_0 = SamlValidationConfig {
-            expected_audience: Some("https://sp.example"),
-            expected_issuer: Some("https://idp.example.com"),
-            expected_recipient: Some("https://sp.example/acs"),
-            clock_skew_secs: 0,
-            replay_cache: Some(&cache),
-            ..Default::default()
-        };
-        let cfg_skew_30 = SamlValidationConfig {
-            expected_audience: Some("https://sp.example"),
-            expected_issuer: Some("https://idp.example.com"),
-            expected_recipient: Some("https://sp.example/acs"),
-            clock_skew_secs: 30,
-            replay_cache: Some(&cache),
-            ..Default::default()
-        };
+        let cfg_skew_0 = SamlValidationConfig::new(
+            "https://sp.example",
+            "https://idp.example.com",
+            "https://sp.example/acs",
+            &cache,
+        );
+        let cfg_skew_30 = cfg_skew_0.with_clock_skew(30);
         SamlParser::validate_browser_sso(&full, 999, &cfg_skew_0).expect("validator A succeeds");
         cache.prune_expired(1000);
         assert!(matches!(
@@ -1127,18 +1043,7 @@ mod saml_parser_and_iso8601_proptests {
 
         // 7. Validator skew exceeding cache `max_clock_skew_secs` fails closed.
         assert!(matches!(
-            SamlParser::validate_browser_sso(
-                &full,
-                999,
-                &SamlValidationConfig {
-                    expected_audience: Some("https://sp.example"),
-                    expected_issuer: Some("https://idp.example.com"),
-                    expected_recipient: Some("https://sp.example/acs"),
-                    clock_skew_secs: 60,
-                    replay_cache: Some(&cache),
-                    ..Default::default()
-                },
-            ),
+            SamlParser::validate_browser_sso(&full, 999, &cfg_skew_30.with_clock_skew(60),),
             Err(SamlError::Malformed(_))
         ));
 
@@ -1211,14 +1116,12 @@ mod saml_parser_and_iso8601_proptests {
         let err = SamlParser::validate_browser_sso(
             &parsed,
             500,
-            &SamlValidationConfig {
-                expected_audience: Some("https://sp.example"),
-                expected_issuer: Some("https://idp.example.com"),
-                expected_destination: None,
-                expected_recipient: Some("https://sp.example/acs"),
-                replay_cache: Some(&cache),
-                ..Default::default()
-            },
+            &SamlValidationConfig::new(
+                "https://sp.example",
+                "https://idp.example.com",
+                "https://sp.example/acs",
+                &cache,
+            ),
         )
         .expect_err("mismatched Response/@Destination must fail when expected_destination is None");
         assert!(
@@ -1587,17 +1490,18 @@ mod xmldsig_and_async_replay_tests {
         let assertion = SamlParser::parse_signed(&signed_xml, &verifier).expect("signed assertion");
 
         let sync_cache = Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30));
+        let config_cache = Arc::clone(&sync_cache);
         let async_cache = SyncReplayCacheAdapter::new(sync_cache);
 
-        let cfg = SamlValidationConfig {
-            expected_audience: Some("https://sp.example"),
-            expected_issuer: Some("https://idp.example"),
-            expected_destination: Some("https://sp.example/acs"),
-            expected_recipient: Some("https://sp.example/acs"),
-            expected_in_response_to: Some("_req_1"),
-            clock_skew_secs: 10,
-            ..Default::default()
-        };
+        let cfg = SamlValidationConfig::new(
+            "https://sp.example",
+            "https://idp.example",
+            "https://sp.example/acs",
+            config_cache.as_ref(),
+        )
+        .with_destination("https://sp.example/acs")
+        .with_in_response_to("_req_1")
+        .with_clock_skew(10);
 
         SamlParser::validate_browser_sso_async(&assertion, 500, &cfg, &async_cache)
             .await
@@ -1611,10 +1515,7 @@ mod xmldsig_and_async_replay_tests {
         assert!(matches!(replay_err, SamlError::AssertionReplayed(ref id) if id == "_a_async_sso"));
 
         // Validator skew exceeding cache max_clock_skew_secs must fail closed.
-        let excessive_skew_cfg = SamlValidationConfig {
-            clock_skew_secs: 60,
-            ..cfg
-        };
+        let excessive_skew_cfg = cfg.with_clock_skew(60);
         let skew_err = SamlParser::validate_browser_sso_async(
             &assertion,
             502,
@@ -1624,17 +1525,6 @@ mod xmldsig_and_async_replay_tests {
         .await
         .expect_err("excessive clock skew must fail closed");
         assert!(matches!(skew_err, SamlError::Malformed(_)));
-
-        // Missing expected_issuer must fail closed in async browser SSO validation (`RC-14`).
-        let no_issuer_cfg = SamlValidationConfig {
-            expected_issuer: None,
-            ..cfg
-        };
-        let issuer_err =
-            SamlParser::validate_browser_sso_async(&assertion, 503, &no_issuer_cfg, &async_cache)
-                .await
-                .expect_err("missing expected_issuer must fail closed");
-        assert!(matches!(issuer_err, SamlError::Malformed(_)));
 
         // XmlDsigSamlVerifier must reject DOCTYPE directly even if called outside SamlParser.
         let doctype_xml = format!("<!DOCTYPE samlp:Response>{signed_xml}");
@@ -1650,18 +1540,27 @@ mod xmldsig_and_async_replay_tests {
     #[cfg(feature = "redis")]
     #[tokio::test]
     async fn redis_saml_replay_cache_key_formatting_and_expired_assertion_rejection() {
-        let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:6399")
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("create deadpool redis pool");
+        let pool = rume_data::redis::RedisPool::from_url("redis://127.0.0.1:6399")
+            .expect("create redis pool");
         let default_cache = RedisSamlReplayCache::new(pool.clone());
         assert_eq!(default_cache.format_key("_a1"), "rume:saml:replay:_a1");
         assert_eq!(default_cache.max_clock_skew_secs(), 300);
 
-        let custom_cache = RedisSamlReplayCache::new(pool)
-            .with_key_prefix("custom:saml:")
+        let custom_cache = RedisSamlReplayCache::new(pool.clone())
+            .try_with_prefix("custom:saml:")
+            .expect("valid prefix")
             .with_max_clock_skew_secs(120);
         assert_eq!(custom_cache.format_key("_a1"), "custom:saml:_a1");
         assert_eq!(custom_cache.max_clock_skew_secs(), 120);
+
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                RedisSamlReplayCache::new(pool.clone())
+                    .try_with_prefix(bad)
+                    .is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
 
         // Expired assertion (now >= expires_at) must return Expired before touching Redis.
         let eq_err = custom_cache

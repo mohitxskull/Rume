@@ -81,6 +81,8 @@ pub enum ServiceError {
         /// Optional redacted detail.
         detail: Option<String>,
     },
+    /// Invalid service configuration.
+    Config(String),
 }
 
 impl fmt::Display for ServiceError {
@@ -103,6 +105,7 @@ impl fmt::Display for ServiceError {
                 }
                 Ok(())
             }
+            Self::Config(detail) => write!(f, "invalid service configuration: {detail}"),
         }
     }
 }

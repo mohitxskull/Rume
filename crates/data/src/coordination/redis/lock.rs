@@ -1,16 +1,61 @@
 //! Redis-backed distributed locking.
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
-use uuid::Uuid;
 
 use crate::cache::redis::RedisCacheBackend;
 use crate::coordination::error::CoordinationError;
 use crate::coordination::lock::{
     CoordinationFuture, DistributedLock, LockGuard, conservative_lease_deadline,
 };
+use crate::redis::{HashTagMode, RedisNamespace, RedisPool};
+
+static ACQUIRE_LOCK_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.call('EXISTS', KEYS[1]) == 1 then
+            return nil
+        end
+        local fence = redis.call('INCR', KEYS[2])
+        redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+        return fence
+        "#,
+    )
+});
+
+static RENEW_LOCK_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local current = redis.call('GET', KEYS[1])
+        if current == ARGV[1] then
+            local requested_ttl = tonumber(ARGV[2])
+            local remaining_ttl = redis.call('PTTL', KEYS[1])
+            if remaining_ttl < 0 or remaining_ttl < requested_ttl then
+                redis.call('PEXPIRE', KEYS[1], requested_ttl)
+            end
+            return 1
+        else
+            return 0
+        end
+        "#,
+    )
+});
+
+static RELEASE_LOCK_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local current = redis.call('GET', KEYS[1])
+        if current == ARGV[1] then
+            redis.call('DEL', KEYS[1])
+            return 1
+        else
+            return 0
+        end
+        "#,
+    )
+});
 
 /// Redis-backed implementation of [`DistributedLock`].
 ///
@@ -29,24 +74,25 @@ use crate::coordination::lock::{
 /// Using a separate key prefix does **not** protect keys from eviction.
 #[derive(Clone)]
 pub struct RedisDistributedLock {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisDistributedLock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisDistributedLock")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
 impl RedisDistributedLock {
-    /// Creates a new distributed lock service from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new distributed lock service from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "rume:lock:".to_string(),
+            namespace: RedisNamespace::new("rume:lock")
+                .expect("the built-in lock namespace is valid"),
         }
     }
 
@@ -60,37 +106,35 @@ impl RedisDistributedLock {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            prefix: "rume:lock:".to_string(),
+            namespace: RedisNamespace::new("rume:lock")
+                .expect("the built-in lock namespace is valid"),
         }
     }
 
-    /// Configures a custom key prefix for lock namespace isolation.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
+    /// Configures a custom key namespace for lock isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
     }
 
-    fn key_base(&self, resource: &str) -> String {
-        // Why: length-prefixing both `prefix` and `resource` inside a shared `{...}`
-        // hash tag prevents cross-prefix/resource collisions (e.g. `tenant:` + `report`
-        // vs `tenant:fence:` + `report`) while keeping each lease/counter pair on the
-        // same Redis Cluster hash slot. Distinct `:lease` / `:fence` suffixes ensure
-        // lease keys and fencing counters can never alias.
-        format!(
-            "{{{}:{}:{}:{}}}",
-            self.prefix.len(),
-            self.prefix,
-            resource.len(),
-            resource
-        )
+    /// Configures a custom key prefix for lock namespace isolation.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default
+    /// namespace.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, CoordinationError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
+        Ok(self)
     }
 
     fn lock_key(&self, resource: &str) -> String {
-        format!("{}:lease", self.key_base(resource))
+        self.namespace
+            .key(HashTagMode::EntityScoped, resource, "lease")
     }
 
     fn fence_key(&self, resource: &str) -> String {
-        format!("{}:fence", self.key_base(resource))
+        self.namespace
+            .key(HashTagMode::EntityScoped, resource, "fence")
     }
 }
 
@@ -114,24 +158,13 @@ impl DistributedLock for RedisDistributedLock {
 
             let lock_key = self.lock_key(&res);
             let fence_key = self.fence_key(&res);
-            let lease_id = Uuid::new_v4().to_string();
+            let lease_id = rume_foundation::id::uuid_v4().to_string();
 
             // Why: Check contention first, then increment the fencing counter before writing
             // the lease. Because Lua scripts run atomically in Redis, a contended call still
             // returns `nil` without incrementing the counter, and a failed `INCR` (e.g. if
             // the counter key holds a non-integer value) never leaves an orphan lease behind.
-            let script = redis::Script::new(
-                r#"
-                if redis.call('EXISTS', KEYS[1]) == 1 then
-                    return nil
-                end
-                local fence = redis.call('INCR', KEYS[2])
-                redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-                return fence
-                "#,
-            );
-
-            let result: Option<i64> = script
+            let result: Option<i64> = ACQUIRE_LOCK_SCRIPT
                 .key(&lock_key)
                 .key(&fence_key)
                 .arg(&lease_id)
@@ -169,24 +202,7 @@ impl DistributedLock for RedisDistributedLock {
 
             let lock_key = self.lock_key(&guard.resource);
 
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local current = redis.call('GET', KEYS[1])
-                if current == ARGV[1] then
-                    local requested_ttl = tonumber(ARGV[2])
-                    local remaining_ttl = redis.call('PTTL', KEYS[1])
-                    if remaining_ttl < 0 or remaining_ttl < requested_ttl then
-                        redis.call('PEXPIRE', KEYS[1], requested_ttl)
-                    end
-                    return 1
-                else
-                    return 0
-                end
-                "#,
-            );
-
-            let renewed: i64 = script
+            let renewed: i64 = RENEW_LOCK_SCRIPT
                 .key(&lock_key)
                 .arg(&guard.lease_id)
                 .arg(ttl_ms)
@@ -215,19 +231,7 @@ impl DistributedLock for RedisDistributedLock {
 
             let lock_key = self.lock_key(&guard.resource);
 
-            let script = redis::Script::new(
-                r#"
-                local current = redis.call('GET', KEYS[1])
-                if current == ARGV[1] then
-                    redis.call('DEL', KEYS[1])
-                    return 1
-                else
-                    return 0
-                end
-                "#,
-            );
-
-            let released: i64 = script
+            let released: i64 = RELEASE_LOCK_SCRIPT
                 .key(&lock_key)
                 .arg(&guard.lease_id)
                 .invoke_async(&mut *conn)
@@ -251,13 +255,27 @@ mod tests {
     }
 
     #[test]
+    fn try_with_prefix_rejects_invalid_prefixes_instead_of_falling_back() {
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                RedisDistributedLock::new(pool.clone())
+                    .try_with_prefix(bad)
+                    .is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn lock_and_fence_keys_are_disjoint_across_prefixes_and_share_hash_tag() {
-        let cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:6379");
-        let pool = cfg
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("pool");
-        let tenant = RedisDistributedLock::new(pool.clone()).with_prefix("tenant:");
-        let tenant_fence = RedisDistributedLock::new(pool).with_prefix("tenant:fence:");
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        let tenant = RedisDistributedLock::new(pool.clone())
+            .try_with_prefix("tenant:")
+            .expect("valid prefix");
+        let tenant_fence = RedisDistributedLock::new(pool)
+            .try_with_prefix("tenant:fence:")
+            .expect("valid prefix");
 
         let keys = [
             tenant.lock_key("report"),

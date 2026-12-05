@@ -4,7 +4,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use axum::body::{Body, HttpBody};
 use axum::http::Request;
@@ -20,6 +19,52 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::redaction::RedactionConfig;
 use crate::trace_context::{TRACEPARENT, TRACESTATE, TraceContext};
+
+/// Request identity parsed from inbound transport headers.
+///
+/// Both the HTTP [`ObservabilityLayer`] and the gRPC trace interceptor use
+/// [`extract_request_context`] so `traceparent`/`tracestate` and
+/// `x-request-id` are validated identically across transports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    /// Validated W3C [`TraceContext`], when the header was present and well-formed.
+    pub trace: Option<TraceContext>,
+    /// Validated request identifier.
+    pub request_id: Option<RequestId>,
+}
+
+/// Parses W3C `traceparent`/`tracestate` and `x-request-id` from `headers`.
+///
+/// Invalid or absent values yield `None` for that field; callers decide
+/// whether to generate a fresh value.
+pub fn extract_request_context(headers: &HeaderMap) -> RequestContext {
+    let trace = headers
+        .get(&TRACEPARENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|traceparent| TraceContext::is_valid_traceparent(traceparent))
+        .map(|traceparent| {
+            let tracestate = headers
+                .get(&TRACESTATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            TraceContext {
+                traceparent: traceparent.to_string(),
+                tracestate,
+            }
+        });
+
+    let request_id = headers
+        .get(&X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| is_valid_request_id(value))
+        .map(RequestId::from);
+
+    RequestContext { trace, request_id }
+}
 
 struct HeaderMapExtractor<'a>(&'a HeaderMap);
 
@@ -86,13 +131,11 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
-        let request_id = match req.headers().get(&X_REQUEST_ID) {
-            Some(val) => match val.to_str() {
-                Ok(s) if is_valid_request_id(s) => RequestId(s.to_string()),
-                _ => RequestId::generate(),
-            },
-            None => RequestId::generate(),
-        };
+        let request_context = extract_request_context(req.headers());
+        let request_id = request_context
+            .request_id
+            .clone()
+            .unwrap_or_else(RequestId::generate);
 
         // Why: extract into an explicit empty `opentelemetry::Context::new()` while temporarily
         // attaching `Context::new()` as current. In `opentelemetry 0.33`,
@@ -110,21 +153,7 @@ where
         };
         let parent_cx = if propagated_cx.span().span_context().is_valid() {
             propagated_cx
-        } else if let Some(tp) = req
-            .headers()
-            .get(&TRACEPARENT)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| TraceContext::is_valid_traceparent(s))
-        {
-            let tracestate = req
-                .headers()
-                .get(&TRACESTATE)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
-            let incoming_tc = TraceContext {
-                traceparent: tp.to_string(),
-                tracestate,
-            };
+        } else if let Some(incoming_tc) = request_context.trace.as_ref() {
             incoming_tc.apply_to_otel_context(&propagated_cx)
         } else {
             propagated_cx
@@ -192,7 +221,7 @@ where
 
         Box::pin(
             async move {
-                let start = Instant::now();
+                let start = rume_foundation::time::monotonic_now();
 
                 // Why: emit redacted request/response header debug events inside the instrumented
                 // async block so they attach to the `http_request` span, and never buffer request
@@ -217,7 +246,8 @@ where
                     tracing::debug!(headers = ?redacted_headers, "http response headers");
                 }
 
-                let elapsed = start.elapsed();
+                let elapsed =
+                    rume_foundation::time::monotonic_now().saturating_duration_since(start);
                 let latency_ms = elapsed.as_millis() as u64;
                 let status = response.status();
 

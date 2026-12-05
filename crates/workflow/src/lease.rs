@@ -1,0 +1,209 @@
+//! Shared lease heartbeat guard for long-running durable work.
+//!
+//! [`LeaseHeartbeatGuard`] renews an owned lease in the background at one
+//! third of its TTL. When renewal reports the lease lost it flips a watch
+//! channel, and [`run_cancellable`] drops in-flight work instead of letting it
+//! commit under a stale lease.
+
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// Renews a lease and reports whether it is still held.
+pub trait LeaseRenewer: Send + Sync + 'static {
+    /// Transient renewal error type.
+    type Error: std::fmt::Display + Send;
+
+    /// Lease lifetime; renewal runs at one third of it.
+    fn lease_ttl(&self) -> Duration;
+
+    /// Attempts one renewal. `Ok(false)` means the lease was lost.
+    fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+}
+
+/// Background lease renewal guard.
+///
+/// Aborts its renewal task when dropped, so completed work never keeps
+/// renewing a lease it no longer owns.
+pub struct LeaseHeartbeatGuard {
+    lost_rx: watch::Receiver<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl LeaseHeartbeatGuard {
+    /// Starts renewing `renewer`'s lease at one third of its TTL (minimum 50ms).
+    pub fn spawn<R: LeaseRenewer>(renewer: R) -> Self {
+        let interval = (renewer.lease_ttl() / 3).max(Duration::from_millis(50));
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick so the first renewal waits one interval.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match renewer.renew().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Why: an explicit loss is final; signal cancellation before
+                        // stopping so in-flight work is dropped, while transient
+                        // renewal errors retry on the next tick.
+                        let _ = lost_tx.send(true);
+                        tracing::warn!("lease lost; cancelling in-flight work");
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "transient error renewing lease; retrying on next tick"
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            lost_rx,
+            task: Some(task),
+        }
+    }
+
+    /// Returns a receiver that becomes `true` when the lease is lost.
+    pub fn lost(&self) -> watch::Receiver<bool> {
+        self.lost_rx.clone()
+    }
+
+    /// Whether the lease has already been reported lost.
+    pub fn is_lost(&self) -> bool {
+        *self.lost_rx.borrow()
+    }
+
+    /// Consumes the guard, returning its loss receiver and renewal task handle.
+    ///
+    /// The caller becomes responsible for aborting the task; the guard's own
+    /// `Drop` no longer aborts it.
+    pub fn into_parts(mut self) -> (watch::Receiver<bool>, Option<JoinHandle<()>>) {
+        (self.lost_rx.clone(), self.task.take())
+    }
+}
+
+impl Drop for LeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Runs `fut` unless `lost` reports lease loss first.
+///
+/// When the lease is lost, `fut` is dropped (cancelled) and `None` is
+/// returned. A dropped sender (guard already gone) is not a loss.
+pub async fn run_cancellable<F, T>(fut: F, lost: Option<&watch::Receiver<bool>>) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let Some(rx) = lost else {
+        return Some(fut.await);
+    };
+    let mut rx = rx.clone();
+    if *rx.borrow() {
+        return None;
+    }
+    tokio::pin!(fut);
+    let lost = tokio::select! {
+        biased;
+        res = rx.wait_for(|&lost| lost) => res.is_ok(),
+        outcome = &mut fut => return Some(outcome),
+    };
+    if lost { None } else { Some(fut.await) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct FakeRenewer {
+        ttl: Duration,
+        results: Arc<std::sync::Mutex<Vec<Result<bool, &'static str>>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeRenewer {
+        fn new(results: Vec<Result<bool, &'static str>>) -> Self {
+            Self {
+                ttl: Duration::from_millis(150),
+                results: Arc::new(std::sync::Mutex::new(results)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl LeaseRenewer for FakeRenewer {
+        type Error = &'static str;
+
+        fn lease_ttl(&self) -> Duration {
+            self.ttl
+        }
+
+        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.results.lock().unwrap().pop().unwrap_or(Ok(true));
+            async move { next }
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_loss_cancels_in_flight_work() {
+        let guard = LeaseHeartbeatGuard::spawn(FakeRenewer::new(vec![Ok(false)]));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&finished);
+        let lost = guard.lost();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_cancellable(
+                async move {
+                    std::future::pending::<()>().await;
+                    flag.fetch_add(1, Ordering::SeqCst);
+                },
+                Some(&lost),
+            ),
+        )
+        .await
+        .expect("lease loss must cancel the pending work");
+
+        assert!(outcome.is_none());
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
+        assert!(guard.is_lost());
+    }
+
+    #[tokio::test]
+    async fn transient_renewal_errors_retry_until_loss() {
+        let renewer = FakeRenewer::new(vec![Ok(false), Err("blip"), Ok(true)]);
+        let calls = Arc::clone(&renewer.calls);
+        let guard = LeaseHeartbeatGuard::spawn(renewer);
+
+        // Order is popped from the end: Ok(true), Err, Ok(false).
+        let lost = guard.lost();
+        let lost = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut lost = lost;
+            lost.wait_for(|&lost| lost).await.is_ok()
+        })
+        .await
+        .expect("lease is eventually lost");
+        assert!(lost);
+        assert!(calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn completing_work_is_not_cancelled() {
+        let outcome = run_cancellable(async { 7 }, None).await;
+        assert_eq!(outcome, Some(7));
+    }
+}

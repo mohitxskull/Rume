@@ -10,8 +10,7 @@ pub mod jobs;
 pub mod mailer;
 pub mod outbox;
 pub mod pubsub;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-mod sql_row;
+pub mod sql;
 pub mod webhooks;
 
 #[cfg(test)]
@@ -103,7 +102,7 @@ mod tests {
                     tenant_id: None,
                     assigned_worker: None,
                     lease_token: None,
-                    available_at: std::time::Instant::now(),
+                    available_at: rume_foundation::time::monotonic_now(),
                     lease_duration: std::time::Duration::from_secs(30),
                     trace_context: job_ctx.trace_context,
                 };

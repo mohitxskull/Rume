@@ -259,66 +259,70 @@ async fn e2e_from_row_dynamic_query_and_pagination_over_http() {
 
 #[tokio::test]
 async fn e2e_read_write_pool_routing_and_ryow_fallback() {
-    let primary = setup_sqlite_pool("primary").await;
-    let replica = setup_sqlite_pool("replica").await;
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        let primary = setup_sqlite_pool("primary").await;
+        let replica = setup_sqlite_pool("replica").await;
 
-    primary
-        .execute("CREATE TABLE markers (source TEXT NOT NULL)")
-        .await
-        .unwrap();
-    primary
-        .execute("INSERT INTO markers (source) VALUES ('primary')")
-        .await
-        .unwrap();
+        primary
+            .execute("CREATE TABLE markers (source TEXT NOT NULL)")
+            .await
+            .unwrap();
+        primary
+            .execute("INSERT INTO markers (source) VALUES ('primary')")
+            .await
+            .unwrap();
 
-    replica
-        .execute("CREATE TABLE markers (source TEXT NOT NULL)")
-        .await
-        .unwrap();
-    replica
-        .execute("INSERT INTO markers (source) VALUES ('replica')")
-        .await
-        .unwrap();
+        replica
+            .execute("CREATE TABLE markers (source TEXT NOT NULL)")
+            .await
+            .unwrap();
+        replica
+            .execute("INSERT INTO markers (source) VALUES ('replica')")
+            .await
+            .unwrap();
 
-    let rw = ReadWritePool::new(
-        primary,
-        vec![replica],
-        ReadWriteConfig::default().with_ryow_window(Duration::from_millis(80)),
-    );
+        let rw = ReadWritePool::new(
+            primary,
+            vec![replica],
+            ReadWriteConfig::default().with_ryow_window(Duration::from_millis(80)),
+        );
 
-    // Before any write, reads route to the replica.
-    let row_before = rw
-        .fetch_one("SELECT source FROM markers", &[])
-        .await
-        .expect("read from replica before write");
-    assert_eq!(row_before.get::<String>("source").unwrap(), "replica");
+        // Before any write, reads route to the replica.
+        let row_before = rw
+            .fetch_one("SELECT source FROM markers", &[])
+            .await
+            .expect("read from replica before write");
+        assert_eq!(row_before.get::<String>("source").unwrap(), "replica");
 
-    // A write on ReadWritePool routes to primary and activates the RYOW window.
-    rw.execute("INSERT INTO markers (source) VALUES ('primary-write')")
-        .await
-        .expect("write to primary");
-    assert!(rw.is_within_ryow_window());
+        // A write on ReadWritePool routes to primary and activates the RYOW window.
+        rw.execute("INSERT INTO markers (source) VALUES ('primary-write')")
+            .await
+            .expect("write to primary");
+        assert!(rw.is_within_ryow_window());
 
-    let rows_during_ryow = rw
-        .fetch_all("SELECT source FROM markers ORDER BY source", &[])
-        .await
-        .expect("read from primary during RYOW window");
-    let sources: Vec<String> = rows_during_ryow
-        .iter()
-        .map(|r| r.get::<String>("source").unwrap())
-        .collect();
-    assert_eq!(sources, vec!["primary", "primary-write"]);
+        let rows_during_ryow = rw
+            .fetch_all("SELECT source FROM markers ORDER BY source", &[])
+            .await
+            .expect("read from primary during RYOW window");
+        let sources: Vec<String> = rows_during_ryow
+            .iter()
+            .map(|r| r.get::<String>("source").unwrap())
+            .collect();
+        assert_eq!(sources, vec!["primary", "primary-write"]);
 
-    // After the RYOW window expires, reads route back to the replica.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(120)).await;
-    tokio::time::resume();
-    assert!(!rw.is_within_ryow_window());
-    let row_after = rw
-        .fetch_one("SELECT source FROM markers", &[])
-        .await
-        .expect("read from replica after RYOW window");
-    assert_eq!(row_after.get::<String>("source").unwrap(), "replica");
+        // After the RYOW window expires, reads route back to the replica.
+        clock.advance(Duration::from_millis(120));
+        assert!(!rw.is_within_ryow_window());
+        let row_after = rw
+            .fetch_one("SELECT source FROM markers", &[])
+            .await
+            .expect("read from replica after RYOW window");
+        assert_eq!(row_after.get::<String>("source").unwrap(), "replica");
+    })
+    .await;
 }
 
 #[tokio::test]

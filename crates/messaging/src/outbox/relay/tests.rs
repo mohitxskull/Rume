@@ -63,13 +63,13 @@ async fn try_drain_before_start_retains_shutdown_signal() {
 
     assert!(relay.try_drain(Duration::from_secs(1)).await.unwrap());
 
-    let handle = relay.start_with_config();
-    tokio::time::timeout(Duration::from_secs(2), handle)
-        .await
-        .expect("relay loop started after try_drain must exit immediately")
-        .expect("relay task must not panic");
-
+    // Start the sweeper first: both loops observe the latched shutdown and exit.
     let sweeper = relay.start_sweeper(OutboxSweeperConfig::default());
+    let handle = relay.start();
+    assert!(
+        handle.shutdown(Duration::from_secs(2)).await,
+        "relay loop started after try_drain must exit immediately"
+    );
     tokio::time::timeout(Duration::from_secs(2), sweeper)
         .await
         .expect("sweeper started after try_drain must exit immediately")
@@ -605,4 +605,16 @@ async fn finalized_flag_suppresses_spurious_lease_loss_from_late_heartbeat_error
         .expect("poll must succeed");
     assert_eq!(poll.published, 1);
     assert_eq!(poll.failed_transitions, 0);
+}
+
+#[tokio::test]
+async fn outbox_relay_handle_shutdown_drains_and_joins_under_one_budget() {
+    let repo = Arc::new(NoopOutboxRepo);
+    let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });
+
+    let handle = relay.start_with_interval(Duration::from_millis(10));
+    assert!(
+        handle.shutdown(Duration::from_secs(1)).await,
+        "handle shutdown must drain the empty outbox and join the poll loop"
+    );
 }

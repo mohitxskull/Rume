@@ -1,0 +1,66 @@
+//! Supervising handle for a started [`OutboxRelay`] polling loop.
+
+use std::time::Duration;
+
+use crate::outbox::repository::OutboxRepository;
+
+use super::engine::{DrainOutcome, OutboxRelay};
+
+/// Handle to a spawned [`OutboxRelay`] polling loop.
+///
+/// Encapsulates the two-phase shutdown the old detached [`tokio::task::JoinHandle`]
+/// could not: stop polling, drain pending messages, join the loop - all within one
+/// timeout budget.
+#[derive(Debug)]
+pub struct OutboxRelayHandle<R: OutboxRepository> {
+    relay: OutboxRelay<R>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<R: OutboxRepository> OutboxRelayHandle<R> {
+    pub(super) fn new(relay: OutboxRelay<R>, task: tokio::task::JoinHandle<()>) -> Self {
+        Self { relay, task }
+    }
+
+    /// Returns the join handle of the background polling loop.
+    pub fn task(&self) -> &tokio::task::JoinHandle<()> {
+        &self.task
+    }
+
+    /// Returns the relay this handle supervises (for status or health checks).
+    pub fn relay(&self) -> &OutboxRelay<R> {
+        &self.relay
+    }
+
+    /// Stops polling, drains pending messages, and joins the loop within one `timeout` budget.
+    ///
+    /// Returns `true` only when the outbox drained and the polling loop joined cleanly.
+    pub async fn shutdown(self, timeout: Duration) -> bool {
+        self.shutdown_outcome(timeout).await.is_drained()
+    }
+
+    /// Same as [`Self::shutdown`] but preserves the drain outcome and any fatal error.
+    pub async fn shutdown_outcome(self, timeout: Duration) -> DrainOutcome {
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let drain = self
+            .relay
+            .try_drain_outcome(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await;
+
+        // Why: one absolute deadline shared by drain and join, so a slow drain can never
+        // make the caller wait `timeout` twice.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let joined = if remaining.is_zero() {
+            self.task.is_finished()
+        } else {
+            tokio::time::timeout(remaining, self.task).await.is_ok()
+        };
+
+        match (drain, joined) {
+            (Err(err), _) => DrainOutcome::Failed(err),
+            (Ok(outcome), true) => outcome,
+            (Ok(_), false) => DrainOutcome::TimedOut,
+        }
+    }
+}

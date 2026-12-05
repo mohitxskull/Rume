@@ -13,6 +13,7 @@ async fn start_redis_coordination() -> (
 ) {
     let node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
+    let pool = rume::redis::RedisPool::new(pool);
     let lock = RedisDistributedLock::new(pool.clone());
     let elector = RedisLeaderElector::new(pool);
     (node, lock, elector)

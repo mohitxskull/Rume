@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use uuid::Uuid;
-
 use crate::jobs::error::JobError;
 use crate::jobs::job::{Job, RawJob};
 use crate::jobs::queue::JobQueue;
@@ -91,7 +89,7 @@ impl BatchBuilder {
             None => (None, None),
         };
         let batch = JobBatch {
-            id: BatchId(Uuid::new_v4().to_string()),
+            id: BatchId(rume_foundation::id::uuid_v4().to_string()),
             name: self.name,
             total_jobs: total,
             pending_jobs: total,

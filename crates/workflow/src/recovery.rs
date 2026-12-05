@@ -11,7 +11,7 @@
 //! scheduling failure.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -51,7 +51,7 @@ pub struct WorkflowRecovery<S: Store> {
     lease: Duration,
     limit: usize,
     interval: Duration,
-    status: Arc<Mutex<RuntimeStatus>>,
+    status: watch::Sender<RuntimeStatus>,
 }
 
 impl<S: Store> WorkflowRecovery<S> {
@@ -63,7 +63,10 @@ impl<S: Store> WorkflowRecovery<S> {
             lease: DEFAULT_RECOVERY_LEASE,
             limit: DEFAULT_RECOVERY_LIMIT,
             interval: DEFAULT_RECOVERY_INTERVAL,
-            status: Arc::new(Mutex::new(RuntimeStatus::Running)),
+            status: {
+                let (status, _) = watch::channel(RuntimeStatus::Running);
+                status
+            },
         }
     }
 
@@ -103,7 +106,10 @@ impl<S: Store> WorkflowRecovery<S> {
         };
 
         for run in due {
-            let job = AdvanceJob::new(run.id.clone(), run.name.clone());
+            let mut job = AdvanceJob::new(run.id.clone(), run.name.clone());
+            if let Some(tenant) = &run.tenant_id {
+                job = job.with_tenant(tenant.clone());
+            }
             match self.scheduler.schedule(job, Duration::ZERO).await {
                 Ok(()) => report.scheduled += 1,
                 Err(_message) => report.failed += 1,
@@ -128,10 +134,7 @@ impl<S: Store> WorkflowRecovery<S> {
                 Ok(_) => RuntimeStatus::Running,
                 Err(_) => RuntimeStatus::Failed("workflow recovery pass failed".to_string()),
             };
-            *self
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = next_status;
+            self.status.send_replace(next_status);
 
             tokio::select! {
                 biased;
@@ -140,10 +143,7 @@ impl<S: Store> WorkflowRecovery<S> {
             }
         }
 
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = RuntimeStatus::Stopped;
+        self.status.send_replace(RuntimeStatus::Stopped);
     }
 }
 
@@ -155,7 +155,7 @@ impl<S: Store> Clone for WorkflowRecovery<S> {
             lease: self.lease,
             limit: self.limit,
             interval: self.interval,
-            status: Arc::clone(&self.status),
+            status: self.status.clone(),
         }
     }
 }
@@ -183,36 +183,42 @@ impl<S: Store> RuntimeService for WorkflowRecovery<S> {
     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
         let recovery = self.clone();
         Box::pin(async move {
-            *recovery
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = RuntimeStatus::Running;
+            recovery.status.send_replace(RuntimeStatus::Running);
+            let status_rx = recovery.status.subscribe();
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let join = tokio::spawn(async move { recovery.run_loop(shutdown_rx).await });
+            let guard = rume_foundation::runtime::RuntimeTaskGuard::new(
+                recovery.status.clone(),
+                shutdown_rx.clone(),
+            );
+            let join = tokio::spawn(async move {
+                let _guard = guard;
+                recovery.run_loop(shutdown_rx).await;
+            });
 
-            Ok(RuntimeHandle::new("workflow-recovery", move |timeout| {
-                Box::pin(async move {
-                    let _ = shutdown_tx.send(true);
-                    let mut join = join;
-                    match tokio::time::timeout(timeout, &mut join).await {
-                        Ok(Ok(())) => true,
-                        Ok(Err(_)) => false,
-                        Err(_) => {
-                            join.abort();
-                            let _ = join.await;
-                            false
+            Ok(RuntimeHandle::monitored(
+                "workflow-recovery",
+                move |timeout| {
+                    Box::pin(async move {
+                        let _ = shutdown_tx.send(true);
+                        let mut join = join;
+                        match tokio::time::timeout(timeout, &mut join).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(_)) => false,
+                            Err(_) => {
+                                join.abort();
+                                let _ = join.await;
+                                false
+                            }
                         }
-                    }
-                })
-            }))
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 
     fn status(&self) -> RuntimeStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.status.borrow().clone()
     }
 }
 
@@ -321,6 +327,43 @@ mod tests {
             .expect("commit");
     }
 
+    async fn seed_tenant(
+        store: &InMemoryStore,
+        id: &str,
+        tenant: &str,
+        wake_at: i64,
+        created: i64,
+    ) {
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: RunId::from(id),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(created),
+                },
+                tenant,
+            )
+            .await
+            .expect("create");
+        store
+            .commit_for_tenant(
+                &RunId::from(id),
+                tenant,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Sleeping,
+                    wake_at: Some(at(wake_at)),
+                    output: None,
+                    error: None,
+                    lease_token: None,
+                    updated_at: at(created),
+                },
+            )
+            .await
+            .expect("commit");
+    }
+
     fn recovery(
         store: InMemoryStore,
         scheduler: &Arc<RecordingScheduler>,
@@ -354,6 +397,23 @@ mod tests {
         let second = recovery.run_once(at(210)).await.expect("pass");
         assert_eq!(second, RecoveryReport::default());
         assert_eq!(scheduler.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tenant_run_is_claimed_and_scheduled_with_its_tenant() {
+        let store = InMemoryStore::new();
+        seed_tenant(&store, "run-1", "acme", 100, 10).await;
+        let scheduler = Arc::new(RecordingScheduler::default());
+        let recovery = recovery(store, &scheduler).with_lease(Duration::from_secs(30));
+
+        let report = recovery.run_once(at(200)).await.expect("pass");
+        assert_eq!(report.claimed, 1);
+        assert_eq!(report.scheduled, 1);
+        assert_eq!(
+            scheduler.jobs()[0].0.tenant.as_deref(),
+            Some("acme"),
+            "recovery must hand the owning tenant to the advance job"
+        );
     }
 
     #[tokio::test]

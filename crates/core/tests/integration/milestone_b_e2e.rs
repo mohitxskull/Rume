@@ -52,7 +52,9 @@ async fn setup_auth_sqlite() -> Arc<SqliteBackend> {
             .await
             .expect("create in-memory sqlite backend"),
     );
-    let migrator = Migrator::new().with_rume_auth("sqlite");
+    let migrator = Migrator::new().add_migrations(rume::persistence::migration::auth_migrations(
+        rume::persistence::SqlDialect::Sqlite,
+    ));
     let summary = migrator
         .run_pending(backend.as_ref())
         .await
@@ -102,117 +104,126 @@ fn sign_rs256_jwt(key: &SigningKey<Sha256>, kid: &str, claims: &serde_json::Valu
 
 #[tokio::test(start_paused = true)]
 async fn e2e_jwt_jwks_bearer_auth_and_kid_rotation_over_http() {
-    struct RotatingJwksFetcher {
-        calls: AtomicUsize,
-        sets: Vec<JwkSet>,
-    }
-
-    impl JwksFetcher for RotatingJwksFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, rume::auth::AuthError>> {
-            Box::pin(async move {
-                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-                let set = self
-                    .sets
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| self.sets.last().unwrap().clone());
-                Ok(set)
-            })
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        struct RotatingJwksFetcher {
+            calls: AtomicUsize,
+            sets: Vec<JwkSet>,
         }
-    }
 
-    let now = now_epoch_secs();
-    let (jwk1, key1) = generate_rs256_jwk_and_key("kid-1");
-    let (jwk2, key2) = generate_rs256_jwk_and_key("kid-2");
-
-    let fetcher = Arc::new(RotatingJwksFetcher {
-        calls: AtomicUsize::new(0),
-        sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
-    });
-
-    struct SharedFetcher(Arc<RotatingJwksFetcher>);
-    impl JwksFetcher for SharedFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<rume::auth::JwkSet, rume::auth::AuthError>> {
-            self.0.fetch_jwks()
+        impl JwksFetcher for RotatingJwksFetcher {
+            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, rume::auth::AuthError>> {
+                Box::pin(async move {
+                    let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                    let set = self
+                        .sets
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| self.sets.last().unwrap().clone());
+                    Ok(set)
+                })
+            }
         }
-    }
 
-    let cfg = JwtValidationConfig {
-        allowed_algorithms: BTreeSet::from([JwtAlgorithm::Rs256]),
-        expected_issuers: vec!["https://idp.rume.test".into()],
-        expected_audiences: vec!["rume-api".into()],
-        ..Default::default()
-    };
+        let now = now_epoch_secs();
+        let (jwk1, key1) = generate_rs256_jwk_and_key("kid-1");
+        let (jwk2, key2) = generate_rs256_jwk_and_key("kid-2");
 
-    let verifier = JwtVerifier::from_jwks_fetcher(
-        SharedFetcher(Arc::clone(&fetcher)),
-        cfg,
-        Duration::from_secs(300),
-        Duration::from_secs(30),
-    )
-    .expect("construct JwtVerifier from JWKS fetcher");
+        let fetcher = Arc::new(RotatingJwksFetcher {
+            calls: AtomicUsize::new(0),
+            sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
+        });
 
-    let scheme = BearerTokenScheme::from_jwt_verifier(verifier, JwtClaimsMapper::default());
-    let router = rume::routing::Router::new()
-        .route(
-            "/me",
-            get(|Authenticated(user): Authenticated<AuthUser>| async move {
-                Json(serde_json::json!({
-                    "id": user.id,
-                    "tenant_id": user.tenant_id,
-                    "roles": user.roles,
-                }))
-            }),
+        struct SharedFetcher(Arc<RotatingJwksFetcher>);
+        impl JwksFetcher for SharedFetcher {
+            fn fetch_jwks(
+                &self,
+            ) -> BoxFuture<'_, Result<rume::auth::JwkSet, rume::auth::AuthError>> {
+                self.0.fetch_jwks()
+            }
+        }
+
+        let cfg = JwtValidationConfig {
+            allowed_algorithms: BTreeSet::from([JwtAlgorithm::Rs256]),
+            expected_issuers: vec!["https://idp.rume.test".into()],
+            expected_audiences: vec!["rume-api".into()],
+            ..Default::default()
+        };
+
+        let verifier = JwtVerifier::from_jwks_fetcher(
+            SharedFetcher(Arc::clone(&fetcher)),
+            cfg,
+            Duration::from_secs(300),
+            Duration::from_secs(30),
         )
-        .layer(AuthLayer::required().scheme(scheme));
+        .expect("construct JwtVerifier from JWKS fetcher");
 
-    let app = TestApp::new(router);
+        let scheme = BearerTokenScheme::from_jwt_verifier(verifier, JwtClaimsMapper::default());
+        let router = rume::routing::Router::new()
+            .route(
+                "/me",
+                get(|Authenticated(user): Authenticated<AuthUser>| async move {
+                    Json(serde_json::json!({
+                        "id": user.id,
+                        "tenant_id": user.tenant_id,
+                        "roles": user.roles,
+                    }))
+                }),
+            )
+            .layer(AuthLayer::required().scheme(scheme));
 
-    let claims = serde_json::json!({
-        "sub": "user-jwt-1",
-        "iss": "https://idp.rume.test",
-        "aud": "rume-api",
-        "exp": now + 600,
-        "tenant_id": "tenant-alpha",
-        "roles": ["admin"],
-    });
+        let app = TestApp::new(router);
 
-    // 1. Token signed with kid-1 succeeds and triggers initial JWKS fetch.
-    let tok1 = sign_rs256_jwt(&key1, "kid-1", &claims);
-    let req1 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok1}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp1 = app.request(req1).await;
-    assert_eq!(resp1.status(), StatusCode::OK);
-    let body1: serde_json::Value = serde_json::from_str(&TestApp::body_text(resp1).await).unwrap();
-    assert_eq!(body1["id"], "user-jwt-1");
-    assert_eq!(body1["tenant_id"], "tenant-alpha");
-    assert_eq!(body1["roles"][0], "admin");
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        let claims = serde_json::json!({
+            "sub": "user-jwt-1",
+            "iss": "https://idp.rume.test",
+            "aud": "rume-api",
+            "exp": now + 600,
+            "tenant_id": "tenant-alpha",
+            "roles": ["admin"],
+        });
 
-    // 2. Advance past min_refresh_interval (30s) and send token with rotated kid-2.
-    tokio::time::advance(Duration::from_secs(31)).await;
-    let tok2 = sign_rs256_jwt(&key2, "kid-2", &claims);
-    let req2 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok2}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp2 = app.request(req2).await;
-    assert_eq!(resp2.status(), StatusCode::OK);
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // 1. Token signed with kid-1 succeeds and triggers initial JWKS fetch.
+        let tok1 = sign_rs256_jwt(&key1, "kid-1", &claims);
+        let req1 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok1}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = app.request(req1).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1: serde_json::Value =
+            serde_json::from_str(&TestApp::body_text(resp1).await).unwrap();
+        assert_eq!(body1["id"], "user-jwt-1");
+        assert_eq!(body1["tenant_id"], "tenant-alpha");
+        assert_eq!(body1["roles"][0], "admin");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 
-    // 3. Unknown kid -> 401 Unauthorized.
-    let tok_unknown = sign_rs256_jwt(&key2, "kid-unknown", &claims);
-    let req3 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok_unknown}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp3 = app.request(req3).await;
-    assert_eq!(resp3.status(), StatusCode::UNAUTHORIZED);
+        // 2. Advance past min_refresh_interval (30s) and send token with rotated kid-2.
+        clock.advance(Duration::from_secs(31));
+        let tok2 = sign_rs256_jwt(&key2, "kid-2", &claims);
+        let req2 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok2}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = app.request(req2).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
+        // 3. Unknown kid -> 401 Unauthorized.
+        let tok_unknown = sign_rs256_jwt(&key2, "kid-unknown", &claims);
+        let req3 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok_unknown}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp3 = app.request(req3).await;
+        assert_eq!(resp3.status(), StatusCode::UNAUTHORIZED);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -706,17 +717,17 @@ async fn e2e_saml_xmldsig_rsa_sha256_and_async_replay_protection() {
     assert!(assertion.is_signature_verified());
     assert_eq!(assertion.subject, "alice@rume.test");
 
-    let cfg = SamlValidationConfig {
-        expected_audience: Some("https://sp.rume.test"),
-        expected_issuer: Some("https://idp.rume.test"),
-        expected_destination: Some("https://sp.rume.test/acs"),
-        expected_recipient: Some("https://sp.rume.test/acs"),
-        expected_in_response_to: Some("_req_e2e"),
-        clock_skew_secs: 10,
-        ..Default::default()
-    };
-    let async_cache =
-        SyncReplayCacheAdapter::new(Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30)));
+    let replay_cache = Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30));
+    let cfg = SamlValidationConfig::new(
+        "https://sp.rume.test",
+        "https://idp.rume.test",
+        "https://sp.rume.test/acs",
+        replay_cache.as_ref(),
+    )
+    .with_destination("https://sp.rume.test/acs")
+    .with_in_response_to("_req_e2e")
+    .with_clock_skew(10);
+    let async_cache = SyncReplayCacheAdapter::new(replay_cache.clone());
 
     // First validation succeeds.
     SamlParser::validate_browser_sso_async(&assertion, 500, &cfg, &async_cache)

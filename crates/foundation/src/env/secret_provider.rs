@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::time::{MonotonicInstant, monotonic_now};
+
 use parking_lot::RwLock;
 use secrecy::SecretString;
 use thiserror::Error;
-use tokio::time::Instant;
 
 /// Pinned boxed future returned by async [`SecretProvider`] operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -65,8 +66,7 @@ pub trait SecretProvider: Send + Sync + 'static {
 
 #[derive(Clone)]
 enum EnvSource {
-    System,
-    Map(BTreeMap<String, SecretString>),
+    Snapshot(BTreeMap<String, SecretString>),
 }
 
 /// [`SecretProvider`] backed by process environment variables or an explicit
@@ -79,11 +79,28 @@ pub struct EnvSecretProvider {
 }
 
 impl EnvSecretProvider {
-    /// Creates a provider that reads from `std::env::var`.
-    pub fn system() -> Self {
+    /// Snapshots the process environment into a provider.
+    ///
+    /// This is the explicit process boundary: lookups never read
+    /// `std::env::var` again, so later environment mutation cannot change what
+    /// the provider returns.
+    pub fn from_env() -> Self {
+        let snapshot = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.into_string().ok()?,
+                    SecretString::from(value.into_string().ok()?),
+                ))
+            })
+            .collect();
         Self {
-            source: EnvSource::System,
+            source: EnvSource::Snapshot(snapshot),
         }
+    }
+
+    /// Alias for [`Self::from_env`] retained for compatibility.
+    pub fn system() -> Self {
+        Self::from_env()
     }
 
     /// Creates a hermetic provider backed by an in-memory map of key/secret pairs.
@@ -98,28 +115,25 @@ impl EnvSecretProvider {
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
         Self {
-            source: EnvSource::Map(map),
+            source: EnvSource::Snapshot(map),
         }
     }
 }
 
 impl Default for EnvSecretProvider {
+    /// Snapshots the process environment (see [`Self::from_env`]).
     fn default() -> Self {
-        Self::system()
+        Self::from_env()
     }
 }
 
 impl fmt::Debug for EnvSecretProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.source {
-            EnvSource::System => f
-                .debug_struct("EnvSecretProvider")
-                .field("source", &"system")
-                .finish(),
-            EnvSource::Map(map) => {
+            EnvSource::Snapshot(map) => {
                 let keys: Vec<&str> = map.keys().map(String::as_str).collect();
                 f.debug_struct("EnvSecretProvider")
-                    .field("source", &"map")
+                    .field("source", &"snapshot")
                     .field("keys", &keys)
                     .finish()
             }
@@ -134,13 +148,7 @@ impl SecretProvider for EnvSecretProvider {
     ) -> BoxFuture<'a, Result<SecretString, SecretProviderError>> {
         Box::pin(async move {
             match &self.source {
-                EnvSource::System => {
-                    let val = std::env::var(key).map_err(|_| SecretProviderError::NotFound {
-                        key: key.to_string(),
-                    })?;
-                    Ok(SecretString::from(val))
-                }
-                EnvSource::Map(map) => {
+                EnvSource::Snapshot(map) => {
                     map.get(key)
                         .cloned()
                         .ok_or_else(|| SecretProviderError::NotFound {
@@ -166,7 +174,7 @@ impl SecretProvider for EnvSecretProvider {
 #[derive(Clone)]
 struct CachedEntry {
     value: SecretString,
-    expires_at: Instant,
+    expires_at: MonotonicInstant,
 }
 
 impl fmt::Debug for CachedEntry {
@@ -241,7 +249,7 @@ impl SecretProvider for CachedSecretProvider {
         key: &'a str,
     ) -> BoxFuture<'a, Result<SecretString, SecretProviderError>> {
         Box::pin(async move {
-            let now = Instant::now();
+            let now = monotonic_now();
             if !self.ttl.is_zero()
                 && let Some(entry) = self.cache.read().get(key)
                 && now < entry.expires_at
@@ -257,7 +265,7 @@ impl SecretProvider for CachedSecretProvider {
             if !self.ttl.is_zero() {
                 let mut cache = self.cache.write();
                 if self.generation.load(Ordering::Acquire) == observed_gen
-                    && let Some(expires_at) = Instant::now().checked_add(self.ttl)
+                    && let Some(expires_at) = monotonic_now().checked_add(self.ttl)
                 {
                     cache.insert(
                         key.to_string(),
@@ -283,7 +291,7 @@ impl SecretProvider for CachedSecretProvider {
                         let mut cache = self.cache.write();
                         self.generation.fetch_add(1, Ordering::AcqRel);
                         if !self.ttl.is_zero()
-                            && let Some(expires_at) = Instant::now().checked_add(self.ttl)
+                            && let Some(expires_at) = monotonic_now().checked_add(self.ttl)
                         {
                             cache.insert(
                                 key.to_string(),
@@ -527,51 +535,57 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cached_secret_provider_respects_ttl_and_invokes_rotation_callback() {
-        let inner = Arc::new(RotatingMockProvider::new());
-        let rotated_keys = Arc::new(RwLock::new(Vec::<String>::new()));
-        let rotated_keys_cb = Arc::clone(&rotated_keys);
+        let clock = Arc::new(crate::time::TestClock::frozen_at(
+            chrono::DateTime::from_timestamp(0, 0).expect("valid instant"),
+        ));
+        crate::time::scope(clock.clone(), async {
+            let inner = Arc::new(RotatingMockProvider::new());
+            let rotated_keys = Arc::new(RwLock::new(Vec::<String>::new()));
+            let rotated_keys_cb = Arc::clone(&rotated_keys);
 
-        let provider = CachedSecretProvider::new(inner.clone(), Duration::from_millis(40))
-            .with_on_rotation(move |key| {
-                rotated_keys_cb.write().push(key.to_string());
-            });
+            let provider = CachedSecretProvider::new(inner.clone(), Duration::from_millis(40))
+                .with_on_rotation(move |key| {
+                    rotated_keys_cb.write().push(key.to_string());
+                });
 
-        // First fetch hits inner provider.
-        let s1 = provider.get_secret("db_pass").await.unwrap();
-        assert_eq!(s1.expose_secret(), "db_pass-v1-supersecret");
-        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+            // First fetch hits inner provider.
+            let s1 = provider.get_secret("db_pass").await.unwrap();
+            assert_eq!(s1.expose_secret(), "db_pass-v1-supersecret");
+            assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
 
-        // Second fetch within TTL hits cache without calling inner.
-        let s2 = provider.get_secret("db_pass").await.unwrap();
-        assert_eq!(s2.expose_secret(), "db_pass-v1-supersecret");
-        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+            // Second fetch within TTL hits cache without calling inner.
+            let s2 = provider.get_secret("db_pass").await.unwrap();
+            assert_eq!(s2.expose_secret(), "db_pass-v1-supersecret");
+            assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
 
-        // Debug output must never leak secret values.
-        let debug_repr = format!("{provider:?}");
-        assert!(!debug_repr.contains("supersecret"));
-        assert!(debug_repr.contains("db_pass"));
+            // Debug output must never leak secret values.
+            let debug_repr = format!("{provider:?}");
+            assert!(!debug_repr.contains("supersecret"));
+            assert!(debug_repr.contains("db_pass"));
 
-        // Explicit invalidation forces reload.
-        provider.invalidate("db_pass");
-        let s3 = provider.get_secret("db_pass").await.unwrap();
-        assert_eq!(s3.expose_secret(), "db_pass-v1-supersecret");
-        assert_eq!(inner.fetches.load(Ordering::SeqCst), 2);
+            // Explicit invalidation forces reload.
+            provider.invalidate("db_pass");
+            let s3 = provider.get_secret("db_pass").await.unwrap();
+            assert_eq!(s3.expose_secret(), "db_pass-v1-supersecret");
+            assert_eq!(inner.fetches.load(Ordering::SeqCst), 2);
 
-        // Advancing paused Tokio clock past TTL expires cache deterministically.
-        tokio::time::advance(Duration::from_millis(55)).await;
-        let s4 = provider.get_secret("db_pass").await.unwrap();
-        assert_eq!(s4.expose_secret(), "db_pass-v1-supersecret");
-        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+            // Advancing the scoped clock past TTL expires the cache deterministically.
+            clock.advance(Duration::from_millis(55));
+            let s4 = provider.get_secret("db_pass").await.unwrap();
+            assert_eq!(s4.expose_secret(), "db_pass-v1-supersecret");
+            assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
 
-        // Rotation updates cached secret and invokes rotation callback.
-        let rotated = provider.rotate("db_pass").await.unwrap();
-        assert_eq!(rotated.expose_secret(), "db_pass-v2-supersecret");
-        assert_eq!(rotated_keys.read().as_slice(), &["db_pass".to_string()]);
+            // Rotation updates cached secret and invokes rotation callback.
+            let rotated = provider.rotate("db_pass").await.unwrap();
+            assert_eq!(rotated.expose_secret(), "db_pass-v2-supersecret");
+            assert_eq!(rotated_keys.read().as_slice(), &["db_pass".to_string()]);
 
-        // Cached read after rotation returns the rotated value without extra fetch.
-        let s5 = provider.get_secret("db_pass").await.unwrap();
-        assert_eq!(s5.expose_secret(), "db_pass-v2-supersecret");
-        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+            // Cached read after rotation returns the rotated value without extra fetch.
+            let s5 = provider.get_secret("db_pass").await.unwrap();
+            assert_eq!(s5.expose_secret(), "db_pass-v2-supersecret");
+            assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+        })
+        .await;
     }
 
     #[tokio::test]

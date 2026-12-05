@@ -25,7 +25,6 @@ hex.workspace = true
 secrecy.workspace = true
 reqwest.workspace = true
 sqlx = { workspace = true, optional = true }
-deadpool-redis = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 async-nats = { workspace = true, optional = true }
 lapin = { workspace = true, optional = true }
@@ -33,6 +32,7 @@ lettre = { workspace = true, optional = true }
 minijinja = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
@@ -41,10 +41,10 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-sqlite = ["rume-data/sqlite", "dep:sqlx", "sqlx/sqlite"]
+sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres", "dep:sqlx", "sqlx/postgres"]
-mysql = ["rume-data/mysql", "dep:sqlx", "sqlx/mysql"]
-redis = ["rume-data/redis", "dep:deadpool-redis", "dep:redis"]
+mysql = ["rume-data/mysql"]
+redis = ["rume-data/redis", "dep:redis"]
 nats = ["dep:async-nats"]
 rabbitmq = ["dep:lapin"]
 mailer = ["dep:lettre", "dep:minijinja"]

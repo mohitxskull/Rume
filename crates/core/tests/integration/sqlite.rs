@@ -13,9 +13,12 @@ async fn test_sqlite_unified_database_conformance_suite() {
     let fixture = rume::testing::SqliteTestFixture::create()
         .await
         .expect("create sqlite fixture");
-    rume::testing::verify_database_conformance(fixture.pool(), "sqlite")
-        .await
-        .expect("sqlite database conformance suite must pass");
+    rume::testing::verify_database_conformance(
+        fixture.pool(),
+        rume::persistence::SqlDialect::Sqlite,
+    )
+    .await
+    .expect("sqlite database conformance suite must pass");
     fixture.close().await.expect("close sqlite fixture");
 }
 

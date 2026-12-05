@@ -71,8 +71,7 @@ mod tests {
         use std::sync::Arc;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let store = SqlFeatureFlags::new(backend);
-        store.ensure_schema().await.unwrap();
+        let store = SqlFeatureFlags::from_migrated(backend).await.unwrap();
 
         let global = FeatureFlag::new("dark_mode", true)
             .with_rollout(0)

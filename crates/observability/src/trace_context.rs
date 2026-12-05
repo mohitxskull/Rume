@@ -168,7 +168,7 @@ impl TraceContext {
     pub fn new_child(&self) -> Self {
         let trace_id = self.trace_id();
         let flags = self.flags();
-        let new_span_id = format!("{:016x}", uuid::Uuid::new_v4().as_u128() as u64);
+        let new_span_id = format!("{:016x}", rume_foundation::id::uuid_v4().as_u128() as u64);
         Self {
             traceparent: format!("00-{trace_id}-{new_span_id}-{flags}"),
             tracestate: self.tracestate.clone(),
@@ -177,8 +177,8 @@ impl TraceContext {
 
     /// Generates a new valid W3C TraceContext traceparent.
     pub fn generate() -> Self {
-        let trace_id = format!("{:032x}", uuid::Uuid::new_v4().as_u128());
-        let span_id = format!("{:016x}", uuid::Uuid::new_v4().as_u128() as u64);
+        let trace_id = format!("{:032x}", rume_foundation::id::uuid_v4().as_u128());
+        let span_id = format!("{:016x}", rume_foundation::id::uuid_v4().as_u128() as u64);
         Self {
             traceparent: format!("00-{trace_id}-{span_id}-01"),
             tracestate: None,

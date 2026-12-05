@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, Request, Response};
+use rume_foundation::ssrf::SsrfSafeDnsResolver;
 use thiserror::Error;
 
 use crate::resilience::circuit_breaker::{CircuitBreaker, TrialPermit};
@@ -37,6 +38,12 @@ pub enum OutboundHttpError {
     /// Service discovery failed to resolve any endpoints.
     #[error("service discovery error: {0}")]
     Discovery(String),
+    /// Internal retry state was inconsistent.
+    ///
+    /// This is defensive: the retry loop only continues after re-arming the
+    /// pending request, so it should be unreachable.
+    #[error("outbound http retry state error")]
+    RetryState,
 }
 
 /// Retry configuration for [`RumeClient`] with exponential backoff and full jitter.
@@ -63,6 +70,28 @@ impl Default for RetryConfig {
     }
 }
 
+/// `reqwest` glue around the shared [`SsrfSafeDnsResolver`].
+///
+/// Why: the resolver logic lives once in `rume-foundation::ssrf`; this local
+/// newtype exists only because `reqwest::dns::Resolve` is a foreign trait and
+/// the orphan rule requires a type local to this crate.
+#[derive(Debug)]
+struct ReqwestSsrfResolver;
+
+impl reqwest::dns::Resolve for ReqwestSsrfResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = SsrfSafeDnsResolver
+                .resolve(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Builder for [`RumeClient`].
 #[derive(Debug, Default)]
 pub struct RumeClientBuilder {
@@ -74,6 +103,7 @@ pub struct RumeClientBuilder {
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
     redirect_policy: Option<reqwest::redirect::Policy>,
+    allow_private_networks: bool,
 }
 
 impl RumeClientBuilder {
@@ -85,10 +115,21 @@ impl RumeClientBuilder {
     /// Uses a pre-configured `reqwest::Client`.
     ///
     /// Passing a pre-built `reqwest::Client` overrides any [`Self::connect_timeout`],
-    /// [`Self::request_timeout`], and [`Self::redirect_policy`] settings configured on this
-    /// builder (a `tracing::warn!` is emitted at [`Self::build`] time if both are set).
+    /// [`Self::request_timeout`], [`Self::redirect_policy`], and SSRF DNS pinning configured
+    /// on this builder (a `tracing::warn!` is emitted at [`Self::build`] time if both are set).
+    /// The supplied client is responsible for its own DNS/SSRF policy.
     pub fn client(mut self, client: reqwest::Client) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Allows requests to private, loopback, and link-local network targets.
+    ///
+    /// SSRF DNS pinning is enabled by default: resolved addresses in RFC 6890
+    /// special-purpose ranges are rejected. Enable this only for internal
+    /// service meshes or tests that must reach private addresses.
+    pub fn allow_private_networks(mut self) -> Self {
+        self.allow_private_networks = true;
         self
     }
 
@@ -154,14 +195,23 @@ impl RumeClientBuilder {
                 }
                 client
             }
-            None => reqwest::Client::builder()
-                .redirect(
-                    self.redirect_policy
-                        .unwrap_or_else(reqwest::redirect::Policy::none),
-                )
-                .connect_timeout(self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT))
-                .timeout(self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))
-                .build()?,
+            None => {
+                let mut builder = reqwest::Client::builder()
+                    .redirect(
+                        self.redirect_policy
+                            .unwrap_or_else(reqwest::redirect::Policy::none),
+                    )
+                    .connect_timeout(self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT))
+                    .timeout(self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
+                // Why: pin DNS answers to public addresses by default so a
+                // caller-supplied URL cannot reach loopback/link-local/private
+                // targets (or rebind a public name to one); internal meshes opt
+                // out explicitly via `allow_private_networks`.
+                if !self.allow_private_networks {
+                    builder = builder.dns_resolver(Arc::new(ReqwestSsrfResolver));
+                }
+                builder.build()?
+            }
         };
         Ok(RumeClient {
             inner,
@@ -266,7 +316,11 @@ impl RumeClient {
         let mut pending = Some(request);
 
         for attempt in 1..=max_attempts {
-            let current_request = pending.take().expect("request must be present for attempt");
+            let Some(current_request) = pending.take() else {
+                // Why: the loop only continues after re-arming `pending`; this
+                // preserves that invariant without a panic if it ever changes.
+                return Err(OutboundHttpError::RetryState);
+            };
             let want_retry = attempt < max_attempts && can_retry_method;
             let (attempt_request, can_retry_after) = if want_retry {
                 match current_request.try_clone() {
@@ -300,7 +354,9 @@ impl RumeClient {
             }
         }
 
-        unreachable!("loop always returns on the final attempt")
+        // Why: the final attempt always returns; keep this defensive path
+        // non-panicking in case the loop bounds change.
+        Err(OutboundHttpError::RetryState)
     }
 
     async fn execute_single_attempt(
@@ -414,6 +470,19 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::resilience::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+
+    /// Walks the `source()` chain so resolver rejections wrapped by `reqwest`
+    /// and `hyper-util` are still visible to assertions.
+    fn error_chain_contains(err: &dyn std::error::Error, needle: &str) -> bool {
+        let mut current: Option<&dyn std::error::Error> = Some(err);
+        while let Some(err) = current {
+            if err.to_string().contains(needle) {
+                return true;
+            }
+            current = err.source();
+        }
+        false
+    }
 
     async fn spawn_test_server(app: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -707,6 +776,49 @@ mod tests {
             .expect_err("expected total timeout");
         assert!(matches!(err, OutboundHttpError::Timeout));
         assert_eq!(breaker.state(), CircuitState::Open);
+    }
+
+    #[tokio::test]
+    async fn rume_client_rejects_loopback_resolution_by_default() {
+        let app = Router::new().route("/ok", get(|| async { StatusCode::OK }));
+        let base_url = spawn_test_server(app).await;
+        let port = base_url.rsplit(':').next().expect("port");
+
+        let client = RumeClient::new().expect("build client");
+        let req = client
+            .get(&format!("http://localhost:{port}/ok"))
+            .build()
+            .expect("build request");
+        let err = match client.execute(req).await {
+            Err(OutboundHttpError::Transport(err)) => err,
+            Err(other) => panic!("expected a transport error, got {other:?}"),
+            Ok(_) => panic!("localhost resolves to loopback and must be rejected"),
+        };
+        assert!(
+            error_chain_contains(&err, "SSRF protection blocked"),
+            "expected SSRF rejection in error chain: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_allow_private_networks_permits_loopback() {
+        let app = Router::new().route("/ok", get(|| async { StatusCode::OK }));
+        let base_url = spawn_test_server(app).await;
+        let port = base_url.rsplit(':').next().expect("port");
+
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
+        let req = client
+            .get(&format!("http://localhost:{port}/ok"))
+            .build()
+            .expect("build request");
+        let resp = client
+            .execute(req)
+            .await
+            .expect("private-network opt-out must allow loopback");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

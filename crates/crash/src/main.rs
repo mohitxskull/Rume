@@ -61,9 +61,9 @@ async fn handle_worker(
     let lease_ms: u64 = get_arg(args, "--lease-ms")
         .unwrap_or_else(|| "1000".into())
         .parse()?;
-    let queue =
-        PostgresJobQueue::new(pool.clone()).with_lease_duration(Duration::from_millis(lease_ms));
-    queue.init_schema().await?;
+    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+        .await?
+        .with_lease_duration(Duration::from_millis(lease_ms));
 
     match action {
         "claim-and-hold" => {
@@ -223,8 +223,8 @@ async fn handle_leader(
         .parse()?;
     let ttl = Duration::from_millis(ttl_ms);
 
-    let elector =
-        rume::coordination::RedisLeaderElector::new(backend.pool().clone()).with_prefix(prefix);
+    let elector = rume::coordination::RedisLeaderElector::new(backend.pool().clone())
+        .try_with_prefix(prefix)?;
 
     match action {
         "acquire-and-hold" => {

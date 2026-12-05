@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use rume_foundation::sql::SqlDialect;
+
 use crate::persistence::backend::{BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue};
 use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
@@ -285,17 +287,17 @@ impl SeedRegistry {
     }
 }
 
-fn create_seeds_table_ddl(dialect: &str) -> &'static str {
+fn create_seeds_table_ddl(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "mysql" => SEEDS_SCHEMA_MYSQL,
-        _ => SEEDS_SCHEMA_SQL,
+        SqlDialect::MySql => SEEDS_SCHEMA_MYSQL,
+        SqlDialect::Postgres | SqlDialect::Sqlite => SEEDS_SCHEMA_SQL,
     }
 }
 
-fn insert_seed_query(dialect: &str) -> &'static str {
+fn insert_seed_query(dialect: SqlDialect) -> &'static str {
     match dialect {
-        "postgres" => SEEDS_INSERT_POSTGRES,
-        _ => SEEDS_INSERT_SQL,
+        SqlDialect::Postgres => SEEDS_INSERT_POSTGRES,
+        SqlDialect::MySql | SqlDialect::Sqlite => SEEDS_INSERT_SQL,
     }
 }
 

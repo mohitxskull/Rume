@@ -363,8 +363,8 @@ impl DatabaseBackend for SqliteBackend {
         })
     }
 
-    fn dialect(&self) -> &'static str {
-        "sqlite"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Sqlite
     }
 }
 
@@ -397,8 +397,8 @@ impl Debug for SqliteTransaction {
 }
 
 impl DatabaseTransaction for SqliteTransaction {
-    fn dialect(&self) -> &'static str {
-        "sqlite"
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        rume_foundation::sql::SqlDialect::Sqlite
     }
 
     fn execute_params(
@@ -652,10 +652,11 @@ pub(crate) fn sqlx_sqlite_row_to_db_row(row: &SqliteRow) -> Result<DbRow, Persis
 }
 
 /// Validates SQLite bind placeholders outside string literals, quoted identifiers, and comments
-/// so SQLite can never silently bind an unbound placeholder to `NULL` (`RC-02`).
+/// so SQLite can never silently bind an unbound placeholder to `NULL` (`RC-02`) or ignore
+/// surplus bound values.
 ///
 /// Rejects named placeholders (`:name`, `@name`, non-numeric `$name`) and verifies that
-/// `param_count` covers every positional placeholder (`?`, `?NNN`, `$NNN`).
+/// `param_count` exactly matches the positional placeholders (`?`, `?NNN`, `$NNN`).
 ///
 /// Why: Delegate SQLite lexical scanning (comments, single/double/backtick quotes, `[...]`
 /// identifiers) to `sqlparser = "=0.64.0"` instead of maintaining a hand-rolled byte scanner.
@@ -751,6 +752,11 @@ pub(crate) fn validate_sqlite_placeholders(
     if param_count < max_required {
         return Err(PersistenceError::QueryFailed(format!(
             "SQLite statement requires at least {max_required} bound parameter(s), but only {param_count} provided"
+        )));
+    }
+    if param_count > max_required {
+        return Err(PersistenceError::QueryFailed(format!(
+            "SQLite statement binds {param_count} parameter(s), but only {max_required} placeholder(s) are present"
         )));
     }
 
@@ -1102,6 +1108,71 @@ mod tests {
         );
         tx.rollback().await.expect("rollback tx");
     }
+
+    #[test]
+    fn sqlite_placeholder_validator_enforces_exact_arity() {
+        // Exact arity is accepted.
+        for (sql, count) in [
+            ("SELECT 1", 0),
+            ("SELECT ?", 1),
+            ("SELECT ?, ?", 2),
+            ("SELECT ?1, ?2", 2),
+            ("SELECT $1, $2", 2),
+            ("SELECT ?2", 2),
+            // A sparse index still requires every index up to the maximum.
+            ("SELECT ?3, ?", 4),
+        ] {
+            validate_sqlite_placeholders(sql, count).unwrap_or_else(|err| {
+                panic!("expected '{sql}' with {count} param(s) to pass: {err:?}")
+            });
+        }
+
+        // Under-binds are rejected.
+        for (sql, count) in [
+            ("SELECT ?", 0),
+            ("SELECT ?, ?", 1),
+            ("SELECT ?2", 1),
+            ("SELECT $1, $2", 1),
+            ("SELECT ?3, ?", 3),
+        ] {
+            let err = validate_sqlite_placeholders(sql, count).expect_err(&format!(
+                "expected under-bind rejection for '{sql}'/{count}"
+            ));
+            assert!(matches!(err, PersistenceError::QueryFailed(_)));
+        }
+
+        // Over-binds are rejected too: SQLite silently ignores surplus values.
+        for (sql, count) in [
+            ("SELECT 1", 1),
+            ("SELECT ?", 2),
+            ("SELECT ?1", 2),
+            ("SELECT ?1, ?2", 3),
+            ("SELECT $1", 2),
+            ("SELECT ?3, ?", 5),
+        ] {
+            let err = validate_sqlite_placeholders(sql, count)
+                .expect_err(&format!("expected over-bind rejection for '{sql}'/{count}"));
+            assert!(
+                err.to_string().contains("placeholder(s) are present"),
+                "over-bind error should name the placeholder count: {err}"
+            );
+        }
+
+        // Placeholders inside literals, identifiers, and comments never count.
+        for sql in [
+            "SELECT '?'",
+            "SELECT \"?\", `?`, [?]",
+            "SELECT 1 -- ?\n",
+            "SELECT 1 /* ? */",
+        ] {
+            validate_sqlite_placeholders(sql, 0)
+                .expect("quoted/commented placeholders must not count");
+            assert!(
+                validate_sqlite_placeholders(sql, 1).is_err(),
+                "'{sql}' has no bindable placeholders, so one bind must be rejected"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1154,6 +1225,47 @@ mod data_sql_scanners_proptests {
                     "quoted/commented markers must be permitted: {sql}"
                 );
             }
+        }
+
+        #[test]
+        fn validate_sqlite_placeholders_accepts_iff_bound_count_matches(
+            tokens in prop::collection::vec(
+                prop::sample::select(vec!["?", "?1", "?2", "?3", "$1", "$2", "$3"]),
+                0..5,
+            ),
+            surplus in 1usize..3,
+        ) {
+            let sql = format!("SELECT * FROM t WHERE a IN ({})", tokens.join(", "));
+            // SQLite numbering: a bare `?` takes one past the highest index seen so far.
+            let mut max_required = 0usize;
+            let mut next_positional = 1usize;
+            for token in &tokens {
+                let token = *token;
+                let pos = if token == "?" {
+                    next_positional
+                } else {
+                    token[1..].parse::<usize>().expect("numeric placeholder index")
+                };
+                max_required = max_required.max(pos);
+                next_positional = max_required + 1;
+            }
+
+            prop_assert!(
+                validate_sqlite_placeholders(&sql, max_required).is_ok(),
+                "exact arity must pass: {sql} with {max_required} param(s)"
+            );
+            if max_required > 0 {
+                prop_assert!(
+                    validate_sqlite_placeholders(&sql, max_required - 1).is_err(),
+                    "under-bind must fail: {sql} with {} param(s)",
+                    max_required - 1
+                );
+            }
+            let over = max_required + surplus;
+            prop_assert!(
+                validate_sqlite_placeholders(&sql, over).is_err(),
+                "over-bind must fail: {sql} with {over} param(s)"
+            );
         }
     }
 }
