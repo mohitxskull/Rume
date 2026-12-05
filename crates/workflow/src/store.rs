@@ -123,6 +123,8 @@ pub struct NewRun {
 pub struct RunRecord {
     /// Run ID.
     pub id: RunId,
+    /// Owning tenant, or `None` for the single-tenant/default namespace.
+    pub tenant_id: Option<String>,
     /// Workflow name.
     pub name: String,
     /// Serialized workflow input.
@@ -301,6 +303,11 @@ pub trait Store: Send + Sync + 'static {
     fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
 
     /// Claims up to `limit` non-terminal runs whose wake time is due at `now`.
+    ///
+    /// This is the system-wide recovery path: unlike the other unscoped
+    /// methods it sees runs of every tenant, and each returned record carries
+    /// its [`tenant_id`](RunRecord::tenant_id) so the recovery worker can
+    /// advance it under the right tenant scope.
     ///
     /// Each claimed run's wake time is atomically pushed forward by `lease`, so
     /// concurrent recovery workers never claim the same run twice. Runs waiting
@@ -482,9 +489,10 @@ impl InMemoryStore {
         runs.insert(
             run.id.clone(),
             StoredRun {
-                tenant,
+                tenant: tenant.clone(),
                 record: RunRecord {
                     id: run.id,
+                    tenant_id: tenant,
                     name: run.name,
                     input: run.input,
                     status: RunStatus::Pending,
@@ -555,7 +563,7 @@ impl InMemoryStore {
         }
         let run = &mut stored.record;
         if run.lease_token.as_deref() != Some(token)
-            || !run.leased_until.is_some_and(|until| until > now)
+            || run.leased_until.is_none_or(|until| until <= now)
         {
             return false;
         }
@@ -840,9 +848,10 @@ impl Store for InMemoryStore {
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
 
+            // Why: recovery is system-wide, so it deliberately claims due runs
+            // from every tenant instead of the unscoped NULL-tenant view.
             let mut due: Vec<(DateTime<Utc>, RunId)> = runs
                 .values()
-                .filter(|stored| stored.visible_to(None))
                 .filter(|stored| !stored.record.status.is_terminal())
                 .filter_map(|stored| {
                     stored

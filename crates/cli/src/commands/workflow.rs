@@ -371,6 +371,7 @@ mod tests {
     fn record() -> RunRecord {
         RunRecord {
             id: RunId::from("run-1"),
+            tenant_id: None,
             name: "users.onboard".to_string(),
             input: b"secret-input".to_vec(),
             status: RunStatus::Failed,

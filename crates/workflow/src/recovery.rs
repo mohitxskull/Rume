@@ -106,7 +106,10 @@ impl<S: Store> WorkflowRecovery<S> {
         };
 
         for run in due {
-            let job = AdvanceJob::new(run.id.clone(), run.name.clone());
+            let mut job = AdvanceJob::new(run.id.clone(), run.name.clone());
+            if let Some(tenant) = &run.tenant_id {
+                job = job.with_tenant(tenant.clone());
+            }
             match self.scheduler.schedule(job, Duration::ZERO).await {
                 Ok(()) => report.scheduled += 1,
                 Err(_message) => report.failed += 1,
@@ -317,6 +320,43 @@ mod tests {
             .expect("commit");
     }
 
+    async fn seed_tenant(
+        store: &InMemoryStore,
+        id: &str,
+        tenant: &str,
+        wake_at: i64,
+        created: i64,
+    ) {
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: RunId::from(id),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(created),
+                },
+                tenant,
+            )
+            .await
+            .expect("create");
+        store
+            .commit_for_tenant(
+                &RunId::from(id),
+                tenant,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Sleeping,
+                    wake_at: Some(at(wake_at)),
+                    output: None,
+                    error: None,
+                    lease_token: None,
+                    updated_at: at(created),
+                },
+            )
+            .await
+            .expect("commit");
+    }
+
     fn recovery(
         store: InMemoryStore,
         scheduler: &Arc<RecordingScheduler>,
@@ -350,6 +390,23 @@ mod tests {
         let second = recovery.run_once(at(210)).await.expect("pass");
         assert_eq!(second, RecoveryReport::default());
         assert_eq!(scheduler.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tenant_run_is_claimed_and_scheduled_with_its_tenant() {
+        let store = InMemoryStore::new();
+        seed_tenant(&store, "run-1", "acme", 100, 10).await;
+        let scheduler = Arc::new(RecordingScheduler::default());
+        let recovery = recovery(store, &scheduler).with_lease(Duration::from_secs(30));
+
+        let report = recovery.run_once(at(200)).await.expect("pass");
+        assert_eq!(report.claimed, 1);
+        assert_eq!(report.scheduled, 1);
+        assert_eq!(
+            scheduler.jobs()[0].0.tenant.as_deref(),
+            Some("acme"),
+            "recovery must hand the owning tenant to the advance job"
+        );
     }
 
     #[tokio::test]

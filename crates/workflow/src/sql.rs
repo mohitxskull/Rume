@@ -141,7 +141,7 @@ fn tenant_schema_sql(dialect: SqlDialect) -> &'static str {
     }
 }
 
-const COLUMNS: &str = "id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at";
+const COLUMNS: &str = "id, tenant_id, name, input, status, entries, output, error, wake_at, lease_token, leased_until, created_at, updated_at";
 
 fn insert_sql(dialect: SqlDialect) -> &'static str {
     match dialect {
@@ -307,9 +307,11 @@ fn overdue_sql(dialect: SqlDialect) -> String {
     )
 }
 
+// Why: the recovery claim is system-wide and must see runs of every tenant;
+// each row's tenant_id is returned so the advance runs under that scope.
 fn claim_select_sql(dialect: SqlDialect) -> String {
     let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} AND tenant_id IS NULL ORDER BY wake_at ASC, id ASC LIMIT {}",
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC LIMIT {}",
         dialect.placeholder(1),
         dialect.placeholder(2)
     );
@@ -320,11 +322,10 @@ fn claim_select_sql(dialect: SqlDialect) -> String {
 }
 
 fn claim_update_sql(dialect: SqlDialect) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_UPDATE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_UPDATE,
-    };
-    format!("{base} AND tenant_id IS NULL")
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_UPDATE.to_string(),
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_UPDATE.to_string(),
+    }
 }
 
 fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -376,6 +377,9 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
 
     Ok(RunRecord {
         id: RunId::from(id),
+        tenant_id: row
+            .get::<Option<String>>("tenant_id")
+            .map_err(persistence_error)?,
         name,
         input,
         status,
@@ -952,6 +956,113 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
     }
 }
 
+/// Release an execution claim lease for a saga in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_RELEASE_CLAIM: &str =
+    include_str!("../sql/mysql/saga_release_claim.sql");
+
+// Saga store SQL (moved from rume-data).
+
+/// Schema DDL for `rume_sagas` in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_SCHEMA: &str = include_str!("../sql/sqlite/saga_schema.sql");
+
+/// Insert a new saga record in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_INSERT: &str = include_str!("../sql/sqlite/saga_insert.sql");
+
+/// Optimistically update a saga record with version CAS in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_UPDATE_CAS: &str = include_str!("../sql/sqlite/saga_update_cas.sql");
+
+/// Load a saga record by ID in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_LOAD: &str = include_str!("../sql/sqlite/saga_load.sql");
+
+/// List incomplete saga records in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_LIST_INCOMPLETE: &str =
+    include_str!("../sql/sqlite/saga_list_incomplete.sql");
+
+/// Acquire an execution claim lease for a saga in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_ACQUIRE_CLAIM: &str =
+    include_str!("../sql/sqlite/saga_acquire_claim.sql");
+
+/// Renew an execution claim lease for a saga in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_RENEW_CLAIM: &str = include_str!("../sql/sqlite/saga_renew_claim.sql");
+
+/// Release an execution claim lease for a saga in SQLite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_RELEASE_CLAIM: &str =
+    include_str!("../sql/sqlite/saga_release_claim.sql");
+
+/// Schema DDL for `rume_sagas` in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_SCHEMA: &str = include_str!("../sql/postgres/saga_schema.sql");
+
+/// Insert a new saga record in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_INSERT: &str = include_str!("../sql/postgres/saga_insert.sql");
+
+/// Optimistically update a saga record with version CAS in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_UPDATE_CAS: &str = include_str!("../sql/postgres/saga_update_cas.sql");
+
+/// Load a saga record by ID in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_LOAD: &str = include_str!("../sql/postgres/saga_load.sql");
+
+/// List incomplete saga records in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_LIST_INCOMPLETE: &str =
+    include_str!("../sql/postgres/saga_list_incomplete.sql");
+
+/// Acquire an execution claim lease for a saga in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_ACQUIRE_CLAIM: &str =
+    include_str!("../sql/postgres/saga_acquire_claim.sql");
+
+/// Renew an execution claim lease for a saga in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_RENEW_CLAIM: &str = include_str!("../sql/postgres/saga_renew_claim.sql");
+
+/// Release an execution claim lease for a saga in PostgreSQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_RELEASE_CLAIM: &str =
+    include_str!("../sql/postgres/saga_release_claim.sql");
+
+/// Schema DDL for `rume_sagas` in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_SCHEMA: &str = include_str!("../sql/mysql/saga_schema.sql");
+
+/// Insert a new saga record in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_INSERT: &str = include_str!("../sql/mysql/saga_insert.sql");
+
+/// Optimistically update a saga record with version CAS in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_UPDATE_CAS: &str = include_str!("../sql/mysql/saga_update_cas.sql");
+
+/// Load a saga record by ID in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_LOAD: &str = include_str!("../sql/mysql/saga_load.sql");
+
+/// List incomplete saga records in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_LIST_INCOMPLETE: &str =
+    include_str!("../sql/mysql/saga_list_incomplete.sql");
+
+/// Acquire an execution claim lease for a saga in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_ACQUIRE_CLAIM: &str =
+    include_str!("../sql/mysql/saga_acquire_claim.sql");
+
+/// Renew an execution claim lease for a saga in MySQL.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_RENEW_CLAIM: &str = include_str!("../sql/mysql/saga_renew_claim.sql");
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1062,9 +1173,12 @@ mod tests {
         assert!(!claim_select_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
         assert!(claim_select_sql(SqlDialect::Sqlite).contains("LIMIT ?"));
         assert!(claim_update_sql(SqlDialect::Postgres).contains("$3"));
-        assert!(
-            claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ? AND tenant_id IS NULL")
-        );
+        assert!(claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ?"));
+        // Why: the recovery claim is system-wide, so it must not filter a tenant
+        // (tenant_id is only selected, never restricted).
+        assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id IS NULL"));
+        assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id ="));
+        assert!(!claim_update_sql(SqlDialect::Postgres).contains("tenant_id"));
         assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$4"));
         assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
         assert!(
@@ -1585,110 +1699,3 @@ mod tests {
         );
     }
 }
-
-// Saga store SQL (moved from rume-data).
-
-/// Schema DDL for `rume_sagas` in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_SCHEMA: &str = include_str!("../sql/sqlite/saga_schema.sql");
-
-/// Insert a new saga record in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_INSERT: &str = include_str!("../sql/sqlite/saga_insert.sql");
-
-/// Optimistically update a saga record with version CAS in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_UPDATE_CAS: &str = include_str!("../sql/sqlite/saga_update_cas.sql");
-
-/// Load a saga record by ID in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_LOAD: &str = include_str!("../sql/sqlite/saga_load.sql");
-
-/// List incomplete saga records in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_LIST_INCOMPLETE: &str =
-    include_str!("../sql/sqlite/saga_list_incomplete.sql");
-
-/// Acquire an execution claim lease for a saga in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_ACQUIRE_CLAIM: &str =
-    include_str!("../sql/sqlite/saga_acquire_claim.sql");
-
-/// Renew an execution claim lease for a saga in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_RENEW_CLAIM: &str = include_str!("../sql/sqlite/saga_renew_claim.sql");
-
-/// Release an execution claim lease for a saga in SQLite.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const SQLITE_SAGA_RELEASE_CLAIM: &str =
-    include_str!("../sql/sqlite/saga_release_claim.sql");
-
-/// Schema DDL for `rume_sagas` in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_SCHEMA: &str = include_str!("../sql/postgres/saga_schema.sql");
-
-/// Insert a new saga record in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_INSERT: &str = include_str!("../sql/postgres/saga_insert.sql");
-
-/// Optimistically update a saga record with version CAS in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_UPDATE_CAS: &str = include_str!("../sql/postgres/saga_update_cas.sql");
-
-/// Load a saga record by ID in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_LOAD: &str = include_str!("../sql/postgres/saga_load.sql");
-
-/// List incomplete saga records in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_LIST_INCOMPLETE: &str =
-    include_str!("../sql/postgres/saga_list_incomplete.sql");
-
-/// Acquire an execution claim lease for a saga in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_ACQUIRE_CLAIM: &str =
-    include_str!("../sql/postgres/saga_acquire_claim.sql");
-
-/// Renew an execution claim lease for a saga in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_RENEW_CLAIM: &str = include_str!("../sql/postgres/saga_renew_claim.sql");
-
-/// Release an execution claim lease for a saga in PostgreSQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const PG_SAGA_RELEASE_CLAIM: &str =
-    include_str!("../sql/postgres/saga_release_claim.sql");
-
-/// Schema DDL for `rume_sagas` in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_SCHEMA: &str = include_str!("../sql/mysql/saga_schema.sql");
-
-/// Insert a new saga record in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_INSERT: &str = include_str!("../sql/mysql/saga_insert.sql");
-
-/// Optimistically update a saga record with version CAS in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_UPDATE_CAS: &str = include_str!("../sql/mysql/saga_update_cas.sql");
-
-/// Load a saga record by ID in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_LOAD: &str = include_str!("../sql/mysql/saga_load.sql");
-
-/// List incomplete saga records in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_LIST_INCOMPLETE: &str =
-    include_str!("../sql/mysql/saga_list_incomplete.sql");
-
-/// Acquire an execution claim lease for a saga in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_ACQUIRE_CLAIM: &str =
-    include_str!("../sql/mysql/saga_acquire_claim.sql");
-
-/// Renew an execution claim lease for a saga in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_RENEW_CLAIM: &str = include_str!("../sql/mysql/saga_renew_claim.sql");
-
-/// Release an execution claim lease for a saga in MySQL.
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub(crate) const MYSQL_SAGA_RELEASE_CLAIM: &str =
-    include_str!("../sql/mysql/saga_release_claim.sql");
