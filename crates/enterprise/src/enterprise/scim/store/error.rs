@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use rume_foundation::state::Environment;
+
 use super::super::ScimErrorResponse;
 
 /// Errors returned by [`ScimStore`](super::api::ScimStore) operations.
@@ -51,7 +53,11 @@ impl ScimStoreError {
     }
 
     /// Converts this error into an RFC 7644 [`ScimErrorResponse`].
-    pub fn to_scim_error(&self) -> ScimErrorResponse {
+    ///
+    /// Internal store details can name tables, queries, or row data: they are
+    /// logged server-side and redacted unless `environment` is a development
+    /// environment.
+    pub fn to_scim_error(&self, environment: &Environment) -> ScimErrorResponse {
         match self {
             Self::NotFound { .. } => ScimErrorResponse::new(404, None, Some(&self.to_string())),
             Self::Conflict { detail } => {
@@ -61,7 +67,14 @@ impl ScimStoreError {
             Self::BadRequest { scim_type, detail } => {
                 ScimErrorResponse::new(400, *scim_type, Some(detail))
             }
-            Self::Internal(detail) => ScimErrorResponse::new(500, None, Some(detail)),
+            Self::Internal(detail) => {
+                if environment.in_development() {
+                    ScimErrorResponse::new(500, None, Some(detail))
+                } else {
+                    tracing::error!(error = %detail, "SCIM store internal error");
+                    ScimErrorResponse::new(500, None, Some("An unexpected error occurred."))
+                }
+            }
         }
     }
 }

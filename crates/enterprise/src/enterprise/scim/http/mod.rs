@@ -85,17 +85,7 @@ fn scim_json<T: Serialize>(
 fn scim_error(err: ScimStoreError) -> Response {
     let status =
         StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = match &err {
-        // Why: internal store details can name tables, queries, or row data; log
-        // them server-side and expose an opaque message outside development.
-        ScimStoreError::Internal(detail)
-            if !rume_foundation::state::Environment::for_error_rendering().in_development() =>
-        {
-            tracing::error!(error = %detail, "SCIM store internal error");
-            ScimErrorResponse::new(500, None, Some("An unexpected error occurred."))
-        }
-        _ => err.to_scim_error(),
-    };
+    let body = err.to_scim_error(&rume_foundation::state::Environment::for_error_rendering());
     scim_json(status, &body, None, None)
 }
 
