@@ -215,7 +215,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         .expect("ack second");
 
     // 2. JobBatch + SqlBatchStore with `then` & `finally` callbacks
-    let batch_store = SqlBatchStore::from_migrated(SqlBatchStore::Sqlite(pool))
+    let batch_store = SqlBatchStore::from_migrated(SqliteBackend::from_pool(pool))
         .await
         .expect("init batch schema");
 

@@ -1,8 +1,8 @@
 //! SQL-backed [`BatchStore`] supporting SQLite, PostgreSQL, and MySQL.
 //!
 //! The query logic lives once in [`SqlBatchRepository`], generic over
-//! [`DatabaseBackend`]. The public [`SqlBatchStore`] enum keeps the historical
-//! variant constructors (`SqlBatchStore::Sqlite(pool)`, ...) and dispatches to it.
+//! [`DatabaseBackend`]. The public [`SqlBatchStore`] wraps it over any backend,
+//! mirroring `SqlJobQueue`/`SqlSagaStore`.
 
 use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use rume_data::persistence::migration::{Migration, Migrator};
@@ -157,7 +157,7 @@ impl BatchSql {
 }
 
 /// The single [`BatchStore`] implementation over any [`DatabaseBackend`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SqlBatchRepository<B: DatabaseBackend> {
     backend: B,
 }
@@ -355,105 +355,51 @@ impl<B: DatabaseBackend> BatchStore for SqlBatchRepository<B> {
     }
 }
 
-/// SQL-backed [`BatchStore`] supporting SQLite, PostgreSQL, and MySQL.
+/// SQL-backed [`BatchStore`] over any [`DatabaseBackend`].
 #[derive(Debug, Clone)]
-pub enum SqlBatchStore {
-    /// SQLite-backed batch store.
-    #[cfg(feature = "sqlite")]
-    Sqlite(rume_data::sql::SqlitePool),
-    /// PostgreSQL-backed batch store.
-    #[cfg(feature = "postgres")]
-    Postgres(rume_data::sql::PgPool),
-    /// MySQL-backed batch store.
-    #[cfg(feature = "mysql")]
-    Mysql(rume_data::sql::MySqlPool),
+pub struct SqlBatchStore<B: DatabaseBackend> {
+    repository: SqlBatchRepository<B>,
 }
 
-/// Constructs the generic repository for the store's variant and boxes `$call`.
-macro_rules! dispatch_batch {
-    ($store:expr, |$repo:ident| $call:expr) => {
-        match $store {
-            #[cfg(feature = "sqlite")]
-            SqlBatchStore::Sqlite(pool) => {
-                let pool = pool.clone();
-                Box::pin(async move {
-                    let $repo = SqlBatchRepository::new(
-                        rume_data::persistence::SqliteBackend::from_pool(pool),
-                    );
-                    $call.await
-                })
-            }
-            #[cfg(feature = "postgres")]
-            SqlBatchStore::Postgres(pool) => {
-                let pool = pool.clone();
-                Box::pin(async move {
-                    let $repo = SqlBatchRepository::new(
-                        rume_data::persistence::PostgresBackend::from_pool(pool),
-                    );
-                    $call.await
-                })
-            }
-            #[cfg(feature = "mysql")]
-            SqlBatchStore::Mysql(pool) => {
-                let pool = pool.clone();
-                Box::pin(async move {
-                    let $repo = SqlBatchRepository::new(
-                        rume_data::persistence::MysqlBackend::from_pool(pool),
-                    );
-                    $call.await
-                })
-            }
+impl<B: DatabaseBackend> SqlBatchStore<B> {
+    /// Wraps an already-configured [`DatabaseBackend`] without running migrations.
+    ///
+    /// Prefer [`SqlBatchStore::from_migrated`] when the batches schema may not
+    /// exist yet.
+    pub fn from_database_backend(backend: B) -> Self {
+        Self {
+            repository: SqlBatchRepository::new(backend),
         }
-    };
-}
+    }
 
-impl SqlBatchStore {
-    /// Runs the batch migrations against the store's pool and returns the store.
-    pub async fn from_migrated(store: Self) -> Result<Self, JobError> {
-        match &store {
-            #[cfg(feature = "sqlite")]
-            SqlBatchStore::Sqlite(pool) => {
-                run_batch_migrations(rume_data::persistence::SqliteBackend::from_pool(
-                    pool.clone(),
-                ))
-                .await?;
-            }
-            #[cfg(feature = "postgres")]
-            SqlBatchStore::Postgres(pool) => {
-                run_batch_migrations(rume_data::persistence::PostgresBackend::from_pool(
-                    pool.clone(),
-                ))
-                .await?;
-            }
-            #[cfg(feature = "mysql")]
-            SqlBatchStore::Mysql(pool) => {
-                run_batch_migrations(rume_data::persistence::MysqlBackend::from_pool(
-                    pool.clone(),
-                ))
-                .await?;
-            }
-        }
-        Ok(store)
+    /// Returns the wrapped database backend.
+    pub fn backend(&self) -> &B {
+        &self.repository.backend
+    }
+
+    /// Runs the batch migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: B) -> Result<Self, JobError> {
+        run_batch_migrations(&backend).await?;
+        Ok(Self::from_database_backend(backend))
     }
 }
 
-async fn run_batch_migrations<B: DatabaseBackend>(backend: B) -> Result<(), JobError> {
+async fn run_batch_migrations<B: DatabaseBackend>(backend: &B) -> Result<(), JobError> {
     Migrator::new()
         .add_migrations(migrations(backend.dialect()))
-        .run_pending_backend(&backend)
+        .run_pending_backend(backend)
         .await
         .map_err(|e| JobError::Fatal(format!("failed to migrate batches schema: {e}")))?;
     Ok(())
 }
 
-impl BatchStore for SqlBatchStore {
+impl<B: DatabaseBackend> BatchStore for SqlBatchStore<B> {
     fn create_batch(&self, batch: JobBatch) -> BoxFuture<'_, Result<JobBatch, JobError>> {
-        dispatch_batch!(self, |repo| repo.create_batch(batch))
+        self.repository.create_batch(batch)
     }
 
     fn load_batch(&self, id: &BatchId) -> BoxFuture<'_, Result<Option<JobBatch>, JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.load_batch(&id))
+        self.repository.load_batch(id)
     }
 
     fn record_job_success(
@@ -461,9 +407,7 @@ impl BatchStore for SqlBatchStore {
         id: &BatchId,
         job_id: &str,
     ) -> BoxFuture<'_, Result<JobBatch, JobError>> {
-        let id = id.clone();
-        let job_id = job_id.to_string();
-        dispatch_batch!(self, |repo| repo.record_job_success(&id, &job_id))
+        self.repository.record_job_success(id, job_id)
     }
 
     fn record_job_failure(
@@ -471,33 +415,26 @@ impl BatchStore for SqlBatchStore {
         id: &BatchId,
         job_id: &str,
     ) -> BoxFuture<'_, Result<JobBatch, JobError>> {
-        let id = id.clone();
-        let job_id = job_id.to_string();
-        dispatch_batch!(self, |repo| repo.record_job_failure(&id, &job_id))
+        self.repository.record_job_failure(id, job_id)
     }
 
     fn try_claim_then(&self, id: &BatchId) -> BoxFuture<'_, Result<bool, JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.try_claim_then(&id))
+        self.repository.try_claim_then(id)
     }
 
     fn release_then_claim(&self, id: &BatchId) -> BoxFuture<'_, Result<(), JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.release_then_claim(&id))
+        self.repository.release_then_claim(id)
     }
 
     fn try_claim_finally(&self, id: &BatchId) -> BoxFuture<'_, Result<bool, JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.try_claim_finally(&id))
+        self.repository.try_claim_finally(id)
     }
 
     fn release_finally_claim(&self, id: &BatchId) -> BoxFuture<'_, Result<(), JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.release_finally_claim(&id))
+        self.repository.release_finally_claim(id)
     }
 
     fn cancel(&self, id: &BatchId) -> BoxFuture<'_, Result<(), JobError>> {
-        let id = id.clone();
-        dispatch_batch!(self, |repo| repo.cancel(&id))
+        self.repository.cancel(id)
     }
 }

@@ -12,6 +12,9 @@ use super::{
     render_claim_lease_batch, repo_err,
 };
 
+/// Rows per Postgres lease-batch statement (two bind parameters per row).
+const POSTGRES_CLAIM_LEASE_CHUNK: usize = 30_000;
+
 impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
     fn save(&self, msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
         let backend = self.backend();
@@ -83,16 +86,21 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                         postgres_leases.push((msg.id.clone(), token.clone()));
                     }
                     SqlDialect::MySql => {
-                        tx.execute_params(
-                            sql.claim_lease,
-                            &[
-                                DbValue::from(token.as_str()),
-                                DbValue::from(lease_secs),
-                                DbValue::from(msg.id.as_str()),
-                            ],
-                        )
-                        .await
-                        .map_err(repo_err)?;
+                        let affected = tx
+                            .execute_params(
+                                sql.claim_lease,
+                                &[
+                                    DbValue::from(token.as_str()),
+                                    DbValue::from(lease_secs),
+                                    DbValue::from(msg.id.as_str()),
+                                ],
+                            )
+                            .await
+                            .map_err(repo_err)?;
+                        if affected == 0 {
+                            // The row left the claimable state concurrently.
+                            continue;
+                        }
                         let expiry_sql = sql.select_lease_expires_at.ok_or_else(|| {
                             OutboxError::Repository(
                                 "missing MySQL lease expiry statement".to_string(),
@@ -136,25 +144,34 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
             }
 
             if dialect == SqlDialect::Postgres && !postgres_leases.is_empty() {
-                // Why: one `UPDATE ... FROM (VALUES ...)` for the whole claim is O(1)
-                // statements instead of one round-trip per claimed message.
-                let statement = render_claim_lease_batch(sql.claim_lease, postgres_leases.len());
-                let mut params = Vec::with_capacity(1 + postgres_leases.len() * 2);
-                params.push(DbValue::from(lease_secs));
-                for (id, token) in &postgres_leases {
-                    params.push(DbValue::from(id.as_str()));
-                    params.push(DbValue::from(token.as_str()));
+                // Why: one `UPDATE ... FROM (VALUES ...)` per chunk is O(1) statements
+                // instead of one round-trip per claimed message. PostgreSQL rejects a
+                // statement above 65,535 bind parameters and each lease row binds two,
+                // so chunks stay at 30,000 rows (60,001 parameters).
+                let mut expiry_by_id =
+                    std::collections::HashMap::with_capacity(postgres_leases.len());
+                for chunk in postgres_leases.chunks(POSTGRES_CLAIM_LEASE_CHUNK) {
+                    let statement = render_claim_lease_batch(sql.claim_lease, chunk.len());
+                    let mut params = Vec::with_capacity(1 + chunk.len() * 2);
+                    params.push(DbValue::from(lease_secs));
+                    for (id, token) in chunk {
+                        params.push(DbValue::from(id.as_str()));
+                        params.push(DbValue::from(token.as_str()));
+                    }
+                    let updated = tx.fetch_all(&statement, &params).await.map_err(repo_err)?;
+                    for row in updated {
+                        let id: String = row.get_by_index(0).map_err(repo_err)?;
+                        let expiry: i64 = row.get_by_index(1).unwrap_or(0);
+                        expiry_by_id.insert(id, expiry.max(0) as u64);
+                    }
                 }
-                let updated = tx.fetch_all(&statement, &params).await.map_err(repo_err)?;
-                let mut expiry_by_id = std::collections::HashMap::with_capacity(updated.len());
-                for row in updated {
-                    let id: String = row.get_by_index(0).map_err(repo_err)?;
-                    let expiry: i64 = row.get_by_index(1).unwrap_or(0);
-                    expiry_by_id.insert(id, expiry.max(0) as u64);
-                }
-                for msg in &mut claimed {
+                // Why: a row whose lease update returned nothing is no longer
+                // claimable (state changed concurrently); handing it out with no
+                // lease expiry would let a second relay claim it too.
+                claimed.retain_mut(|msg| {
                     msg.lease_expires_at = expiry_by_id.get(&msg.id).copied();
-                }
+                    msg.lease_expires_at.is_some()
+                });
             }
 
             tx.commit().await.map_err(repo_err)?;
@@ -177,7 +194,9 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                 .execute_params(
                     sql.renew_lease,
                     &[
-                        DbValue::from(extension_secs as i64),
+                        // Why: a `u64` larger than `i64::MAX` would wrap negative and
+                        // shorten (or invalidate) the lease instead of extending it.
+                        DbValue::from(i64::try_from(extension_secs).unwrap_or(i64::MAX)),
                         DbValue::from(id.as_str()),
                         DbValue::from(lease_token.as_str()),
                     ],
