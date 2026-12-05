@@ -628,6 +628,28 @@ mod tests {
         assert!(resolver_rev.try_add_tenant(tenant2).is_ok());
         let conflict_err2 = resolver_rev.try_add_tenant(tenant1).unwrap_err();
         assert!(matches!(conflict_err2, TenantError::Conflict(_)));
+
+        // Duplicate slug under a different ID fails closed too.
+        let resolver_slug = HeaderTenantResolver::new();
+        resolver_slug
+            .try_add_tenant(Tenant::new("t-1", "acme"))
+            .unwrap();
+        let dup_slug = resolver_slug
+            .try_add_tenant(Tenant::new("t-2", "acme"))
+            .unwrap_err();
+        assert!(matches!(dup_slug, TenantError::Conflict(_)));
+        // Re-adding the exact same tenant is idempotent.
+        assert!(
+            resolver_slug
+                .try_add_tenant(Tenant::new("t-1", "acme"))
+                .is_ok()
+        );
+
+        // The subdomain resolver enforces the same slug uniqueness.
+        let sub = SubdomainTenantResolver::new("example.com");
+        sub.try_add_tenant(Tenant::new("t-1", "acme")).unwrap();
+        let sub_conflict = sub.try_add_tenant(Tenant::new("t-2", "acme")).unwrap_err();
+        assert!(matches!(sub_conflict, TenantError::Conflict(_)));
     }
 
     #[tokio::test]

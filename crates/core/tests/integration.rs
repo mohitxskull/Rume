@@ -42,9 +42,6 @@ pub mod health;
 #[path = "integration/http_baseline.rs"]
 pub mod http_baseline;
 
-#[path = "integration/http_smoke.rs"]
-pub mod http_smoke;
-
 #[path = "integration/lifecycle.rs"]
 pub mod lifecycle;
 

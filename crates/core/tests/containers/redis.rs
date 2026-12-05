@@ -453,6 +453,29 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     assert_eq!(lease_b_new.candidate_id, "worker-2");
     assert_eq!(lease_b_new.term, 2);
+
+    // 7. Leadership auto-fails over on crash (TTL expiry), not just on resign
+    let expiring = elector_a
+        .try_acquire("expiring-role", "worker-a", Duration::from_millis(200))
+        .await
+        .expect("acquire expiring")
+        .expect("expiring lease");
+    assert_eq!(expiring.term, 1);
+
+    let mut successor = None;
+    for _ in 0..30 {
+        if let Ok(Some(lease)) = elector_b
+            .try_acquire("expiring-role", "worker-b", Duration::from_millis(200))
+            .await
+        {
+            successor = Some(lease);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let successor = successor.expect("a new leader must take over after TTL expiry");
+    assert_eq!(successor.candidate_id, "worker-b");
+    assert_eq!(successor.term, 2);
 }
 
 #[tokio::test]
@@ -596,6 +619,15 @@ async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
     assert_eq!(
         status_after,
         IdempotencyStatus::Completed(Some(b"actual-result".to_vec()))
+    );
+
+    // 7. Extending a completed key -> fails, the lock no longer exists
+    let ext_completed = store
+        .extend_lock_with_token(key, "token-A", Duration::from_secs(60))
+        .await;
+    assert!(
+        ext_completed.is_err(),
+        "extending a completed idempotency key must fail, got: {ext_completed:?}"
     );
 }
 

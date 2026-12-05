@@ -314,6 +314,17 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
     let parsed: serde_json::Value = serde_json::from_slice(&explain_json.stdout)
         .expect("config explain --json output must be valid JSON");
     assert_eq!(parsed.get("key").and_then(|k| k.as_str()), Some("app.name"));
+
+    // 10. `rume codegen --dry-run` succeeds against the generated project
+    //     (folded in from the former cli_workflows.rs, which duplicated this
+    //     whole scaffold + check sequence just to reach it).
+    let codegen_ok = run_command(
+        Command::new(rume_binary())
+            .arg("codegen")
+            .arg("--dry-run")
+            .current_dir(&project_path),
+    );
+    assert!(codegen_ok, "`rume codegen --dry-run` should succeed");
 }
 
 #[test]
