@@ -20,10 +20,8 @@ const MAX_REDIS_TTL_SECS: u64 = (i64::MAX / 1000) as u64;
 
 /// Remaining session lifetime in whole seconds, clamped to `[1, MAX_REDIS_TTL_SECS]`.
 fn session_ttl_secs(expires_at: u64, now: u64) -> u64 {
-    expires_at
-        .saturating_sub(now)
-        .max(1)
-        .min(MAX_REDIS_TTL_SECS)
+    // Why clamp: `MAX_REDIS_TTL_SECS` is a nonzero constant far above 1.
+    expires_at.saturating_sub(now).clamp(1, MAX_REDIS_TTL_SECS)
 }
 
 // Why: mutate the session JSON structurally via `cjson` instead of pattern-matching raw JSON
