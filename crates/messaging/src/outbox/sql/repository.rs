@@ -38,7 +38,10 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
         let sql = OutboxSql::for_dialect(dialect);
         Box::pin(async move {
             let rows = backend
-                .fetch_all(sql.fetch_pending, &[DbValue::from(limit as i64)])
+                .fetch_all(
+                    sql.fetch_pending,
+                    &[DbValue::from(i64::try_from(limit).unwrap_or(i64::MAX))],
+                )
                 .await
                 .map_err(repo_err)?;
             rows.iter()
@@ -70,7 +73,10 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
             let lease_secs = i64::try_from(lease_duration_secs).unwrap_or(i64::MAX);
 
             let rows = tx
-                .fetch_all(sql.claim, &[DbValue::from(limit as i64)])
+                .fetch_all(
+                    sql.claim,
+                    &[DbValue::from(i64::try_from(limit).unwrap_or(i64::MAX))],
+                )
                 .await
                 .map_err(repo_err)?;
 
@@ -371,7 +377,10 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
         let sql = OutboxSql::for_dialect(dialect);
         Box::pin(async move {
             let rows = backend
-                .fetch_all(sql.fetch_failed, &[DbValue::from(limit as i64)])
+                .fetch_all(
+                    sql.fetch_failed,
+                    &[DbValue::from(i64::try_from(limit).unwrap_or(i64::MAX))],
+                )
                 .await
                 .map_err(repo_err)?;
             rows.iter()
@@ -410,8 +419,8 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                 .execute_params(
                     sql.purge_published,
                     &[
-                        DbValue::from(older_than_secs as i64),
-                        DbValue::from(limit as i64),
+                        DbValue::from(i64::try_from(older_than_secs).unwrap_or(i64::MAX)),
+                        DbValue::from(i64::try_from(limit).unwrap_or(i64::MAX)),
                     ],
                 )
                 .await

@@ -473,4 +473,27 @@ mod statement_counting {
             );
         }
     }
+
+    #[tokio::test]
+    async fn purge_published_clamps_oversized_age_on_every_dialect() {
+        for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+            let backend = CountingBackend::new(dialect, 0);
+            let repository = SqlOutboxRepository::new(backend.clone());
+
+            repository
+                .purge_published(u64::MAX, usize::MAX)
+                .await
+                .expect("oversized purge must not overflow");
+
+            let params = backend.recorded_int_params();
+            assert!(
+                params.iter().all(|value| *value >= 0),
+                "{dialect:?} must never bind a negative age or limit: {params:?}"
+            );
+            assert!(
+                params.contains(&i64::MAX),
+                "{dialect:?} must clamp to i64::MAX: {params:?}"
+            );
+        }
+    }
 }
