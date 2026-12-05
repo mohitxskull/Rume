@@ -401,7 +401,19 @@ fn compute_csrf_hmac(
 }
 
 fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
+    // Why: session cookies are client-controlled and can be duplicated
+    // (cookie tossing), while the auth layer only accepts the first cookie it
+    // can actually verify. Bind to the identity that authorized the request
+    // first, so a token signed for a tossed cookie can never ride a victim's
+    // authenticated session.
+    if let Some(user) = req.extensions().get::<AuthUser>()
+        && !user.id.is_empty()
+    {
+        return user.id.clone();
+    }
+
     if let Some(ref session_cookie_name) = config.session_cookie_name {
+        let mut found: Option<&str> = None;
         for header_val in req.headers().get_all(COOKIE) {
             if let Ok(cookies) = header_val.to_str() {
                 for pair in cookies.split(';') {
@@ -409,17 +421,20 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
                         && name == session_cookie_name
                         && !value.is_empty()
                     {
-                        return value.to_string();
+                        // Why: conflicting duplicates mean an attacker stacked a
+                        // cookie; without a verified identity there is no safe
+                        // binding, so fall back to the anonymous context.
+                        if found.is_some_and(|first| first != value) {
+                            return ANON_BINDING_CONTEXT.to_string();
+                        }
+                        found = Some(value);
                     }
                 }
             }
         }
-    }
-
-    if let Some(user) = req.extensions().get::<AuthUser>()
-        && !user.id.is_empty()
-    {
-        return user.id.clone();
+        if let Some(value) = found {
+            return value.to_string();
+        }
     }
 
     ANON_BINDING_CONTEXT.to_string()
@@ -772,6 +787,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_cross_session.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_csrf_binds_to_the_authenticated_identity_not_a_tossed_cookie() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        // The attacker's token is valid for the tossed cookie they control.
+        let attacker_token = config.generate_token_for_session("tossed");
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        // The auth layer authenticated the victim; CSRF must bind to that
+        // identity, not to the first (tossed) raw cookie.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header("x-csrf-token", &attacker_token)
+                    .header(COOKIE, "rume_session=tossed; rume_session=victim-session")
+                    .extension(AuthUser::new("victim"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
