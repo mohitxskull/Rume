@@ -22,6 +22,21 @@ pub enum FlagError {
     /// JSON serialization/deserialization error for targeting rules.
     #[error("feature flag serialization error: {0}")]
     Serialization(String),
+
+    /// An empty tenant ID was supplied.
+    ///
+    /// SQL schemas key tenants by `COALESCE(tenant_id, '')`, so `Some("")`
+    /// aliases the global flag row instead of naming a tenant.
+    #[error("feature flag tenant ID must not be empty; use None for global flags")]
+    EmptyTenant,
+}
+
+/// Rejects `Some("")`, which SQL storage would alias to the global flag row.
+pub(crate) fn validate_flag_tenant(tenant_id: Option<&str>) -> Result<(), FlagError> {
+    match tenant_id {
+        Some("") => Err(FlagError::EmptyTenant),
+        _ => Ok(()),
+    }
 }
 
 /// Persistent or in-memory feature flag repository and evaluator.
@@ -74,6 +89,7 @@ impl InMemoryFeatureFlags {
 impl FeatureFlagStore for InMemoryFeatureFlags {
     fn upsert_flag<'a>(&'a self, flag: FeatureFlag) -> BoxFuture<'a, Result<(), FlagError>> {
         Box::pin(async move {
+            super::store::validate_flag_tenant(flag.tenant_id.as_deref())?;
             let key = (flag.tenant_id.clone(), flag.key.clone());
             self.flags
                 .write()

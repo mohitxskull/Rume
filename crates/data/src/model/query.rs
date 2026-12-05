@@ -281,7 +281,19 @@ impl<M: Model> ModelQuery<M> {
         }
 
         let mut stmt = Query::select();
-        stmt.expr(aggregate.to_expr()?).from(alias(M::TABLE)?);
+        // Why: SUM/AVG/MIN/MAX over BIGINT return NUMERIC on Postgres and
+        // NEWDECIMAL/DOUBLE on MySQL, which the scalar extractors cannot decode
+        // uniformly. Casting to text makes every dialect return one string form
+        // that the caller parses as `V`.
+        let aggregate_expr = aggregate.to_expr()?;
+        let aggregate_expr = match backend.dialect() {
+            // MySQL has no TEXT cast target; CHAR(65,535) covers every scalar.
+            SqlDialect::MySql => aggregate_expr.cast_as(sea_query::Alias::new("CHAR")),
+            SqlDialect::Postgres | SqlDialect::Sqlite => {
+                aggregate_expr.cast_as(sea_query::Alias::new("TEXT"))
+            }
+        };
+        stmt.expr(aggregate_expr).from(alias(M::TABLE)?);
         self.apply_filters(&mut stmt)?;
 
         let query = DynamicSelect::new(stmt).build(backend.dialect());

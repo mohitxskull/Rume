@@ -135,6 +135,12 @@ fn extract_mysql_scalar(row: &MySqlRow) -> Option<String> {
     if let Ok(val) = row.try_get::<i32, _>(0) {
         return Some(val.to_string());
     }
+    if let Ok(val) = row.try_get::<f64, _>(0) {
+        return Some(val.to_string());
+    }
+    if let Ok(val) = row.try_get::<f32, _>(0) {
+        return Some(val.to_string());
+    }
     if let Ok(val) = row.try_get::<bool, _>(0) {
         return Some(val.to_string());
     }

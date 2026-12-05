@@ -110,6 +110,23 @@ impl TagIndex {
         Some(keys)
     }
 
+    /// Removes `tag` from the index without touching the keys themselves.
+    ///
+    /// Use when the tag set is going away but its members survive the
+    /// operation (e.g. `clear_prefix` only clears tags under the prefix).
+    fn drop_tag(&mut self, tag: &str) {
+        if let Some(keys) = self.tag_to_keys.remove(tag) {
+            for key in keys {
+                if let Some(tags) = self.key_to_tags.get_mut(&key) {
+                    tags.remove(tag);
+                    if tags.is_empty() {
+                        self.key_to_tags.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.tag_to_keys.clear();
         self.key_to_tags.clear();
@@ -354,7 +371,9 @@ impl CacheBackend for InMemoryCacheBackend {
                 .cloned()
                 .collect();
             for tag in tags_to_remove {
-                tag_index.remove_tag(&tag);
+                // Why: surviving keys outside the prefix may still belong to this
+                // tag index entry; only the tag itself is cleared, not those keys.
+                tag_index.drop_tag(&tag);
             }
             Ok(())
         })
@@ -368,6 +387,30 @@ impl CacheBackend for InMemoryCacheBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clear_prefix_keeps_surviving_keys_in_their_other_tags() {
+        let backend = InMemoryCacheBackend::new();
+        backend
+            .set_with_tags("other:k", b"v".to_vec(), &["app:t1", "global:t2"], None)
+            .await
+            .unwrap();
+
+        backend.clear_prefix("app:").await.unwrap();
+
+        assert_eq!(
+            backend.get("other:k").await.unwrap(),
+            Some(b"v".to_vec()),
+            "a key outside the cleared prefix must survive"
+        );
+        assert_eq!(
+            backend.invalidate_tag("global:t2").await.unwrap(),
+            1,
+            "surviving keys must stay evictable through their other tags"
+        );
+        assert_eq!(backend.get("other:k").await.unwrap(), None);
+        assert_eq!(backend.invalidate_tag("app:t1").await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn delete_prunes_tag_map_and_expired_get_evicts_entry() {

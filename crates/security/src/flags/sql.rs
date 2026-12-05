@@ -88,6 +88,7 @@ impl<B: DatabaseBackend> SqlFeatureFlags<B> {
 impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
     fn upsert_flag<'a>(&'a self, flag: FeatureFlag) -> BoxFuture<'a, Result<(), FlagError>> {
         Box::pin(async move {
+            super::store::validate_flag_tenant(flag.tenant_id.as_deref())?;
             let id = composite_id(flag.tenant_id.as_deref(), &flag.key);
             let rules_json = serde_json::to_string(&flag.rules)
                 .map_err(|e| FlagError::Serialization(e.to_string()))?;
@@ -118,6 +119,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<FeatureFlag>, FlagError>> {
         Box::pin(async move {
+            super::store::validate_flag_tenant(tenant_id)?;
             let id = composite_id(tenant_id, key);
             let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_GET,
@@ -138,6 +140,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<FeatureFlag>, FlagError>> {
         Box::pin(async move {
+            super::store::validate_flag_tenant(tenant_id)?;
             let rows = match tenant_id {
                 Some(tid) => {
                     let stmt = self.backend.dialect().select(
@@ -172,6 +175,7 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<bool, FlagError>> {
         Box::pin(async move {
+            super::store::validate_flag_tenant(tenant_id)?;
             let id = composite_id(tenant_id, key);
             let stmt = self.backend.dialect().select(
                 sql::PG_FEATURE_FLAGS_DELETE,
@@ -266,5 +270,40 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!loaded.enabled);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn empty_tenant_id_never_aliases_the_global_flag() {
+        use crate::flags::store::InMemoryFeatureFlags;
+        use rume_data::persistence::sqlite::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
+        let sql_flags = SqlFeatureFlags::from_migrated(Arc::clone(&backend))
+            .await
+            .unwrap();
+        let memory_flags = InMemoryFeatureFlags::new();
+
+        for store in [
+            &sql_flags as &dyn FeatureFlagStore,
+            &memory_flags as &dyn FeatureFlagStore,
+        ] {
+            store
+                .upsert_flag(FeatureFlag::new("checkout", true))
+                .await
+                .unwrap();
+            let err = store
+                .upsert_flag(FeatureFlag {
+                    tenant_id: Some(String::new()),
+                    ..FeatureFlag::new("checkout", false)
+                })
+                .await;
+            assert!(matches!(err, Err(FlagError::EmptyTenant)), "{err:?}");
+            let global = store.get_flag("checkout", None).await.unwrap().unwrap();
+            assert!(
+                global.enabled,
+                "an empty tenant must never mutate the global flag"
+            );
+        }
     }
 }
