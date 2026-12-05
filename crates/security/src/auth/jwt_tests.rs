@@ -7,7 +7,7 @@ use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::traits::PublicKeyParts;
 use serde_json::json;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384, Sha512};
 use signature::{RandomizedSigner, Signer};
 
 use super::*;
@@ -21,6 +21,19 @@ fn sign_hs256(secret: &[u8], header: &Value, claims: &Value) -> String {
     let p = b64(&serde_json::to_vec(claims).unwrap());
     let input = format!("{h}.{p}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(input.as_bytes());
+    format!("{input}.{}", b64(&mac.finalize().into_bytes()))
+}
+
+fn sign_hmac<M>(secret: &[u8], alg: &str, claims: &Value) -> String
+where
+    M: Mac + KeyInit,
+{
+    let header = json!({ "alg": alg, "typ": "JWT" });
+    let h = b64(&serde_json::to_vec(&header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let mut mac = <M as KeyInit>::new_from_slice(secret).unwrap();
     mac.update(input.as_bytes());
     format!("{input}.{}", b64(&mac.finalize().into_bytes()))
 }
@@ -92,6 +105,33 @@ fn config_with(algs: &[JwtAlgorithm]) -> JwtValidationConfig {
     JwtValidationConfig {
         allowed_algorithms: algs.iter().copied().collect(),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn jwt_verifier_accepts_every_supported_hmac_algorithm() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+    let secret = b"super-secret-hmac-key-32-bytes!!";
+    let verifier = JwtVerifier::from_hmac_secret(
+        secret,
+        config_with(&[
+            JwtAlgorithm::Hs256,
+            JwtAlgorithm::Hs384,
+            JwtAlgorithm::Hs512,
+        ]),
+    )
+    .unwrap();
+
+    for token in [
+        sign_hmac::<Hmac<Sha256>>(secret, "HS256", &claims),
+        sign_hmac::<Hmac<Sha384>>(secret, "HS384", &claims),
+        sign_hmac::<Hmac<Sha512>>(secret, "HS512", &claims),
+    ] {
+        assert_eq!(
+            verifier.verify(&token, now).await.unwrap().sub.as_deref(),
+            Some("alice")
+        );
     }
 }
 

@@ -283,6 +283,41 @@ mod tests {
         assert_eq!(state.expiry_index.len(), 0);
     }
 
+    #[tokio::test]
+    async fn concurrent_regenerate_id_has_exactly_one_winner() {
+        use std::sync::Arc;
+
+        let store = Arc::new(InMemorySessionStore::new());
+        store.save(Session::new("s-old", "u1", 3600)).await.unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store.regenerate_id("s-old").await
+            }));
+        }
+
+        let (mut ok, mut err) = (0, 0);
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(session) => {
+                    ok += 1;
+                    assert_ne!(session.id, "s-old");
+                }
+                Err(_) => err += 1,
+            }
+        }
+        assert_eq!((ok, err), (1, 1), "exactly one regeneration may win");
+        assert!(
+            store.load("s-old").await.unwrap().is_none(),
+            "the old session must be gone"
+        );
+    }
+
     #[test]
     fn session_new_saturates_expiry_on_overflow() {
         let s = Session::new("s1", "u1", u64::MAX);
