@@ -77,7 +77,6 @@ impl std::ops::Deref for ValidatedParam {
 mod tests {
     use super::*;
     use rume_foundation::error::AppError;
-    use std::collections::BTreeMap;
 
     #[test]
     fn validated_param_from_value_validates() {
