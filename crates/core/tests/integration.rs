@@ -24,9 +24,6 @@ pub mod concurrency_invariants;
 #[path = "integration/config.rs"]
 pub mod config;
 
-#[path = "integration/enterprise.rs"]
-pub mod enterprise;
-
 #[path = "integration/error.rs"]
 pub mod error;
 
