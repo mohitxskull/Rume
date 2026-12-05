@@ -543,3 +543,386 @@ async fn test_raw_redis_ttl_lock_recovery() {
         .unwrap_or(false);
     assert!(recovered, "lock recovery after TTL expiration succeeds");
 }
+
+fn marker_count(path: &std::path::Path, needle: &str) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == needle)
+        .count()
+}
+
+fn marker_path(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rume-crash-{label}-{}.log", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
+    let _pg = common::containers::shared_postgres().await;
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let bin = crash_harness_binary();
+    let marker = marker_path("workflow");
+    let marker_arg = marker.to_string_lossy().to_string();
+
+    // 1. Process A runs the first advance: `reserve` is recorded and the run
+    //    suspends on the zero-duration sleep, committing the step entry.
+    let output_a = Command::new(&bin)
+        .arg("workflow")
+        .arg("start")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--marker-path")
+        .arg(&marker_arg)
+        .output()
+        .expect("run workflow start");
+    assert!(
+        output_a.status.success(),
+        "workflow start must succeed: {:?}",
+        String::from_utf8_lossy(&output_a.stderr)
+    );
+    let stdout_a = String::from_utf8_lossy(&output_a.stdout);
+    let run_id = stdout_a
+        .lines()
+        .find_map(|line| line.strip_prefix("WORKFLOW_SUSPENDED:"))
+        .unwrap_or_else(|| panic!("expected WORKFLOW_SUSPENDED, got: {stdout_a}"))
+        .to_string();
+    assert_eq!(
+        marker_count(&marker, "workflow-forward:reserve"),
+        1,
+        "reserve must execute exactly once in the first advance"
+    );
+
+    // 2. Process B advances: `reserve` is replayed from the journal (no side
+    //    effect), then `charge` starts and is SIGKILLed while holding.
+    let mut child_b = ChildGuard::new(
+        Command::new(&bin)
+            .arg("workflow")
+            .arg("advance")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--run-id")
+            .arg(&run_id)
+            .env("RUME_CRASH_STEP_HOLD_MS", "300000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn workflow advance"),
+    );
+    let stdout_b = child_b.stdout.take().expect("capture child b stdout");
+    let mut reader_b = BufReader::new(stdout_b);
+    let mut line = String::new();
+    reader_b
+        .read_line(&mut line)
+        .expect("read line from workflow child");
+    assert!(
+        line.starts_with("WORKFLOW_STEP_STARTED:charge:reserved-42"),
+        "charge must replay the persisted reserve value, got: {line}"
+    );
+    child_b.kill_and_wait();
+
+    // Crash point proof: reserve was not re-executed, charge did not commit.
+    assert_eq!(
+        marker_count(&marker, "workflow-forward:reserve"),
+        1,
+        "replay must not re-execute the persisted reserve step"
+    );
+    assert_eq!(
+        marker_count(&marker, "workflow-forward:charge-started:reserved-42"),
+        1,
+        "charge must have started exactly once in the crashed child"
+    );
+    let (status, entries): (String, String) =
+        sqlx::query_as("SELECT status, entries FROM rume_workflow_runs WHERE id = $1")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query workflow run");
+    assert_eq!(status, "sleeping", "crashed advance must not commit");
+    assert!(
+        entries.contains("reserve"),
+        "reserve entry must survive the crash: {entries}"
+    );
+    assert!(
+        !entries.contains("charge"),
+        "the killed charge step must not be committed: {entries}"
+    );
+
+    // 3. Deterministically expire the abandoned advance lease using DB-clock
+    //    backdating instead of sleeping for the default 300s lease.
+    sqlx::query("UPDATE rume_workflow_runs SET leased_until = 0 WHERE id = $1")
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("expire workflow lease");
+
+    // 4. Process C reclaims the run and completes it: reserve replays, charge
+    //    runs again (at-least-once) and finishes.
+    let output_c = Command::new(&bin)
+        .arg("workflow")
+        .arg("advance")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--run-id")
+        .arg(&run_id)
+        .env("RUME_CRASH_STEP_HOLD_MS", "0")
+        .output()
+        .expect("run workflow recovery advance");
+    assert!(
+        output_c.status.success(),
+        "workflow recovery must succeed: {:?}",
+        String::from_utf8_lossy(&output_c.stderr)
+    );
+    let stdout_c = String::from_utf8_lossy(&output_c.stdout);
+    assert!(
+        stdout_c.contains("WORKFLOW_COMPLETED:charged:reserved-42"),
+        "recovered advance must complete with the replayed state: {stdout_c}"
+    );
+    assert_eq!(
+        marker_count(&marker, "workflow-forward:reserve"),
+        1,
+        "reserve must still have executed exactly once across the crash"
+    );
+
+    let (status, entries, output): (String, String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, entries, output FROM rume_workflow_runs WHERE id = $1")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query recovered workflow run");
+    assert_eq!(status, "completed");
+    assert!(entries.contains("reserve") && entries.contains("charge"));
+    let output: String =
+        serde_json::from_slice(output.as_deref().expect("completed run has output"))
+            .expect("workflow output is JSON");
+    assert_eq!(output, "charged:reserved-42");
+
+    let _ = std::fs::remove_file(&marker);
+}
+
+#[tokio::test]
+async fn test_process_crash_mid_saga_step_and_resume_recovery() {
+    let _pg = common::containers::shared_postgres().await;
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let bin = crash_harness_binary();
+    let saga_id = format!("saga-resume-{}", uuid::Uuid::new_v4());
+    let marker = marker_path("saga-resume");
+    let marker_arg = marker.to_string_lossy().to_string();
+
+    // 1. Process A executes `reserve`, persists it, then starts `charge` and is
+    //    SIGKILLed while the step is in flight.
+    let mut child_a = ChildGuard::new(
+        Command::new(&bin)
+            .arg("saga")
+            .arg("run-and-crash")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--saga-id")
+            .arg(&saga_id)
+            .arg("--marker-path")
+            .arg(&marker_arg)
+            .env("RUME_CRASH_STEP_HOLD_MS", "300000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn saga run"),
+    );
+    let stdout_a = child_a.stdout.take().expect("capture saga child stdout");
+    let mut reader_a = BufReader::new(stdout_a);
+    let mut line = String::new();
+    reader_a
+        .read_line(&mut line)
+        .expect("read line from saga child");
+    assert!(
+        line.starts_with("SAGA_STEP_STARTED:charge"),
+        "saga must reach charge before the crash, got: {line}"
+    );
+    child_a.kill_and_wait();
+
+    // Crash point proof: the completed step and the in-flight step are durable.
+    let (status, completed, claim_token): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT status_json, completed_steps_json, claim_token FROM rume_sagas WHERE saga_id = $1",
+    )
+    .bind(&saga_id)
+    .fetch_one(&pool)
+    .await
+    .expect("query crashed saga");
+    assert!(status.contains("Running"), "unexpected status: {status}");
+    assert!(
+        completed.contains("reserve"),
+        "reserve must be persisted: {completed}"
+    );
+    assert!(
+        claim_token.is_some(),
+        "crashed process must still hold the execution claim"
+    );
+    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
+    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 1);
+    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 0);
+
+    // 2. Expire the abandoned claim deterministically.
+    sqlx::query("UPDATE rume_sagas SET claim_expires_at = 0 WHERE saga_id = $1")
+        .bind(&saga_id)
+        .execute(&pool)
+        .await
+        .expect("expire saga claim");
+
+    // 3. Process B resumes forward: reserve is skipped, charge completes.
+    let output_b = Command::new(&bin)
+        .arg("saga")
+        .arg("resume")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--saga-id")
+        .arg(&saga_id)
+        .arg("--marker-path")
+        .arg(&marker_arg)
+        .env("RUME_CRASH_STEP_HOLD_MS", "0")
+        .output()
+        .expect("run saga resume");
+    assert!(
+        output_b.status.success(),
+        "saga resume must succeed: {:?}",
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+    let stdout_b = String::from_utf8_lossy(&output_b.stdout);
+    assert!(
+        stdout_b.contains("SAGA_RESUMED:completed=reserve,charge:compensated="),
+        "resume must finish the remaining step: {stdout_b}"
+    );
+
+    // Invariants: no forward step re-executed, terminal Success, no compensation.
+    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
+    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 2);
+    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 0);
+    let (status, completed, compensated, terminal): (String, String, String, bool) =
+        sqlx::query_as(
+            "SELECT status_json, completed_steps_json, compensated_steps_json, is_terminal \
+             FROM rume_sagas WHERE saga_id = $1",
+        )
+        .bind(&saga_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query resumed saga");
+    assert!(terminal, "resumed saga must be terminal");
+    assert!(status.contains("Success"), "unexpected status: {status}");
+    assert!(completed.contains("reserve") && completed.contains("charge"));
+    assert!(
+        !compensated.contains("reserve"),
+        "successful resume must not compensate: {compensated}"
+    );
+
+    let _ = std::fs::remove_file(&marker);
+}
+
+#[tokio::test]
+async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
+    let _pg = common::containers::shared_postgres().await;
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let bin = crash_harness_binary();
+    let saga_id = format!("saga-compensate-{}", uuid::Uuid::new_v4());
+    let marker = marker_path("saga-compensate");
+    let marker_arg = marker.to_string_lossy().to_string();
+
+    // 1. Same crash point as the resume test: reserve persisted, charge killed.
+    let mut child_a = ChildGuard::new(
+        Command::new(&bin)
+            .arg("saga")
+            .arg("run-and-crash")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--saga-id")
+            .arg(&saga_id)
+            .arg("--marker-path")
+            .arg(&marker_arg)
+            .env("RUME_CRASH_STEP_HOLD_MS", "300000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn saga run"),
+    );
+    let stdout_a = child_a.stdout.take().expect("capture saga child stdout");
+    let mut reader_a = BufReader::new(stdout_a);
+    let mut line = String::new();
+    reader_a
+        .read_line(&mut line)
+        .expect("read line from saga child");
+    assert!(
+        line.starts_with("SAGA_STEP_STARTED:charge"),
+        "saga must reach charge before the crash, got: {line}"
+    );
+    child_a.kill_and_wait();
+
+    // 2. Expire the abandoned claim.
+    sqlx::query("UPDATE rume_sagas SET claim_expires_at = 0 WHERE saga_id = $1")
+        .bind(&saga_id)
+        .execute(&pool)
+        .await
+        .expect("expire saga claim");
+
+    // 3. Process B forces rollback of the crashed run: the persisted step is
+    //    compensated and the saga reaches a terminal compensated status.
+    let output_b = Command::new(&bin)
+        .arg("saga")
+        .arg("compensate-crashed")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--saga-id")
+        .arg(&saga_id)
+        .arg("--marker-path")
+        .arg(&marker_arg)
+        .env("RUME_CRASH_STEP_HOLD_MS", "0")
+        .output()
+        .expect("run saga compensation");
+    assert!(
+        output_b.status.success(),
+        "saga compensation must succeed: {:?}",
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+    let stdout_b = String::from_utf8_lossy(&output_b.stdout);
+    assert!(
+        stdout_b.contains("SAGA_COMPENSATED:completed=reserve:compensated=reserve"),
+        "compensation must report the recovered step: {stdout_b}"
+    );
+
+    // Invariants: forward reserve ran once, its compensation ran once, and the
+    // in-flight charge step was never committed.
+    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
+    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 1);
+    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 1);
+    let (status, completed, compensated, terminal): (String, String, String, bool) =
+        sqlx::query_as(
+            "SELECT status_json, completed_steps_json, compensated_steps_json, is_terminal \
+             FROM rume_sagas WHERE saga_id = $1",
+        )
+        .bind(&saga_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query compensated saga");
+    assert!(terminal, "compensated saga must be terminal");
+    assert!(
+        status.contains("Compensated"),
+        "unexpected status: {status}"
+    );
+    assert_eq!(completed, r#"["reserve"]"#);
+    assert_eq!(compensated, r#"["reserve"]"#);
+
+    let _ = std::fs::remove_file(&marker);
+}

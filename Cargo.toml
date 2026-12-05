@@ -112,7 +112,7 @@ zeroize = "1.9.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 bergshamra = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql", "nats", "rabbitmq"] }
 garde = { version = "0.23.0", features = ["derive", "email", "url"] }
 # Constant-time comparison for security-sensitive equality checks (RC-14).
 subtle = "2.6.1"

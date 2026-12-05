@@ -37,6 +37,18 @@ pub mod pipeline;
 #[cfg(all(feature = "postgres", feature = "redis"))]
 pub mod crash_recovery;
 
+#[path = "containers/brokers.rs"]
+#[cfg(any(feature = "nats", feature = "rabbitmq"))]
+pub mod brokers;
+
+#[path = "containers/saga_conformance.rs"]
+#[cfg(feature = "postgres")]
+pub mod saga_conformance;
+
+#[path = "containers/tenant_isolation.rs"]
+#[cfg(feature = "postgres")]
+pub mod tenant_isolation;
+
 #[path = "containers/milestone_d.rs"]
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redis"))]
 pub mod milestone_d;

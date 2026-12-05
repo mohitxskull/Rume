@@ -5802,6 +5802,7 @@ name = "rume-crash"
 version = "0.1.0"
 dependencies = [
  "rume",
+ "serde",
  "sqlx",
  "tokio",
  "uuid",
