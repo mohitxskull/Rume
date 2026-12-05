@@ -590,7 +590,10 @@ fn members_from_scores(entries: Vec<(String, f64)>, now: i64) -> Vec<Member> {
 
 #[cfg(feature = "redis")]
 fn find_member_payload<'a>(entries: &'a [(String, f64)], member_id: &str) -> Option<&'a str> {
-    entries.iter().find_map(|(raw, _)| {
+    // Why: entries arrive in ascending score order and a re-join leaves the old
+    // payload behind with a lower score. Scanning forward would heartbeat the
+    // stale payload and resurrect old metadata; the newest score is last.
+    entries.iter().rev().find_map(|(raw, _)| {
         decode_member(raw)
             .filter(|member| member.id == member_id)
             .map(|_| raw.as_str())
@@ -976,5 +979,19 @@ mod redis_tests {
         assert_eq!(find_member_payload(&entries, "missing"), None);
         assert_eq!(payloads_for_member(&entries, "user-1"), vec![one]);
         assert!(payloads_for_member(&entries, "missing").is_empty());
+    }
+
+    #[test]
+    fn member_lookup_prefers_the_newest_rejoin_payload() {
+        // A re-join leaves the previous payload in the sorted set with a lower
+        // score; the heartbeat must extend the newest one.
+        let stale = encode_member(&Member::new("user-1", json!({ "v": 1 }))).expect("stale");
+        let fresh = encode_member(&Member::new("user-1", json!({ "v": 2 }))).expect("fresh");
+        let entries = vec![(stale, 10.0), (fresh.clone(), 20.0)];
+
+        assert_eq!(
+            find_member_payload(&entries, "user-1"),
+            Some(fresh.as_str())
+        );
     }
 }
