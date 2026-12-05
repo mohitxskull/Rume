@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Enterprise SAML/SCIM integrations and Saga workflow orchestration for Rume."
+description = "Enterprise SAML 2.0 and SCIM 2.0 integrations for Rume."
 
 [dependencies]
 rume-foundation.workspace = true

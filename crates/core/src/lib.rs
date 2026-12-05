@@ -22,11 +22,21 @@
 //!
 //! Rume categorizes its subsystem APIs into explicit stability tiers with concrete pre-1.0 contracts:
 //!
-//! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, typed configuration, RFC 9457 error contracts, and module composition (`app`, `config`, `env`, `error`, `module`, `routing`, `util`).
+//! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, routing, typed configuration,
+//!   RFC 9457 error contracts, and module composition
+//!   (`app`, `config`, `env`, `error`, `module`, `routing`, `transport`, `util`, `time`).
 //!   *Contract:* Frozen API contracts. Breaking changes require major or exceptional minor transitions with explicit migration pathways.
-//! - **Evolving (Tier 2)**: Persistence, caching, resilience, background jobs, transactional outbox, and security headers (`persistence`, `cache`, `resilience`, `jobs`, `outbox`, `security`, `auth`).
+//! - **Evolving (Tier 2)**: Persistence, caching, resilience, realtime transport, background jobs,
+//!   messaging, observability, and web security
+//!   (`persistence`, `cache`, `sql`, `redis`, `storage`, `coordination`, `resilience`, `client`,
+//!   `http_cache`, `static_files`, `upload`, `validation`, `pagination`, `realtime`, `jobs`,
+//!   `outbox`, `cron`, `events`, `pubsub`, `broker`, `mailer`, `webhooks`, `metrics`,
+//!   `prometheus`, `redaction`, `security`, `auth`, `flags`, `metering`, `manifest`).
 //!   *Contract:* Controlled evolution. Backwards-compatible across minor iterations with deprecation notices before API retirement.
-//! - **Experimental (Tier 3)**: Enterprise SAML/SCIM, sagas, and distributed multi-tenant coordination (`enterprise`, `saga`, `coordination`, `tenant`).
+//! - **Experimental (Tier 3)**: Workflow/saga orchestration, enterprise SAML/SCIM, GraphQL/gRPC
+//!   adapters, distributed multi-tenant coordination, typed models, OpenAPI, and UI/views
+//!   (`workflow`, `saga`, `enterprise`, `graphql`, `grpc`, `tenant`, `model`, `openapi`, `ui`,
+//!   `views`, `testing`).
 //!   *Contract:* Active design iteration. May change across versions based on validation workloads without formal deprecation windows.
 
 #![forbid(unsafe_code)]

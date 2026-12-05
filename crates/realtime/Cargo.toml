@@ -31,5 +31,5 @@ tower.workspace = true
 [features]
 default = []
 redis = ["dep:redis", "rume-data/redis", "rume-security/redis", "rume-messaging/redis"]
-postgres = ["rume-data/postgres"]
-sqlite = ["rume-data/sqlite"]
+postgres = ["rume-data/postgres", "rume-security/postgres", "rume-messaging/postgres"]
+sqlite = ["rume-data/sqlite", "rume-security/sqlite", "rume-messaging/sqlite"]
