@@ -419,7 +419,7 @@ mod interpolate_value_proptests {
         fn interpolate_value_acyclic_chains_respect_max_depth_without_leaking_values(
             depth in 1usize..=MAX_INTERPOLATION_DEPTH,
             excess in 1usize..=5,
-            leaf in "[a-zA-Z0-9_ ]{8,24}",
+            leaf in "[a-zA-Z0-9_]{8,24}",
         ) {
             let mut valid_vars = BTreeMap::new();
             for i in 0..depth.saturating_sub(1) {
@@ -446,10 +446,17 @@ mod interpolate_value_proptests {
                         && *depth == MAX_INTERPOLATION_DEPTH
             );
             prop_assert!(is_max_depth, "expected MaxDepthExceeded, got: {err:?}");
-            let expected = format!(
-                "maximum interpolation depth ({MAX_INTERPOLATION_DEPTH}) exceeded while interpolating ${{D{MAX_INTERPOLATION_DEPTH}}}"
+            // Why not the exact prose: the contract is that the error names the
+            // depth and never leaks the interpolated value.
+            let message = err.to_string();
+            prop_assert!(
+                message.contains("maximum interpolation depth"),
+                "unexpected message: {message}"
             );
-            prop_assert_eq!(err.to_string(), expected);
+            prop_assert!(
+                !message.contains(&leaf),
+                "error message leaked an interpolated value: {message}"
+            );
         }
 
         #[test]

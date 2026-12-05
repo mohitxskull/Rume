@@ -41,14 +41,32 @@ async fn s3_sigv4_presigned_urls_match_canonical_format() {
         "X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261126%2Fus-east-1%2Fs3%2Faws4_request"
     ));
     assert!(url1.url.contains("X-Amz-SignedHeaders=host"));
-    assert!(url1.url.contains("X-Amz-Signature="));
+    // Why: independently derived from the AWS SigV4 specification (HMAC chain
+    // over the canonical request), not from the implementation. Without the
+    // exact hex a constant bogus signature would pass.
+    const EXPECTED_GET_SIGNATURE: &str =
+        "a29f4bb14b69b61e396a4bea09fe92a6a8cfd46fb4b6bac498c59990a7a5cbc0";
+    assert!(
+        url1.url
+            .ends_with(&format!("X-Amz-Signature={EXPECTED_GET_SIGNATURE}")),
+        "GET presigned URL signature mismatch: {}",
+        url1.url
+    );
 
     let put_url = store
         .presign_at("PUT", &key, 600, fixed_time)
         .expect("presign_put");
     assert_eq!(put_url.method, "PUT");
     assert_eq!(put_url.expires_in_secs, 600);
-    assert!(put_url.url.contains("X-Amz-Signature="));
+    const EXPECTED_PUT_SIGNATURE: &str =
+        "3223bfff73e539633f9c5b7cf08d8d9f46bca2a1249ab219176b088d2055ae42";
+    assert!(
+        put_url
+            .url
+            .ends_with(&format!("X-Amz-Signature={EXPECTED_PUT_SIGNATURE}")),
+        "PUT presigned URL signature mismatch: {}",
+        put_url.url
+    );
 
     let parsed = parse_list_objects_v2_xml(
         r#"<ListBucketResult><Contents><Key>a/b.txt</Key><Size>42</Size><ETag>&quot;e1&quot;</ETag></Contents></ListBucketResult>"#,

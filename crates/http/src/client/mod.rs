@@ -748,13 +748,22 @@ mod tests {
         assert!(matches!(err, OutboundHttpError::CircuitOpen));
 
         fail.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(65)).await;
-
-        let req = client
-            .get(&format!("{base_url}/cb"))
-            .build()
-            .expect("build req");
-        let resp = client.execute(req).await.expect("recovery probe");
+        // Why poll: sleeping a fixed 65ms for a 50ms reset window raced under
+        // CI load. Retry until the breaker admits a half-open probe, bounded.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let resp = loop {
+            let req = client
+                .get(&format!("{base_url}/cb"))
+                .build()
+                .expect("build req");
+            match client.execute(req).await {
+                Ok(resp) => break resp,
+                Err(OutboundHttpError::CircuitOpen) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("unexpected recovery probe error: {err:?}"),
+            }
+        };
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(breaker.state(), CircuitState::Closed);
     }
@@ -764,14 +773,16 @@ mod tests {
         let app = Router::new().route(
             "/slow",
             get(|| async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Why 2s vs a 100ms timeout: wide margin so a loaded CI box
+                // cannot make the "timeout" fire for the wrong reason.
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 StatusCode::OK
             }),
         );
         let base_url = spawn_test_server(app).await;
 
         let client = RumeClient::builder()
-            .total_timeout(Duration::from_millis(40))
+            .total_timeout(Duration::from_millis(100))
             .allow_private_networks()
             .build()
             .expect("build client");

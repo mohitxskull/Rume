@@ -235,7 +235,6 @@ mod tests {
         assert_eq!(right, "t:1:a:b:c");
     }
 
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sqlite_feature_flags_schema_prevents_duplicate_global_flag_keys() {
         use rume_data::persistence::sqlite::SqliteBackend;

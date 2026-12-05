@@ -85,7 +85,26 @@ async fn live_test_server_exercises_middleware_and_sockets() {
 
 #[tokio::test]
 async fn test_persistent_connections_keep_alive() {
-    let app = Rume::new().route("/ping", get(|| async { "pong" }));
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    use axum::extract::ConnectInfo;
+
+    // Why: "ten requests succeeded" says nothing about keep-alive; record the
+    // peer port of every request and require exactly one TCP connection.
+    let peer_ports = Arc::new(Mutex::new(BTreeSet::new()));
+    let handler_ports = Arc::clone(&peer_ports);
+    let app = Rume::new().route(
+        "/ping",
+        get(move |ConnectInfo(addr): ConnectInfo<SocketAddr>| {
+            let ports = Arc::clone(&handler_ports);
+            async move {
+                ports.lock().expect("ports lock").insert(addr.port());
+                "pong"
+            }
+        }),
+    );
     let server = TestServer::from_builder(app).await.expect("start server");
 
     // Execute multiple sequential requests using the shared keep-alive client
@@ -95,28 +114,65 @@ async fn test_persistent_connections_keep_alive() {
             .assert_text_equals("pong");
     }
 
+    assert_eq!(
+        peer_ports.lock().expect("ports lock").len(),
+        1,
+        "keep-alive must reuse a single TCP connection across requests"
+    );
     server.shutdown().await.expect("shutdown succeeds");
 }
 
 #[tokio::test]
 async fn test_chunked_response_streaming() {
+    use tokio::sync::Notify;
+
+    let release = Arc::new(Notify::new());
+    let handler_release = Arc::clone(&release);
     let app = Rume::new().route(
         "/stream",
-        get(|| async {
-            let chunks = vec![
-                Ok::<_, std::io::Error>("chunk1,"),
-                Ok("chunk2,"),
-                Ok("chunk3"),
-            ];
-            let stream = stream::iter(chunks);
-            Body::from_stream(stream).into_response()
+        get(move || {
+            let release = Arc::clone(&handler_release);
+            async move {
+                let stream = stream::unfold(0u8, move |i| {
+                    let release = Arc::clone(&release);
+                    async move {
+                        match i {
+                            0 => Some((Ok::<_, std::io::Error>("chunk1,"), 1)),
+                            1 => {
+                                release.notified().await;
+                                Some((Ok("chunk2"), 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                Body::from_stream(stream).into_response()
+            }
         }),
     );
 
     let server = TestServer::from_builder(app).await.expect("start server");
-    let resp = server.get("/stream").await.expect("stream succeeds");
-    resp.assert_status(StatusCode::OK)
-        .assert_text_equals("chunk1,chunk2,chunk3");
+
+    let mut resp = server
+        .client()
+        .get(server.url("/stream"))
+        .send()
+        .await
+        .expect("stream request");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The first chunk must arrive while the second is still gated; a buffered
+    // body would only complete after the release and time out here.
+    let first = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .expect("first chunk must not be buffered until the stream ends")
+        .expect("chunk read")
+        .expect("first chunk");
+    assert_eq!(&first[..], b"chunk1,");
+
+    release.notify_one();
+    let rest = resp.text().await.expect("remaining body");
+    assert_eq!(rest, "chunk2");
 
     server.shutdown().await.expect("shutdown succeeds");
 }

@@ -31,15 +31,54 @@ fn mw_add_route(
     })
 }
 
-#[test]
-fn known_middleware_applied_successfully() {
+/// Returns a boxed middleware closure that records each request entry.
+#[allow(clippy::type_complexity)]
+fn mw_recording(
+    label: &'static str,
+    log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> Box<
+    dyn Fn(Router<AppContext<(), (), ()>>) -> Router<AppContext<(), (), ()>>
+        + Send
+        + Sync
+        + 'static,
+> {
+    Box::new(move |router: Router<AppContext<(), (), ()>>| {
+        let log = std::sync::Arc::clone(&log);
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let log = std::sync::Arc::clone(&log);
+                async move {
+                    log.lock().expect("log lock").push(label);
+                    next.run(req).await
+                }
+            },
+        ))
+    })
+}
+
+#[tokio::test]
+async fn known_middleware_applied_successfully() {
+    use tower::ServiceExt;
+
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
         .middleware("auth", mw_add_route("/auth"))
         .use_middleware("auth");
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/auth")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
 }
 
 #[test]
@@ -115,34 +154,76 @@ fn duplicate_group_definition_is_rejected() {
     ));
 }
 
-#[test]
-fn middleware_applied_in_registration_order() {
-    // Named middleware wraps the router in registration order. We can't
-    // observe request-time ordering without a live HTTP client, but we can
-    // verify that all applied middleware are present and the result is Ok.
+#[tokio::test]
+async fn middleware_applied_in_registration_order() {
+    use std::sync::{Arc, Mutex};
+
+    use tower::ServiceExt;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
-        .middleware("first", mw_add_route("/first"))
-        .middleware("second", mw_add_route("/second"))
+        .middleware("first", mw_recording("first", Arc::clone(&log)))
+        .middleware("second", mw_recording("second", Arc::clone(&log)))
         .use_middleware("first")
-        .use_middleware("second");
+        .use_middleware("second")
+        .route("/ping", axum::routing::get(|| async { "pong" }));
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        *log.lock().expect("log lock"),
+        vec!["first", "second"],
+        "request entry must follow registration order"
+    );
 }
 
-#[test]
-fn group_members_applied_in_declaration_order() {
+#[tokio::test]
+async fn group_members_applied_in_declaration_order() {
+    use std::sync::{Arc, Mutex};
+
+    use tower::ServiceExt;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
-        .middleware("a", mw_add_route("/a"))
-        .middleware("b", mw_add_route("/b"))
-        .middleware("c", mw_add_route("/c"))
+        .middleware("a", mw_recording("a", Arc::clone(&log)))
+        .middleware("b", mw_recording("b", Arc::clone(&log)))
+        .middleware("c", mw_recording("c", Arc::clone(&log)))
         .group("stack", &["a", "b", "c"])
-        .use_group("stack");
+        .use_group("stack")
+        .route("/ping", axum::routing::get(|| async { "pong" }));
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(
+        *log.lock().expect("log lock"),
+        vec!["a", "b", "c"],
+        "group members must run in the listed order on request entry"
+    );
 }
 
 #[test]

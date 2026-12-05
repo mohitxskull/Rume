@@ -394,4 +394,25 @@ fn rume_core_and_audit_migration_checksums_remain_unchanged() {
         combined.migrations()[1].checksum(),
         sqlite_core.migrations()[1].checksum()
     );
+
+    // Why pin: checksums are persisted in every database's migration ledger, so
+    // a silent change breaks upgrades of existing deployments.
+    for (dialect, expected) in [
+        (
+            SqlDialect::Sqlite,
+            "688c39a4d28248f09440fe1a7b06865bd73b57cfd87f87877c5f4cc70ba39865",
+        ),
+        (
+            SqlDialect::Postgres,
+            "001f6ff0b6e8b3fa062844f0e27cbe4b7890ff2c05b89ec4e5ad7a97bcdca555",
+        ),
+        (
+            SqlDialect::MySql,
+            "964bebfe97daff92be849cee15e3d6d71c80c893d8bcd06ce34e6461176901c3",
+        ),
+    ] {
+        let auth = Migrator::new().add_migrations(auth_migrations(dialect));
+        assert_eq!(auth.migrations()[0].id, RUME_AUTH_MIGRATION_ID);
+        assert_eq!(auth.migrations()[0].checksum(), expected, "{dialect:?}");
+    }
 }

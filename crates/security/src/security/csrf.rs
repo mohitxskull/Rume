@@ -687,8 +687,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_csrf_with_random_secret_and_explicit_secret_sign_and_verify() {
+    #[tokio::test]
+    async fn test_csrf_with_random_secret_and_explicit_secret_sign_and_verify() {
+        use tower::ServiceExt;
+
         let config = CsrfConfig::signed(b"high-entropy-shared-secret-key!!".to_vec()).unwrap();
         let token = config.generate_token();
         assert!(config.verify_token(&token));
@@ -697,7 +699,47 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("high-entropy"));
 
-        let _layer = CsrfLayer::with_random_secret();
+        // Drive the layer instead of merely constructing it: a safe method
+        // passes, a mutating one without the header is rejected, and a matching
+        // header/cookie pair is accepted.
+        let layer = CsrfLayer::with_random_secret();
+        let header_name = layer.config.header_name.clone();
+        let cookie_name = layer.config.cookie_name.clone();
+        let anon_token = layer
+            .config
+            .generate_token_for_session(ANON_BINDING_CONTEXT);
+
+        let inner = tower::service_fn(|_req: Request<Body>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
+        });
+        let mut service = layer.layer(inner);
+
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(get).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(post).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .header(header_name, &anon_token)
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(post).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[test]

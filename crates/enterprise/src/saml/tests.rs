@@ -1246,6 +1246,24 @@ mod xmldsig_and_async_replay_tests {
         key_pem: &str,
         embedded_cert_pem: Option<&str>,
     ) -> String {
+        build_signed_saml_response_full(
+            assertion_id,
+            subject,
+            sig_method_uri,
+            "http://www.w3.org/2001/04/xmlenc#sha256",
+            key_pem,
+            embedded_cert_pem,
+        )
+    }
+
+    fn build_signed_saml_response_full(
+        assertion_id: &str,
+        subject: &str,
+        sig_method_uri: &str,
+        digest_method_uri: &str,
+        key_pem: &str,
+        embedded_cert_pem: Option<&str>,
+    ) -> String {
         let key_info = match embedded_cert_pem {
             Some(cert_pem) => format!(
                 "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>",
@@ -1268,7 +1286,7 @@ mod xmldsig_and_async_replay_tests {
             <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
             <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
           </ds:Transforms>
-          <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+          <ds:DigestMethod Algorithm="{digest_method_uri}"/>
           <ds:DigestValue/>
         </ds:Reference>
       </ds:SignedInfo>
@@ -1391,32 +1409,41 @@ mod xmldsig_and_async_replay_tests {
     #[test]
     fn xmldsig_verifier_rejects_sha1_signature_or_digest_algorithm() {
         let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
-        let signed_xml = build_signed_saml_response(
-            "_a_sha1",
-            "alice@example.com",
-            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
-            &key_pem,
-            None,
-        );
-        let sha1_sig_xml = signed_xml.replace(
-            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
-            "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
-        );
-        let sha1_digest_xml = signed_xml.replace(
-            "http://www.w3.org/2001/04/xmlenc#sha256",
-            "http://www.w3.org/2000/09/xmldsig#sha1",
-        );
         let verifier =
             XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
 
-        assert!(matches!(
-            SamlParser::parse_signed(&sha1_sig_xml, &verifier),
-            Err(SamlError::InvalidSignature(_))
-        ));
-        assert!(matches!(
-            SamlParser::parse_signed(&sha1_digest_xml, &verifier),
-            Err(SamlError::InvalidSignature(_))
-        ));
+        // Why genuinely sign with SHA-1: mutating the algorithm URI of an
+        // already-signed document makes bergshamra reject the signature, so
+        // the allowlist was never exercised (a `validate_signature_algorithms`
+        // returning Ok(()) passed the old test).
+        let cases = [
+            (
+                "SignatureMethod",
+                "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
+                "http://www.w3.org/2001/04/xmlenc#sha256",
+            ),
+            (
+                "DigestMethod",
+                "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+                "http://www.w3.org/2000/09/xmldsig#sha1",
+            ),
+        ];
+        for (label, sig, digest) in cases {
+            let signed_xml = build_signed_saml_response_full(
+                "_a_sha1",
+                "alice@example.com",
+                sig,
+                digest,
+                &key_pem,
+                None,
+            );
+            let err = SamlParser::parse_signed(&signed_xml, &verifier)
+                .expect_err("SHA-1 must be rejected");
+            assert!(
+                matches!(err, SamlError::InvalidSignature(ref m) if m.contains("unsupported or disallowed")),
+                "{label}: expected the allowlist to reject it, got {err:?}"
+            );
+        }
     }
 
     #[test]

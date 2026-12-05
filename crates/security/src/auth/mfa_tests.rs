@@ -139,6 +139,16 @@ fn recovery_codes_verify_once_and_never_store_plaintext() {
     assert_eq!(plaintext.len(), 4);
     assert_eq!(set.remaining(), 4);
 
+    // Only hashes are retained, and Debug never exposes the plaintext codes.
+    assert_eq!(set.hashed_codes.len(), plaintext.len());
+    let debug = format!("{set:?}");
+    for code in &plaintext {
+        assert!(
+            !debug.contains(code.as_str()),
+            "Debug output leaked a recovery code"
+        );
+    }
+
     let first = &plaintext[0];
     assert!(first.contains('-'));
     assert!(set.verify_and_consume(first));

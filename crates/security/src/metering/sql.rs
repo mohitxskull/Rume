@@ -624,6 +624,7 @@ mod tests {
     #[tokio::test]
     async fn slow_billing_sink_does_not_block_concurrent_record_usage() {
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         use rume_data::persistence::{DatabaseConfig, SqliteBackend};
@@ -631,7 +632,8 @@ mod tests {
 
         struct SlowSignalingSink {
             started: Arc<Notify>,
-            delay: Duration,
+            release: Arc<Notify>,
+            holding: Arc<AtomicBool>,
             exported: Mutex<Vec<UsageRecord>>,
         }
 
@@ -642,10 +644,15 @@ mod tests {
             ) -> BoxFuture<'a, Result<(), MeteringError>> {
                 let records = records.to_vec();
                 let started = Arc::clone(&self.started);
-                let delay = self.delay;
+                let release = Arc::clone(&self.release);
+                let holding = Arc::clone(&self.holding);
                 Box::pin(async move {
-                    started.notify_waiters();
-                    tokio::time::sleep(delay).await;
+                    started.notify_one();
+                    // Hold the RPC open until the test releases it, so a
+                    // blocking `record_usage` cannot quietly finish in time.
+                    while holding.load(Ordering::SeqCst) {
+                        release.notified().await;
+                    }
                     self.exported.lock().unwrap().extend(records);
                     Ok(())
                 })
@@ -665,9 +672,12 @@ mod tests {
         meter.record_usage("t1", "api", 5).await.expect("seed 5");
 
         let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let holding = Arc::new(AtomicBool::new(true));
         let sink = Arc::new(SlowSignalingSink {
             started: Arc::clone(&started),
-            delay: Duration::from_millis(300),
+            release: Arc::clone(&release),
+            holding: Arc::clone(&holding),
             exported: Mutex::new(Vec::new()),
         });
 
@@ -675,16 +685,19 @@ mod tests {
         let flush_sink = Arc::clone(&sink);
         let flush_task = tokio::spawn(async move { flush_meter.flush(flush_sink.as_ref()).await });
 
-        // Wait until `flush` is actively awaiting the 300ms BillingSink RPC.
+        // Wait until `flush` is actively awaiting the BillingSink RPC.
         started.notified().await;
 
-        // `record_usage` must complete while `flush` is awaiting the slow sink
-        // without deadlocking or blocking on the sink RPC.
-        meter
-            .record_usage("t1", "api", 1)
+        // `record_usage` must complete while `flush` is still held open. The
+        // timeout keeps a regression from hanging the suite, and the sink is
+        // only released afterwards, so a blocking implementation times out.
+        tokio::time::timeout(Duration::from_secs(5), meter.record_usage("t1", "api", 1))
             .await
+            .expect("record_usage must not block on the billing sink")
             .expect("record_usage during slow flush");
 
+        holding.store(false, Ordering::SeqCst);
+        release.notify_one();
         flush_task.await.unwrap().expect("slow flush completes");
         // Final flush exports the concurrent +1.
         meter.flush(sink.as_ref()).await.expect("drain +1");

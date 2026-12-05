@@ -5,6 +5,13 @@ mod baseline;
 
 #[tokio::test]
 async fn test_rume_production_benchmark_network_and_concurrent_load() {
+    // Why opt-in: these are wall-clock latency/throughput gates calibrated for
+    // a dedicated machine, not correctness checks. Running them in the ordinary
+    // suite fails under shared CI load. Enable with RUME_PERF_BASELINE=1.
+    if std::env::var_os("RUME_PERF_BASELINE").is_none() {
+        return;
+    }
+
     let concurrencies = [1, 8, 32, 64];
     let results = baseline::run_full_production_suite(&concurrencies, 500).await;
     baseline::print_suite_report(&results);
