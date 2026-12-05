@@ -34,31 +34,53 @@ pub struct LeaseHeartbeatGuard {
 
 impl LeaseHeartbeatGuard {
     /// Starts renewing `renewer`'s lease at one third of its TTL (minimum 50ms).
+    ///
+    /// A local deadline tracks the last confirmed renewal: if the lease can no
+    /// longer be confirmed before it expires (unreachable store, hung RPC, or a
+    /// TTL shorter than one interval), the guard reports loss so in-flight work
+    /// is cancelled instead of running split-brain beside a reclaiming worker.
     pub fn spawn<R: LeaseRenewer>(renewer: R) -> Self {
-        let interval = (renewer.lease_ttl() / 3).max(Duration::from_millis(50));
+        let ttl = renewer.lease_ttl();
+        let interval = (ttl / 3).max(Duration::from_millis(50));
         let (lost_tx, lost_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Consume the immediate first tick so the first renewal waits one interval.
             ticker.tick().await;
+            let mut deadline = tokio::time::Instant::now() + ttl;
             loop {
                 ticker.tick().await;
-                match renewer.renew().await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    let _ = lost_tx.send(true);
+                    tracing::warn!("lease expired before renewal; cancelling in-flight work");
+                    break;
+                }
+                match tokio::time::timeout(remaining, renewer.renew()).await {
+                    Ok(Ok(true)) => {
+                        deadline = tokio::time::Instant::now() + ttl;
+                    }
+                    Ok(Ok(false)) => {
                         // Why: an explicit loss is final; signal cancellation before
                         // stopping so in-flight work is dropped, while transient
-                        // renewal errors retry on the next tick.
+                        // renewal errors retry until the deadline.
                         let _ = lost_tx.send(true);
                         tracing::warn!("lease lost; cancelling in-flight work");
                         break;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::warn!(
                             error = %err,
-                            "transient error renewing lease; retrying on next tick"
+                            "transient error renewing lease; retrying before the deadline"
                         );
+                    }
+                    Err(_) => {
+                        // Why: a hung renewal RPC past the deadline means the lease
+                        // may already be reclaimed; treat it as lost.
+                        let _ = lost_tx.send(true);
+                        tracing::warn!("lease renewal timed out; cancelling in-flight work");
+                        break;
                     }
                 }
             }
@@ -205,5 +227,68 @@ mod tests {
     async fn completing_work_is_not_cancelled() {
         let outcome = run_cancellable(async { 7 }, None).await;
         assert_eq!(outcome, Some(7));
+    }
+
+    #[derive(Clone)]
+    struct FailingRenewer {
+        ttl: Duration,
+    }
+
+    impl LeaseRenewer for FailingRenewer {
+        type Error = &'static str;
+
+        fn lease_ttl(&self) -> Duration {
+            self.ttl
+        }
+
+        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            async { Err("store unreachable") }
+        }
+    }
+
+    #[derive(Clone)]
+    struct HungRenewer {
+        ttl: Duration,
+    }
+
+    impl LeaseRenewer for HungRenewer {
+        type Error = &'static str;
+
+        fn lease_ttl(&self) -> Duration {
+            self.ttl
+        }
+
+        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_store_loses_the_lease_at_its_deadline() {
+        let guard = LeaseHeartbeatGuard::spawn(FailingRenewer {
+            ttl: Duration::from_millis(150),
+        });
+        let mut lost = guard.lost();
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|&lost| lost))
+            .await
+            .expect("the local deadline must fire while renewals keep failing")
+            .is_ok();
+        assert!(lost);
+        assert!(guard.is_lost());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_renewal_rpc_loses_the_lease_at_its_deadline() {
+        let guard = LeaseHeartbeatGuard::spawn(HungRenewer {
+            ttl: Duration::from_millis(150),
+        });
+        let mut lost = guard.lost();
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|&lost| lost))
+            .await
+            .expect("a hung renew must time out at the deadline")
+            .is_ok();
+        assert!(lost);
     }
 }

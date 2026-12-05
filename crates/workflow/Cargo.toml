@@ -22,7 +22,7 @@ tracing.workspace = true
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rume-data = { workspace = true, features = ["sqlite"] }
 
 [features]
