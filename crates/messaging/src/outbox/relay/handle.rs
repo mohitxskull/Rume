@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::outbox::error::OutboxError;
 use crate::outbox::repository::OutboxRepository;
 
 use super::engine::{DrainOutcome, OutboxRelay};
@@ -40,7 +41,7 @@ impl<R: OutboxRepository> OutboxRelayHandle<R> {
     }
 
     /// Same as [`Self::shutdown`] but preserves the drain outcome and any fatal error.
-    pub async fn shutdown_outcome(self, timeout: Duration) -> DrainOutcome {
+    pub async fn shutdown_outcome(mut self, timeout: Duration) -> DrainOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
 
         let drain = self
@@ -51,16 +52,26 @@ impl<R: OutboxRepository> OutboxRelayHandle<R> {
         // Why: one absolute deadline shared by drain and join, so a slow drain can never
         // make the caller wait `timeout` twice.
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let joined = if remaining.is_zero() {
-            self.task.is_finished()
-        } else {
-            tokio::time::timeout(remaining, self.task).await.is_ok()
+        let joined = match tokio::time::timeout(remaining, &mut self.task).await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(err)) => {
+                // A panicked poll loop must not be reported as a clean drain.
+                Err(OutboxError::Repository(format!(
+                    "outbox relay poll task failed: {err}"
+                )))
+            }
+            Err(_) => {
+                // Why: timeout only cancels the wait, not the detached task.
+                self.task.abort();
+                Ok(false)
+            }
         };
 
         match (drain, joined) {
             (Err(err), _) => DrainOutcome::Failed(err),
-            (Ok(outcome), true) => outcome,
-            (Ok(_), false) => DrainOutcome::TimedOut,
+            (Ok(_), Err(err)) => DrainOutcome::Failed(err),
+            (Ok(outcome), Ok(true)) => outcome,
+            (Ok(_), Ok(false)) => DrainOutcome::TimedOut,
         }
     }
 }

@@ -618,3 +618,51 @@ async fn outbox_relay_handle_shutdown_drains_and_joins_under_one_budget() {
         "handle shutdown must drain the empty outbox and join the poll loop"
     );
 }
+
+#[tokio::test]
+async fn outbox_relay_handle_aborts_the_poll_task_on_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let repo = Arc::new(NoopOutboxRepo);
+    let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
+    let task = tokio::spawn(async move {
+        struct Mark(Arc<AtomicBool>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _mark = Mark(flag);
+        std::future::pending::<()>().await;
+    });
+    let handle = OutboxRelayHandle::new(relay, task);
+
+    let outcome = handle.shutdown_outcome(Duration::from_millis(20)).await;
+    assert!(
+        matches!(outcome, DrainOutcome::TimedOut),
+        "a stuck poll loop must report a timeout, got {outcome:?}"
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "the detached poll task must be aborted, not leaked"
+    );
+}
+
+#[tokio::test]
+async fn outbox_relay_handle_reports_a_panicked_poll_task_as_failed() {
+    let repo = Arc::new(NoopOutboxRepo);
+    let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });
+
+    let task = tokio::spawn(async { panic!("poll loop exploded") });
+    let handle = OutboxRelayHandle::new(relay, task);
+
+    let outcome = handle.shutdown_outcome(Duration::from_secs(1)).await;
+    assert!(
+        matches!(outcome, DrainOutcome::Failed(_)),
+        "a panicked poll task must not look drained, got {outcome:?}"
+    );
+}
