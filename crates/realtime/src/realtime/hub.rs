@@ -596,6 +596,12 @@ impl rume_foundation::runtime::RuntimeService for RealtimeHub {
     > {
         let hub = self.clone();
         Box::pin(async move {
+            // Why no `RuntimeTaskGuard`: the hub's long-lived work is a dynamic
+            // set of per-room pub/sub pumps, not one owned loop. A pump that
+            // exits is recoverable by design (it is respawned on the next
+            // `ensure_pubsub_pump`), so reporting it as a service failure would
+            // flip readiness for a transient broker error. Connection tasks are
+            // drained by `shutdown`, whose outcome is published below.
             let (status_tx, status_rx) =
                 tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
             Ok(rume_foundation::runtime::RuntimeHandle::monitored(

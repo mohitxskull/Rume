@@ -186,7 +186,14 @@ impl<S: Store> RuntimeService for WorkflowRecovery<S> {
             recovery.status.send_replace(RuntimeStatus::Running);
             let status_rx = recovery.status.subscribe();
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let join = tokio::spawn(async move { recovery.run_loop(shutdown_rx).await });
+            let guard = rume_foundation::runtime::RuntimeTaskGuard::new(
+                recovery.status.clone(),
+                shutdown_rx.clone(),
+            );
+            let join = tokio::spawn(async move {
+                let _guard = guard;
+                recovery.run_loop(shutdown_rx).await;
+            });
 
             Ok(RuntimeHandle::monitored(
                 "workflow-recovery",

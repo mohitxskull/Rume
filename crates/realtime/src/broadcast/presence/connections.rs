@@ -24,6 +24,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rume_foundation::runtime::{
     BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService, RuntimeStatus,
+    RuntimeTaskGuard,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -285,7 +286,9 @@ impl RuntimeService for PresenceCleanupService {
             let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
             let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
 
+            let guard = RuntimeTaskGuard::new(status_tx.clone(), shutdown_rx.clone());
             let join = tokio::spawn(async move {
+                let _guard = guard;
                 loop {
                     tokio::select! {
                         biased;

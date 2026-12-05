@@ -45,14 +45,20 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
         let relay = self.relay.clone();
         let interval = self.interval;
         Box::pin(async move {
+            let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+            let (guard_shutdown_tx, guard_shutdown_rx) = tokio::sync::watch::channel(false);
+            let guard = rume_foundation::runtime::RuntimeTaskGuard::new(
+                status_tx.clone(),
+                guard_shutdown_rx,
+            );
             // Why: `OutboxRelayHandle` owns drain plus join under ONE absolute deadline;
             // applying `timeout` to each step separately could take up to `2 * timeout`.
-            let handle = relay.start_with_interval(interval);
-            let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+            let handle = relay.start_with_interval_guarded(interval, Some(guard));
             Ok(RuntimeHandle::monitored(
                 "outbox-relay",
                 move |timeout| {
                     Box::pin(async move {
+                        let _ = guard_shutdown_tx.send(true);
                         let outcome = match handle.shutdown_outcome(timeout).await {
                             DrainOutcome::Drained => (true, RuntimeStatus::Stopped),
                             DrainOutcome::TimedOut => (false, RuntimeStatus::Stopped),

@@ -30,6 +30,7 @@ static-embed = ["rume-http/static-embed"]
 
 [dev-dependencies]
 rume-security.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rust-embed.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true

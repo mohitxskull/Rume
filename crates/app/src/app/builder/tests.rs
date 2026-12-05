@@ -1803,6 +1803,85 @@ async fn plain_http_shutdown_completes_within_shutdown_timeout_with_stalled_conn
     drop(tcp);
 }
 
+#[tokio::test(start_paused = true)]
+async fn total_shutdown_stays_within_one_shutdown_timeout() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Debug)]
+    struct StallingService;
+
+    impl RuntimeService for StallingService {
+        fn name(&self) -> &'static str {
+            "stalling"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                Ok(RuntimeHandle::new("stalling", |_timeout| {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        true
+                    })
+                }))
+            })
+        }
+    }
+
+    let handler_entered = Arc::new(tokio::sync::Notify::new());
+    let handler_entered_clone = Arc::clone(&handler_entered);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_timeout = Duration::from_secs(1);
+    let pre_drain = Duration::from_millis(200);
+
+    let server = tokio::spawn(async move {
+        Rume::new()
+            .shutdown_timeout(shutdown_timeout)
+            .shutdown_pre_drain_delay(pre_drain)
+            .service(StallingService)
+            .get("/stall", move || {
+                let entered = Arc::clone(&handler_entered_clone);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<&'static str>().await
+                }
+            })
+            .on_shutdown(|_ctx| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            })
+            .run_with_listener_and_signal(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    handler_entered.notified().await;
+
+    let started = tokio::time::Instant::now();
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("shutdown must not hang")
+        .expect("server task must not panic")
+        .expect("server should shut down cleanly");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= shutdown_timeout + Duration::from_millis(1),
+        "total shutdown took {elapsed:?}, exceeding the {shutdown_timeout:?} budget (pre-drain {pre_drain:?})"
+    );
+    drop(tcp);
+}
+
 #[tokio::test]
 async fn pre_drain_serves_routes_but_refuses_readiness() {
     use rume_http::routing::health_routes;

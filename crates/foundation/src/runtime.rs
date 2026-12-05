@@ -164,6 +164,13 @@ impl RuntimeTaskGuard {
     }
 
     fn publish(&self) {
+        // Why: a task that already published a terminal status (an explicit
+        // failure message or a clean stop) must not be overwritten by the
+        // generic guard message on drop.
+        let current = self.status.subscribe().borrow().clone();
+        if !matches!(current, RuntimeStatus::Running | RuntimeStatus::Draining) {
+            return;
+        }
         let status = if *self.shutdown.borrow() {
             RuntimeStatus::Stopped
         } else if std::thread::panicking() {
@@ -468,6 +475,12 @@ impl RuntimeHandles {
                         break;
                     }
                     if status.changed().await.is_err() {
+                        // Why: a dropped sender without a terminal `Stopped` status
+                        // means the service task vanished (panic/abort); report it
+                        // as a failure instead of treating it as a clean exit.
+                        if !matches!(&*status.borrow(), RuntimeStatus::Stopped) {
+                            let _ = failure_tx.send(Some(service));
+                        }
                         break;
                     }
                 }
@@ -740,6 +753,46 @@ mod tests {
                 )
             })
         }
+    }
+
+    #[derive(Debug)]
+    struct DroppedStatusService;
+
+    impl RuntimeService for DroppedStatusService {
+        fn name(&self) -> &'static str {
+            "dropped-status"
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+                // Simulates a task that vanished (panic/abort) without publishing
+                // a terminal status.
+                drop(status_tx);
+                Ok(
+                    RuntimeHandle::new("dropped-status", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_status_channel_without_stopped_is_a_failure() {
+        let handles = RuntimeSupervisor::new()
+            .with_service(DroppedStatusService)
+            .start()
+            .await
+            .expect("starts");
+
+        let mut failures = handles.failure_watch();
+        let failed = failures
+            .wait_for(|value| value.is_some())
+            .await
+            .expect("dropped status must be reported as a failure");
+        assert_eq!(*failed, Some("dropped-status"));
+
+        let _ = handles.shutdown(Duration::from_secs(1)).await;
     }
 
     #[tokio::test]

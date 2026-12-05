@@ -486,10 +486,14 @@ impl<R: OutboxRepository> OutboxRelay<R> {
     }
 
     /// Spawns the background polling loop using the configured interval and batch size.
-    fn spawn_poll_loop(&self) -> tokio::task::JoinHandle<()> {
+    fn spawn_poll_loop(
+        &self,
+        guard: Option<rume_foundation::runtime::RuntimeTaskGuard>,
+    ) -> tokio::task::JoinHandle<()> {
         let relay = self.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
+            let _guard = guard;
             let interval = relay.config.poll_interval;
             let batch = relay.config.batch_size;
             while !*shutdown_rx.borrow() {
@@ -533,18 +537,29 @@ impl<R: OutboxRepository> OutboxRelay<R> {
     /// timeout budget. Starting is consuming, so a relay cannot be started twice;
     /// clone it before starting if another owner is genuinely needed.
     pub fn start(self) -> OutboxRelayHandle<R> {
-        let task = self.spawn_poll_loop();
+        let task = self.spawn_poll_loop(None);
         OutboxRelayHandle::new(self, task)
     }
 
     /// Consumes the relay, starts its polling loop with `interval`, and returns a
     /// supervising handle.
     pub fn start_with_interval(self, interval: Duration) -> OutboxRelayHandle<R> {
+        self.start_with_interval_guarded(interval, None)
+    }
+
+    /// Starts the polling loop with `interval`, reporting its fate through
+    /// `guard` when one is supplied.
+    pub(crate) fn start_with_interval_guarded(
+        self,
+        interval: Duration,
+        guard: Option<rume_foundation::runtime::RuntimeTaskGuard>,
+    ) -> OutboxRelayHandle<R> {
         let mut config = self.config.clone();
         config.poll_interval = interval;
         let mut relay = self;
         relay.config = config;
-        relay.start()
+        let task = relay.spawn_poll_loop(guard);
+        OutboxRelayHandle::new(relay, task)
     }
 
     /// Requests shutdown and drains remaining pending messages within `timeout`.

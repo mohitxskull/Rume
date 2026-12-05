@@ -263,6 +263,16 @@ where
         let drain_check_rx = shutdown_rx.clone();
         let (budget_tx, budget_rx) =
             tokio::sync::watch::channel(None::<rume_foundation::runtime::ShutdownBudget>);
+        // Why: the HTTP/TLS drain must draw from the same signal-time budget as
+        // services and hooks, not start a fresh `shutdown_timeout` after the
+        // pre-drain delay already elapsed.
+        let serve_budget = budget_rx.clone();
+        let drain_timeout = move || {
+            serve_budget
+                .borrow()
+                .as_ref()
+                .map_or(shutdown_timeout, |budget| budget.remaining())
+        };
 
         let graceful_signal = async move {
             let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
@@ -297,7 +307,7 @@ where
                         router.with_state(serve_ctx.clone()),
                         &tls_config,
                         graceful_signal,
-                        shutdown_timeout,
+                        drain_timeout,
                     )
                     .await
                 } else {
@@ -306,7 +316,7 @@ where
                         listener,
                         router.with_state(serve_ctx.clone()),
                         graceful_signal,
-                        shutdown_timeout,
+                        drain_timeout,
                     )
                     .await
                 }
@@ -318,7 +328,7 @@ where
                     listener,
                     router.with_state(serve_ctx.clone()),
                     graceful_signal,
-                    shutdown_timeout,
+                    drain_timeout,
                 )
                 .await
             }
@@ -365,7 +375,10 @@ where
         .await;
 
         // --- Step 9: Flush and shut down the OpenTelemetry guard this app owns, if any (`RC-06`) ---
-        shutdown_observability_guard(observability_guard).await;
+        // Why: the provider flush must not outlive the shutdown budget either.
+        let _ = budget
+            .run(shutdown_observability_guard(observability_guard))
+            .await;
 
         result.map_err(|err| {
             std::io::Error::new(err.kind(), format!("server error on {addr}: {err}"))
@@ -404,14 +417,15 @@ where
     pub(super) observability_guard: Option<rume_observability::ObservabilityGuard>,
 }
 
-async fn serve_plain_http<F>(
+async fn serve_plain_http<F, D>(
     listener: TcpListener,
     app: Router<()>,
     graceful_signal: F,
-    shutdown_timeout: Duration,
+    drain_timeout: D,
 ) -> Result<(), std::io::Error>
 where
     F: Future<Output = ()> + Send + 'static,
+    D: Fn() -> Duration,
 {
     let (signal_fired_tx, signal_fired_rx) = tokio::sync::oneshot::channel::<()>();
     let serve_fut = std::future::IntoFuture::into_future(
@@ -429,14 +443,16 @@ where
     tokio::select! {
         res = &mut serve_fut => res,
         _ = signal_fired_rx => {
-            // Why: Bound plain-HTTP post-signal connection drain by `shutdown_timeout`
-            // (matching `serve_tls_listener`) so stalled/keep-alive clients cannot hang
-            // graceful shutdown indefinitely and prevent `run_shutdown()` hooks from running.
-            match tokio::time::timeout(shutdown_timeout, serve_fut).await {
+            // Why: Bound plain-HTTP post-signal connection drain by what is left of
+            // the signal-time shutdown budget (matching `serve_tls_listener`) so
+            // stalled/keep-alive clients cannot hang graceful shutdown indefinitely
+            // and prevent `run_shutdown()` hooks from running.
+            let remaining = drain_timeout();
+            match tokio::time::timeout(remaining, serve_fut).await {
                 Ok(res) => res,
                 Err(_) => {
                     tracing::warn!(
-                        timeout_ms = shutdown_timeout.as_millis() as u64,
+                        timeout_ms = remaining.as_millis() as u64,
                         "plain-HTTP graceful shutdown drain timed out; force-closing remaining connections"
                     );
                     Ok(())
