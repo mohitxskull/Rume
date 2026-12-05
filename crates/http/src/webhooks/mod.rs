@@ -129,7 +129,7 @@ pub struct VerifyWebhookSignatureService<S> {
     config: WebhookSignatureConfig,
 }
 
-fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
+pub(crate) fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
     let mut timestamp: Option<u64> = None;
     let mut sig_bytes: Option<[u8; 32]> = None;
 

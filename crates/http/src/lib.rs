@@ -17,6 +17,9 @@ pub mod upload;
 pub mod validation;
 pub mod webhooks;
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_support;
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;

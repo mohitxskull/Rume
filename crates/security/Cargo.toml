@@ -48,3 +48,5 @@ postgres = ["rume-data/postgres"]
 mysql = ["rume-data/mysql"]
 redis = ["rume-data/redis", "dep:redis"]
 http-client = ["dep:reqwest"]
+# Exposes internal parsers to the `fuzz/` workspace; never enable in shipped builds.
+fuzzing = []
