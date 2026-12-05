@@ -94,7 +94,7 @@ fn model_derive_generates_metadata_columns_and_typed_query() {
     assert_eq!(
         query.sql,
         "SELECT \"id\", \"title\", \"is_admin\", \"views\", \"body\" FROM \"posts\" \
-         WHERE (\"posts\".\"views\" > $1 AND \"posts\".\"body\" IS NOT NULL) \
+         WHERE \"posts\".\"views\" > $1 AND \"posts\".\"body\" IS NOT NULL \
          ORDER BY \"posts\".\"id\" DESC LIMIT $2"
     );
     assert_eq!(query.params, vec![DbValue::Int(10), DbValue::Int(5)]);
