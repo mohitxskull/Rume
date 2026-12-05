@@ -287,6 +287,8 @@ mod tests {
     }
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn arbitrary_advances_never_rewind_and_match_saturating_sum(
             steps in prop::collection::vec(0u64..=u64::MAX, 1..50),

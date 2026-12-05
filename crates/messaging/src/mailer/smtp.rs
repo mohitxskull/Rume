@@ -261,4 +261,119 @@ mod tests {
         let custom = cfg.with_timeout(Duration::from_secs(5));
         assert_eq!(custom.timeout, Duration::from_secs(5));
     }
+
+    /// Minimal plaintext SMTP server.
+    ///
+    /// Returns its address, a receiver that yields the transcript once the
+    /// message body has been accepted, and the server task. The task is left
+    /// running (lettre pools the connection) and must be aborted by the test.
+    async fn spawn_mock_smtp() -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Receiver<Vec<String>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut transcript = Vec::new();
+            let mut tx = Some(tx);
+            reader
+                .get_mut()
+                .write_all(b"220 mock ESMTP ready\r\n")
+                .await
+                .unwrap();
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                transcript.push(line.clone());
+                let upper = line.to_ascii_uppercase();
+                let reply: &[u8] = if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    b"250-mock\r\n250 OK\r\n"
+                } else if upper.starts_with("DATA") {
+                    reader
+                        .get_mut()
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut body = String::new();
+                        if reader.read_line(&mut body).await.unwrap() == 0 {
+                            break;
+                        }
+                        transcript.push(body.clone());
+                        if body == ".\r\n" {
+                            break;
+                        }
+                    }
+                    // Hand the transcript to the test now; the connection stays
+                    // pooled on the client side so waiting for EOF would block
+                    // until lettre's idle timeout.
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(transcript.clone());
+                    }
+                    b"250 OK\r\n"
+                } else if upper.starts_with("QUIT") {
+                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    b"250 OK\r\n"
+                };
+                reader.get_mut().write_all(reply).await.unwrap();
+            }
+        });
+        (addr, rx, handle)
+    }
+
+    #[tokio::test]
+    async fn smtp_mailer_delivers_a_message_over_a_mock_smtp_transport() {
+        let (addr, transcript_rx, server) = spawn_mock_smtp().await;
+        let cfg = SmtpConfig::new(addr.ip().to_string(), addr.port())
+            .with_starttls(false)
+            .with_timeout(Duration::from_secs(5));
+        let mailer = SmtpMailer::new(cfg).unwrap();
+
+        let message = EmailMessage::new(
+            "sender@example.com",
+            vec!["user@example.com".to_string()],
+            "Hello mock",
+        )
+        .with_text_body("Body text");
+
+        mailer.send(message).await.expect("mock SMTP accept");
+        let transcript = tokio::time::timeout(Duration::from_secs(5), transcript_rx)
+            .await
+            .expect("mock SMTP must accept the message promptly")
+            .unwrap();
+        server.abort();
+
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.to_ascii_uppercase().starts_with("MAIL FROM")),
+            "missing MAIL FROM in {transcript:?}"
+        );
+        assert!(
+            transcript
+                .iter()
+                .any(|line| line.contains("user@example.com")),
+            "missing recipient in {transcript:?}"
+        );
+        assert!(
+            transcript.iter().any(|line| line.contains("Hello mock")),
+            "missing subject in {transcript:?}"
+        );
+        assert!(
+            transcript.iter().any(|line| line.contains("Body text")),
+            "missing body in {transcript:?}"
+        );
+    }
 }

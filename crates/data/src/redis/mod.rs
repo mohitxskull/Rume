@@ -422,6 +422,8 @@ mod tests {
     }
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn invalid_prefixes_always_error(prefix in ".*") {
             let trimmed = prefix.trim_end_matches(':');

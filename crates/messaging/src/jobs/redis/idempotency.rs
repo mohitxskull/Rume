@@ -393,6 +393,8 @@ mod tests {
     }
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn keys_with_braces_and_colons_stay_collision_free(k1 in ".*", k2 in ".*") {
             let store = cached_store();

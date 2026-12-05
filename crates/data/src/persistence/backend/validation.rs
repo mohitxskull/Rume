@@ -913,6 +913,8 @@ mod data_sql_scanners_proptests {
     use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn validate_managed_transaction_sql_never_panics_on_arbitrary_utf8(s in "\\PC*") {
             let _ = validate_managed_transaction_sql(&s, &PostgreSqlDialect {});

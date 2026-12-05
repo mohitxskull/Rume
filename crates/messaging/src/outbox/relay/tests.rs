@@ -121,7 +121,7 @@ async fn outbox_relay_publishes_to_message_broker() {
     assert!(tp.contains(trace_ctx.trace_id()));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbox_relay_batch_heartbeat_renews_all_remaining_messages_in_batch() {
     use std::collections::HashMap;
     use std::sync::Mutex;

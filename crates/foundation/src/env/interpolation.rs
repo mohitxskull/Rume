@@ -392,6 +392,8 @@ mod interpolate_value_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn interpolate_value_never_panics_on_arbitrary_utf8(
             input in "\\PC*",

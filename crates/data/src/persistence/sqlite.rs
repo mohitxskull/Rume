@@ -1181,6 +1181,8 @@ mod data_sql_scanners_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn validate_sqlite_placeholders_never_panics_on_arbitrary_utf8(s in "\\PC*") {
             let _ = validate_sqlite_placeholders(&s, 0);
