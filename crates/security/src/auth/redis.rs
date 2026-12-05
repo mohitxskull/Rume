@@ -12,6 +12,20 @@ fn current_timestamp() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
 }
 
+/// Largest TTL (seconds) sent to Redis.
+///
+/// `EX` is a signed 64-bit milliseconds value internally, so seconds are capped
+/// at `i64::MAX / 1000` to keep Redis's conversion from overflowing.
+const MAX_REDIS_TTL_SECS: u64 = (i64::MAX / 1000) as u64;
+
+/// Remaining session lifetime in whole seconds, clamped to `[1, MAX_REDIS_TTL_SECS]`.
+fn session_ttl_secs(expires_at: u64, now: u64) -> u64 {
+    expires_at
+        .saturating_sub(now)
+        .max(1)
+        .min(MAX_REDIS_TTL_SECS)
+}
+
 // Why: mutate the session JSON structurally via `cjson` instead of pattern-matching raw JSON
 // strings, failing closed with `MALFORMED` on corrupt/non-object payloads or invalid `expires_at`.
 // Empty `roles`/`permissions`/`data` tables are cleared to `nil` (paired with `#[serde(default)]`
@@ -45,6 +59,12 @@ const REGENERATE_ID_SCRIPT: &str = r#"
         -- which makes `redis-rs` report `err.code() == Some("ERR")` instead of `Some("EXPIRED")`.
         -- Including a message preserves the `EXPIRED` error code prefix.
         return redis.error_reply("EXPIRED session expired")
+    end
+    -- Why: cjson (Lua 5.1) switches to scientific notation at ~1e14, so
+    -- re-encoding would write `1e+14` and Rust would fail to read it back as u64
+    -- AFTER the old key was deleted. Reject before any mutation.
+    if exp >= 1e14 then
+        return redis.error_reply("RANGE expires_at exceeds the exact-integer range")
     end
 
     decoded.id = new_id
@@ -165,7 +185,7 @@ impl SessionStore for RedisSessionStore {
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
             let now = current_timestamp();
-            let ttl_secs = session.expires_at.saturating_sub(now).max(1);
+            let ttl_secs = session_ttl_secs(session.expires_at, now);
 
             let bytes = serde_json::to_vec(&session).map_err(|e| {
                 AuthError::ProviderError(format!("failed to serialize session: {e}"))
@@ -269,6 +289,19 @@ mod tests {
                 && !REGENERATE_ID_SCRIPT.contains("string.find")
                 && !REGENERATE_ID_SCRIPT.contains("string.match"),
             "Lua script must not rely on string.gsub/string.find/string.match"
+        );
+        assert!(
+            REGENERATE_ID_SCRIPT.contains("1e14"),
+            "Lua cjson loses u64 precision at 1e14; the script must reject before mutating"
+        );
+
+        // The TTL never overflows Redis's signed millisecond conversion.
+        assert_eq!(session_ttl_secs(u64::MAX, 0), MAX_REDIS_TTL_SECS);
+        assert_eq!(session_ttl_secs(100, 50), 50);
+        assert_eq!(
+            session_ttl_secs(50, 100),
+            1,
+            "expired sessions still get 1s"
         );
 
         let omitted_collections = r#"{"id":"s1","user_id":"u1","expires_at":9999999999}"#;
