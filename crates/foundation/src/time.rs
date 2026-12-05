@@ -194,11 +194,19 @@ impl TestClock {
         *guard = guard
             .checked_add_signed(delta)
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        let _ = self
-            .monotonic
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_add(nanos))
-            });
+        let mut current = self.monotonic.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_add(nanos);
+            match self.monotonic.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
