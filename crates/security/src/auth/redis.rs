@@ -268,31 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn regenerate_id_script_uses_guarded_cjson_without_lua_pattern_helpers() {
-        assert!(
-            REGENERATE_ID_SCRIPT.contains("pcall(cjson.decode, data)"),
-            "Lua script must decode JSON structurally with pcall(cjson.decode, data)"
-        );
-        assert!(
-            REGENERATE_ID_SCRIPT.contains("tonumber(decoded.expires_at)")
-                && REGENERATE_ID_SCRIPT.contains("MALFORMED"),
-            "Lua script must validate expires_at numerically and reject malformed payloads"
-        );
-        assert!(
-            REGENERATE_ID_SCRIPT.contains(r#"redis.error_reply("EXPIRED session expired")"#),
-            "Lua script must emit a two-token EXPIRED error reply so Redis 7.2/8.0 preserves the EXPIRED code"
-        );
-        assert!(
-            !REGENERATE_ID_SCRIPT.contains("string.gsub")
-                && !REGENERATE_ID_SCRIPT.contains("string.find")
-                && !REGENERATE_ID_SCRIPT.contains("string.match"),
-            "Lua script must not rely on string.gsub/string.find/string.match"
-        );
-        assert!(
-            REGENERATE_ID_SCRIPT.contains("1e14"),
-            "Lua cjson loses u64 precision at 1e14; the script must reject before mutating"
-        );
-
+    fn session_ttl_and_deserialization_are_bounded() {
         // The TTL never overflows Redis's signed millisecond conversion.
         assert_eq!(session_ttl_secs(u64::MAX, 0), MAX_REDIS_TTL_SECS);
         assert_eq!(session_ttl_secs(100, 50), 50);

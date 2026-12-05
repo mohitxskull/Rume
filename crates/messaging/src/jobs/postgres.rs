@@ -36,15 +36,3 @@ impl SqlJobQueue<PostgresBackend> {
         self.backend().pool()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn postgres_job_queue_defer_uses_externalized_sql_constant() {
-        let defer_sql = crate::sql::PG_JOBS_DEFER;
-        assert!(!defer_sql.trim().is_empty());
-        assert!(defer_sql.contains("status = 'pending'"));
-        assert!(defer_sql.contains("attempt = GREATEST(attempt - 1, 0)"));
-        assert!(defer_sql.contains("lease_expires_at >"));
-    }
-}

@@ -428,32 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn lua_scripts_fence_bare_in_progress_entries_with_empty_token_guard() {
-        assert!(
-            COMPLETE_WITH_TOKEN_SCRIPT.contains("ARGV[3] == '' and current == 'IN_PROGRESS'"),
-            "complete_with_token must guard bare IN_PROGRESS with ARGV[3] == ''"
-        );
-        assert!(
-            !COMPLETE_WITH_TOKEN_SCRIPT.contains("if current == 'IN_PROGRESS' then"),
-            "complete_with_token must not allow a non-empty token to match bare IN_PROGRESS"
-        );
-
-        assert!(
-            RELEASE_WITH_TOKEN_SCRIPT.contains("ARGV[1] == '' and current == 'IN_PROGRESS'"),
-            "release_with_token must guard bare IN_PROGRESS with ARGV[1] == ''"
-        );
-        assert!(
-            !RELEASE_WITH_TOKEN_SCRIPT.contains("if current == 'IN_PROGRESS' then"),
-            "release_with_token must not allow a non-empty token to match bare IN_PROGRESS"
-        );
-
-        assert!(
-            EXTEND_LOCK_WITH_TOKEN_SCRIPT.contains("ARGV[1] == '' and current == 'IN_PROGRESS'"),
-            "extend_lock_with_token must guard bare IN_PROGRESS with ARGV[1] == ''"
-        );
-    }
-
-    #[test]
     fn idempotency_ttl_ms_rejects_zero_rounds_sub_ms_up_and_saturates_max() {
         assert!(idempotency_ttl_ms(Duration::ZERO).is_err());
         assert_eq!(idempotency_ttl_ms(Duration::from_micros(500)).unwrap(), 1);

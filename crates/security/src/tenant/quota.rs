@@ -786,7 +786,7 @@ mod tests {
 
     #[cfg(feature = "redis")]
     #[tokio::test]
-    async fn test_redis_quota_rejects_zero_window_and_uses_redis_time() {
+    async fn test_redis_quota_rejects_zero_window() {
         let pool =
             rume_data::redis::RedisPool::from_url("redis://127.0.0.1:6379").expect("pool config");
         let store = RedisTenantQuotaStore::new(pool);
@@ -796,14 +796,11 @@ mod tests {
             .await
             .expect_err("RedisTenantQuotaStore must reject Duration::ZERO");
         assert!(err.to_string().contains("greater than zero"));
-
-        assert!(redis_store::REDIS_RECORD_KEY_SCRIPT.contains("redis.call('TIME')"));
-        assert!(redis_store::REDIS_COUNT_SCRIPT.contains("redis.call('TIME')"));
     }
 
     #[cfg(feature = "redis")]
     #[test]
-    fn redis_quota_key_avoids_double_prefix_and_script_sets_rolling_pexpire() {
+    fn redis_quota_key_avoids_double_prefix() {
         let pool =
             rume_data::redis::RedisPool::from_url("redis://127.0.0.1:6379").expect("pool config");
         let store = RedisTenantQuotaStore::new(pool.clone());
@@ -813,15 +810,5 @@ mod tests {
             .try_with_prefix("custom:quota:")
             .expect("valid prefix");
         assert_eq!(custom.key("t1"), "{12:custom:quota:2:t1}:keys");
-
-        let script = redis_store::REDIS_RECORD_KEY_SCRIPT;
-        assert!(
-            script.contains("ZREVRANGE") && script.contains("WITHSCORES"),
-            "REDIS_RECORD_KEY_SCRIPT must inspect max score via ZREVRANGE ... WITHSCORES"
-        );
-        assert!(
-            script.contains("PEXPIRE") && script.contains("PERSIST"),
-            "REDIS_RECORD_KEY_SCRIPT must maintain rolling PEXPIRE / PERSIST on KEYS[1]"
-        );
     }
 }

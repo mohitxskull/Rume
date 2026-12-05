@@ -694,3 +694,129 @@ async fn test_mysql_transaction_raw_no_param_and_error_classification() {
         "expected ConnectionFailed from map_sqlx_error on killed tx fetch_optional, got: {err_fo:?}"
     );
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MysqlInvoiceJob {
+    invoice_id: String,
+}
+
+impl rume::jobs::Job for MysqlInvoiceJob {
+    const NAME: &'static str = "mysql_send_invoice";
+}
+
+#[tokio::test]
+async fn test_mysql_job_queue_enqueue_dequeue_ack_defer_and_retry() {
+    use std::time::Duration;
+
+    use rume::jobs::{JobQueue, MysqlJobQueue};
+
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, config) = start_mysql_node().await;
+    backend
+        .execute(MysqlJobQueue::SCHEMA)
+        .await
+        .expect("jobs schema");
+    let pool = DatabasePool::new(backend, config.with_max_connections(4));
+    let queue = MysqlJobQueue::from_backend(pool.backend());
+
+    let job_id = queue
+        .enqueue(MysqlInvoiceJob {
+            invoice_id: "inv-1".into(),
+        })
+        .await
+        .expect("enqueue");
+    assert_eq!(queue.pending_count().await.unwrap(), 1);
+
+    let job = queue
+        .dequeue_for("worker-a")
+        .await
+        .expect("dequeue")
+        .expect("job");
+    assert_eq!(job.id, job_id);
+    assert_eq!(job.name, "mysql_send_invoice");
+    assert_eq!(job.attempt, 1);
+    assert_eq!(job.assigned_worker.as_deref(), Some("worker-a"));
+    let token = job.lease_token.clone().expect("lease token");
+    assert_eq!(queue.pending_count().await.unwrap(), 0);
+
+    // A stale lease token cannot ack or defer.
+    assert!(queue.ack(&job_id, "bogus-token").await.is_err());
+
+    // Defer re-queues without consuming a retry attempt.
+    queue
+        .defer(job.clone(), &token, Duration::ZERO)
+        .await
+        .expect("defer");
+    assert_eq!(queue.pending_count().await.unwrap(), 1);
+
+    let job = queue
+        .dequeue_for("worker-b")
+        .await
+        .expect("dequeue")
+        .expect("job");
+    assert_eq!(job.attempt, 1, "defer must roll the attempt back");
+    let token = job.lease_token.clone().expect("lease token");
+
+    // Nack consumes an attempt and schedules a retry.
+    queue.nack(job, &token, Duration::ZERO).await.expect("nack");
+    assert_eq!(queue.pending_count().await.unwrap(), 1);
+
+    let job = queue
+        .dequeue_for("worker-c")
+        .await
+        .expect("dequeue")
+        .expect("job");
+    assert_eq!(job.attempt, 2, "nack must consume one attempt");
+    let token = job.lease_token.expect("lease token");
+    queue.ack(&job_id, &token).await.expect("ack");
+    assert_eq!(queue.pending_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_mysql_null_bind_into_non_text_columns() {
+    use rume::persistence::DbValue;
+
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, _config) = start_mysql_node().await;
+    backend
+        .execute(
+            "CREATE TABLE IF NOT EXISTS null_bind_test (
+                id VARCHAR(64) PRIMARY KEY,
+                counter BIGINT,
+                flag BOOLEAN,
+                ratio DOUBLE,
+                raw BLOB
+            )",
+        )
+        .await
+        .expect("create table");
+
+    // The first prepared execution on a fresh connection binds DbValue::Null
+    // directly to non-TEXT columns (BIGINT, BOOLEAN, DOUBLE, BLOB).
+    backend
+        .execute_params(
+            "INSERT INTO null_bind_test (id, counter, flag, ratio, raw) VALUES (?, ?, ?, ?, ?)",
+            &[
+                DbValue::Text("row-1".to_string()),
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+            ],
+        )
+        .await
+        .expect("inserting DbValue::Null into non-TEXT columns must succeed");
+
+    let row = backend
+        .fetch_optional(
+            "SELECT counter, flag, ratio, raw FROM null_bind_test WHERE id = ?",
+            &[DbValue::Text("row-1".to_string())],
+        )
+        .await
+        .expect("select row")
+        .expect("row-1 must exist");
+    assert_eq!(row.get_value("counter").unwrap(), &DbValue::Null);
+    assert_eq!(row.get_value("flag").unwrap(), &DbValue::Null);
+    assert_eq!(row.get_value("ratio").unwrap(), &DbValue::Null);
+    assert_eq!(row.get_value("raw").unwrap(), &DbValue::Null);
+}

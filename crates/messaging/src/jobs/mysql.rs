@@ -36,14 +36,3 @@ impl SqlJobQueue<MysqlBackend> {
         self.backend().pool()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mysql_job_queue_sql_constants_are_populated() {
-        assert!(!crate::sql::MYSQL_JOBS_SCHEMA.trim().is_empty());
-        assert!(crate::sql::MYSQL_JOBS_CLAIM.contains("FOR UPDATE SKIP LOCKED"));
-        assert!(crate::sql::MYSQL_JOBS_CLAIM.contains("ORDER BY priority DESC"));
-        assert!(crate::sql::MYSQL_JOBS_DEFER.contains("GREATEST(attempt - 1, 0)"));
-    }
-}
