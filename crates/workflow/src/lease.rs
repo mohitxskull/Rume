@@ -241,8 +241,8 @@ mod tests {
             self.ttl
         }
 
-        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-            async { Err("store unreachable") }
+        async fn renew(&self) -> Result<bool, Self::Error> {
+            Err("store unreachable")
         }
     }
 
