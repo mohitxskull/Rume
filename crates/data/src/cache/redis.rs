@@ -52,6 +52,36 @@ const DETACH_TAG_SCRIPT_SRC: &str = r#"
 static DETACH_TAG_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(DETACH_TAG_SCRIPT_SRC));
 
+/// Atomically validates each tag member's generation and unlinks stale values.
+///
+/// `KEYS` holds `(value_key, generation_key)` pairs and `ARGV` the generation
+/// each member was tagged with (`''` for legacy members). Checking the
+/// generation and deleting in one script closes the check-then-delete race:
+/// a value overwritten in between carries a new generation and survives.
+const INVALIDATE_TAG_MEMBERS_SCRIPT_SRC: &str = r#"
+    local deleted = {}
+    for i = 1, #ARGV do
+        local value_key = KEYS[(i - 1) * 2 + 1]
+        local gen_key = KEYS[(i - 1) * 2 + 2]
+        local expected = ARGV[i]
+        local current = redis.call('GET', gen_key)
+        local still_current
+        if expected == '' then
+            still_current = (current == false)
+        else
+            still_current = (current == expected)
+        end
+        if still_current then
+            redis.call('UNLINK', value_key, gen_key)
+            table.insert(deleted, value_key)
+        end
+    end
+    return deleted
+"#;
+
+static INVALIDATE_TAG_MEMBERS_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(INVALIDATE_TAG_MEMBERS_SCRIPT_SRC));
+
 const SET_WITH_TAGS_SCRIPT_SRC: &str = r#"
     for i = 3, #KEYS, 2 do
         local tk = KEYS[i]
@@ -506,61 +536,28 @@ impl CacheBackend for RedisCacheBackend {
                     .collect();
 
                 if !batch.is_empty() {
-                    // Why: a tag member is only valid while the value still
-                    // carries the generation it was tagged with; an overwritten
-                    // key must survive invalidation of tags it left behind.
-                    let mut gen_pipe = redis::pipe();
+                    // Why: the generation check and the UNLINK must be one
+                    // atomic script. Two round trips let a concurrent
+                    // overwrite (new generation, new tags) land in between and
+                    // be evicted by the stale invalidation.
+                    let mut invalidate = INVALIDATE_TAG_MEMBERS_SCRIPT.prepare_invoke();
                     for member in &batch {
-                        let (value_key, _) = self.split_tag_member(member);
-                        gen_pipe
-                            .cmd("GET")
-                            .arg(self.generation_key_from_value_key(&value_key));
-                    }
-                    let generations: Vec<Option<String>> =
-                        gen_pipe
-                            .query_async(&mut *conn)
-                            .await
-                            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-                    let mut candidates = Vec::new();
-                    let mut unlink_pipe = redis::pipe();
-                    for (member, current) in batch.iter().zip(generations) {
                         let (value_key, member_gen) = self.split_tag_member(member);
-                        let still_current = match (member_gen, current) {
-                            (Some(member_generation), Some(current_generation)) => {
-                                member_generation == current_generation
-                            }
-                            // A generation marker that vanished means the value
-                            // was overwritten or expired.
-                            (Some(_), None) => false,
-                            // Legacy member written before generations existed.
-                            (None, None) => true,
-                            (None, Some(_)) => false,
-                        };
-                        if still_current {
-                            unlink_pipe
-                                .cmd("UNLINK")
-                                .arg(&value_key)
-                                .arg(self.generation_key_from_value_key(&value_key));
-                            candidates.push(value_key);
-                        }
+                        invalidate
+                            .key(&value_key)
+                            .key(self.generation_key_from_value_key(&value_key))
+                            .arg(member_gen.as_deref().unwrap_or(""));
                     }
-
-                    if !candidates.is_empty() {
-                        let counts: Vec<u64> = unlink_pipe
-                            .query_async(&mut *conn)
-                            .await
-                            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-                        for (member_key, count) in candidates.into_iter().zip(counts) {
-                            if count > 0 {
-                                let logical = member_key
-                                    .strip_prefix(&val_prefix)
-                                    .unwrap_or(&member_key)
-                                    .to_string();
-                                deleted.push(logical);
-                            }
-                        }
+                    let deleted_keys: Vec<String> = invalidate
+                        .invoke_async(&mut *conn)
+                        .await
+                        .map_err(|e| CacheError::Backend(e.to_string()))?;
+                    for member_key in deleted_keys {
+                        let logical = member_key
+                            .strip_prefix(&val_prefix)
+                            .unwrap_or(&member_key)
+                            .to_string();
+                        deleted.push(logical);
                     }
                 }
 
@@ -688,6 +685,21 @@ mod tests {
         assert!(!DETACH_TAG_SCRIPT_SRC.contains("ipairs"));
         assert!(DETACH_TAG_SCRIPT_SRC.contains("RENAME"));
         assert!(DETACH_TAG_SCRIPT_SRC.contains("UNLINK"));
+    }
+
+    #[test]
+    fn tag_invalidation_script_checks_each_generation_before_unlinking() {
+        let get = INVALIDATE_TAG_MEMBERS_SCRIPT_SRC
+            .find("GET")
+            .expect("the script reads the current generation");
+        let unlink = INVALIDATE_TAG_MEMBERS_SCRIPT_SRC
+            .find("UNLINK")
+            .expect("the script unlinks stale values");
+        assert!(
+            get < unlink,
+            "the generation must be read in the same atomic script as the delete"
+        );
+        assert!(INVALIDATE_TAG_MEMBERS_SCRIPT_SRC.contains("current == expected"));
     }
 
     #[test]

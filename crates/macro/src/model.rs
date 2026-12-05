@@ -1020,7 +1020,14 @@ fn expand_eager_loader(
                 {
                     // Why: group by tenant too, or a child owned by another
                     // tenant can attach to a parent whose key it shares.
+                    // Why: the tenant is part of the join key only when both
+                    // sides are tenant-scoped. A global target has no tenant to
+                    // group by, so including the parent's tenant would make
+                    // every lookup miss.
                     let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                        .filter(|_| {
+                            <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                        })
                         .and_then(|column| {
                             <#target as #crate_path::Model>::column_value(&child, column)
                         });
@@ -1037,6 +1044,9 @@ fn expand_eager_loader(
                     continue;
                 }
                 let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
                     .and_then(|column| {
                         <#struct_ident as #crate_path::Model>::column_value(parent, column)
                     });
@@ -1078,9 +1088,13 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
-                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN.and_then(
-                    |column| <#target as #crate_path::Model>::column_value(&child, column),
-                );
+                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#target as #crate_path::Model>::column_value(&child, column)
+                    });
                 if !grouped.iter().any(|entry| entry.0 == (tenant.clone(), key.clone())) {
                     grouped.push(((tenant, key), ::std::sync::Arc::new(child)));
                 }
@@ -1095,6 +1109,9 @@ fn expand_eager_loader(
                     continue;
                 };
                 let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
                     .and_then(|column| {
                         <#struct_ident as #crate_path::Model>::column_value(parent, column)
                     });
@@ -1136,9 +1153,13 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
-                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN.and_then(
-                    |column| <#target as #crate_path::Model>::column_value(&child, column),
-                );
+                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#target as #crate_path::Model>::column_value(&child, column)
+                    });
                 match grouped
                     .iter_mut()
                     .find(|entry| entry.0 == (tenant.clone(), key.clone()))
@@ -1159,6 +1180,9 @@ fn expand_eager_loader(
                     continue;
                 };
                 let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
                     .and_then(|column| {
                         <#struct_ident as #crate_path::Model>::column_value(parent, column)
                     });

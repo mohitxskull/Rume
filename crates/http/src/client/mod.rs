@@ -111,6 +111,7 @@ pub struct RumeClientBuilder {
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
     redirect_policy: Option<reqwest::redirect::Policy>,
+    max_redirects: Option<usize>,
     allow_private_networks: bool,
 }
 
@@ -183,9 +184,24 @@ impl RumeClientBuilder {
         self
     }
 
-    /// Sets the HTTP redirect policy on the underlying `reqwest::Client` (default: `Policy::none()`).
+    /// Sets the HTTP redirect policy on the underlying `reqwest::Client`.
+    ///
+    /// Defaults to [`reqwest::redirect::Policy::none()`]. An explicit policy is
+    /// honored verbatim (including any SSRF behavior); prefer
+    /// [`Self::max_redirects`] unless you need custom policy semantics.
     pub fn redirect_policy(mut self, policy: reqwest::redirect::Policy) -> Self {
         self.redirect_policy = Some(policy);
+        self
+    }
+
+    /// Follows at most `max_redirects` redirects, validating every hop.
+    ///
+    /// Ignored when an explicit [`Self::redirect_policy`] is set. Hops are
+    /// rejected when private-network access is not allowed and the target host
+    /// fails SSRF validation, so a public URL cannot redirect into loopback or
+    /// link-local space. Zero disables redirects (the default).
+    pub fn max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = Some(max_redirects);
         self
     }
 
@@ -196,37 +212,37 @@ impl RumeClientBuilder {
                 if self.connect_timeout.is_some()
                     || self.request_timeout.is_some()
                     || self.redirect_policy.is_some()
+                    || self.max_redirects.is_some()
                 {
                     tracing::warn!(
-                        "RumeClientBuilder::client() overrides builder connect_timeout, request_timeout, and redirect_policy settings"
+                        "RumeClientBuilder::client() overrides builder connect_timeout, request_timeout, redirect_policy, and max_redirects settings"
                     );
                 }
                 client
             }
             None => {
-                // Why: `dns_resolver` never runs for IP-literal hosts, so redirect
-                // targets must be validated by the policy itself; without that a
-                // public URL could redirect to `127.0.0.1`/`169.254.169.254`.
-                let redirect = if self.allow_private_networks {
-                    self.redirect_policy
-                        .unwrap_or_else(reqwest::redirect::Policy::none)
-                } else {
-                    if self.redirect_policy.is_some() {
-                        tracing::warn!(
-                            "redirect_policy is replaced by the SSRF-validating policy; call allow_private_networks() to use a custom policy"
-                        );
-                    }
-                    reqwest::redirect::Policy::custom(|attempt| {
-                        if attempt.previous().len() >= 10 {
-                            return attempt.error("too many redirects");
-                        }
-                        match attempt.url().host_str() {
-                            Some(host) if rume_foundation::ssrf::validate_host(host).is_ok() => {
-                                attempt.follow()
-                            }
-                            _ => attempt.stop(),
+                // Why: redirects are off unless the caller opts in. A followed
+                // redirect is a second request with attacker-influenced target,
+                // so the opt-in policy re-validates every hop; `dns_resolver`
+                // never runs for IP-literal hosts, and `stop` would surface the
+                // 3xx as success instead of an error.
+                let redirect = if let Some(policy) = self.redirect_policy {
+                    policy
+                } else if let Some(limit) = self.max_redirects.filter(|limit| *limit > 0) {
+                    let validate_ssrf = !self.allow_private_networks;
+                    reqwest::redirect::Policy::custom(move |attempt| {
+                        match redirect_hop_allowed(
+                            attempt.previous().len(),
+                            limit,
+                            attempt.url().host_str(),
+                            validate_ssrf,
+                        ) {
+                            Ok(()) => attempt.follow(),
+                            Err(reason) => attempt.error(reason),
                         }
                     })
+                } else {
+                    reqwest::redirect::Policy::none()
                 };
                 let mut builder = reqwest::Client::builder()
                     .redirect(redirect)
@@ -504,6 +520,28 @@ fn inject_telemetry_headers(headers: &mut reqwest::header::HeaderMap) {
             );
         }
     }
+}
+
+/// Whether a redirect hop may be followed.
+///
+/// Split out from the `reqwest` policy closure so the decision is unit-testable
+/// without a live server or a public hostname.
+fn redirect_hop_allowed(
+    previous_hops: usize,
+    max_redirects: usize,
+    host: Option<&str>,
+    validate_ssrf: bool,
+) -> Result<(), &'static str> {
+    if previous_hops >= max_redirects {
+        return Err("too many redirects");
+    }
+    if validate_ssrf {
+        match host {
+            Some(host) if rume_foundation::ssrf::validate_host(host).is_ok() => {}
+            _ => return Err("redirect target blocked by SSRF policy"),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -952,5 +990,73 @@ mod tests {
         let resp = client.execute(req).await.expect("execute redirect");
         assert_eq!(resp.status(), StatusCode::FOUND);
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn redirect_hops_respect_the_limit_and_ssrf_policy() {
+        assert_eq!(
+            redirect_hop_allowed(0, 2, Some("example.com"), true),
+            Ok(())
+        );
+        assert_eq!(
+            redirect_hop_allowed(2, 2, Some("example.com"), true),
+            Err("too many redirects")
+        );
+        for blocked in ["127.0.0.1", "169.254.169.254", "localhost", "10.0.0.1"] {
+            assert_eq!(
+                redirect_hop_allowed(0, 2, Some(blocked), true),
+                Err("redirect target blocked by SSRF policy"),
+                "{blocked} must be blocked"
+            );
+        }
+        assert_eq!(
+            redirect_hop_allowed(0, 2, None, true),
+            Err("redirect target blocked by SSRF policy")
+        );
+        assert_eq!(
+            redirect_hop_allowed(0, 2, Some("127.0.0.1"), false),
+            Ok(()),
+            "private-network opt-out trusts the caller's target"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_follows_bounded_redirects_when_opted_in() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/internal-secret")],
+                    )
+                }),
+            )
+            .route(
+                "/internal-secret",
+                get(move || {
+                    let target_hits = Arc::clone(&target_hits_clone);
+                    async move {
+                        target_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let base_url = spawn_test_server(app).await;
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .max_redirects(3)
+            .build()
+            .expect("build client");
+
+        let req = client
+            .get(&format!("{base_url}/redirect"))
+            .build()
+            .expect("build req");
+        let resp = client.execute(req).await.expect("execute redirect");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     }
 }

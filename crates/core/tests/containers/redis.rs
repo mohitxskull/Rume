@@ -947,6 +947,39 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
     );
 }
 
+#[tokio::test]
+async fn test_redis_tag_invalidation_preserves_overwritten_values() {
+    let (_container, backend) = setup_redis_backend().await;
+
+    backend
+        .set_with_tags("key", b"old".to_vec(), &["old_tag"], None)
+        .await
+        .expect("set old value");
+    // Overwrite with a new generation and new tags: the old tag entry is stale.
+    backend
+        .set_with_tags("key", b"new".to_vec(), &["new_tag"], None)
+        .await
+        .expect("overwrite value");
+
+    assert_eq!(
+        backend
+            .invalidate_tag("old_tag")
+            .await
+            .expect("invalidate old tag"),
+        0,
+        "the stale tag must not evict the overwritten value"
+    );
+    assert_eq!(backend.get("key").await.unwrap(), Some(b"new".to_vec()));
+    assert_eq!(
+        backend
+            .invalidate_tag("new_tag")
+            .await
+            .expect("invalidate new tag"),
+        1
+    );
+    assert!(backend.get("key").await.unwrap().is_none());
+}
+
 #[cfg(feature = "saml")]
 #[tokio::test]
 async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {

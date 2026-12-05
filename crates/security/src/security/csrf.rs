@@ -400,7 +400,17 @@ fn compute_csrf_hmac(
     to_hex(&mac.finalize().into_bytes())
 }
 
-fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
+/// Why a request cannot be bound to a CSRF session context.
+#[derive(Debug, PartialEq, Eq)]
+enum CsrfBindingError {
+    /// More than one distinct session cookie value was presented.
+    ConflictingSessionCookies,
+}
+
+fn derive_session_binding(
+    req: &Request<Body>,
+    config: &CsrfConfig,
+) -> Result<String, CsrfBindingError> {
     // Why: session cookies are client-controlled and can be duplicated
     // (cookie tossing), while the auth layer only accepts the first cookie it
     // can actually verify. Bind to the identity that authorized the request
@@ -409,7 +419,7 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
     if let Some(user) = req.extensions().get::<AuthUser>()
         && !user.id.is_empty()
     {
-        return user.id.clone();
+        return Ok(user.id.clone());
     }
 
     if let Some(ref session_cookie_name) = config.session_cookie_name {
@@ -421,11 +431,12 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
                         && name == session_cookie_name
                         && !value.is_empty()
                     {
-                        // Why: conflicting duplicates mean an attacker stacked a
-                        // cookie; without a verified identity there is no safe
-                        // binding, so fall back to the anonymous context.
+                        // Why: conflicting duplicates mean an attacker stacked
+                        // a cookie. Without a verified identity there is no safe
+                        // binding, and falling back to the anonymous context
+                        // would accept a token any attacker can mint.
                         if found.is_some_and(|first| first != value) {
-                            return ANON_BINDING_CONTEXT.to_string();
+                            return Err(CsrfBindingError::ConflictingSessionCookies);
                         }
                         found = Some(value);
                     }
@@ -433,11 +444,11 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
             }
         }
         if let Some(value) = found {
-            return value.to_string();
+            return Ok(value.to_string());
         }
     }
 
-    ANON_BINDING_CONTEXT.to_string()
+    Ok(ANON_BINDING_CONTEXT.to_string())
 }
 
 /// Tower Layer enforcing CSRF token validation on mutating requests.
@@ -528,7 +539,17 @@ where
 
         Box::pin(async move {
             let method = req.method();
-            let session_binding = derive_session_binding(&req, &config);
+            let session_binding = match derive_session_binding(&req, &config) {
+                Ok(binding) => binding,
+                Err(CsrfBindingError::ConflictingSessionCookies) => {
+                    let err = AppError::Public {
+                        status: StatusCode::FORBIDDEN,
+                        code: "CSRF_SESSION_COOKIE_CONFLICT",
+                        message: "Conflicting session cookies; refusing CSRF binding".into(),
+                    };
+                    return Ok(err.into_response());
+                }
+            };
 
             // Safe HTTP methods do not mutate state and are exempt from CSRF
             if matches!(
@@ -862,6 +883,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_csrf_fails_closed_on_conflicting_duplicate_session_cookies() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        // An unauthenticated attacker can mint a token bound to the anonymous
+        // context, so the anonymous fallback is not a safe binding.
+        let anon_token = config.generate_token_for_session(ANON_BINDING_CONTEXT);
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header("x-csrf-token", &anon_token)
+                    .header(
+                        COOKIE,
+                        format!(
+                            "rume_session=victim; rume_session=tossed; csrf_token={anon_token}"
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "conflicting session cookies must never downgrade to the anonymous binding"
+        );
     }
 
     #[tokio::test]

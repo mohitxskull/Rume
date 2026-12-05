@@ -26,6 +26,7 @@ use rume_foundation::runtime::{
     BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService, RuntimeStatus,
     RuntimeTaskGuard,
 };
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use tokio::sync::{mpsc, watch};
 
 use crate::broadcast::channel::{Channel, ChannelKind};
@@ -69,7 +70,7 @@ struct PresenceConnectionsState {
     /// Reverse map: socket ID -> membership -> registrations owned by that socket.
     by_socket: HashMap<String, HashMap<PresenceMembership, usize>>,
     /// When each socket last registered, used to expire never-attached handshakes.
-    last_seen: HashMap<String, std::time::Instant>,
+    last_seen: HashMap<String, MonotonicInstant>,
     /// Sockets that actually opened a WebSocket/SSE connection.
     attached: std::collections::HashSet<String>,
 }
@@ -108,24 +109,30 @@ impl PresenceConnectionsState {
     }
 
     /// Expires unattached handshakes past the TTL and enforces the socket cap.
-    fn reap(&mut self, now: std::time::Instant) -> Vec<PresenceMembership> {
+    fn reap(&mut self, now: MonotonicInstant) -> Vec<PresenceMembership> {
         let mut released = Vec::new();
         let stale: Vec<String> = self
             .last_seen
             .iter()
             .filter(|(socket, seen)| {
                 !self.attached.contains(*socket)
-                    && now.duration_since(**seen) > ORPHAN_HANDSHAKE_TTL
+                    && now.saturating_duration_since(**seen) > ORPHAN_HANDSHAKE_TTL
             })
             .map(|(socket, _)| socket.clone())
             .collect();
         for socket in stale {
             released.extend(self.release(&socket));
         }
+        // Why: only unattached handshakes are evictable. Attached sockets are
+        // live WebSocket/SSE connections; evicting one would drop its presence
+        // memberships. If every tracked socket is attached, the cap is bounded
+        // by real connections and is allowed to be exceeded rather than
+        // breaking them.
         while self.by_socket.len() >= MAX_TRACKED_SOCKETS {
             let Some(oldest) = self
                 .last_seen
                 .iter()
+                .filter(|(socket, _)| !self.attached.contains(*socket))
                 .min_by_key(|(_, seen)| **seen)
                 .map(|(socket, _)| socket.clone())
             else {
@@ -184,7 +191,7 @@ impl PresenceConnections {
     /// [`ORPHAN_HANDSHAKE_TTL`], and the registry is capped at
     /// [`MAX_TRACKED_SOCKETS`].
     pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
-        let now = std::time::Instant::now();
+        let now = monotonic_now();
         let mut released = Vec::new();
         let mut state = self.state.lock();
         released.extend(state.reap(now));
@@ -203,14 +210,15 @@ impl PresenceConnections {
     /// Marks `socket_id` as having an active connection.
     ///
     /// Attached sockets are exempt from handshake expiry until they release.
+    /// The transport attaches when the connection opens, while the membership is
+    /// registered later by `/broadcasting/auth`, so this must record the socket
+    /// even before it has any registrations.
     pub fn attach(&self, socket_id: &str) {
         let mut state = self.state.lock();
-        if state.by_socket.contains_key(socket_id) {
-            state.attached.insert(socket_id.to_string());
-            state
-                .last_seen
-                .insert(socket_id.to_string(), std::time::Instant::now());
-        }
+        state.attached.insert(socket_id.to_string());
+        state
+            .last_seen
+            .insert(socket_id.to_string(), monotonic_now());
     }
 
     fn enqueue_leaves(&self, released: Vec<PresenceMembership>) {
@@ -469,7 +477,7 @@ mod tests {
     fn orphaned_handshakes_expire_but_attached_sockets_survive() {
         let (connections, _receiver) = PresenceConnections::new(8);
         let membership = membership("tenant-a", "presence-teams.7", "user-1");
-        let later = std::time::Instant::now() + ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1);
+        let later = monotonic_now() + ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1);
 
         connections.register("ghost", membership.clone());
         assert_eq!(connections.tracked_sockets(), 1);
@@ -482,6 +490,75 @@ mod tests {
         connections.attach("live");
         assert!(connections.state.lock().reap(later).is_empty());
         assert_eq!(connections.connection_count(&membership), 1);
+    }
+
+    #[test]
+    fn attach_before_register_survives_orphan_expiry() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        let later = monotonic_now() + ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1);
+
+        // Real transport flow: the WS/SSE connection attaches when it opens,
+        // and `/broadcasting/auth` registers the membership afterwards.
+        connections.attach("live");
+        connections.register("live", membership.clone());
+
+        assert!(
+            connections.state.lock().reap(later).is_empty(),
+            "an attached connection must never be reaped as an orphan"
+        );
+        assert_eq!(connections.connection_count(&membership), 1);
+    }
+
+    #[test]
+    fn capacity_pressure_never_evicts_attached_sockets() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let now = monotonic_now();
+        let mut state = connections.state.lock();
+        state.attached.insert("live".to_string());
+        state.last_seen.insert("live".to_string(), now);
+        state.by_socket.insert("live".to_string(), HashMap::new());
+        // The attached socket is the oldest; unattached handshakes are newer.
+        for i in 0..MAX_TRACKED_SOCKETS - 1 {
+            let socket = format!("flood-{i}");
+            state
+                .last_seen
+                .insert(socket.clone(), now + Duration::from_millis(i as u64 + 1));
+            state.by_socket.insert(socket, HashMap::new());
+        }
+
+        let _ = state.reap(now + Duration::from_secs(1));
+        assert!(
+            state.attached.contains("live") && state.by_socket.contains_key("live"),
+            "a handshake flood must not evict an attached connection"
+        );
+        assert!(state.by_socket.len() < MAX_TRACKED_SOCKETS);
+    }
+
+    #[tokio::test]
+    async fn orphan_expiry_follows_the_injected_clock() {
+        use rume_foundation::time::{TestClock, scope};
+
+        let clock = std::sync::Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let ghost = membership("tenant-a", "presence-teams.7", "user-1");
+        let other = membership("tenant-a", "presence-teams.7", "user-2");
+
+        scope(clock.clone(), async {
+            connections.register("ghost", ghost.clone());
+            assert_eq!(connections.tracked_sockets(), 1);
+            clock.advance(ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1));
+            // The next registration reaps with the injected clock reading.
+            connections.register("other", other.clone());
+        })
+        .await;
+
+        assert_eq!(
+            connections.connection_count(&ghost),
+            0,
+            "expiry must be driven by the scoped clock, not std::time::Instant"
+        );
+        assert_eq!(connections.connection_count(&other), 1);
     }
 
     #[derive(Debug)]

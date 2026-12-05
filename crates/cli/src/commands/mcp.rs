@@ -192,9 +192,17 @@ impl HostTools for CliHostTools {
                 .project_root
                 .canonicalize()
                 .map_err(|err| format!("cannot resolve project root: {err}"))?;
-            let resolved = Path::new(&path)
-                .canonicalize()
-                .map_err(|err| format!("cannot resolve SQL path '{path}': {err}"))?;
+            // Why: relative paths come from the client, not the shell, so they
+            // must be anchored to the project root instead of the process CWD.
+            let requested = Path::new(&path);
+            let requested = if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                self.project_root.join(requested)
+            };
+            let resolved = requested.canonicalize().map_err(|err| {
+                format!("cannot resolve SQL path '{}': {err}", requested.display())
+            })?;
             if !resolved.starts_with(&root) {
                 return Err("SQL path escapes the project root".to_string());
             }
@@ -536,5 +544,17 @@ mod tests {
             })
             .await
             .expect("a directory inside the project root is allowed");
+
+        // Relative paths must resolve against the project root, not the
+        // process CWD (which is the workspace directory here).
+        std::fs::write(root.path().join("sql/relative.sql"), "SELECT 1;").expect("relative sql");
+        tools
+            .sql_check(&SqlCheckArgs {
+                path: Some("sql/relative.sql".to_string()),
+                dialect: None,
+                production: None,
+            })
+            .await
+            .expect("relative paths are anchored to the project root");
     }
 }

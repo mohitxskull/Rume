@@ -247,42 +247,70 @@ async fn authenticate(
 /// A loopback-bound server must only see loopback `Host` values, and any
 /// `Origin` must be same-origin with the `Host` that reached us.
 fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    if !state.allow_remote
-        && let Some(host) = host
-        && !is_loopback_host(host)
-    {
+    let host = match headers.get(header::HOST) {
+        Some(value) => match value.to_str() {
+            Ok(value) => Some(value),
+            // Why: a non-UTF-8 Host is attacker-controlled and cannot be
+            // compared safely; skipping the check would fail open.
+            Err(_) => return Some(StatusCode::FORBIDDEN.into_response()),
+        },
+        None => None,
+    };
+    let host_authority = host.and_then(parse_authority);
+    if host.is_some() && host_authority.is_none() {
         return Some(StatusCode::FORBIDDEN.into_response());
     }
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        let Some(host) = host else {
+    if !state.allow_remote {
+        let Some(host_authority) = host_authority.as_ref() else {
             return Some(StatusCode::FORBIDDEN.into_response());
         };
-        if !origin_matches_host(origin, host) {
+        if !is_loopback_authority(host_authority) {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin.to_str() else {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        };
+        let Some(host_authority) = host_authority.as_ref() else {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        };
+        if !origin_matches_authority(origin, host_authority) {
             return Some(StatusCode::FORBIDDEN.into_response());
         }
     }
     None
 }
 
-fn host_without_port(value: &str) -> &str {
+/// Parses a `Host`/`Origin` authority, rejecting userinfo and malformed values.
+///
+/// `Authority` alone still accepts `user@host`, and its `host()` accessor
+/// silently discards the userinfo, so `127.0.0.1:80@evil.com` would look like
+/// `evil.com`. Userinfo has no legitimate place in these headers.
+fn parse_authority(value: &str) -> Option<axum::http::uri::Authority> {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
+    if value.contains('@') {
+        return None;
     }
-    value
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(value)
+    let authority: axum::http::uri::Authority = value.parse().ok()?;
+    // Why: the Authority parser accepts `[::1]evil.com`; a bracketed host may
+    // only be followed by an optional `:port`.
+    if let Some(rest) = value.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+    }
+    Some(authority)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let host = host_without_port(host).trim_end_matches('.');
+fn is_loopback_authority(authority: &axum::http::uri::Authority) -> bool {
+    let host = authority.host();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
@@ -290,12 +318,27 @@ fn is_loopback_host(host: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    let Some((_, authority)) = origin.split_once("://") else {
+fn origin_matches_authority(origin: &str, host: &axum::http::uri::Authority) -> bool {
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
         return false;
     };
-    let origin_host = authority.split('/').next().unwrap_or(authority);
-    host_without_port(origin_host).eq_ignore_ascii_case(host_without_port(host))
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return false;
+    }
+    let Some(origin) = uri.authority() else {
+        return false;
+    };
+    if origin.as_str().contains('@') || !origin.host().eq_ignore_ascii_case(host.host()) {
+        return false;
+    }
+    // Why: ports are part of the origin. A missing port means the scheme
+    // default, which cannot be inferred for a bare Host header, so only compare
+    // explicit-to-explicit or absent-to-absent and fail closed otherwise.
+    match (origin.port_u16(), host.port_u16()) {
+        (Some(origin), Some(host)) => origin == host,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn authorized(auth: &HttpAuth, headers: &HeaderMap) -> bool {
@@ -461,6 +504,7 @@ mod tests {
         Request::builder()
             .method("POST")
             .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .expect("request")
@@ -478,6 +522,7 @@ mod tests {
         Request::builder()
             .method("GET")
             .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
             .header(header::ACCEPT, accept)
             .body(Body::empty())
             .expect("request")
@@ -640,6 +685,7 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
             .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
             .expect("request");
         assert_eq!(
@@ -732,6 +778,7 @@ mod tests {
             Request::builder()
                 .method("DELETE")
                 .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:9401")
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -806,5 +853,86 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+    }
+
+    fn state(allow_remote: bool) -> HttpState {
+        HttpState {
+            server: server(),
+            auth: HttpAuth::None,
+            allow_remote,
+        }
+    }
+
+    fn headers(pairs: &[(header::HeaderName, &[u8])]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                name.clone(),
+                HeaderValue::from_bytes(value).expect("header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn authority_parsing_rejects_userinfo_and_trailing_garbage() {
+        assert!(parse_authority("127.0.0.1:9401").is_some());
+        assert!(parse_authority("[::1]:9401").is_some());
+        assert!(
+            parse_authority("127.0.0.1:80@evil.com").is_none(),
+            "userinfo must never be stripped into a trusted host"
+        );
+        assert!(parse_authority("[::1]evil.com").is_none());
+        assert!(parse_authority("").is_none());
+    }
+
+    #[test]
+    fn origin_comparison_is_port_sensitive() {
+        let host = parse_authority("127.0.0.1:9401").expect("authority");
+        assert!(origin_matches_authority("http://127.0.0.1:9401", &host));
+        assert!(
+            !origin_matches_authority("http://127.0.0.1:8080", &host),
+            "another local port is a different origin"
+        );
+        assert!(!origin_matches_authority("http://127.0.0.1", &host));
+        assert!(!origin_matches_authority("null", &host));
+        assert!(!origin_matches_authority("ftp://127.0.0.1:9401", &host));
+    }
+
+    #[test]
+    fn cross_origin_guard_fails_closed() {
+        let state = state(false);
+        // Non-UTF-8 Host must be rejected, not skipped.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[(header::HOST, b"\xff"), (header::ORIGIN, b"http://x")])
+            )
+            .is_some()
+        );
+        // Missing Host on a loopback-only server must be rejected.
+        assert!(reject_cross_origin(&state, &HeaderMap::new()).is_some());
+        // Cross-port Origin over loopback is rejected.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[
+                    (header::HOST, b"127.0.0.1:9401"),
+                    (header::ORIGIN, b"http://127.0.0.1:8080"),
+                ])
+            )
+            .is_some()
+        );
+        // Same-origin loopback is accepted.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[
+                    (header::HOST, b"127.0.0.1:9401"),
+                    (header::ORIGIN, b"http://127.0.0.1:9401"),
+                ])
+            )
+            .is_none()
+        );
     }
 }

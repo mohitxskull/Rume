@@ -41,7 +41,12 @@ impl LeaseHeartbeatGuard {
     /// is cancelled instead of running split-brain beside a reclaiming worker.
     pub fn spawn<R: LeaseRenewer>(renewer: R) -> Self {
         let ttl = renewer.lease_ttl();
-        let interval = (ttl / 3).max(Duration::from_millis(50));
+        // Why: the interval must stay below the TTL even for very short leases,
+        // or a tick would arrive after the server-side expiry.
+        let interval = (ttl / 3).clamp(
+            Duration::from_millis(1),
+            (ttl / 2).max(Duration::from_millis(1)),
+        );
         let (lost_tx, lost_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -50,16 +55,30 @@ impl LeaseHeartbeatGuard {
             ticker.tick().await;
             let mut deadline = tokio::time::Instant::now() + ttl;
             loop {
-                ticker.tick().await;
+                // Why: race the tick against the deadline. After a transient
+                // error with less than one interval left, waiting for the next
+                // tick would sleep past expiry before reporting loss.
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = lost_tx.send(true);
+                        tracing::warn!("lease expired before renewal; cancelling in-flight work");
+                        break;
+                    }
+                }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     let _ = lost_tx.send(true);
                     tracing::warn!("lease expired before renewal; cancelling in-flight work");
                     break;
                 }
+                // Why: anchor the new deadline to when the RPC started, not to
+                // when it returned. The server renewed at call start, so
+                // `now() + ttl` would overrun the real expiry by the full RTT.
+                let call_start = tokio::time::Instant::now();
                 match tokio::time::timeout(remaining, renewer.renew()).await {
                     Ok(Ok(true)) => {
-                        deadline = tokio::time::Instant::now() + ttl;
+                        deadline = call_start + ttl;
                     }
                     Ok(Ok(false)) => {
                         // Why: an explicit loss is final; signal cancellation before
@@ -290,5 +309,77 @@ mod tests {
             .expect("a hung renew must time out at the deadline")
             .is_ok();
         assert!(lost);
+    }
+
+    #[derive(Clone)]
+    struct RttThenHungRenewer {
+        ttl: Duration,
+        rtt: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LeaseRenewer for RttThenHungRenewer {
+        type Error = &'static str;
+
+        fn lease_ttl(&self) -> Duration {
+            self.ttl
+        }
+
+        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+            let calls = Arc::clone(&self.calls);
+            let rtt = self.rtt;
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(rtt).await;
+                    Ok(true)
+                } else {
+                    std::future::pending::<Result<bool, &'static str>>().await
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_ttl_loses_the_lease_at_the_deadline_not_the_next_tick() {
+        let ttl = Duration::from_millis(30);
+        let guard = LeaseHeartbeatGuard::spawn(FailingRenewer { ttl });
+        let started = tokio::time::Instant::now();
+        let mut lost = guard.lost();
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|&lost| lost))
+            .await
+            .expect("the deadline must fire for a TTL shorter than one old interval")
+            .is_ok();
+        assert!(lost);
+        assert!(
+            started.elapsed() <= ttl,
+            "loss must be reported by the deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_deadline_is_anchored_to_call_start_not_completion() {
+        let ttl = Duration::from_millis(100);
+        let guard = LeaseHeartbeatGuard::spawn(RttThenHungRenewer {
+            ttl,
+            rtt: Duration::from_millis(40),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let started = tokio::time::Instant::now();
+        let mut lost = guard.lost();
+
+        let lost = tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|&lost| lost))
+            .await
+            .expect("the deadline must fire")
+            .is_ok();
+        assert!(lost);
+        // interval = ttl/3, first renew starts there, RTT = 0.4 ttl. Anchoring to
+        // completion would push the deadline to ~1.73 ttl.
+        assert!(
+            started.elapsed() <= ttl + ttl / 3 + Duration::from_millis(1),
+            "the renewal RTT must not extend the deadline, took {:?}",
+            started.elapsed()
+        );
     }
 }

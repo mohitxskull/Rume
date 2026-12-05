@@ -377,7 +377,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
