@@ -2,8 +2,10 @@
 
 use std::ops::{BitAnd, BitOr, Not};
 
+use sea_query::{Alias, BinOper, Expr, ExprTrait};
+
 use crate::persistence::backend::DbValue;
-use crate::persistence::builder::{SqlDialect, expand_in_placeholders};
+use crate::persistence::builder::db_value_to_sea_value;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::validate_sql_identifier;
 
@@ -19,14 +21,14 @@ pub(crate) enum CompareOp {
 }
 
 impl CompareOp {
-    const fn as_sql(self) -> &'static str {
+    const fn as_bin_oper(self) -> BinOper {
         match self {
-            Self::Eq => "=",
-            Self::Ne => "<>",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
+            Self::Eq => BinOper::Equal,
+            Self::Ne => BinOper::NotEqual,
+            Self::Lt => BinOper::SmallerThan,
+            Self::Le => BinOper::SmallerThanOrEqual,
+            Self::Gt => BinOper::GreaterThan,
+            Self::Ge => BinOper::GreaterThanOrEqual,
         }
     }
 }
@@ -189,37 +191,24 @@ impl Condition {
         }
     }
 
-    /// Renders this condition into `out`, appending bound values to `params`.
-    pub(crate) fn render(
-        &self,
-        dialect: SqlDialect,
-        params: &mut Vec<DbValue>,
-        out: &mut String,
-    ) -> Result<(), PersistenceError> {
+    /// Converts this condition into the `sea-query` expression tree.
+    ///
+    /// Identifiers are validated and quoted by the `sea-query` query builder;
+    /// values stay bound parameters.
+    pub(crate) fn to_expr(&self) -> Result<Expr, PersistenceError> {
         match &self.expr {
             ConditionExpr::Compare {
                 table,
                 column,
                 op,
                 value,
-            } => {
-                write_qualified(out, dialect, table, column)?;
-                out.push(' ');
-                out.push_str(op.as_sql());
-                out.push(' ');
-                write_placeholder(out, dialect, params.len());
-                params.push(value.clone());
-                Ok(())
-            }
+            } => Ok(Expr::col(column_ref(table, column)?)
+                .binary(op.as_bin_oper(), Expr::value(db_value_to_sea_value(value)))),
             ConditionExpr::IsNull { table, column } => {
-                write_qualified(out, dialect, table, column)?;
-                out.push_str(" IS NULL");
-                Ok(())
+                Ok(Expr::col(column_ref(table, column)?).is_null())
             }
             ConditionExpr::IsNotNull { table, column } => {
-                write_qualified(out, dialect, table, column)?;
-                out.push_str(" IS NOT NULL");
-                Ok(())
+                Ok(Expr::col(column_ref(table, column)?).is_not_null())
             }
             ConditionExpr::In {
                 table,
@@ -229,84 +218,59 @@ impl Condition {
             } => {
                 if values.is_empty() {
                     // Why: `IN ()` is invalid SQL. An empty `IN` can never match
-                    // and an empty `NOT IN` always matches.
-                    out.push_str(if *negated { "1 = 1" } else { "1 = 0" });
-                    return Ok(());
+                    // and an empty `NOT IN` always matches. Rendered as a
+                    // constant predicate so no parameter is bound.
+                    return Ok(Expr::cust(if *negated { "1 = 1" } else { "1 = 0" }));
                 }
-                write_qualified(out, dialect, table, column)?;
-                out.push_str(if *negated { " NOT IN (" } else { " IN (" });
-                out.push_str(&expand_in_placeholders(
-                    dialect,
-                    params.len().saturating_add(1),
-                    values.len(),
-                ));
-                params.extend(values.iter().cloned());
-                out.push(')');
-                Ok(())
+                let column = Expr::col(column_ref(table, column)?);
+                let values = values
+                    .iter()
+                    .map(|value| Expr::value(db_value_to_sea_value(value)));
+                Ok(if *negated {
+                    column.is_not_in(values)
+                } else {
+                    column.is_in(values)
+                })
             }
-            ConditionExpr::And(conditions) => {
-                render_group(conditions, dialect, params, out, " AND ", "1 = 1")
-            }
-            ConditionExpr::Or(conditions) => {
-                render_group(conditions, dialect, params, out, " OR ", "1 = 0")
-            }
-            ConditionExpr::Not(condition) => {
-                out.push_str("NOT (");
-                condition.render(dialect, params, out)?;
-                out.push(')');
-                Ok(())
-            }
+            ConditionExpr::And(conditions) => fold_conditions(
+                conditions,
+                |left, right| left.and(right),
+                || Expr::value(1).eq(1),
+            ),
+            ConditionExpr::Or(conditions) => fold_conditions(
+                conditions,
+                |left, right| left.or(right),
+                || Expr::value(1).eq(0),
+            ),
+            ConditionExpr::Not(condition) => Ok(condition.to_expr()?.not()),
         }
     }
 }
 
-fn render_group(
+fn fold_conditions(
     conditions: &[Condition],
-    dialect: SqlDialect,
-    params: &mut Vec<DbValue>,
-    out: &mut String,
-    separator: &str,
-    empty: &str,
-) -> Result<(), PersistenceError> {
-    if conditions.is_empty() {
-        out.push_str(empty);
-        return Ok(());
-    }
-    out.push('(');
-    for (index, condition) in conditions.iter().enumerate() {
-        if index > 0 {
-            out.push_str(separator);
-        }
-        condition.render(dialect, params, out)?;
-    }
-    out.push(')');
-    Ok(())
+    combine: impl Fn(Expr, Expr) -> Expr,
+    empty: impl FnOnce() -> Expr,
+) -> Result<Expr, PersistenceError> {
+    let mut exprs = conditions.iter().map(Condition::to_expr);
+    let Some(first) = exprs.next() else {
+        return Ok(empty());
+    };
+    exprs.try_fold(first?, |acc, expr| Ok(combine(acc, expr?)))
 }
 
-fn write_qualified(
-    out: &mut String,
-    dialect: SqlDialect,
-    table: &str,
-    column: &str,
-) -> Result<(), PersistenceError> {
-    out.push_str(&quote_ident(dialect, table)?);
-    out.push('.');
-    out.push_str(&quote_ident(dialect, column)?);
-    Ok(())
-}
-
-fn write_placeholder(out: &mut String, dialect: SqlDialect, bound: usize) {
-    out.push_str(&dialect.placeholder(bound + 1));
-}
-
-/// Validates and quotes a SQL identifier for the given dialect.
+/// Validates and wraps a SQL identifier for `sea-query`.
 ///
 /// Identifiers come from generated column constants, but they are validated
 /// again at render time so a manually implemented [`Model`](crate::model::Model)
 /// cannot smuggle unquoted SQL through `TABLE` or a column name.
-pub(crate) fn quote_ident(dialect: SqlDialect, ident: &str) -> Result<String, PersistenceError> {
+pub(crate) fn alias(ident: &str) -> Result<Alias, PersistenceError> {
     validate_sql_identifier(ident)?;
-    Ok(dialect.quote_ident(ident))
+    Ok(Alias::new(ident))
+}
+
+fn column_ref(table: &str, column: &str) -> Result<(Alias, Alias), PersistenceError> {
+    Ok((alias(table)?, alias(column)?))
 }
 
 impl BitAnd for Condition {
@@ -335,15 +299,17 @@ impl Not for Condition {
 
 #[cfg(test)]
 mod tests {
+    use sea_query::Query;
+
     use super::*;
+    use crate::persistence::builder::{DynamicSelect, SqlDialect};
 
     fn render(condition: &Condition, dialect: SqlDialect) -> (String, Vec<DbValue>) {
-        let mut params = Vec::new();
-        let mut out = String::new();
-        condition
-            .render(dialect, &mut params, &mut out)
-            .expect("condition renders");
-        (out, params)
+        let mut stmt = Query::select();
+        stmt.expr(condition.to_expr().expect("condition renders"))
+            .from(Alias::new("posts"));
+        let built = DynamicSelect::new(stmt).build(dialect);
+        (built.sql, built.params)
     }
 
     fn ids() -> Vec<DbValue> {
@@ -354,17 +320,20 @@ mod tests {
     fn in_list_renders_one_placeholder_per_value_per_dialect() {
         let condition = Condition::column_in("posts", "id", ids());
 
-        assert_eq!(
-            render(&condition, SqlDialect::Postgres).0,
-            "\"posts\".\"id\" IN ($1, $2, $3)"
+        assert!(
+            render(&condition, SqlDialect::Postgres)
+                .0
+                .contains("\"posts\".\"id\" IN ($1, $2, $3)")
         );
-        assert_eq!(
-            render(&condition, SqlDialect::MySql).0,
-            "`posts`.`id` IN (?, ?, ?)"
+        assert!(
+            render(&condition, SqlDialect::MySql)
+                .0
+                .contains("`posts`.`id` IN (?, ?, ?)")
         );
-        assert_eq!(
-            render(&condition, SqlDialect::Sqlite).0,
-            "\"posts\".\"id\" IN (?, ?, ?)"
+        assert!(
+            render(&condition, SqlDialect::Sqlite)
+                .0
+                .contains("\"posts\".\"id\" IN (?, ?, ?)")
         );
     }
 
@@ -375,9 +344,9 @@ mod tests {
         );
 
         let (sql, params) = render(&condition, SqlDialect::Postgres);
-        assert_eq!(
-            sql,
-            "(\"posts\".\"views\" > $1 AND \"posts\".\"id\" IN ($2, $3))"
+        assert!(
+            sql.contains("\"posts\".\"views\" > $1 AND \"posts\".\"id\" IN ($2, $3)"),
+            "{sql}"
         );
         assert_eq!(params.len(), 3);
     }
@@ -386,12 +355,30 @@ mod tests {
     fn empty_in_list_renders_constant_predicate_without_params() {
         let condition = Condition::column_in("posts", "id", Vec::new());
         let (sql, params) = render(&condition, SqlDialect::Postgres);
-        assert_eq!(sql, "1 = 0");
+        assert!(sql.contains("1 = 0"), "{sql}");
         assert!(params.is_empty());
 
         let negated = Condition::in_list("posts", "id", Vec::new(), true);
         let (sql, params) = render(&negated, SqlDialect::Sqlite);
-        assert_eq!(sql, "1 = 1");
+        assert!(sql.contains("1 = 1"), "{sql}");
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn negation_renders_not_in() {
+        // sea-query renders `NOT x IN (...)`; `IN` binds tighter than `NOT`,
+        // so this is equivalent to the parenthesized form.
+        let condition = Condition::column_in("posts", "id", ids()).negate();
+        let (sql, _) = render(&condition, SqlDialect::Postgres);
+        assert!(
+            sql.contains("NOT \"posts\".\"id\" IN ($1, $2, $3)"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn unsafe_identifiers_fail_closed() {
+        let condition = Condition::column_in("posts; DROP TABLE posts", "id", ids());
+        assert!(condition.to_expr().is_err());
     }
 }

@@ -114,12 +114,14 @@ fn sample_query() -> rume_data::model::ModelQuery<Post> {
 fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
     let query = sample_query();
 
+    // sea-query normalizes grouping: `AND` chains are flat, and `NOT` applies
+    // directly to the `IN` predicate (equivalent to the old explicit parens).
     let sqlite = query.build(SqlDialect::Sqlite).expect("sqlite SQL");
     assert_eq!(
         sqlite.sql,
         "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
-         WHERE (\"posts\".\"views\" > ? AND \"posts\".\"published_at\" IS NOT NULL) \
-         AND NOT (\"posts\".\"title\" IN (?, ?)) \
+         WHERE \"posts\".\"views\" > ? AND \"posts\".\"published_at\" IS NOT NULL \
+         AND (NOT \"posts\".\"title\" IN (?, ?)) \
          ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT ?"
     );
     assert_eq!(
@@ -136,8 +138,8 @@ fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
     assert_eq!(
         postgres.sql,
         "SELECT \"id\", \"title\", \"views\", \"published_at\" FROM \"posts\" \
-         WHERE (\"posts\".\"views\" > $1 AND \"posts\".\"published_at\" IS NOT NULL) \
-         AND NOT (\"posts\".\"title\" IN ($2, $3)) \
+         WHERE \"posts\".\"views\" > $1 AND \"posts\".\"published_at\" IS NOT NULL \
+         AND (NOT \"posts\".\"title\" IN ($2, $3)) \
          ORDER BY \"posts\".\"published_at\" DESC, \"posts\".\"id\" ASC LIMIT $4"
     );
     assert_eq!(postgres.params, sqlite.params);
@@ -146,8 +148,8 @@ fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
     assert_eq!(
         mysql.sql,
         "SELECT `id`, `title`, `views`, `published_at` FROM `posts` \
-         WHERE (`posts`.`views` > ? AND `posts`.`published_at` IS NOT NULL) \
-         AND NOT (`posts`.`title` IN (?, ?)) \
+         WHERE `posts`.`views` > ? AND `posts`.`published_at` IS NOT NULL \
+         AND (NOT `posts`.`title` IN (?, ?)) \
          ORDER BY `posts`.`published_at` DESC, `posts`.`id` ASC LIMIT ?"
     );
     assert_eq!(mysql.params, sqlite.params);
@@ -168,6 +170,61 @@ fn query_sql_snapshots_for_sqlite_postgres_and_mysql() {
     assert!(
         Post::query().offset(1).build(SqlDialect::Sqlite).is_err(),
         "OFFSET without LIMIT must fail closed"
+    );
+}
+
+#[test]
+fn write_sql_snapshots_for_sqlite_postgres_and_mysql() {
+    let insert = ModelCreate::<Post>::new(["id", "title", "views"])
+        .set("id", 7_i64)
+        .set("title", "hello")
+        .set("views", 3_i64);
+
+    assert_eq!(
+        insert.build_insert(SqlDialect::Sqlite).expect("sqlite").sql,
+        "INSERT INTO \"posts\" (\"id\", \"title\", \"views\") VALUES (?, ?, ?)"
+    );
+    assert_eq!(
+        insert
+            .build_insert(SqlDialect::Postgres)
+            .expect("postgres")
+            .sql,
+        "INSERT INTO \"posts\" (\"id\", \"title\", \"views\") VALUES ($1, $2, $3)"
+    );
+    assert_eq!(
+        insert.build_insert(SqlDialect::MySql).expect("mysql").sql,
+        "INSERT INTO `posts` (`id`, `title`, `views`) VALUES (?, ?, ?)"
+    );
+
+    // NULL stays a bound parameter, exactly as the old string builder emitted.
+    let null_insert = ModelCreate::<Post>::new([]).set("published_at", DbValue::Null);
+    let built = null_insert.build_insert(SqlDialect::Sqlite).expect("null");
+    assert_eq!(
+        built.sql,
+        "INSERT INTO \"posts\" (\"published_at\") VALUES (?)"
+    );
+    assert_eq!(built.params, vec![DbValue::Null]);
+
+    let scope = TenantScope::<TenantPost>::new("acme").expect("scope");
+    let update = ModelUpdate::<TenantPost>::new("id", 1_i64)
+        .set("title", "updated")
+        .for_tenant(&scope)
+        .expect("tenant scope");
+
+    assert_eq!(
+        update.build_update(SqlDialect::Sqlite).expect("sqlite").sql,
+        "UPDATE \"tenant_posts\" SET \"title\" = ? WHERE \"id\" = ? AND \"tenant_posts\".\"tenant_id\" = ?"
+    );
+    assert_eq!(
+        update
+            .build_update(SqlDialect::Postgres)
+            .expect("postgres")
+            .sql,
+        "UPDATE \"tenant_posts\" SET \"title\" = $1 WHERE \"id\" = $2 AND \"tenant_posts\".\"tenant_id\" = $3"
+    );
+    assert_eq!(
+        update.build_update(SqlDialect::MySql).expect("mysql").sql,
+        "UPDATE `tenant_posts` SET `title` = ? WHERE `id` = ? AND `tenant_posts`.`tenant_id` = ?"
     );
 }
 

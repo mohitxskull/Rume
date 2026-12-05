@@ -195,6 +195,21 @@ impl BuiltQuery {
     }
 }
 
+/// Converts a [`DbValue`] into the `sea-query` value that renders it.
+///
+/// `DbValue::Null` becomes an untyped `NULL` bind; [`sea_value_to_db_value`]
+/// maps it back to `DbValue::Null`.
+pub(crate) fn db_value_to_sea_value(value: &DbValue) -> SeaValue {
+    match value {
+        DbValue::Null => SeaValue::String(None),
+        DbValue::Text(text) => SeaValue::String(Some(text.clone())),
+        DbValue::Int(int) => SeaValue::BigInt(Some(*int)),
+        DbValue::Float(float) => SeaValue::Double(Some(*float)),
+        DbValue::Bool(flag) => SeaValue::Bool(Some(*flag)),
+        DbValue::Bytes(bytes) => SeaValue::Bytes(Some(bytes.clone())),
+    }
+}
+
 fn sea_values_to_db_values(values: SeaValues) -> Vec<DbValue> {
     values.0.into_iter().map(sea_value_to_db_value).collect()
 }
