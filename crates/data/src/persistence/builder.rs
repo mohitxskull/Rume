@@ -199,6 +199,7 @@ impl BuiltQuery {
 ///
 /// `DbValue::Null` becomes an untyped `NULL` bind; [`sea_value_to_db_value`]
 /// maps it back to `DbValue::Null`.
+#[cfg(feature = "model")]
 pub(crate) fn db_value_to_sea_value(value: &DbValue) -> SeaValue {
     match value {
         DbValue::Null => SeaValue::String(None),
