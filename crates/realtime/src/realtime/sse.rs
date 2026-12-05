@@ -28,7 +28,7 @@ pub async fn sse_handler(
     auth.authorize_room(&room)?;
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     let guard = hub.track_connection();
-    let keepalive_interval = hub.config().heartbeat_interval;
+    let keepalive_interval = hub.config().heartbeat_interval();
     let tenant_id = auth.tenant_id;
     let socket_id = socket_id.into_socket_id();
     let presence_guard = presence

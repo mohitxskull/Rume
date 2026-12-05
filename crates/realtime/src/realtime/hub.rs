@@ -17,16 +17,11 @@ use tokio::sync::{Notify, broadcast, watch};
 /// Configuration for [`RealtimeHub`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RealtimeConfig {
-    /// Maximum inbound WebSocket message size in bytes.
-    pub max_message_size: usize,
-    /// Per-room local broadcast channel capacity.
-    pub channel_capacity: usize,
-    /// Interval between server-initiated WebSocket Ping frames / SSE keep-alives.
-    pub heartbeat_interval: Duration,
-    /// Maximum time to wait for a WebSocket Pong before closing the client.
-    pub heartbeat_timeout: Duration,
-    /// Maximum time `RealtimeHub::shutdown` waits for active connections to drain.
-    pub shutdown_drain_timeout: Duration,
+    max_message_size: usize,
+    channel_capacity: usize,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
+    shutdown_drain_timeout: Duration,
 }
 
 impl Default for RealtimeConfig {
@@ -42,6 +37,56 @@ impl Default for RealtimeConfig {
 }
 
 impl RealtimeConfig {
+    /// Maximum inbound WebSocket message size in bytes.
+    pub fn max_message_size(&self) -> usize {
+        self.max_message_size
+    }
+
+    /// Per-room local broadcast channel capacity.
+    pub fn channel_capacity(&self) -> usize {
+        self.channel_capacity
+    }
+
+    /// Interval between server-initiated WebSocket Ping frames / SSE keep-alives.
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
+    /// Maximum time to wait for a WebSocket Pong before closing the client.
+    pub fn heartbeat_timeout(&self) -> Duration {
+        self.heartbeat_timeout
+    }
+
+    /// Maximum time `RealtimeHub::shutdown` waits for active connections to drain.
+    pub fn shutdown_drain_timeout(&self) -> Duration {
+        self.shutdown_drain_timeout
+    }
+
+    /// Returns an error when a field is zero and the hub could not run.
+    pub fn validate(&self) -> Result<(), RealtimeError> {
+        if self.channel_capacity == 0 {
+            return Err(RealtimeError::Config(
+                "channel_capacity must be non-zero".into(),
+            ));
+        }
+        if self.max_message_size == 0 {
+            return Err(RealtimeError::Config(
+                "max_message_size must be non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clamps every field into the range the hub can serve.
+    ///
+    /// Fields are private and builders already clamp, so this is a defensive
+    /// last line before `broadcast::channel` (which panics on zero capacity).
+    fn normalized(mut self) -> Self {
+        self.max_message_size = self.max_message_size.max(1);
+        self.channel_capacity = self.channel_capacity.max(1);
+        self
+    }
+
     /// Sets the maximum inbound WebSocket message size in bytes.
     pub fn with_max_message_size(mut self, bytes: usize) -> Self {
         self.max_message_size = bytes.max(1);
@@ -147,6 +192,9 @@ pub enum RealtimeError {
     /// Authenticated subject is not permitted to access the requested tenant or room.
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// Invalid hub configuration.
+    #[error("invalid realtime configuration: {0}")]
+    Config(String),
 }
 
 impl IntoResponse for RealtimeError {
@@ -166,6 +214,10 @@ impl IntoResponse for RealtimeError {
             }
             Self::Unauthorized(_) => AppError::Unauthorized.into_response(),
             Self::Forbidden(_) => AppError::Forbidden.into_response(),
+            Self::Config(msg) => {
+                tracing::error!(error = %msg, "invalid realtime configuration");
+                AppError::internal("invalid realtime configuration").into_response()
+            }
         }
     }
 }
@@ -285,6 +337,7 @@ impl Default for RealtimeHub {
 impl RealtimeHub {
     /// Creates a new [`RealtimeHub`] with the given configuration.
     pub fn new(config: RealtimeConfig) -> Self {
+        let config = config.normalized();
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             inner: Arc::new(RealtimeHubInner {
@@ -514,7 +567,7 @@ impl RealtimeHub {
             let mut guard = self.inner.channels.write();
             let tx = guard
                 .entry(key.clone())
-                .or_insert_with(|| broadcast::channel(self.inner.config.channel_capacity).0)
+                .or_insert_with(|| broadcast::channel(self.inner.config.channel_capacity()).0)
                 .clone();
             let rx = tx.subscribe();
             (tx, rx)
@@ -549,7 +602,7 @@ impl RealtimeHub {
         if self.inner.active_connections.load(Ordering::Acquire) == 0 {
             return;
         }
-        let deadline = tokio::time::Instant::now() + self.inner.config.shutdown_drain_timeout;
+        let deadline = tokio::time::Instant::now() + self.inner.config.shutdown_drain_timeout();
         loop {
             // Why: Register and `.enable()` the waiter before checking `active_connections`
             // so a `ConnectionGuard::drop` calling `notify_waiters()` between the load and
@@ -623,6 +676,31 @@ impl rume_foundation::runtime::RuntimeService for RealtimeHub {
 mod tests {
     use super::*;
     use rume_messaging::pubsub::InMemoryPubSub;
+
+    #[test]
+    fn config_rejects_zero_capacity_and_builders_clamp() {
+        let invalid = RealtimeConfig {
+            channel_capacity: 0,
+            ..RealtimeConfig::default()
+        };
+        assert!(matches!(invalid.validate(), Err(RealtimeError::Config(_))));
+        assert!(
+            RealtimeHub::new(invalid).config().channel_capacity() >= 1,
+            "the hub normalizes capacity before creating broadcast channels"
+        );
+        assert_eq!(
+            RealtimeConfig::default()
+                .with_channel_capacity(0)
+                .channel_capacity(),
+            1
+        );
+        assert_eq!(
+            RealtimeConfig::default()
+                .with_max_message_size(0)
+                .max_message_size(),
+            1
+        );
+    }
 
     #[test]
     fn realtime_event_excludes_only_the_matching_socket() {

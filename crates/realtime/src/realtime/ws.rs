@@ -27,7 +27,7 @@ pub async fn ws_handler(
 ) -> Result<Response, RealtimeError> {
     auth.authorize_room(&room)?;
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
-    let max_size = hub.config().max_message_size;
+    let max_size = hub.config().max_message_size();
     let presence = presence.map(|Extension(connections)| connections);
 
     Ok(ws.max_message_size(max_size).on_upgrade(move |socket| {
@@ -66,8 +66,8 @@ async fn handle_ws_socket(
     presence: Option<Arc<PresenceConnections>>,
 ) {
     let _conn_guard = hub.track_connection();
-    let hb_interval = hub.config().heartbeat_interval;
-    let hb_timeout = hub.config().heartbeat_timeout;
+    let hb_interval = hub.config().heartbeat_interval();
+    let hb_timeout = hub.config().heartbeat_timeout();
 
     let mut ping_ticker = tokio::time::interval(hb_interval);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
