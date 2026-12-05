@@ -56,10 +56,13 @@ impl Breadcrumb {
         let mut items = Html::empty();
         for crumb in &self.crumbs {
             let item = match &crumb.href {
-                Some(href) => {
+                Some(href) if is_safe_href(href) => {
                     html! { crate = rume_views; <li><a href=(href.as_str())>{ &crumb.label }</a></li> }
                 }
-                None => {
+                // Why: an unsafe scheme (`javascript:`, `data:`, ...) is rendered as
+                // plain text instead of an executable link; escaping alone does not
+                // stop scheme-based XSS.
+                Some(_) | None => {
                     html! { crate = rume_views; <li><span aria-current="page">{ &crumb.label }</span></li> }
                 }
             };
@@ -73,6 +76,34 @@ impl Breadcrumb {
             </nav>
         }
     }
+}
+
+/// Whether `href` is a relative path/anchor or an allowlisted absolute scheme.
+///
+/// Control characters and whitespace are ignored when deciding, matching how
+/// browsers normalize URLs before executing them.
+fn is_safe_href(href: &str) -> bool {
+    let normalized: String = href
+        .chars()
+        .filter(|ch| !ch.is_ascii_control() && !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if normalized.starts_with("http://")
+        || normalized.starts_with("https://")
+        || normalized.starts_with("mailto:")
+    {
+        return true;
+    }
+    // Relative URLs and fragments; `//host` is protocol-relative (not relative).
+    if normalized.starts_with("//") {
+        return false;
+    }
+    normalized.starts_with('/')
+        || normalized.starts_with("./")
+        || normalized.starts_with("../")
+        || normalized.starts_with('#')
+        || normalized.starts_with('?')
+        || !normalized.contains(':')
 }
 
 /// A skip link that jumps keyboard users to the main content.
@@ -123,6 +154,41 @@ mod tests {
         let breadcrumb = Breadcrumb::new([Crumb::link("\"><script>", "/\"><script>")]).render();
         assert!(breadcrumb.as_str().contains("&quot;&gt;&lt;script&gt;"));
         assert!(!breadcrumb.as_str().contains("<script>"));
+    }
+
+    #[test]
+    fn breadcrumb_never_renders_unsafe_href_schemes() {
+        for href in [
+            "javascript:alert(1)",
+            "  JaVaScRiPt:alert(1)",
+            "java\tscript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.example/x",
+        ] {
+            let rendered = Breadcrumb::new([Crumb::link("x", href)]).render();
+            assert!(
+                !rendered.as_str().contains("<a href"),
+                "unsafe href {href:?} must not render a link: {rendered}"
+            );
+        }
+
+        for href in [
+            "/",
+            "/posts",
+            "./a",
+            "../a",
+            "#top",
+            "?q=1",
+            "https://example.com",
+            "mailto:a@b.c",
+        ] {
+            let rendered = Breadcrumb::new([Crumb::link("x", href)]).render();
+            assert!(
+                rendered.as_str().contains("<a href"),
+                "safe href {href:?} must render a link: {rendered}"
+            );
+        }
     }
 
     #[test]
