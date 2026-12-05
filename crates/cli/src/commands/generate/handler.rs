@@ -91,15 +91,14 @@ pub async fn index() -> Json<{struct_name}Response> {{
     if let Some(existing) = routes_content
         && let super::RoutePlan::Insert(updated) =
             super::plan_route_registration(&existing, &route_lines)
+        && let Err(err) = fs::write(routes_path, updated)
     {
-        if let Err(err) = fs::write(routes_path, updated) {
-            let _ = fs::remove_file(&handler_path);
-            if let Some(prev) = prev_mod_content {
-                let _ = fs::write(mod_path, prev);
-            }
-            eprintln!("error: failed to update {routes_path}: {err}");
-            std::process::exit(1);
+        let _ = fs::remove_file(&handler_path);
+        if let Some(prev) = prev_mod_content {
+            let _ = fs::write(mod_path, prev);
         }
+        eprintln!("error: failed to update {routes_path}: {err}");
+        std::process::exit(1);
     }
 
     println!("Generated handler `{name}`");
