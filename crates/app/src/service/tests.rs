@@ -263,6 +263,8 @@ fn service_err<T>(result: Result<T, ServiceError>) -> ServiceError {
 fn contract_client_config(base_url: &str) -> ServiceClientConfig {
     ServiceClientConfig::try_new(base_url, "orders-contract")
         .expect("valid service client config")
+        // The test peer listens on loopback, which the SSRF guard blocks by default.
+        .with_private_networks()
         .with_expected_tenant("acme")
         .expect("valid tenant")
         .with_tenant_requirement(TenantRequirement::Required)
@@ -451,6 +453,8 @@ async fn http_peer_rejects_mismatched_tenant() {
     let peer = TestPeer::spawn().await;
     let config = ServiceClientConfig::try_new(&peer.base_url, "orders-contract")
         .expect("config")
+        // The test peer listens on loopback, which the SSRF guard blocks by default.
+        .with_private_networks()
         .with_tenant_requirement(TenantRequirement::Optional);
     let client = ServiceHttpClient::new(config).expect("client");
 
