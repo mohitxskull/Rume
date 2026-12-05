@@ -615,3 +615,59 @@ async fn eager_loading_mirrors_the_parent_tenant_scope() {
         assert_eq!(comments[0].tenant_id, "acme");
     });
 }
+
+#[tokio::test]
+async fn eager_loading_never_attaches_another_tenants_children() {
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    backend
+        .execute("CREATE TABLE tenant_blogs (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL)")
+        .await
+        .expect("blogs");
+    backend
+        .execute(
+            "CREATE TABLE tenant_comments (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, blog_id INTEGER NOT NULL)",
+        )
+        .await
+        .expect("comments");
+    for (id, tenant) in [(1_i64, "acme"), (2, "other")] {
+        backend
+            .execute_params(
+                "INSERT INTO tenant_blogs (id, tenant_id) VALUES (?, ?)",
+                &[DbValue::Int(id), DbValue::Text(tenant.into())],
+            )
+            .await
+            .expect("blog");
+    }
+    // Comment 2 belongs to "other" but shares blog 1's foreign key.
+    for (id, tenant, blog) in [(1_i64, "acme", 1_i64), (2, "other", 1)] {
+        backend
+            .execute_params(
+                "INSERT INTO tenant_comments (id, tenant_id, blog_id) VALUES (?, ?, ?)",
+                &[
+                    DbValue::Int(id),
+                    DbValue::Text(tenant.into()),
+                    DbValue::Int(blog),
+                ],
+            )
+            .await
+            .expect("comment");
+    }
+
+    let blogs = TenantBlog::query()
+        .unscoped()
+        .order_by(TenantBlog::id.asc())
+        .with(TenantBlog::eager_comments())
+        .get(&backend)
+        .await
+        .expect("blogs");
+    assert_eq!(blogs.len(), 2);
+    blogs[0].comments.with_loaded(|comments| {
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].tenant_id, "acme");
+    });
+    blogs[1]
+        .comments
+        .with_loaded(|comments| assert!(comments.is_empty()));
+}
