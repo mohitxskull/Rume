@@ -299,6 +299,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn granting_a_permission_to_a_missing_role_is_an_error() {
+        let backend = setup_sqlite().await;
+        let store = SqlRoleStore::new(backend);
+
+        let err = store
+            .grant_permission("missing-role", "billing:write")
+            .await
+            .expect_err("a missing role must not silently accept a permission");
+        let _ = err;
+    }
+
+    #[tokio::test]
     async fn sql_role_store_enforces_tenant_isolation_for_roles_and_permissions() {
         let backend = setup_sqlite().await;
         let store = SqlRoleStore::new(backend);
