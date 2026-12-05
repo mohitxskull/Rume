@@ -394,7 +394,11 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
     let mut rightmost_element: Option<&str> = None;
     for val in headers.get_all("forwarded") {
         if let Ok(s) = val.to_str() {
-            for elem in split_unquoted(s, ',') {
+            let Some(elements) = split_unquoted(s, ',') else {
+                // Malformed (unclosed quote/escape): never trust it.
+                return false;
+            };
+            for elem in elements {
                 let trimmed = elem.trim();
                 if !trimmed.is_empty() {
                     rightmost_element = Some(trimmed);
@@ -403,7 +407,10 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
         }
     }
     if let Some(elem) = rightmost_element {
-        for param in split_unquoted(elem, ';') {
+        let Some(params) = split_unquoted(elem, ';') else {
+            return false;
+        };
+        for param in params {
             if let Some((k, raw_v)) = param.trim().split_once('=')
                 && k.trim().eq_ignore_ascii_case("proto")
             {
@@ -418,7 +425,11 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
 
 /// Splits `input` by `delim` while ignoring delimiters inside double-quoted strings
 /// (respecting `\"` and `\\` escapes per RFC 7239 / RFC 9110).
-fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
+///
+/// Returns `None` when the input ends inside a quote or an escape: the value is
+/// malformed and must be treated as untrusted (fail closed) rather than
+/// silently folded into the previous element.
+fn split_unquoted(input: &str, delim: char) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -442,8 +453,11 @@ fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
             start = idx + ch.len_utf8();
         }
     }
+    if in_quotes || escaped {
+        return None;
+    }
     parts.push(&input[start..]);
-    parts
+    Some(parts)
 }
 
 fn unquote_rfc7239(raw: &str) -> String {
@@ -566,5 +580,22 @@ mod tests {
             HeaderValue::from_static(r#"for=10.0.0.2;host="x,y";proto="https""#),
         );
         assert!(forwarded_headers_indicate_https(&h4));
+
+        // An unclosed quote must fail closed instead of swallowing the
+        // following elements into a spoofed `proto=https`.
+        let mut h5 = axum::http::HeaderMap::new();
+        h5.append(
+            "forwarded",
+            HeaderValue::from_static(r#"proto=https;host="x, for=10.0.0.1;proto=http"#),
+        );
+        assert!(!forwarded_headers_indicate_https(&h5));
+
+        // An unclosed quote at the end is equally malformed.
+        let mut h6 = axum::http::HeaderMap::new();
+        h6.append(
+            "forwarded",
+            HeaderValue::from_static(r#"proto=https;host="x"#),
+        );
+        assert!(!forwarded_headers_indicate_https(&h6));
     }
 }
