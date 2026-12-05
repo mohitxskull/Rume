@@ -994,6 +994,16 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
 #[allow(dead_code)]
 #[tokio::main]
 async fn main() {
+    // Why: a `harness = false` bench is enumerated by invoking it with
+    // `--list`. Without this branch, nextest (which lists every target under
+    // `--all-targets`) gets an unparseable banner instead of libtest-format
+    // lines and aborts with "creating test list failed". Declaring the entry
+    // as a benchmark also keeps `cargo nextest run` from executing it.
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("baseline: benchmark");
+        return;
+    }
+
     let concurrencies = [1, 8, 32, 64, 128];
     let results = run_full_production_suite(&concurrencies, 2_000).await;
     print_suite_report(&results);

@@ -2282,9 +2282,16 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
     use crate::app::dev::DevConfig;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use rume_foundation::state::Environment;
     use tower::ServiceExt as _;
 
+    // Why: pin the environment explicitly. Dev-surface mounting is gated on it,
+    // and the process-level default is resolved from ambient state (env vars and
+    // the executable path), which differs between local runs and CI.
+    let environment = || Environment::new("development");
+
     let err = RumeBuilder::new(test_ctx())
+        .environment(environment())
         .dev(DevConfig::at("/_rume/dev"))
         .into_test_parts()
         .map(|_| ())
@@ -2292,6 +2299,7 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
     assert!(matches!(err, BuildError::Dev(_)));
 
     let parts = RumeBuilder::new(test_ctx())
+        .environment(environment())
         .get("/hello", || async { "hi" })
         .dev(
             DevConfig::at("/_rume/dev")

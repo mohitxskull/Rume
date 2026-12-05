@@ -821,6 +821,7 @@ async fn test_mysql_null_bind_into_non_text_columns() {
     assert_eq!(row.get_value("raw").unwrap(), &DbValue::Null);
 }
 
+#[cfg(feature = "workflow")]
 #[tokio::test]
 async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
     use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};

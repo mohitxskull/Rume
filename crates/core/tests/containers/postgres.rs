@@ -2363,6 +2363,7 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
     pool.close_async().await;
 }
 
+#[cfg(feature = "workflow")]
 #[tokio::test]
 async fn test_postgres_workflow_store_round_trip_and_tenant_isolation() {
     use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};

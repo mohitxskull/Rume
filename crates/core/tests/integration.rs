@@ -58,7 +58,7 @@ pub mod milestone_b_e2e;
 pub mod milestone_c_e2e;
 
 #[path = "integration/milestone_d_e2e.rs"]
-#[cfg(feature = "sqlite")]
+#[cfg(all(feature = "sqlite", feature = "workflow"))]
 pub mod milestone_d_e2e;
 
 #[path = "integration/milestone_e_e2e.rs"]
@@ -101,6 +101,7 @@ pub mod route_metadata;
 pub mod routing;
 
 #[path = "integration/saga.rs"]
+#[cfg(feature = "workflow")]
 pub mod saga;
 
 #[path = "integration/security.rs"]
