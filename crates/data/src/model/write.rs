@@ -122,13 +122,19 @@ impl<M: Model> ModelCreate<M> {
             && !self.unscoped
         {
             match self.values.get(tenant_column) {
+                Some(DbValue::Text(tenant_id)) => super::validate_tenant_id(tenant_id)?,
                 Some(DbValue::Null) | None => {
                     return Err(PersistenceError::QueryFailed(format!(
                         "model '{}' requires tenant column '{tenant_column}' for inserts: set it or call unscoped()",
                         M::TABLE
                     )));
                 }
-                Some(_) => {}
+                Some(_) => {
+                    return Err(PersistenceError::QueryFailed(format!(
+                        "model '{}' tenant column '{tenant_column}' must be a text tenant ID",
+                        M::TABLE
+                    )));
+                }
             }
         }
 
@@ -300,6 +306,18 @@ impl<M: Model> ModelUpdate<M> {
             )));
         }
 
+        // Why: a tenant-scoped update must not move the row to another tenant.
+        // Reassigning the tenant column is only allowed through `unscoped()`.
+        if let Some(tenant_column) = M::TENANT_COLUMN
+            && self.tenant_id.is_some()
+            && self.values.contains_key(tenant_column)
+        {
+            return Err(PersistenceError::QueryFailed(format!(
+                "model '{}' cannot change tenant column '{tenant_column}' in a tenant-scoped update: call unscoped() explicitly",
+                M::TABLE
+            )));
+        }
+
         let mut stmt = Query::update();
         stmt.table(alias(M::TABLE)?);
         for (column, value) in &self.values {
@@ -352,7 +370,7 @@ impl<M: Model> core::fmt::Debug for ModelUpdate<M> {
 }
 
 /// Fetches a row by primary key.
-pub async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
+pub(crate) async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
     backend: &B,
     key: DbValue,
 ) -> Result<Option<M>, PersistenceError> {

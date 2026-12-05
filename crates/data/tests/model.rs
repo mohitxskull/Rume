@@ -1,8 +1,8 @@
 #![cfg(feature = "model")]
 
 use rume_data::model::{
-    BelongsTo, Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, Model, ModelCreate,
-    ModelFuture, ModelUpdate, PersistenceError, SqlDialect, TenantScope,
+    BelongsTo, Column, Condition, DatabaseBackend, DbRow, DbValue, FromRow, HasMany, HasOne, Model,
+    ModelCreate, ModelFuture, ModelUpdate, PersistenceError, SqlDialect, TenantScope,
 };
 
 #[derive(Debug, PartialEq)]
@@ -403,7 +403,7 @@ mod sqlite {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn write_builders_round_trip_on_sqlite() {
-        use rume_data::model::{ModelCreate, ModelUpdate, fetch_by_key};
+        use rume_data::model::{ModelCreate, ModelUpdate};
         use rume_data::persistence::{DatabaseBackend, SqliteBackend};
 
         let backend = SqliteBackend::in_memory().await.expect("sqlite");
@@ -444,7 +444,7 @@ mod sqlite {
             .expect("update");
         assert_eq!(updated.title, "Updated");
 
-        let fetched = fetch_by_key::<Post, _>(&backend, DbValue::Int(created.id))
+        let fetched = Post::find_by_key(&backend, created.id)
             .await
             .expect("fetch")
             .expect("exists");
@@ -601,6 +601,105 @@ mod sqlite {
             .await
             .expect("unscoped update");
         assert_eq!(admin.title, "admin");
+
+        let reassign = ModelUpdate::<TenantPost>::new("id", 1_i64)
+            .set("tenant_id", "globex")
+            .for_tenant(&acme)
+            .expect("scope accepted")
+            .build_update(SqlDialect::Sqlite)
+            .expect_err("tenant-scoped updates must not move rows across tenants");
+        assert!(
+            reassign.to_string().contains("cannot change tenant column"),
+            "{reassign}"
+        );
+
+        // Reassigning the tenant is only possible through the explicit escape hatch.
+        assert!(
+            ModelUpdate::<TenantPost>::new("id", 1_i64)
+                .set("tenant_id", "globex")
+                .unscoped()
+                .build_update(SqlDialect::Sqlite)
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn has_many_and_has_one_loads_fail_closed_and_scope_by_tenant() {
+        let backend = tenant_posts_backend().await;
+        let acme = TenantScope::<TenantPost>::new("acme").expect("scope");
+        let globex = TenantScope::<TenantPost>::new("globex").expect("scope");
+
+        let many = HasMany::<TenantPost>::new("id", DbValue::Int(1));
+        let err = many
+            .load(&backend)
+            .await
+            .expect_err("tenant-scoped children must fail closed");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+        let err = many
+            .first(&backend)
+            .await
+            .expect_err("tenant-scoped children must fail closed");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+
+        let scoped = many
+            .load_for_tenant(&backend, &acme)
+            .await
+            .expect("scoped load");
+        assert_eq!(
+            scoped.iter().map(|post| post.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(
+            many.load_for_tenant(&backend, &globex)
+                .await
+                .expect("scoped load")
+                .is_empty(),
+            "has-many must not cross tenant boundaries"
+        );
+        assert!(
+            many.first_for_tenant(&backend, &globex)
+                .await
+                .expect("scoped first")
+                .is_none()
+        );
+
+        let one = HasOne::<TenantPost>::new("id", DbValue::Int(1));
+        let err = one
+            .load(&backend)
+            .await
+            .expect_err("tenant-scoped child must fail closed");
+        assert!(err.to_string().contains("requires tenant scope"), "{err}");
+        assert_eq!(
+            one.load_for_tenant(&backend, &acme)
+                .await
+                .expect("scoped load")
+                .map(|post| post.id),
+            Some(1)
+        );
+        assert!(
+            one.load_for_tenant(&backend, &globex)
+                .await
+                .expect("scoped load")
+                .is_none(),
+            "has-one must not cross tenant boundaries"
+        );
+
+        // Non-tenant models keep the plain load path.
+        assert!(
+            HasMany::<Post>::empty()
+                .load(&backend)
+                .await
+                .expect("unset loads nothing")
+                .is_empty()
+        );
+        assert!(
+            HasOne::<Post>::empty()
+                .load(&backend)
+                .await
+                .expect("unset loads nothing")
+                .is_none()
+        );
     }
 
     #[cfg(feature = "sqlite")]
@@ -664,6 +763,28 @@ mod sqlite {
         assert!(
             null_err.to_string().contains("requires tenant column"),
             "{null_err}"
+        );
+
+        let empty_err = ModelCreate::<TenantPost>::new(["title"])
+            .set("tenant_id", "")
+            .set("title", "empty")
+            .build_insert(SqlDialect::Sqlite)
+            .expect_err("empty tenant column must fail");
+        assert!(
+            empty_err.to_string().contains("invalid tenant ID"),
+            "{empty_err}"
+        );
+
+        let non_text_err = ModelCreate::<TenantPost>::new(["title"])
+            .set("tenant_id", 7_i64)
+            .set("title", "non-text")
+            .build_insert(SqlDialect::Sqlite)
+            .expect_err("non-text tenant column must fail");
+        assert!(
+            non_text_err
+                .to_string()
+                .contains("must be a text tenant ID"),
+            "{non_text_err}"
         );
 
         // `unscoped` is the explicit escape hatch.
