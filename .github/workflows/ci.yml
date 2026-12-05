@@ -142,6 +142,8 @@ jobs:
           - args: "-p workbench"
             name: "workbench (multi-instance cluster tests)"
             features: ""
+            # Compose qualification has its own job; skip it here.
+            profile: "workbench"
           # Everything without a dedicated entry above. Expressed as the
           # workspace minus those packages so a newly added crate is tested
           # automatically instead of silently drifting out of the matrix.

@@ -21,3 +21,8 @@ retries = 0
 test-threads = 1
 fail-fast = false
 slow-timeout = { period = "120s" }
+
+[profile.workbench]
+# The Compose stack is qualified by its dedicated job, which builds the
+# release binary and tears the stack down; the test matrix must not run it.
+default-filter = "not test(compose_multi_instance_system_qualification)"

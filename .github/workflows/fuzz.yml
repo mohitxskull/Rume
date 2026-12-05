@@ -14,18 +14,29 @@ permissions:
   contents: read
 
 jobs:
+  discover-targets:
+    name: discover fuzz targets
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: list
+        # Why: derive the matrix from fuzz_targets/ so a newly added target is
+        # fuzzed without another workflow edit.
+        run: |
+          targets=$(ls fuzz/fuzz_targets/*.rs | xargs -n1 basename | sed 's/\.rs$//' \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
   fuzz:
     name: fuzz (${{ matrix.target }})
+    needs: discover-targets
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - saml_parser
-          - scim_deser
-          - sql_validators
-          - trace_context
-          - env_interpolation
+        target: ${{ fromJSON(needs.discover-targets.outputs.targets) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

@@ -4,12 +4,29 @@ use crate::util::run;
 pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Why --all-features --all-targets: default features silently skip every
     // feature-gated test, and --lib skips the tests/ integration targets.
+    // Why exclude rume: its Docker-backed `containers` target must not run
+    // unless requested, so the facade's targets are selected explicitly below.
     run(
         "cargo",
-        &["test", "--workspace", "--all-features", "--all-targets"],
+        &[
+            "test",
+            "--workspace",
+            "--exclude",
+            "rume",
+            "--all-features",
+            "--all-targets",
+        ],
     )?;
-    run("cargo", &["test", "-p", "rume-cli"])?;
-    run("cargo", &["test", "-p", "rume-macros"])?;
+    run(
+        "cargo",
+        &[
+            "test", "-p", "rume", "--all-features", "--lib", "--bins", "--examples",
+        ],
+    )?;
+    run(
+        "cargo",
+        &["test", "-p", "rume", "--test", "integration", "--all-features"],
+    )?;
     if containers {
         run(
             "cargo",
