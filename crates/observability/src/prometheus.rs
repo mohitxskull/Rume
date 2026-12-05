@@ -374,6 +374,11 @@ fn sorted_labels_with_filter<'a>(
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for kv in attrs {
         let key = sanitize_label_name(kv.key.as_str());
+        // Why: Prometheus reserves the `__` prefix for its own use (`__name__`
+        // would even rename the sample), so user attributes must never emit it.
+        if key.starts_with("__") {
+            continue;
+        }
         if exclude_le && key == "le" {
             continue;
         }
@@ -776,6 +781,42 @@ mod tests {
             sample_line.matches("a_b=").count(),
             1,
             "sanitized duplicate label 'a_b' must appear only once: {sample_line}"
+        );
+        let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn prometheus_drops_reserved_double_underscore_labels() {
+        let reader = Arc::new(ManualReader::builder().build());
+        let provider = SdkMeterProvider::builder()
+            .with_reader(TestManualReader(Arc::clone(&reader)))
+            .build();
+        let meter = provider.meter("test");
+        let counter = meter.u64_counter("reserved_labels_counter").build();
+        counter.add(
+            1,
+            &[
+                KeyValue::new("__name__", "hijacked"),
+                KeyValue::new("__custom", "internal"),
+                KeyValue::new("route", "/api"),
+            ],
+        );
+
+        let mut rm = ResourceMetrics::default();
+        reader.collect(&mut rm).expect("collect metrics");
+        let rendered = render_resource_metrics(&[rm], PrometheusFormat::Text004);
+
+        let sample_line = rendered
+            .lines()
+            .find(|l| l.starts_with("reserved_labels_counter{"))
+            .expect("sample line must exist");
+        assert!(
+            !sample_line.contains("__"),
+            "reserved labels must never be rendered: {sample_line}"
+        );
+        assert!(
+            sample_line.contains("route=\"/api\""),
+            "ordinary labels must survive: {sample_line}"
         );
         let _ = provider.shutdown();
     }
