@@ -798,4 +798,246 @@ mod tests {
         }
         assert!(op.request_body.is_some());
     }
+
+    #[test]
+    fn openapi_generated_spec_matches_inline_snapshot() {
+        use crate::routing::Matcher;
+
+        let mut reg = RouteRegistry::new();
+        reg.register(
+            RouteSpec::get("/users/:id")
+                .r#as("users.show")
+                .where_param("id", Matcher::Uuid)
+                .into_route_info(),
+        );
+        let create_body = OpenApiSchema::object()
+            .with_required_property("name", OpenApiSchema::string().with_min_length(1))
+            .with_property("age", OpenApiSchema::integer().with_minimum(0));
+        reg.register(
+            RouteSpec::post("/users")
+                .r#as("users.create")
+                .with_request_schema(create_body)
+                .into_route_info(),
+        );
+
+        let spec = generate_openapi(&reg, OpenApiInfo::new("Test API", "1.0.0"));
+        insta::assert_json_snapshot!(spec, @r###"
+        {
+          "openapi": "3.1.0",
+          "info": {
+            "title": "Test API",
+            "version": "1.0.0"
+          },
+          "paths": {
+            "/users": {
+              "post": {
+                "operationId": "users.create",
+                "summary": "users.create",
+                "requestBody": {
+                  "content": {
+                    "application/json": {
+                      "schema": {
+                        "properties": {
+                          "age": {
+                            "format": "int64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "name": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "description": "Request payload",
+                  "required": true
+                },
+                "responses": {
+                  "200": {
+                    "description": "Successful response"
+                  },
+                  "400": {
+                    "description": "Bad Request (RFC 9457 Problem Details)"
+                  },
+                  "422": {
+                    "description": "Validation Failed (RFC 9457 Problem Details)"
+                  }
+                }
+              }
+            },
+            "/users/{id}": {
+              "get": {
+                "operationId": "users.show",
+                "summary": "users.show",
+                "parameters": [
+                  {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  }
+                ],
+                "responses": {
+                  "200": {
+                    "description": "Successful response"
+                  },
+                  "400": {
+                    "description": "Bad Request (RFC 9457 Problem Details)"
+                  },
+                  "422": {
+                    "description": "Validation Failed (RFC 9457 Problem Details)"
+                  }
+                }
+              }
+            }
+          },
+          "components": {
+            "schemas": {
+              "ProblemDetails": {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "instance": {
+                    "format": "uri-reference",
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "format": "uri",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "status"
+                ],
+                "type": "object"
+              }
+            },
+            "securitySchemes": {
+              "apiKeyAuth": {
+                "in": "header",
+                "name": "X-API-Key",
+                "type": "apiKey"
+              },
+              "bearerAuth": {
+                "bearerFormat": "JWT",
+                "scheme": "bearer",
+                "type": "http"
+              },
+              "sessionCookie": {
+                "in": "cookie",
+                "name": "rume_session",
+                "type": "apiKey"
+              }
+            }
+          }
+        }
+        "###);
+    }
+
+    #[test]
+    fn openapi_schema_builder_matrix_matches_inline_snapshot() {
+        let matrix = vec![
+            OpenApiSchema::string(),
+            OpenApiSchema::integer(),
+            OpenApiSchema::number(),
+            OpenApiSchema::boolean(),
+            OpenApiSchema::object(),
+            OpenApiSchema::uuid(),
+            OpenApiSchema::array(OpenApiSchema::number()),
+            OpenApiSchema::string().with_range(2, 5),
+            OpenApiSchema::integer().with_minimum(0).with_maximum(10),
+            OpenApiSchema::string()
+                .with_pattern("^x")
+                .with_format("custom"),
+            OpenApiSchema::object()
+                .with_required_property("id", OpenApiSchema::uuid())
+                .with_property(
+                    "tags",
+                    OpenApiSchema::array(OpenApiSchema::string().with_min_length(1)),
+                ),
+        ];
+
+        insta::assert_json_snapshot!(matrix, @r###"
+        [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer",
+            "format": "int64"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "object"
+          },
+          {
+            "type": "string",
+            "format": "uuid"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 5
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 10
+          },
+          {
+            "type": "string",
+            "format": "custom",
+            "pattern": "^x"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        ]
+        "###);
+    }
 }
