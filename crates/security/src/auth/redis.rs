@@ -14,9 +14,10 @@ fn current_timestamp() -> u64 {
 
 /// Largest TTL (seconds) sent to Redis.
 ///
-/// `EX` is a signed 64-bit milliseconds value internally, so seconds are capped
-/// at `i64::MAX / 1000` to keep Redis's conversion from overflowing.
-const MAX_REDIS_TTL_SECS: u64 = (i64::MAX / 1000) as u64;
+/// Redis stores expiries as signed 64-bit milliseconds computed as
+/// `mstime() + ttl * 1000`, so a TTL of `i64::MAX / 1000` overflows once the
+/// current epoch time is added. Cap at 100 years, far below that ceiling.
+const MAX_REDIS_TTL_SECS: u64 = 100 * 365 * 86_400;
 
 /// Remaining session lifetime in whole seconds, clamped to `[1, MAX_REDIS_TTL_SECS]`.
 fn session_ttl_secs(expires_at: u64, now: u64) -> u64 {

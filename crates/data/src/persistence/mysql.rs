@@ -122,29 +122,37 @@ fn bind_mysql_params<'q>(
     query
 }
 
-fn extract_mysql_scalar(row: &MySqlRow) -> Option<String> {
+fn extract_mysql_scalar(row: &MySqlRow) -> Result<Option<String>, PersistenceError> {
     if let Ok(val) = row.try_get::<String, _>(0) {
-        return Some(val);
+        return Ok(Some(val));
     }
     if let Ok(val) = row.try_get::<i64, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<u64, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<i32, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<f64, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<f32, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
     if let Ok(val) = row.try_get::<bool, _>(0) {
-        return Some(val.to_string());
+        return Ok(Some(val.to_string()));
     }
-    None
+    match row.try_get_raw(0) {
+        // A real SQL NULL has no value to decode.
+        Ok(raw) if sqlx::ValueRef::is_null(&raw) => Ok(None),
+        Ok(_) => Err(PersistenceError::DecodeError {
+            column: "0".to_string(),
+            message: "unsupported column type for query_scalar".to_string(),
+        }),
+        Err(err) => Err(map_sqlx_error(err)),
+    }
 }
 
 impl DatabaseBackend for MysqlBackend {
@@ -200,7 +208,7 @@ impl DatabaseBackend for MysqlBackend {
                 .await
                 .map_err(map_sqlx_error)?;
 
-            Ok(row.and_then(|r| extract_mysql_scalar(&r)))
+            row.map(|r| extract_mysql_scalar(&r)).unwrap_or(Ok(None))
         })
     }
 
@@ -401,7 +409,7 @@ impl DatabaseTransaction for MysqlTransaction {
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(map_sqlx_error)?;
-            Ok(row.and_then(|r| extract_mysql_scalar(&r)))
+            row.map(|r| extract_mysql_scalar(&r)).unwrap_or(Ok(None))
         })
     }
 

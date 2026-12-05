@@ -75,6 +75,7 @@ sqlite = [
     "rume-data/sqlite",
     "rume-messaging/sqlite",
     "rume-security/sqlite",
+    "rume-realtime/sqlite",
     "rume-workflow?/sqlite",
     "rume-testing?/sqlite",
 ]

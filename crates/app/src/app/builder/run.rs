@@ -133,7 +133,11 @@ where
             budget.remaining(),
         )
         .await;
-        shutdown_observability_guard(observability_guard).await;
+        // Why: the OTel flush must not outlive the shutdown budget; a hung
+        // exporter would otherwise stall worker-role exit past the timeout.
+        let _ = budget
+            .run(shutdown_observability_guard(observability_guard))
+            .await;
         Ok(())
     }
 

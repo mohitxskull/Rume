@@ -20,12 +20,25 @@ pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
     run(
         "cargo",
         &[
-            "test", "-p", "rume", "--all-features", "--lib", "--bins", "--examples",
+            "test",
+            "-p",
+            "rume",
+            "--all-features",
+            "--lib",
+            "--bins",
+            "--examples",
         ],
     )?;
     run(
         "cargo",
-        &["test", "-p", "rume", "--test", "integration", "--all-features"],
+        &[
+            "test",
+            "-p",
+            "rume",
+            "--test",
+            "integration",
+            "--all-features",
+        ],
     )?;
     if containers {
         run(

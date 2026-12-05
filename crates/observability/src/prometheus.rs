@@ -75,6 +75,7 @@ struct MetricFamily {
     samples: Vec<Sample>,
 }
 
+#[derive(Debug)]
 enum Sample {
     Scalar {
         name: String,
@@ -91,6 +92,12 @@ enum Sample {
 }
 
 impl Sample {
+    fn name(&self) -> &str {
+        match self {
+            Self::Scalar { name, .. } | Self::Histogram { name, .. } => name,
+        }
+    }
+
     fn labels(&self) -> &[(String, String)] {
         match self {
             Self::Scalar { labels, .. } | Self::Histogram { labels, .. } => labels,
@@ -130,6 +137,7 @@ fn render_resource_metrics(
                 .cmp(b.labels())
                 .then_with(|| a.sort_tiebreaker().cmp(b.sort_tiebreaker()))
         });
+        family.samples = dedupe_samples(std::mem::take(&mut family.samples));
 
         if !family.description.is_empty() {
             let escaped = escape_help(&family.description);
@@ -169,6 +177,41 @@ fn render_resource_metrics(
         out.push_str("# EOF\n");
     }
 
+    out
+}
+
+/// Collapses samples that would render as the same Prometheus series.
+///
+/// Distinct OTel datapoints can sanitize to identical label sets (or lose all
+/// their `__*` labels), and duplicate `(name, labels)` lines are invalid
+/// exposition. Scalar values are summed; duplicate histograms keep the first.
+fn dedupe_samples(samples: Vec<Sample>) -> Vec<Sample> {
+    let mut seen: BTreeMap<(String, Vec<(String, String)>), usize> = BTreeMap::new();
+    let mut out: Vec<Sample> = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let key = (sample.name().to_string(), sample.labels().to_vec());
+        let Some(&index) = seen.get(&key) else {
+            seen.insert(key, out.len());
+            out.push(sample);
+            continue;
+        };
+        match (&mut out[index], sample) {
+            (
+                Sample::Scalar { value, .. },
+                Sample::Scalar {
+                    value: duplicate, ..
+                },
+            ) => {
+                if let (Ok(first), Ok(second)) = (value.parse::<f64>(), duplicate.parse::<f64>()) {
+                    *value = (first + second).to_string();
+                }
+            }
+            (Sample::Histogram { .. }, Sample::Histogram { .. }) => {
+                tracing::warn!("dropping a duplicate histogram series after label sanitization");
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -892,5 +935,53 @@ mod tests {
             "conflicting metric types must not be merged into the same family:\n{rendered}"
         );
         let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn duplicate_series_are_collapsed_after_label_sanitization() {
+        let samples = vec![
+            Sample::Scalar {
+                name: "requests_total".into(),
+                labels: vec![],
+                value: "2".into(),
+            },
+            Sample::Scalar {
+                name: "requests_total".into(),
+                labels: vec![],
+                value: "3".into(),
+            },
+            Sample::Scalar {
+                name: "requests_total".into(),
+                labels: vec![("route".into(), "/a".into())],
+                value: "1".into(),
+            },
+            Sample::Histogram {
+                name: "latency".into(),
+                labels: vec![],
+                buckets: vec![("1".into(), 1)],
+                sum: "1".into(),
+                count: 1,
+            },
+            Sample::Histogram {
+                name: "latency".into(),
+                labels: vec![],
+                buckets: vec![("1".into(), 2)],
+                sum: "2".into(),
+                count: 2,
+            },
+        ];
+
+        let deduped = dedupe_samples(samples);
+        assert_eq!(deduped.len(), 3);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "5", "colliding scalars are summed"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+        match &deduped[2] {
+            Sample::Histogram { count, .. } => {
+                assert_eq!(*count, 1, "the first histogram series wins");
+            }
+            other => panic!("expected histogram, got {other:?}"),
+        }
     }
 }

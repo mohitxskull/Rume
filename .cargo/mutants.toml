@@ -13,6 +13,7 @@ exclude_globs = [
     "crates/data/src/sql.rs",
     # Fuzz-only entry points, compiled only with the `fuzzing` feature.
     "crates/security/src/fuzz_support.rs",
+    "crates/http/src/fuzz_support.rs",
 ]
 
 # `Debug` formatting carries no behaviour under test, and mutating it mostly

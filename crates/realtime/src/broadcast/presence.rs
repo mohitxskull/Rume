@@ -411,17 +411,21 @@ impl PresenceStore for RedisPresenceStore {
             let now = now_ms();
             let expiry = expiry_at_ms(now, self.default_ttl);
             let payload = encode_member(&member)?;
+            // Why: prune expired entries and read the live payloads first, so a
+            // re-join with an updated payload can drop the superseded entries
+            // instead of leaving them to TTL expiry.
+            let entries = self.live_entries(&key, now).await?;
+            let superseded: Vec<String> = payloads_for_member(&entries, &member.id)
+                .into_iter()
+                .filter(|raw| raw != &payload)
+                .collect();
             let mut conn = self.connection().await?;
-            // Why: prune first so an expired member with the same ID cannot
-            // survive next to the fresh join, then keep the key TTL at the
-            // maximum member expiry (`NX` seeds it, `GT` only extends it).
             let mut pipe = redis::pipe();
-            pipe.atomic()
-                .cmd("ZREMRANGEBYSCORE")
-                .arg(&key)
-                .arg("-inf")
-                .arg(now)
-                .cmd("ZADD")
+            pipe.atomic();
+            if !superseded.is_empty() {
+                pipe.cmd("ZREM").arg(&key).arg(superseded);
+            }
+            pipe.cmd("ZADD")
                 .arg(&key)
                 .arg(expiry)
                 .arg(&payload)
@@ -433,7 +437,7 @@ impl PresenceStore for RedisPresenceStore {
                 .arg(&key)
                 .arg(expiry)
                 .arg("GT");
-            let _: (i64, i64, i64, i64) = pipe
+            let _: redis::Value = pipe
                 .query_async(&mut *conn)
                 .await
                 .map_err(|err| redis_presence_error("join", err))?;

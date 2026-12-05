@@ -59,10 +59,14 @@ impl Breadcrumb {
                 Some(href) if is_safe_href(href) => {
                     html! { crate = rume_views; <li><a href=(href.as_str())>{ &crumb.label }</a></li> }
                 }
-                // Why: an unsafe scheme (`javascript:`, `data:`, ...) is rendered as
-                // plain text instead of an executable link; escaping alone does not
-                // stop scheme-based XSS.
-                Some(_) | None => {
+                // Why: an unsafe scheme (`javascript:`, `data:`, ...) or an
+                // open-redirect shape is rendered as plain text instead of an
+                // executable link; escaping alone does not stop scheme-based
+                // XSS. It is not the current page, so no `aria-current`.
+                Some(_) => {
+                    html! { crate = rume_views; <li><span>{ &crumb.label }</span></li> }
+                }
+                None => {
                     html! { crate = rume_views; <li><span aria-current="page">{ &crumb.label }</span></li> }
                 }
             };
@@ -88,6 +92,9 @@ fn is_safe_href(href: &str) -> bool {
         .filter(|ch| !ch.is_ascii_control() && !ch.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect();
+    if normalized.is_empty() {
+        return false;
+    }
     if normalized.starts_with("http://")
         || normalized.starts_with("https://")
         || normalized.starts_with("mailto:")
@@ -95,7 +102,10 @@ fn is_safe_href(href: &str) -> bool {
         return true;
     }
     // Relative URLs and fragments; `//host` is protocol-relative (not relative).
-    if normalized.starts_with("//") {
+    // Browsers treat `\` like `/` in http(s) URLs, so `/\host` and `\\host` are
+    // protocol-relative open redirects too.
+    if normalized.starts_with("//") || normalized.starts_with("/\\") || normalized.starts_with('\\')
+    {
         return false;
     }
     normalized.starts_with('/')
@@ -165,11 +175,18 @@ mod tests {
             "data:text/html,<script>alert(1)</script>",
             "vbscript:msgbox(1)",
             "//evil.example/x",
+            "/\\evil.example/x",
+            "\\\\evil.example/x",
+            "   ",
         ] {
             let rendered = Breadcrumb::new([Crumb::link("x", href)]).render();
             assert!(
                 !rendered.as_str().contains("<a href"),
                 "unsafe href {href:?} must not render a link: {rendered}"
+            );
+            assert!(
+                !rendered.as_str().contains("aria-current"),
+                "a rejected link is not the current page: {rendered}"
             );
         }
 

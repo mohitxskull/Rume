@@ -1134,6 +1134,54 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
 }
 
 #[tokio::test]
+async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
+    use rume_realtime::broadcast::{Member, PresenceStore, RedisPresenceStore};
+    use serde_json::json;
+
+    let _node = common::containers::shared_redis().await;
+    let pool = common::containers::create_isolated_redis_pool().await;
+    let prefix = format!("rume:test:presence:{}:", uuid::Uuid::new_v4().simple());
+    let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool.clone()))
+        .try_with_prefix(prefix.clone())
+        .expect("valid presence prefix")
+        .with_default_ttl(Duration::from_secs(600));
+
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join");
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A2" })),
+        )
+        .await
+        .expect("re-join");
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let keys: Vec<String> = deadpool_redis::redis::cmd("KEYS")
+        .arg(format!("{prefix}*"))
+        .query_async(&mut conn)
+        .await
+        .expect("keys");
+    assert_eq!(keys.len(), 1, "one presence key expected");
+    let card: i64 = deadpool_redis::redis::cmd("ZCARD")
+        .arg(&keys[0])
+        .query_async(&mut conn)
+        .await
+        .expect("zcard");
+    assert_eq!(
+        card, 1,
+        "a re-join must replace the superseded payload instead of leaving it for TTL"
+    );
+}
+
+#[tokio::test]
 async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() {
     let (_container, redis) = setup_redis_backend().await;
     let memory = rume::cache::InMemoryCacheBackend::new();

@@ -1938,6 +1938,20 @@ async fn test_postgres_transaction_raw_no_param_and_error_classification() {
         .expect("query pg_raw_a")
         .expect("count present");
     assert_eq!(count_a, "1");
+
+    // An unsupported scalar type must surface a decode error, not look NULL.
+    let numeric = tx.query_scalar("SELECT 1.5::numeric").await;
+    assert!(
+        matches!(numeric, Err(PersistenceError::DecodeError { .. })),
+        "direct NUMERIC decode must not masquerade as NULL, got: {numeric:?}"
+    );
+    // A real SQL NULL still maps to `Ok(None)`.
+    assert_eq!(
+        tx.query_scalar("SELECT NULL::text")
+            .await
+            .expect("null scalar"),
+        None
+    );
     tx.commit().await.expect("commit raw DDL tx");
 
     // 2. Terminating the transaction's backend socket causes subsequent transaction calls to hit

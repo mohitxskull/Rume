@@ -105,6 +105,7 @@ impl FeatureFlagStore for InMemoryFeatureFlags {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<FeatureFlag>, FlagError>> {
         Box::pin(async move {
+            validate_flag_tenant(tenant_id)?;
             let guard = self
                 .flags
                 .read()
@@ -120,6 +121,7 @@ impl FeatureFlagStore for InMemoryFeatureFlags {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<FeatureFlag>, FlagError>> {
         Box::pin(async move {
+            validate_flag_tenant(tenant_id)?;
             let guard = self
                 .flags
                 .read()
@@ -140,6 +142,7 @@ impl FeatureFlagStore for InMemoryFeatureFlags {
         tenant_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<bool, FlagError>> {
         Box::pin(async move {
+            validate_flag_tenant(tenant_id)?;
             let mut guard = self
                 .flags
                 .write()
@@ -156,6 +159,7 @@ impl FeatureFlagStore for InMemoryFeatureFlags {
         ctx: &'a EvaluationContext,
     ) -> BoxFuture<'a, Result<bool, FlagError>> {
         Box::pin(async move {
+            validate_flag_tenant(ctx.tenant_id.as_deref())?;
             let guard = self
                 .flags
                 .read()

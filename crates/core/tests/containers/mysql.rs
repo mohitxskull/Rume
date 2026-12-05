@@ -118,6 +118,26 @@ async fn test_mysql_transaction_commit_and_rollback() {
         .expect("some balance");
     assert_eq!(balance, "100");
 
+    // An unsupported scalar type must surface a decode error, not look NULL.
+    let decimal = backend
+        .query_scalar("SELECT CAST(1.5 AS DECIMAL(10,2))")
+        .await;
+    assert!(
+        matches!(
+            decimal,
+            Err(rume::persistence::PersistenceError::DecodeError { .. })
+        ),
+        "direct DECIMAL decode must not masquerade as NULL, got: {decimal:?}"
+    );
+    // A real SQL NULL still maps to `Ok(None)`.
+    assert_eq!(
+        backend
+            .query_scalar("SELECT NULL")
+            .await
+            .expect("null scalar"),
+        None
+    );
+
     // 2. Rollback scenario
     let tx2 = backend.begin_transaction().await.expect("begin tx2");
     tx2.execute("INSERT INTO accounts (id, balance) VALUES ('acc_2', 200)")

@@ -11,4 +11,5 @@ pub mod sql;
 pub mod tenant;
 
 #[cfg(feature = "fuzzing")]
+#[doc(hidden)]
 pub mod fuzz_support;

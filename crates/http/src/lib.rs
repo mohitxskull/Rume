@@ -18,6 +18,7 @@ pub mod validation;
 pub mod webhooks;
 
 #[cfg(feature = "fuzzing")]
+#[doc(hidden)]
 pub mod fuzz_support;
 
 #[cfg(test)]

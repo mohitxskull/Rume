@@ -75,3 +75,11 @@ impl<R: OutboxRepository> OutboxRelayHandle<R> {
         }
     }
 }
+
+impl<R: OutboxRepository> Drop for OutboxRelayHandle<R> {
+    fn drop(&mut self) {
+        // Why: a handle dropped without `shutdown()` must not leave the polling
+        // loop running detached. Aborting a finished task is a no-op.
+        self.task.abort();
+    }
+}

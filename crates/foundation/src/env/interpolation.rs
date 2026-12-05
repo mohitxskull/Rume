@@ -127,7 +127,9 @@ fn interpolate_recursive(
                 None
             };
             if let Some((end, var)) = substitution {
-                for _ in 0..count / 2 {
+                let literal_backslashes = count / 2;
+                budget.consume_bytes(literal_backslashes, current_var)?;
+                for _ in 0..literal_backslashes {
                     out.push('\\');
                 }
                 if count % 2 == 0 {
@@ -141,6 +143,7 @@ fn interpolate_recursive(
                 i += end;
                 continue;
             }
+            budget.consume_bytes(count, current_var)?;
             for _ in 0..count {
                 out.push('\\');
             }
@@ -383,6 +386,17 @@ mod tests {
             "expected BudgetExceeded, got: {err:?}"
         );
         assert!(err.to_string().contains("output size"));
+    }
+
+    #[test]
+    fn backslash_runs_are_charged_to_the_output_budget() {
+        let template = "\\".repeat(MAX_INTERPOLATION_OUTPUT_BYTES + 1);
+        let err = interpolate_value(&template, &BTreeMap::new())
+            .expect_err("literal backslashes must count toward the output budget");
+        assert!(
+            matches!(err, EnvError::BudgetExceeded { .. }),
+            "expected BudgetExceeded, got: {err:?}"
+        );
     }
 }
 
