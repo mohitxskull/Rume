@@ -122,6 +122,12 @@ pub(crate) fn task_entries(tasks: &[TaskInfo]) -> Vec<TaskEntry> {
         .collect()
 }
 
+/// Environment lookup supplied by the caller.
+///
+/// Manifest assembly never reads the process environment itself: the run
+/// boundary (or a test) decides which values the manifest should see.
+pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// Assembles a validated manifest from already-collected parts.
 pub(crate) fn assemble(
     paths: &ProjectPaths,
@@ -129,8 +135,9 @@ pub(crate) fn assemble(
     packages: &[PackageEntry],
     tasks: &[TaskEntry],
     routes: &[RouteInfo],
+    env: EnvLookup<'_>,
 ) -> Result<Manifest, ManifestError> {
-    let mut builder = ManifestBuilder::new(project_info(paths));
+    let mut builder = ManifestBuilder::new(project_info(paths, env));
 
     for module in modules {
         builder = builder.module(module.clone());
@@ -141,7 +148,7 @@ pub(crate) fn assemble(
     for route in route_entries(routes) {
         builder = builder.route(route);
     }
-    for entry in config_entries(paths) {
+    for entry in config_entries(paths, env) {
         builder = builder.config(entry);
     }
     for task in tasks {
@@ -157,7 +164,7 @@ pub(crate) fn assemble(
     builder.build()
 }
 
-fn project_info(paths: &ProjectPaths) -> ProjectInfo {
+fn project_info(paths: &ProjectPaths, env: EnvLookup<'_>) -> ProjectInfo {
     let name = paths
         .root
         .file_name()
@@ -167,7 +174,7 @@ fn project_info(paths: &ProjectPaths) -> ProjectInfo {
         .to_string();
 
     let mut project = ProjectInfo::new(name).with_root(display_relative(&paths.root, &cwd()));
-    if let Some(dialect) = detect_dialect() {
+    if let Some(dialect) = detect_dialect(env) {
         project = project.with_dialect(dialect.as_str());
     }
     project
@@ -185,12 +192,12 @@ fn display_relative(path: &Path, base: &Path) -> String {
     }
 }
 
-fn detect_dialect() -> Option<rume_foundation::SqlDialect> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+fn detect_dialect(env: EnvLookup<'_>) -> Option<rume_foundation::SqlDialect> {
+    let url = env("DATABASE_URL")?;
     rume_foundation::SqlDialect::from_database_url(&url).ok()
 }
 
-fn config_entries(paths: &ProjectPaths) -> Vec<ConfigEntry> {
+fn config_entries(paths: &ProjectPaths, env: EnvLookup<'_>) -> Vec<ConfigEntry> {
     let mut entries = Vec::new();
 
     if paths.config.is_dir()
@@ -212,7 +219,7 @@ fn config_entries(paths: &ProjectPaths) -> Vec<ConfigEntry> {
         "RABBITMQ_URL",
         "S3_ENDPOINT",
     ] {
-        if std::env::var_os(key).is_some() {
+        if env(key).is_some() {
             entries.push(ConfigEntry::new(key).with_source("env").detect_secret());
         }
     }
@@ -301,8 +308,8 @@ mod tests {
         ];
 
         let packages = vec![PackageEntry::new("billing", "1.2.3").with_rume_version_req("^0.1.0")];
-        let manifest =
-            assemble(&paths, &modules, &packages, &tasks, &routes).expect("valid manifest");
+        let manifest = assemble(&paths, &modules, &packages, &tasks, &routes, &|_| None)
+            .expect("valid manifest");
 
         assert_eq!(manifest.project.name, "rume-manifest-assemble-test");
         assert_eq!(

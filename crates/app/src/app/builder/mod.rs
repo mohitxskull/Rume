@@ -937,8 +937,15 @@ where
             .inspect_routes_preflight()
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
 
-        inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
-            .map_err(|err| BuildError::Manifest(err.to_string()))
+        inspect::assemble(
+            &paths,
+            &modules,
+            &packages,
+            &tasks,
+            registry.routes(),
+            &|key| std::env::var(key).ok(),
+        )
+        .map_err(|err| BuildError::Manifest(err.to_string()))
     }
 
     /// Replaces the router under test together with its route registry.
@@ -1318,9 +1325,15 @@ where
                 println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
             }
             Some(inspect::InspectTarget::Manifest) | None => {
-                let manifest =
-                    inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
-                        .map_err(|err| std::io::Error::other(err.to_string()))?;
+                let manifest = inspect::assemble(
+                    &paths,
+                    &modules,
+                    &packages,
+                    &tasks,
+                    registry.routes(),
+                    &|key| std::env::var(key).ok(),
+                )
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
                 let json = manifest
                     .to_json_pretty()
                     .map_err(|err| std::io::Error::other(err.to_string()))?;

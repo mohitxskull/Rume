@@ -539,6 +539,7 @@ where
                 &packages,
                 &tasks,
                 ctx.route_registry.routes(),
+                &|key| std::env::var(key).ok(),
             )
             .map_err(|err| BuildError::Ops(err.to_string()))?;
 
