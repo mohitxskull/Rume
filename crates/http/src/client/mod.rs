@@ -44,6 +44,14 @@ pub enum OutboundHttpError {
     /// pending request, so it should be unreachable.
     #[error("outbound http retry state error")]
     RetryState,
+    /// Request target rejected by SSRF validation.
+    #[error("forbidden outbound host '{host}': {reason}")]
+    ForbiddenHost {
+        /// Rejected host.
+        host: String,
+        /// Why the host was rejected.
+        reason: String,
+    },
 }
 
 /// Retry configuration for [`RumeClient`] with exponential backoff and full jitter.
@@ -196,11 +204,32 @@ impl RumeClientBuilder {
                 client
             }
             None => {
+                // Why: `dns_resolver` never runs for IP-literal hosts, so redirect
+                // targets must be validated by the policy itself; without that a
+                // public URL could redirect to `127.0.0.1`/`169.254.169.254`.
+                let redirect = if self.allow_private_networks {
+                    self.redirect_policy
+                        .unwrap_or_else(reqwest::redirect::Policy::none)
+                } else {
+                    if self.redirect_policy.is_some() {
+                        tracing::warn!(
+                            "redirect_policy is replaced by the SSRF-validating policy; call allow_private_networks() to use a custom policy"
+                        );
+                    }
+                    reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 10 {
+                            return attempt.error("too many redirects");
+                        }
+                        match attempt.url().host_str() {
+                            Some(host) if rume_foundation::ssrf::validate_host(host).is_ok() => {
+                                attempt.follow()
+                            }
+                            _ => attempt.stop(),
+                        }
+                    })
+                };
                 let mut builder = reqwest::Client::builder()
-                    .redirect(
-                        self.redirect_policy
-                            .unwrap_or_else(reqwest::redirect::Policy::none),
-                    )
+                    .redirect(redirect)
                     .connect_timeout(self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT))
                     .timeout(self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
                 // Why: pin DNS answers to public addresses by default so a
@@ -219,6 +248,7 @@ impl RumeClientBuilder {
             retry: self.retry,
             attempt_timeout: self.attempt_timeout,
             total_timeout: self.total_timeout,
+            allow_private_networks: self.allow_private_networks,
         })
     }
 }
@@ -231,6 +261,7 @@ pub struct RumeClient {
     retry: RetryConfig,
     attempt_timeout: Option<Duration>,
     total_timeout: Option<Duration>,
+    allow_private_networks: bool,
 }
 
 impl RumeClient {
@@ -281,6 +312,24 @@ impl RumeClient {
 
     /// Executes a `reqwest::Request` with trace propagation, circuit breaking, retries, and timeouts.
     pub async fn execute(&self, mut request: Request) -> Result<Response, OutboundHttpError> {
+        // Why: `dns_resolver` is skipped for IP-literal hosts, so literal
+        // loopback/link-local/private targets must be rejected here.
+        if !self.allow_private_networks {
+            let host =
+                request
+                    .url()
+                    .host_str()
+                    .ok_or_else(|| OutboundHttpError::ForbiddenHost {
+                        host: String::new(),
+                        reason: "missing host".to_string(),
+                    })?;
+            rume_foundation::ssrf::validate_host(host).map_err(|reason| {
+                OutboundHttpError::ForbiddenHost {
+                    host: host.to_string(),
+                    reason,
+                }
+            })?;
+        }
         inject_telemetry_headers(request.headers_mut());
 
         let active_permit = parking_lot::Mutex::new(None);
@@ -471,19 +520,6 @@ mod tests {
 
     use crate::resilience::circuit_breaker::{CircuitBreakerConfig, CircuitState};
 
-    /// Walks the `source()` chain so resolver rejections wrapped by `reqwest`
-    /// and `hyper-util` are still visible to assertions.
-    fn error_chain_contains(err: &dyn std::error::Error, needle: &str) -> bool {
-        let mut current: Option<&dyn std::error::Error> = Some(err);
-        while let Some(err) = current {
-            if err.to_string().contains(needle) {
-                return true;
-            }
-            current = err.source();
-        }
-        false
-    }
-
     async fn spawn_test_server(app: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -511,7 +547,10 @@ mod tests {
             }),
         );
         let base_url = spawn_test_server(app).await;
-        let client = RumeClient::new().expect("build client");
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
 
         let tc = TraceContext {
             traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
@@ -577,6 +616,7 @@ mod tests {
                 max_backoff: Duration::from_millis(20),
                 retry_non_idempotent: false,
             })
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -613,6 +653,7 @@ mod tests {
                 max_backoff: Duration::from_millis(20),
                 retry_non_idempotent: false,
             })
+            .allow_private_networks()
             .build()
             .expect("build default client");
 
@@ -636,6 +677,7 @@ mod tests {
                 retry_non_idempotent: false,
             })
             .retry_non_idempotent(true)
+            .allow_private_networks()
             .build()
             .expect("build retry post client");
 
@@ -680,6 +722,7 @@ mod tests {
                 max_attempts: 1,
                 ..RetryConfig::default()
             })
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -729,6 +772,7 @@ mod tests {
 
         let client = RumeClient::builder()
             .total_timeout(Duration::from_millis(40))
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -763,6 +807,7 @@ mod tests {
         let client = RumeClient::builder()
             .circuit_breaker(Arc::clone(&breaker))
             .total_timeout(Duration::from_millis(40))
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -789,14 +834,51 @@ mod tests {
             .get(&format!("http://localhost:{port}/ok"))
             .build()
             .expect("build request");
-        let err = match client.execute(req).await {
-            Err(OutboundHttpError::Transport(err)) => err,
-            Err(other) => panic!("expected a transport error, got {other:?}"),
-            Ok(_) => panic!("localhost resolves to loopback and must be rejected"),
-        };
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("localhost must be rejected");
         assert!(
-            error_chain_contains(&err, "SSRF protection blocked"),
-            "expected SSRF rejection in error chain: {err:?}"
+            matches!(err, OutboundHttpError::ForbiddenHost { .. }),
+            "expected SSRF rejection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_rejects_literal_loopback_ip_by_default() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/ok",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        // `spawn_test_server` returns a literal 127.0.0.1 URL, which never
+        // reaches a DNS resolver.
+        let base_url = spawn_test_server(app).await;
+
+        let client = RumeClient::new().expect("build client");
+        let req = client
+            .get(&format!("{base_url}/ok"))
+            .build()
+            .expect("build request");
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("literal loopback IP must be rejected");
+        assert!(
+            matches!(err, OutboundHttpError::ForbiddenHost { .. }),
+            "expected SSRF rejection, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a rejected target must never be connected to"
         );
     }
 
@@ -847,7 +929,10 @@ mod tests {
                 }),
             );
         let base_url = spawn_test_server(app).await;
-        let client = RumeClient::new().expect("build client");
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
 
         let req = client
             .get(&format!("{base_url}/redirect"))

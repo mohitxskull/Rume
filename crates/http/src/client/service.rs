@@ -62,6 +62,7 @@ pub struct ServiceClientConfig {
     connect_timeout: Duration,
     retry: RetryConfig,
     circuit_breaker: Option<CircuitBreakerConfig>,
+    allow_private_networks: bool,
 }
 
 impl ServiceClientConfig {
@@ -101,6 +102,7 @@ impl ServiceClientConfig {
                 ..RetryConfig::default()
             },
             circuit_breaker: None,
+            allow_private_networks: false,
         })
     }
 
@@ -234,6 +236,17 @@ impl ServiceClientConfig {
     pub fn with_circuit_breaker(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {
         self.circuit_breaker = Some(circuit_breaker);
         self
+    }
+
+    /// Allows calls to private, loopback, and link-local targets (internal meshes, tests).
+    pub fn with_private_networks(mut self) -> Self {
+        self.allow_private_networks = true;
+        self
+    }
+
+    /// Whether private-network targets are allowed.
+    pub fn allows_private_networks(&self) -> bool {
+        self.allow_private_networks
     }
 }
 
@@ -563,6 +576,9 @@ impl ServiceHttpClient {
             .connect_timeout(config.connect_timeout)
             .attempt_timeout(config.timeout)
             .total_timeout(config.timeout);
+        if config.allow_private_networks {
+            builder = builder.allow_private_networks();
+        }
         if let Some(breaker) = &circuit_breaker {
             builder = builder.circuit_breaker(Arc::clone(breaker));
         }
@@ -870,6 +886,7 @@ mod tests {
         let client = ServiceHttpClient::new(
             ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
                 .expect("config")
+                .with_private_networks()
                 .with_expected_tenant("acme")
                 .expect("tenant")
                 .with_tenant_requirement(TenantRequirement::Required),
@@ -945,6 +962,7 @@ mod tests {
         let client = ServiceHttpClient::new(
             ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
                 .expect("config")
+                .with_private_networks()
                 .with_expected_tenant("other")
                 .expect("tenant"),
         )
