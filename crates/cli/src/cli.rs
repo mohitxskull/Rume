@@ -51,16 +51,19 @@ pub enum AiFormat {
 /// documented and scripted against; normalizing argv keeps one implementation
 /// of each command instead of duplicating dispatch.
 pub fn normalize_db_shortcuts(args: impl IntoIterator<Item = String>) -> Vec<String> {
-    args.into_iter()
-        .map(|arg| match arg.as_str() {
-            "db:status" => "db status".to_string(),
-            "db:migrate" => "db migrate".to_string(),
-            "db:rollback" => "db rollback".to_string(),
-            "db:seed" => "db seed".to_string(),
-            _ => arg,
-        })
-        .flat_map(|arg| arg.split(' ').map(str::to_string).collect::<Vec<_>>())
-        .collect()
+    let mut normalized = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "db:status" => normalized.extend(["db".to_string(), "status".to_string()]),
+            "db:migrate" => normalized.extend(["db".to_string(), "migrate".to_string()]),
+            "db:rollback" => normalized.extend(["db".to_string(), "rollback".to_string()]),
+            "db:seed" => normalized.extend(["db".to_string(), "seed".to_string()]),
+            // Why: only an exact whole-argument match is rewritten; prompts and
+            // paths containing spaces must pass through verbatim.
+            _ => normalized.push(arg),
+        }
+    }
+    normalized
 }
 
 #[derive(Parser)]
@@ -524,6 +527,33 @@ mod tests {
         // Unrelated commands are untouched.
         let args = normalize_db_shortcuts(["rume", "make:migration", "users"].map(String::from));
         assert_eq!(args, ["rume", "make:migration", "users"]);
+    }
+
+    #[test]
+    fn db_shortcut_normalization_never_splits_other_arguments() {
+        let args = normalize_db_shortcuts(
+            [
+                "/usr/local/bin/rume app",
+                "ai:prompt",
+                "add users endpoint",
+                "--path",
+                "/My Dir/app",
+                "db:seed",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(
+            args,
+            [
+                "/usr/local/bin/rume app",
+                "ai:prompt",
+                "add users endpoint",
+                "--path",
+                "/My Dir/app",
+                "db",
+                "seed",
+            ]
+        );
     }
 
     #[test]
