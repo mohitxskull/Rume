@@ -55,8 +55,7 @@ postgres = [
     "rume-security/postgres",
     "rume-http/postgres",
     "rume-realtime/postgres",
-    "workflow",
-    "rume-workflow/postgres",
+    "rume-workflow?/postgres",
     "rume-testing?/postgres",
 ]
 redis = [
@@ -66,8 +65,7 @@ redis = [
     "rume-http/redis",
     "rume-realtime/redis",
     "rume-enterprise/redis",
-    "workflow",
-    "rume-workflow/redis",
+    "rume-workflow?/redis",
 ]
 http-client = ["rume-security/http-client"]
 dns-srv = ["rume-http/dns-srv"]
@@ -77,16 +75,14 @@ sqlite = [
     "rume-data/sqlite",
     "rume-messaging/sqlite",
     "rume-security/sqlite",
-    "workflow",
-    "rume-workflow/sqlite",
+    "rume-workflow?/sqlite",
     "rume-testing?/sqlite",
 ]
 mysql = [
     "rume-data/mysql",
     "rume-messaging/mysql",
     "rume-security/mysql",
-    "workflow",
-    "rume-workflow/mysql",
+    "rume-workflow?/mysql",
     "rume-testing?/mysql",
 ]
 saml = ["rume-enterprise/saml"]
