@@ -374,7 +374,9 @@ impl<M: Model> ModelUpdate<M> {
                     .first(backend)
                     .await?
             }
-            None => fetch_by_key::<M, B>(backend, self.key.clone()).await?,
+            // Why: reload by the column the UPDATE targeted; the primary key is
+            // only correct when `key_column` happens to be it.
+            None => fetch_by_column::<M, B>(backend, self.key_column, self.key.clone()).await?,
         };
         row.ok_or_else(|| PersistenceError::QueryFailed("updated row not found".to_string()))
     }
@@ -395,13 +397,22 @@ pub(crate) async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
     backend: &B,
     key: DbValue,
 ) -> Result<Option<M>, PersistenceError> {
+    fetch_by_column::<M, B>(backend, M::PRIMARY_KEY, key).await
+}
+
+/// Fetches a row by an arbitrary key column.
+async fn fetch_by_column<M: Model, B: DatabaseBackend + ?Sized>(
+    backend: &B,
+    key_column: &'static str,
+    key: DbValue,
+) -> Result<Option<M>, PersistenceError> {
     let mut stmt = Query::select();
     for column in M::COLUMNS {
         stmt.column(alias(column)?);
     }
     stmt.from(alias(M::TABLE)?);
     stmt.and_where(
-        Expr::col(alias(M::PRIMARY_KEY)?)
+        Expr::col(alias(key_column)?)
             .binary(BinOper::Equal, Expr::value(db_value_to_sea_value(&key))),
     );
 

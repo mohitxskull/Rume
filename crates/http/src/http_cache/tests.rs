@@ -1418,7 +1418,12 @@ async fn etag_parsing_304_preserved_headers_and_authenticated_private_fallback()
     assert!(etag_matches_weak(r#""a,b", "c""#, r#""a,b""#));
     assert!(etag_matches_strong(r#""a,b", "c""#, r#""a,b""#));
     assert!(!etag_matches_weak(r#"W/W/"x""#, r#""x""#));
+    assert!(!etag_matches_weak(r#"W/W/"x""#, r#""x""#));
     assert!(!etag_matches_strong(r#"W/W/"x""#, r#""x""#));
+    // RFC 9110 13.1.1: `*` matches any current representation, weak or strong.
+    assert!(etag_matches_strong("*", r#"W/"v1""#));
+    assert!(etag_matches_strong("*", r#""v1""#));
+    assert!(!etag_matches_strong(r#"W/"v1""#, r#"W/"v1""#));
 
     // 2. 304 Not Modified preserves RFC 9110 §15.4.5 headers (Expires, Content-Location, Date)
     let backend = Arc::new(InMemoryCacheBackend::new());

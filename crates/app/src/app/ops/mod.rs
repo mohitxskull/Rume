@@ -206,8 +206,16 @@ impl OpsConfig {
 
     /// Validates the path and requires authentication.
     pub fn validate(&self) -> Result<(), OpsConfigError> {
-        if self.auth.is_none() {
-            return Err(OpsConfigError::MissingAuth);
+        match &self.auth {
+            None => return Err(OpsConfigError::MissingAuth),
+            Some(OpsAuth {
+                source: OpsAuthSource::Bearer(token),
+            }) if token.as_bytes().iter().all(u8::is_ascii_whitespace) => {
+                // Why: an empty bearer token would accept `Authorization: Bearer `
+                // from anyone.
+                return Err(OpsConfigError::EmptyBearerToken);
+            }
+            Some(_) => {}
         }
         if !self.path.starts_with('/')
             || self.path.contains("..")
@@ -227,6 +235,8 @@ impl OpsConfig {
 pub enum OpsConfigError {
     /// Authentication was not configured.
     MissingAuth,
+    /// A bearer token was configured but is empty or whitespace-only.
+    EmptyBearerToken,
     /// The base path is invalid.
     InvalidPath {
         /// Offending path.
@@ -239,6 +249,9 @@ impl std::fmt::Display for OpsConfigError {
         match self {
             Self::MissingAuth => f.write_str(
                 "ops surface requires authentication: call OpsConfig::auth(...) or remove .ops(...)",
+            ),
+            Self::EmptyBearerToken => f.write_str(
+                "ops bearer token must not be empty or whitespace-only",
             ),
             Self::InvalidPath { path } => write!(
                 f,
@@ -500,6 +513,15 @@ mod tests {
     fn missing_auth_fails_closed() {
         let err = router::<()>(OpsConfig::at("/_ops"), state()).expect_err("must fail");
         assert_eq!(err, OpsConfigError::MissingAuth);
+    }
+
+    #[test]
+    fn empty_bearer_token_fails_closed() {
+        for token in ["", "   ", "\t"] {
+            let err = router::<()>(OpsConfig::at("/_ops").auth(OpsAuth::bearer(token)), state())
+                .expect_err("an empty bearer token must be rejected");
+            assert_eq!(err, OpsConfigError::EmptyBearerToken, "{token:?}");
+        }
     }
 
     #[test]

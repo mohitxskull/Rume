@@ -444,6 +444,16 @@ mod sqlite {
             .expect("update");
         assert_eq!(updated.title, "Updated");
 
+        // Reloading after an update keyed by a non-primary column must find the
+        // row through that column, not the primary key.
+        let by_title = ModelUpdate::<Post>::new("title", "Updated")
+            .set("views", 10_i64)
+            .execute(&backend)
+            .await
+            .expect("update by title");
+        assert_eq!(by_title.id, created.id);
+        assert_eq!(by_title.views, 10);
+
         let fetched = Post::find_by_key(&backend, created.id)
             .await
             .expect("fetch")

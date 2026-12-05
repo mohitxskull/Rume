@@ -62,14 +62,15 @@ pub(super) fn etag_matches_weak(header_val: &str, current_etag: &str) -> bool {
 }
 
 pub(super) fn etag_matches_strong(header_val: &str, current_etag: &str) -> bool {
+    // RFC 9110 13.1.1: `*` matches any current representation, weak ETag or not.
+    if split_etag_list(header_val).into_iter().any(|c| c == "*") {
+        return true;
+    }
     let current = current_etag.trim();
     if current.starts_with("W/") || strip_single_weak_prefix(current).is_none() {
         return false;
     }
-    split_etag_list(header_val).into_iter().any(|candidate| {
-        if candidate == "*" {
-            return true;
-        }
-        !candidate.starts_with("W/") && candidate == current
-    })
+    split_etag_list(header_val)
+        .into_iter()
+        .any(|candidate| !candidate.starts_with("W/") && candidate == current)
 }
