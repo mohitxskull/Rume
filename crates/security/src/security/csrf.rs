@@ -74,18 +74,6 @@ pub enum SameSitePolicy {
     None,
 }
 
-impl From<&str> for SameSitePolicy {
-    fn from(value: &str) -> Self {
-        Self::parse(value)
-    }
-}
-
-impl From<String> for SameSitePolicy {
-    fn from(value: String) -> Self {
-        Self::parse(&value)
-    }
-}
-
 impl SameSitePolicy {
     /// Parses a `SameSite` value (case-insensitive), defaulting to [`Self::Strict`].
     pub fn parse(value: &str) -> Self {
@@ -267,9 +255,11 @@ impl CsrfConfig {
 
     /// Sets the cookie SameSite attribute (default: `Strict`).
     ///
-    /// `SameSite=None` forces the `Secure` flag on.
-    pub fn with_same_site(mut self, same_site: impl Into<SameSitePolicy>) -> Self {
-        self.cookie_same_site = same_site.into();
+    /// `SameSite=None` forces the `Secure` flag on. Use
+    /// [`SameSitePolicy::parse`] to map a configured string explicitly; invalid
+    /// values are never silently accepted here.
+    pub fn with_same_site(mut self, same_site: SameSitePolicy) -> Self {
+        self.cookie_same_site = same_site;
         if self.cookie_same_site.requires_secure() {
             self.cookie_secure = true;
         }
@@ -699,14 +689,16 @@ mod tests {
     fn same_site_none_requires_secure() {
         let config = CsrfConfig::double_submit()
             .with_secure(false)
-            .with_same_site("None");
+            .with_same_site(SameSitePolicy::None);
         assert!(config.cookie_secure);
         assert_eq!(config.cookie_same_site, SameSitePolicy::None);
         assert!(config.make_cookie_header("tok").contains("SameSite=None"));
         assert!(config.make_cookie_header("tok").contains("Secure"));
 
         // Lowering SameSite away from None may then disable Secure.
-        let relaxed = config.with_same_site("Lax").with_secure(false);
+        let relaxed = config
+            .with_same_site(SameSitePolicy::Lax)
+            .with_secure(false);
         assert!(!relaxed.cookie_secure);
     }
 

@@ -226,7 +226,7 @@ async fn test_csrf_signed_tokens_and_cookie_tossing_protection() {
     let csrf_config = CsrfConfig::signed(*secret)
         .unwrap()
         .with_auto_inject_cookie(true)
-        .with_same_site("Strict");
+        .with_same_site(SameSitePolicy::Strict);
 
     let app = Router::new()
         .route("/form", get(|| async { "form view" }))
