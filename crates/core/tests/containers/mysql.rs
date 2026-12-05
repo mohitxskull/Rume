@@ -820,3 +820,93 @@ async fn test_mysql_null_bind_into_non_text_columns() {
     assert_eq!(row.get_value("ratio").unwrap(), &DbValue::Null);
     assert_eq!(row.get_value("raw").unwrap(), &DbValue::Null);
 }
+
+#[tokio::test]
+async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
+    use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};
+
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, _config) = start_mysql_node().await;
+    let store = SqlWorkflowStore::from_migrated(Arc::new(backend))
+        .await
+        .expect("workflow schema");
+    let at = |secs: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).unwrap();
+
+    let id = RunId::from("my-run-1");
+    store
+        .create(NewRun {
+            id: id.clone(),
+            name: "mysql-flow".to_string(),
+            input: b"7".to_vec(),
+            created_at: at(1_000),
+        })
+        .await
+        .expect("create");
+
+    let record = store.load(&id).await.expect("load").expect("exists");
+    assert_eq!(record.status, RunStatus::Pending);
+    assert!(record.entries.is_empty());
+
+    store
+        .commit(
+            &id,
+            Commit {
+                entries: vec![Entry::sleep(1, at(2_000))],
+                status: RunStatus::Sleeping,
+                wake_at: Some(at(2_000)),
+                output: None,
+                error: None,
+                lease_token: None,
+                updated_at: at(1_100),
+            },
+        )
+        .await
+        .expect("commit");
+
+    let record = store.load(&id).await.expect("load").expect("exists");
+    assert_eq!(record.status, RunStatus::Sleeping);
+    assert_eq!(record.wake_at, Some(at(2_000)));
+    assert_eq!(record.entries.len(), 1);
+    assert_eq!(record.updated_at, at(1_100));
+
+    let tenant_id = RunId::from("my-run-tenant");
+    store
+        .create_for_tenant(
+            NewRun {
+                id: tenant_id.clone(),
+                name: "tenant-flow".to_string(),
+                input: b"1".to_vec(),
+                created_at: at(1_000),
+            },
+            "tenant-a",
+        )
+        .await
+        .expect("create tenant run");
+    assert!(
+        store.load(&tenant_id).await.expect("load").is_none(),
+        "unscoped load must not see a tenant run"
+    );
+    assert!(
+        store
+            .load_for_tenant(&tenant_id, "tenant-b")
+            .await
+            .expect("load")
+            .is_none(),
+        "another tenant must not see the run"
+    );
+    assert!(
+        store
+            .load_for_tenant(&tenant_id, "tenant-a")
+            .await
+            .expect("load")
+            .is_some(),
+        "the owning tenant must see the run"
+    );
+}
+
+#[tokio::test]
+async fn test_mysql_security_sql_stores_conformance() {
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, _config) = start_mysql_node().await;
+    crate::common::security_stores::run_security_store_conformance(Arc::new(backend)).await;
+}
