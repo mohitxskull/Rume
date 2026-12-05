@@ -493,7 +493,10 @@ mod tests {
             _tenant_id: &'a str,
             _channel: &'a str,
             _member: Member,
-        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+        ) -> crate::broadcast::presence::BoxFuture<
+            'a,
+            Result<(), crate::broadcast::presence::PresenceError>,
+        > {
             Box::pin(async { Ok(()) })
         }
 
@@ -502,7 +505,10 @@ mod tests {
             _tenant_id: &'a str,
             _channel: &'a str,
             _member_id: &'a str,
-        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+        ) -> crate::broadcast::presence::BoxFuture<
+            'a,
+            Result<(), crate::broadcast::presence::PresenceError>,
+        > {
             Box::pin(async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 Ok(())
@@ -513,7 +519,10 @@ mod tests {
             &'a self,
             _tenant_id: &'a str,
             _channel: &'a str,
-        ) -> crate::broadcast::presence::BoxFuture<'a, Result<Vec<Member>, crate::broadcast::presence::PresenceError>> {
+        ) -> crate::broadcast::presence::BoxFuture<
+            'a,
+            Result<Vec<Member>, crate::broadcast::presence::PresenceError>,
+        > {
             Box::pin(async { Ok(Vec::new()) })
         }
 
@@ -523,7 +532,10 @@ mod tests {
             _channel: &'a str,
             _member_id: &'a str,
             _ttl: Duration,
-        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+        ) -> crate::broadcast::presence::BoxFuture<
+            'a,
+            Result<(), crate::broadcast::presence::PresenceError>,
+        > {
             Box::pin(async { Ok(()) })
         }
     }
