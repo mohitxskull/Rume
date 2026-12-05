@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 
 use sea_query::{BinOper, Expr, ExprTrait, InsertStatement, Query};
 
-use crate::persistence::backend::{DatabaseBackend, DbValue};
+use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use crate::persistence::builder::{
     BuiltQuery, DynamicInsert, DynamicSelect, DynamicUpdate, SqlDialect, db_value_to_sea_value,
 };
@@ -200,27 +200,48 @@ impl<M: Model> ModelCreate<M> {
             return M::from_row(&row);
         }
 
-        let query = self.build_insert(dialect)?;
-        backend.execute_params(&query.sql, &query.params).await?;
+        // Why: MySQL's `LAST_INSERT_ID()` is session-scoped. The INSERT, the id
+        // lookup, and the reload must share one pinned connection; on a pool the
+        // lookup could otherwise read another task's id and hydrate its row.
+        let tx = backend.begin_transaction().await?;
+        let result = async {
+            let query = self.build_insert(dialect)?;
+            tx.execute_params(&query.sql, &query.params).await?;
 
-        let key = match self.values.get(M::PRIMARY_KEY) {
-            Some(value) => value.clone(),
-            None => {
-                let generated = backend
-                    .query_scalar(MYSQL_LAST_INSERT_ID)
-                    .await?
-                    .ok_or_else(|| {
-                        PersistenceError::QueryFailed(
-                            "MySQL did not return LAST_INSERT_ID()".to_string(),
-                        )
-                    })?;
-                DbValue::Text(generated)
-            }
-        };
+            let key = match self.values.get(M::PRIMARY_KEY) {
+                Some(value) => value.clone(),
+                None => {
+                    let generated =
+                        tx.query_scalar(MYSQL_LAST_INSERT_ID)
+                            .await?
+                            .ok_or_else(|| {
+                                PersistenceError::QueryFailed(
+                                    "MySQL did not return LAST_INSERT_ID()".to_string(),
+                                )
+                            })?;
+                    DbValue::Text(generated)
+                }
+            };
 
-        fetch_by_key::<M, B>(backend, key)
-            .await?
-            .ok_or_else(|| PersistenceError::QueryFailed("inserted row not found".to_string()))
+            let tenant_id = M::TENANT_COLUMN
+                .and_then(|column| self.values.get(column))
+                .and_then(|value| match value {
+                    DbValue::Text(tenant_id) => Some(tenant_id.as_str()),
+                    _ => None,
+                });
+            let row = fetch_by_key_in_tx::<M, _>(&tx, key, tenant_id)
+                .await?
+                .ok_or_else(|| {
+                    PersistenceError::QueryFailed("inserted row not found".to_string())
+                })?;
+            tx.commit().await?;
+            Ok(row)
+        }
+        .await;
+        if result.is_err() {
+            let _ = tx.rollback().await;
+        }
+        result
     }
 }
 
@@ -386,6 +407,32 @@ pub(crate) async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
 
     let query = DynamicSelect::new(stmt).build(backend.dialect());
     match backend.fetch_optional(&query.sql, &query.params).await? {
+        Some(row) => M::from_row(&row).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Fetches a row by primary key inside `tx`, optionally narrowed to one tenant.
+async fn fetch_by_key_in_tx<M: Model, T: DatabaseTransaction + ?Sized>(
+    tx: &T,
+    key: DbValue,
+    tenant_id: Option<&str>,
+) -> Result<Option<M>, PersistenceError> {
+    let mut stmt = Query::select();
+    for column in M::COLUMNS {
+        stmt.column(alias(column)?);
+    }
+    stmt.from(alias(M::TABLE)?);
+    stmt.and_where(
+        Expr::col(alias(M::PRIMARY_KEY)?)
+            .binary(BinOper::Equal, Expr::value(db_value_to_sea_value(&key))),
+    );
+    if let Some(tenant_id) = tenant_id {
+        stmt.and_where(super::tenant_condition::<M>(tenant_id)?.to_expr()?);
+    }
+
+    let query = DynamicSelect::new(stmt).build(tx.dialect());
+    match tx.fetch_optional(&query.sql, &query.params).await? {
         Some(row) => M::from_row(&row).map(Some),
         None => Ok(None),
     }

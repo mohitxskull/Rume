@@ -807,3 +807,232 @@ mod sqlite {
         assert_eq!(created.tenant_id, "acme");
     }
 }
+
+/// Simulates MySQL's per-connection `LAST_INSERT_ID()` session state.
+///
+/// The pooled backend connection deliberately reports a *different* id than
+/// the transaction that performed the insert, which is what a concurrent
+/// insert on another pool connection looks like from the caller's side.
+#[derive(Debug, Clone, Default)]
+struct UnpinnedMysqlBackend {
+    state: std::sync::Arc<std::sync::Mutex<MockMysqlState>>,
+}
+
+#[derive(Debug, Default)]
+struct MockMysqlState {
+    rows: Vec<(i64, String)>,
+    backend_insert_id: Option<String>,
+    tx_insert_id: Option<String>,
+    backend_scalar_calls: usize,
+    tx_scalar_calls: usize,
+    committed: bool,
+}
+
+impl MockMysqlState {
+    fn insert(&mut self, title: &str) -> i64 {
+        let id = self.rows.len() as i64 + 1;
+        self.rows.push((id, title.to_string()));
+        id
+    }
+
+    fn row(&self, id: i64) -> Option<DbRow> {
+        let (id, title) = self.rows.iter().find(|(row_id, _)| *row_id == id)?;
+        Some(DbRow::new(
+            ["id", "title", "views", "published_at"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            vec![
+                DbValue::Int(*id),
+                DbValue::Text(title.clone()),
+                DbValue::Int(0),
+                DbValue::Null,
+            ],
+        ))
+    }
+}
+
+fn title_param(params: &[DbValue]) -> String {
+    params
+        .iter()
+        .find_map(|value| match value {
+            DbValue::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+struct MockMysqlTx {
+    state: std::sync::Arc<std::sync::Mutex<MockMysqlState>>,
+}
+
+impl rume_data::persistence::backend::DatabaseTransaction for MockMysqlTx {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::MySql
+    }
+
+    fn execute_params(
+        &self,
+        _statement: &str,
+        params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<u64, PersistenceError>> {
+        let title = title_param(params);
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut state = state.lock().unwrap();
+            let id = state.insert(&title);
+            state.tx_insert_id = Some(id.to_string());
+            Ok(1)
+        })
+    }
+
+    fn query_scalar_params(
+        &self,
+        _query: &str,
+        _params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Option<String>, PersistenceError>>
+    {
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut state = state.lock().unwrap();
+            state.tx_scalar_calls += 1;
+            Ok(state.tx_insert_id.clone())
+        })
+    }
+
+    fn fetch_all(
+        &self,
+        _statement: &str,
+        _params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Vec<DbRow>, PersistenceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_optional(
+        &self,
+        _statement: &str,
+        params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Option<DbRow>, PersistenceError>>
+    {
+        let id = params.iter().find_map(|value| match value {
+            DbValue::Text(text) => text.parse::<i64>().ok(),
+            DbValue::Int(id) => Some(*id),
+            _ => None,
+        });
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let state = state.lock().unwrap();
+            Ok(id.and_then(|id| state.row(id)))
+        })
+    }
+
+    fn commit(
+        &self,
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<(), PersistenceError>> {
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            state.lock().unwrap().committed = true;
+            Ok(())
+        })
+    }
+
+    fn rollback(
+        &self,
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<(), PersistenceError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl DatabaseBackend for UnpinnedMysqlBackend {
+    type Transaction = MockMysqlTx;
+
+    fn ping(&self) -> rume_data::persistence::backend::BoxFuture<'_, Result<(), PersistenceError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute_params(
+        &self,
+        _statement: &str,
+        params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<u64, PersistenceError>> {
+        let title = title_param(params);
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut state = state.lock().unwrap();
+            state.insert(&title);
+            // Another concurrent insert owns this connection's session id.
+            state.backend_insert_id = Some("999".to_string());
+            Ok(1)
+        })
+    }
+
+    fn query_scalar_params(
+        &self,
+        _query: &str,
+        _params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Option<String>, PersistenceError>>
+    {
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut state = state.lock().unwrap();
+            state.backend_scalar_calls += 1;
+            Ok(state.backend_insert_id.clone())
+        })
+    }
+
+    fn fetch_all(
+        &self,
+        _statement: &str,
+        _params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Vec<DbRow>, PersistenceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_optional(
+        &self,
+        _statement: &str,
+        _params: &[DbValue],
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Option<DbRow>, PersistenceError>>
+    {
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move {
+            let state = state.lock().unwrap();
+            // The foreign row the old unpinned path would have hydrated.
+            Ok(state.row(999))
+        })
+    }
+
+    fn begin_transaction(
+        &self,
+    ) -> rume_data::persistence::backend::BoxFuture<'_, Result<Self::Transaction, PersistenceError>>
+    {
+        let state = std::sync::Arc::clone(&self.state);
+        Box::pin(async move { Ok(MockMysqlTx { state }) })
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::MySql
+    }
+}
+
+#[tokio::test]
+async fn mysql_insert_reads_last_insert_id_from_the_inserting_connection() {
+    let backend = UnpinnedMysqlBackend::default();
+    let created = ModelCreate::<Post>::new(["title"])
+        .set("title", "mine")
+        .execute(&backend)
+        .await
+        .expect("insert");
+
+    assert_eq!(created.id, 1, "must not hydrate the foreign row");
+    assert_eq!(created.title, "mine");
+
+    let state = backend.state.lock().unwrap();
+    assert_eq!(
+        state.backend_scalar_calls, 0,
+        "LAST_INSERT_ID() must run on the pinned transaction, not a pooled connection"
+    );
+    assert_eq!(state.tx_scalar_calls, 1);
+    assert!(state.committed);
+}
