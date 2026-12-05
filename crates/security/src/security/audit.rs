@@ -215,3 +215,38 @@ impl<B: DatabaseBackend> AuditLogger for SqlAuditLogger<B> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rume_data::persistence::{DatabaseBackend, SqliteBackend};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn secret_metadata_is_redacted_before_it_is_stored() {
+        let backend = SqliteBackend::in_memory().await.expect("sqlite");
+        let logger = SqlAuditLogger::from_migrated(backend.clone())
+            .await
+            .expect("migrate");
+
+        let mut record = AuditRecord::new("auth.login", "session", AuditStatus::Success);
+        record.metadata.insert("password".into(), "hunter2".into());
+        record
+            .metadata
+            .insert("api_key".into(), "sk_live_123".into());
+        record.metadata.insert("route".into(), "/login".into());
+        logger.record(record).await.expect("record");
+
+        let stored: String = backend
+            .query_scalar("SELECT metadata FROM rume_audit_log LIMIT 1")
+            .await
+            .expect("query")
+            .expect("row");
+        assert!(!stored.contains("hunter2"), "password leaked: {stored}");
+        assert!(!stored.contains("sk_live_123"), "api key leaked: {stored}");
+        assert!(
+            stored.contains("/login"),
+            "non-secret metadata lost: {stored}"
+        );
+    }
+}
