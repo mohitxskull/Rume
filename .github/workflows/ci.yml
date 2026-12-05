@@ -145,6 +145,16 @@ jobs:
           - args: "-p rume-crash -p xtask"
             name: "rume-crash & xtask"
             features: ""
+          # The container-backed suites run serially in their own profile:
+          # nextest executes each test in a separate process, so the shared
+          # `OnceCell` containers are re-created per test and must not compete
+          # for Docker/host resources. All backends are covered here, so the
+          # feature-isolated entries above can skip the containers target.
+          - args: "-p rume"
+            name: "rume containers (serialized, all backends)"
+            features: "--all-features"
+            targets: "--test containers"
+            profile: "containers"
     services:
       postgres:
         image: postgres:16-alpine
@@ -186,10 +196,15 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain || 'stable' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: nextest
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Build and test ${{ matrix.name }}
-        run: cargo test ${{ matrix.args }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }}
+      - name: Run ${{ matrix.name }}
+        # `cargo test` treats a target with no tests as success; nextest defaults
+        # to failing in that case, so keep the old behavior but surface a warning.
+        run: cargo nextest run ${{ matrix.args }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }} --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/workbench
           REDIS_URL: redis://localhost:6379

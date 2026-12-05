@@ -52,3 +52,7 @@ pub mod tenant_isolation;
 #[path = "containers/milestone_d.rs"]
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redis"))]
 pub mod milestone_d;
+
+#[path = "containers/realtime_fanout.rs"]
+#[cfg(feature = "redis")]
+pub mod realtime_fanout;

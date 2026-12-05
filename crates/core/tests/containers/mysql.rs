@@ -910,3 +910,338 @@ async fn test_mysql_security_sql_stores_conformance() {
     let (_node, backend, _config) = start_mysql_node().await;
     crate::common::security_stores::run_security_store_conformance(Arc::new(backend)).await;
 }
+
+#[tokio::test]
+async fn test_mysql_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_isolation() {
+    use std::time::Duration;
+
+    use rume::webhooks::{
+        SqlWebhookDeliveryStore, WebhookDeliveryRecord, WebhookDeliveryStatus, WebhookDeliveryStore,
+    };
+
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, _config) = start_mysql_node().await;
+    let store = SqlWebhookDeliveryStore::from_migrated(Arc::new(backend.clone()))
+        .await
+        .expect("webhook schema");
+
+    let at = |secs: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).unwrap();
+    // Why: MySQL stores `payload` as JSON and canonicalizes it on read, so keep the
+    // payload canonical to make record round-trips comparable field-for-field.
+    let record = |id: &str, endpoint: &str, next: i64, created: i64| WebhookDeliveryRecord {
+        id: id.to_string(),
+        endpoint_id: endpoint.to_string(),
+        event_type: "invoice.paid".to_string(),
+        payload: "{}".to_string(),
+        status: WebhookDeliveryStatus::Pending,
+        attempt: 0,
+        next_attempt_at: Some(at(next)),
+        last_response: None,
+        created_at: at(created),
+        updated_at: at(created),
+    };
+
+    let wh1 = record("wh-1", "ep-a", 900, 1_000);
+    let wh2 = record("wh-2", "ep-a", 950, 1_001);
+    let future = record("wh-future", "ep-a", 5_000, 1_002);
+    let wh_b = record("wh-b", "ep-b", 900, 1_003);
+    for item in [wh1.clone(), wh2.clone(), future.clone(), wh_b.clone()] {
+        store.upsert(item).await.expect("seed delivery");
+    }
+
+    // Get round-trips every persisted field.
+    assert_eq!(
+        store.get("wh-1").await.expect("get wh-1"),
+        Some(wh1.clone())
+    );
+    assert_eq!(store.get("missing").await.expect("get missing"), None);
+
+    // Endpoint-scoped listing never leaks across endpoints.
+    let ep_a: Vec<String> = store
+        .list_by_endpoint("ep-a")
+        .await
+        .expect("list ep-a")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ep_a, vec!["wh-1", "wh-2", "wh-future"]);
+    let ep_b: Vec<String> = store
+        .list_by_endpoint("ep-b")
+        .await
+        .expect("list ep-b")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ep_b, vec!["wh-b"]);
+
+    // Only pending records due at or before `now` are listed.
+    let due: Vec<String> = store
+        .list_due(at(1_000), 10)
+        .await
+        .expect("list due")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(due, vec!["wh-1", "wh-2", "wh-b"]);
+
+    // Claim leases the two oldest due records and moves them InFlight.
+    let claimed = store
+        .claim_due(at(1_000), 2, Duration::from_secs(30))
+        .await
+        .expect("claim due");
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed[0].id, "wh-1");
+    assert_eq!(claimed[1].id, "wh-2");
+    for item in &claimed {
+        assert_eq!(item.status, WebhookDeliveryStatus::InFlight);
+        assert_eq!(item.next_attempt_at, Some(at(1_030)));
+    }
+
+    // A live claim is no longer listed as due.
+    let due_after_claim: Vec<String> = store
+        .list_due(at(1_000), 10)
+        .await
+        .expect("list due after claim")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(due_after_claim, vec!["wh-b"]);
+
+    // Completing with the matching lease succeeds exactly once.
+    let mut done = claimed[1].clone();
+    let lease = done.next_attempt_at;
+    done.status = WebhookDeliveryStatus::Delivered;
+    done.attempt = 1;
+    done.next_attempt_at = None;
+    done.last_response = Some("HTTP 200".into());
+    done.updated_at = at(1_005);
+    assert!(
+        store
+            .complete_delivery(done.clone(), lease)
+            .await
+            .expect("complete delivered"),
+        "matching lease must finalize the record"
+    );
+    assert!(
+        !store
+            .complete_delivery(done, lease)
+            .await
+            .expect("complete delivered again"),
+        "a finalized record is no longer InFlight"
+    );
+
+    // Expire wh-1's lease directly in storage, then reclaim it at a later `now`.
+    backend
+        .execute(
+            "UPDATE rume_webhook_deliveries \
+             SET next_attempt_at = CAST('1970-01-01 00:08:20.000000' AS DATETIME(6)) \
+             WHERE id = 'wh-1'",
+        )
+        .await
+        .expect("expire wh-1 lease");
+
+    let reclaimed = store
+        .claim_due(at(1_100), 1, Duration::from_secs(30))
+        .await
+        .expect("reclaim expired lease");
+    assert_eq!(reclaimed.len(), 1);
+    let mut reclaimed = reclaimed.into_iter().next().unwrap();
+    assert_eq!(reclaimed.id, "wh-1");
+    let fresh_lease = reclaimed.next_attempt_at;
+    assert_eq!(fresh_lease, Some(at(1_130)));
+
+    // The stale worker's old lease can no longer overwrite the reclaimed claim.
+    let mut stale = reclaimed.clone();
+    stale.status = WebhookDeliveryStatus::Pending;
+    stale.attempt = 1;
+    stale.next_attempt_at = Some(at(1_330));
+    stale.last_response = Some("HTTP 500".into());
+    assert!(
+        !store
+            .complete_delivery(stale, Some(at(1_030)))
+            .await
+            .expect("stale complete"),
+        "a superseded lease must not overwrite the active claim"
+    );
+
+    reclaimed.status = WebhookDeliveryStatus::Delivered;
+    reclaimed.attempt = 1;
+    reclaimed.next_attempt_at = None;
+    reclaimed.last_response = Some("HTTP 200".into());
+    reclaimed.updated_at = at(1_105);
+    assert!(
+        store
+            .complete_delivery(reclaimed, fresh_lease)
+            .await
+            .expect("complete reclaimed"),
+        "the active lease must finalize the reclaimed record"
+    );
+    assert_eq!(
+        store
+            .get("wh-1")
+            .await
+            .expect("get wh-1 final")
+            .expect("wh-1 exists")
+            .status,
+        WebhookDeliveryStatus::Delivered
+    );
+}
+
+#[tokio::test]
+async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolation() {
+    use std::time::Duration;
+
+    use rume_foundation::time::{TestClock, scope};
+    use rume_realtime::broadcast::{
+        Member, PresenceError, PresenceStore, SqlPresenceStore, presence_migration,
+    };
+    use serde_json::json;
+
+    let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
+    let (_node, backend, _config) = start_mysql_node().await;
+    Migrator::new()
+        .add_migration(presence_migration(rume::persistence::SqlDialect::MySql))
+        .run_pending_backend(&backend)
+        .await
+        .expect("apply presence migration");
+
+    let store = SqlPresenceStore::new(backend.clone()).with_default_ttl(Duration::from_secs(30));
+
+    // Why: drive a scoped TestClock instead of sleeping, and backdate rows with
+    // direct SQL where the expiry must be observed by the lazy prune path.
+    let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+    scope(clock.clone(), async {
+        store
+            .join(
+                "acme",
+                "presence-teams.7",
+                Member::new("user-1", json!({ "name": "A" })),
+            )
+            .await
+            .expect("join acme");
+        store
+            .join(
+                "other",
+                "presence-teams.7",
+                Member::new("user-2", json!({ "name": "B" })),
+            )
+            .await
+            .expect("join other tenant");
+        store
+            .join("acme", "presence-teams.8", Member::new("user-3", json!({})))
+            .await
+            .expect("join other channel");
+
+        assert_eq!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("acme members"),
+            vec![Member::new("user-1", json!({ "name": "A" }))],
+            "members must be scoped to tenant and channel"
+        );
+        assert_eq!(
+            store
+                .members("other", "presence-teams.7")
+                .await
+                .expect("other tenant members"),
+            vec![Member::new("user-2", json!({ "name": "B" }))]
+        );
+        assert_eq!(
+            store
+                .members("acme", "presence-teams.8")
+                .await
+                .expect("other channel members"),
+            vec![Member::new("user-3", json!({}))]
+        );
+
+        // Re-join replaces the stored payload for the same member.
+        store
+            .join(
+                "acme",
+                "presence-teams.7",
+                Member::new("user-1", json!({ "name": "A", "version": 2 })),
+            )
+            .await
+            .expect("rejoin");
+        assert_eq!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("members after rejoin"),
+            vec![Member::new("user-1", json!({ "name": "A", "version": 2 }))]
+        );
+
+        // Heartbeat extends the TTL beyond the original expiry.
+        clock.advance(Duration::from_secs(20));
+        store
+            .heartbeat(
+                "acme",
+                "presence-teams.7",
+                "user-1",
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("heartbeat");
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("members after heartbeat")
+                .len(),
+            1,
+            "heartbeat must extend the member beyond the original TTL"
+        );
+
+        // Backdate the row: the next read prunes it and heartbeat reports NotJoined.
+        backend
+            .execute(
+                "UPDATE rume_presence_members SET expires_at = 0 \
+                 WHERE tenant_id = 'acme' AND channel = 'presence-teams.7' \
+                 AND member_id = 'user-1'",
+            )
+            .await
+            .expect("backdate presence expiry");
+        assert!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("expired members")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .heartbeat(
+                    "acme",
+                    "presence-teams.7",
+                    "user-1",
+                    Duration::from_secs(30),
+                )
+                .await,
+            Err(PresenceError::NotJoined)
+        );
+
+        // Leave is idempotent.
+        store
+            .leave("acme", "presence-teams.8", "user-3")
+            .await
+            .expect("leave");
+        store
+            .leave("acme", "presence-teams.8", "user-3")
+            .await
+            .expect("idempotent leave");
+        assert!(
+            store
+                .members("acme", "presence-teams.8")
+                .await
+                .expect("members after leave")
+                .is_empty()
+        );
+
+        // At t+40s the remaining member (joined at t0 with a 30s TTL) is expired.
+        assert_eq!(store.purge_expired().await.expect("purge"), 1);
+        assert_eq!(store.purge_expired().await.expect("second purge"), 0);
+    })
+    .await;
+}
