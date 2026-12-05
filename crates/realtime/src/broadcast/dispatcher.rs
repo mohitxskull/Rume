@@ -721,7 +721,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use rume_foundation::time::monotonic_now;
 
     use rume_messaging::jobs::{Job, JobContext, JobError, JobHandler, JobQueue, QueuedJob};
     use rume_messaging::pubsub::{PubSub, PubSubError, PubSubSubscription};
@@ -1048,7 +1050,7 @@ mod tests {
                 tenant_id: job.tenant_id,
                 assigned_worker: None,
                 lease_token: None,
-                available_at: Instant::now() + delay,
+                available_at: monotonic_now() + delay,
                 lease_duration: Duration::from_secs(60),
                 trace_context: job.trace_context,
             });

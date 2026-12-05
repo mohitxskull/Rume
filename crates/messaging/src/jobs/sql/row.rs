@@ -1,8 +1,9 @@
 //! [`DbRow`] decoding shared by every SQL job queue operation.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rume_data::persistence::{DbRow, FromDbValue};
+use rume_foundation::time::monotonic_now;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::QueuedJob;
@@ -25,7 +26,7 @@ pub(super) struct RowOverrides {
     /// PostgreSQL falls back to decoding `trace_context` by name when the
     /// positional column cannot be decoded.
     pub(super) trace_fallback: bool,
-    /// PostgreSQL's dead-letter listing historically reported `Instant::now()`
+    /// PostgreSQL's dead-letter listing historically reported `monotonic_now()`
     /// instead of reconstructing the row's `available_at`.
     pub(super) available_at_now: bool,
 }
@@ -101,9 +102,9 @@ pub(super) fn parse_queued_row(
 
     let now = current_epoch_millis();
     let available_at = if overrides.available_at_now || available_at_ms <= now {
-        Instant::now()
+        monotonic_now()
     } else {
-        Instant::now() + Duration::from_millis((available_at_ms - now).max(0) as u64)
+        monotonic_now() + Duration::from_millis((available_at_ms - now).max(0) as u64)
     };
 
     Ok(QueuedJob {

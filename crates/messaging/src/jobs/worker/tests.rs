@@ -5,6 +5,8 @@ use crate::jobs::retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+use rume_foundation::time::monotonic_now;
 use tokio::sync::{Mutex, mpsc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,7 +182,7 @@ async fn worker_drain_while_dequeue_blocked_does_not_start_job_and_defers_withou
         tenant_id: None,
         assigned_worker: None,
         lease_token: None,
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_secs(10),
         trace_context: None,
     };
@@ -465,7 +467,7 @@ async fn test_worker_heartbeat_loss_routes_to_dlq() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -556,7 +558,7 @@ async fn test_idempotency_store_acquisition_failure_fails_closed_and_nacks() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -688,7 +690,7 @@ async fn test_worker_idempotency_renewal_failure_routes_to_dlq() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -783,7 +785,7 @@ async fn test_worker_default_unsupported_idempotency_renewal_routes_to_dlq() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -1090,7 +1092,7 @@ async fn test_worker_retryable_failure_releases_idempotency_lock_before_nack() {
         tenant_id: Some("tenant-a".into()),
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_secs(60),
         trace_context: None,
     };
@@ -1265,7 +1267,7 @@ async fn test_worker_lease_lost_releases_only_after_dead_letter_succeeds() {
         tenant_id: None,
         assigned_worker: Some("w1".into()),
         lease_token: Some("tok-1".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -1315,7 +1317,7 @@ async fn test_worker_lease_lost_releases_only_after_dead_letter_succeeds() {
         tenant_id: None,
         assigned_worker: Some("w1".into()),
         lease_token: Some("tok-2".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
     };
@@ -1491,7 +1493,7 @@ async fn test_worker_keeps_heartbeat_active_until_nack_completes_on_slow_release
         tenant_id: None,
         assigned_worker: Some("w1".into()),
         lease_token: Some("tok-slow".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(45),
         trace_context: None,
     };
@@ -1658,7 +1660,7 @@ async fn test_worker_in_progress_idempotency_defers_without_burning_retry_budget
         tenant_id: None,
         assigned_worker: Some("w1".into()),
         lease_token: Some("tok-defer".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_secs(60),
         trace_context: None,
     };
@@ -1828,7 +1830,7 @@ async fn worker_fast_completing_job_never_leaks_abort_handle() {
             tenant_id: None,
             assigned_worker: None,
             lease_token: None,
-            available_at: Instant::now(),
+            available_at: monotonic_now(),
             lease_duration: Duration::from_secs(30),
             trace_context: None,
         });
@@ -1846,7 +1848,7 @@ async fn worker_fast_completing_job_never_leaks_abort_handle() {
         tenant_id: None,
         assigned_worker: None,
         lease_token: None,
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_secs(30),
         trace_context: None,
     });
@@ -2018,7 +2020,7 @@ async fn in_flight_idempotency_loss_before_ack_routes_to_dead_letter() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-gated".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(60),
         trace_context: None,
     };
@@ -2210,7 +2212,7 @@ async fn stalled_heartbeat_renewal_times_out_and_does_not_hang_finalization() {
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
         lease_token: Some("token-stalled".into()),
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_millis(60),
         trace_context: None,
     };
@@ -2532,7 +2534,7 @@ async fn job_worker_enforces_per_queue_concurrency_cap() {
             tenant_id: None,
             assigned_worker: None,
             lease_token: None,
-            available_at: Instant::now(),
+            available_at: monotonic_now(),
             lease_duration: Duration::from_secs(30),
             trace_context: None,
         })
@@ -2727,7 +2729,7 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
         tenant_id: None,
         assigned_worker: None,
         lease_token: None,
-        available_at: Instant::now(),
+        available_at: monotonic_now(),
         lease_duration: Duration::from_secs(30),
         trace_context: None,
     };

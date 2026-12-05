@@ -102,7 +102,7 @@ mod tests {
                     tenant_id: None,
                     assigned_worker: None,
                     lease_token: None,
-                    available_at: std::time::Instant::now(),
+                    available_at: rume_foundation::time::monotonic_now(),
                     lease_duration: std::time::Duration::from_secs(30),
                     trace_context: job_ctx.trace_context,
                 };
