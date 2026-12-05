@@ -309,7 +309,7 @@ mod tests {
                 .try_with_prefix("myapp:sess:")
                 .expect("valid prefix"),
             RedisSessionStore::new(pool)
-                .try_with_prefix("ns:{custom-slot}:sess:")
+                .try_with_prefix("{custom-slot}:")
                 .expect("valid prefix"),
         ] {
             let k1 = store.key("old-session-id-1");

@@ -110,6 +110,13 @@ impl RedisSagaStore {
         self
     }
 
+    /// Configures a custom key prefix, validating it as a [`RedisNamespace`].
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, SagaError> {
+        self.namespace =
+            RedisNamespace::from_prefixed(prefix).map_err(|err| storage_err(None, err))?;
+        Ok(self)
+    }
+
     /// Sets the execution claim lease TTL.
     pub fn with_claim_ttl(mut self, ttl: Duration) -> Self {
         self.claim_ttl = ttl;
@@ -414,6 +421,21 @@ mod tests {
         let custom = RedisSagaStore::new(pool)
             .with_namespace(RedisNamespace::new("app:saga").expect("namespace"));
         assert_eq!(custom.record_key("s1"), "{app:saga}:record:s1");
+    }
+
+    #[test]
+    fn try_with_prefix_validates_the_namespace() {
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
+        let store = RedisSagaStore::new(pool.clone())
+            .try_with_prefix("{app:saga}:")
+            .expect("valid prefix");
+        assert_eq!(store.record_key("s1"), "{app:saga}:record:s1");
+
+        assert!(
+            RedisSagaStore::new(pool)
+                .try_with_prefix("{app:saga}:extra")
+                .is_err()
+        );
     }
 
     #[test]

@@ -187,16 +187,25 @@ impl RedisNamespace {
 
     /// Creates a namespace from an existing key prefix.
     ///
-    /// If the prefix already contains a non-empty `{tag}`, that tag becomes the
-    /// namespace so legacy `{rume:cache}:`-style prefixes keep their exact key
-    /// format. Otherwise a trailing `:` is trimmed and the remainder validated.
+    /// When the prefix already contains a non-empty `{tag}`, the prefix must be
+    /// exactly `{tag}` or `{tag}:` and that tag becomes the namespace, so legacy
+    /// `{rume:cache}:`-style prefixes keep their exact key format. Text outside
+    /// the tag is rejected instead of silently dropped. Without a tag, a
+    /// trailing `:` is trimmed and the remainder validated.
     pub fn from_prefixed(prefix: impl Into<String>) -> Result<Self, RedisError> {
         let raw = prefix.into();
         if let Some(open) = raw.find('{')
             && let Some(close_rel) = raw[open + 1..].find('}')
             && close_rel > 0
         {
-            let tag = &raw[open + 1..open + 1 + close_rel];
+            let close = open + 1 + close_rel;
+            let tag = &raw[open + 1..close];
+            let rest = &raw[close + 1..];
+            if !raw[..open].is_empty() || !(rest.is_empty() || rest == ":") {
+                return Err(RedisError::Namespace(
+                    "prefixed Redis namespace must be exactly '{tag}' or '{tag}:'".into(),
+                ));
+            }
             return Self::new(tag);
         }
         Self::new(raw)
@@ -368,6 +377,35 @@ mod tests {
             RedisNamespace::new("rume:cache:").unwrap().prefix(),
             "rume:cache"
         );
+    }
+
+    #[test]
+    fn from_prefixed_accepts_exactly_a_tag_or_tag_with_colon() {
+        assert_eq!(
+            RedisNamespace::from_prefixed("{rume:cache}")
+                .unwrap()
+                .prefix(),
+            "rume:cache"
+        );
+        assert_eq!(
+            RedisNamespace::from_prefixed("{rume:cache}:")
+                .unwrap()
+                .prefix(),
+            "rume:cache"
+        );
+        assert_eq!(
+            RedisNamespace::from_prefixed("rume:cache:")
+                .unwrap()
+                .prefix(),
+            "rume:cache"
+        );
+
+        // Text outside the tag would be silently dropped, so it is rejected.
+        assert!(RedisNamespace::from_prefixed("garbage{rume:cache}").is_err());
+        assert!(RedisNamespace::from_prefixed("{rume:cache}:suffix").is_err());
+        assert!(RedisNamespace::from_prefixed("pre{rume:cache}:post").is_err());
+        assert!(RedisNamespace::from_prefixed("{}").is_err());
+        assert!(RedisNamespace::from_prefixed("{rume:cache").is_err());
     }
 
     #[test]
