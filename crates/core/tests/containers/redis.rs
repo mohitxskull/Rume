@@ -1057,3 +1057,79 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() {
+    let (_container, redis) = setup_redis_backend().await;
+    let memory = rume::cache::InMemoryCacheBackend::new();
+    let keys = ["a", "b", "c", "d", "e"];
+    let tags = ["x", "y"];
+
+    // Deterministic LCG: the same sequence runs on every machine.
+    let mut seed = 0x5eed_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    for step in 0..200 {
+        let key = keys[(next() % keys.len() as u64) as usize];
+        let value = format!("v{}", next() % 97).into_bytes();
+        let tag = tags[(next() % tags.len() as u64) as usize];
+        match next() % 8 {
+            0 => {
+                redis.set(key, value.clone(), None).await.unwrap();
+                memory.set(key, value, None).await.unwrap();
+            }
+            1 => {
+                redis
+                    .set_with_tags(key, value.clone(), &[tag], None)
+                    .await
+                    .unwrap();
+                memory
+                    .set_with_tags(key, value, &[tag], None)
+                    .await
+                    .unwrap();
+            }
+            2 => assert_eq!(
+                redis.get(key).await.unwrap(),
+                memory.get(key).await.unwrap()
+            ),
+            3 => assert_eq!(
+                redis.exists(key).await.unwrap(),
+                memory.exists(key).await.unwrap()
+            ),
+            4 => assert_eq!(
+                redis.delete(key).await.unwrap(),
+                memory.delete(key).await.unwrap()
+            ),
+            5 => {
+                let mut a = redis.invalidate_tag_keys(tag).await.unwrap();
+                let mut b = memory.invalidate_tag_keys(tag).await.unwrap();
+                a.sort();
+                b.sort();
+                assert_eq!(a, b, "tag invalidation diverged at step {step}");
+            }
+            6 => {
+                redis.clear_prefix(key).await.unwrap();
+                memory.clear_prefix(key).await.unwrap();
+            }
+            _ => {
+                assert_eq!(
+                    redis.invalidate_tag(tag).await.unwrap(),
+                    memory.invalidate_tag(tag).await.unwrap()
+                );
+            }
+        }
+
+        for k in keys {
+            assert_eq!(
+                redis.get(k).await.unwrap(),
+                memory.get(k).await.unwrap(),
+                "backends diverged for key {k:?} at step {step}"
+            );
+        }
+    }
+}
