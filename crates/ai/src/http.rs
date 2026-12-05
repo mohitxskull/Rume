@@ -185,6 +185,7 @@ impl HttpTransportConfig {
         let state = HttpState {
             server,
             auth: self.auth.clone(),
+            allow_remote: self.allow_remote,
         };
         Router::new()
             .route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
@@ -216,6 +217,7 @@ impl HttpTransportConfig {
 struct HttpState {
     server: Arc<McpServer>,
     auth: HttpAuth,
+    allow_remote: bool,
 }
 
 /// Bearer-auth middleware for every HTTP request.
@@ -226,7 +228,9 @@ async fn authenticate(
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let response = if authorized(&state.auth, request.headers()) {
+    let response = if let Some(rejection) = reject_cross_origin(&state, request.headers()) {
+        rejection
+    } else if authorized(&state.auth, request.headers()) {
         next.run(request).await
     } else {
         unauthorized()
@@ -236,6 +240,62 @@ async fn authenticate(
         response.status().as_u16()
     );
     response
+}
+
+/// Rejects cross-origin browser requests (DNS rebinding) before auth.
+///
+/// A loopback-bound server must only see loopback `Host` values, and any
+/// `Origin` must be same-origin with the `Host` that reached us.
+fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if !state.allow_remote
+        && let Some(host) = host
+        && !is_loopback_host(host)
+    {
+        return Some(StatusCode::FORBIDDEN.into_response());
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        let Some(host) = host else {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        };
+        if !origin_matches_host(origin, host) {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+    }
+    None
+}
+
+fn host_without_port(value: &str) -> &str {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    value
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(value)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host_without_port(host).trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let origin_host = authority.split('/').next().unwrap_or(authority);
+    host_without_port(origin_host).eq_ignore_ascii_case(host_without_port(host))
 }
 
 fn authorized(auth: &HttpAuth, headers: &HeaderMap) -> bool {
@@ -259,15 +319,13 @@ fn unauthorized() -> Response {
 }
 
 async fn post_mcp(State(state): State<HttpState>, headers: HeaderMap, body: Body) -> Response {
-    if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
-        let is_json = content_type
-            .to_str()
-            .ok()
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-        if !is_json {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
 
     let bytes = match axum::body::to_bytes(body, MAX_HTTP_REQUEST_BYTES).await {
@@ -536,6 +594,58 @@ mod tests {
         assert_eq!(body["jsonrpc"], "2.0");
         assert_eq!(body["id"], Value::Null);
         assert_eq!(body["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn post_rejects_cross_origin_and_non_loopback_hosts() {
+        let app = app(&config(None));
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // DNS rebinding: a browser-visible non-loopback Host reaches a loopback bind.
+        let mut rebound = post(ping);
+        rebound
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("evil.example:9401"));
+        assert_eq!(send(&app, rebound).await.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin page posting to the loopback server.
+        let mut cross_origin = post(ping);
+        cross_origin
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:9401"));
+        cross_origin.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert_eq!(
+            send(&app, cross_origin).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Same-origin requests keep working.
+        let mut same_origin = post(ping);
+        same_origin
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:9401"));
+        same_origin.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9401"),
+        );
+        assert_eq!(send(&app, same_origin).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn post_requires_a_json_content_type() {
+        let app = app(&config(None));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .expect("request");
+        assert_eq!(
+            send(&app, request).await.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
     }
 
     #[tokio::test]

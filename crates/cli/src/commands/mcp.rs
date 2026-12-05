@@ -10,7 +10,7 @@
 //! corrupt the MCP stream.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rume_ai::{
@@ -85,6 +85,7 @@ pub async fn run(
         snapshot,
         Box::new(CliHostTools {
             bin: bin.map(str::to_string),
+            project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }),
     )
     .with_mutations(mutations);
@@ -175,6 +176,7 @@ where
 /// Host tools backed by the same code paths as the CLI commands.
 struct CliHostTools {
     bin: Option<String>,
+    project_root: PathBuf,
 }
 
 impl HostTools for CliHostTools {
@@ -184,7 +186,25 @@ impl HostTools for CliHostTools {
             let dialect = lint_dialect_from_name(args.dialect.as_deref());
             let production = args.production.unwrap_or(false);
 
-            match sql_check::lint_path(Path::new(&path), dialect) {
+            // Why: the MCP host must not read arbitrary files on the machine.
+            // Resolve symlinks and confine the target to the project root.
+            let root = self
+                .project_root
+                .canonicalize()
+                .map_err(|err| format!("cannot resolve project root: {err}"))?;
+            let resolved = Path::new(&path)
+                .canonicalize()
+                .map_err(|err| format!("cannot resolve SQL path '{path}': {err}"))?;
+            if !resolved.starts_with(&root) {
+                return Err("SQL path escapes the project root".to_string());
+            }
+            if resolved.is_file()
+                && resolved.extension().and_then(|ext| ext.to_str()) != Some("sql")
+            {
+                return Err("only .sql files can be checked".to_string());
+            }
+
+            match sql_check::lint_path(&resolved, dialect) {
                 Ok(findings) => {
                     let mut findings_out = Vec::new();
                     for (file, lint) in findings {
@@ -454,5 +474,67 @@ mod tests {
         assert!(truncated.contains("[truncated 3 bytes]"));
         assert!(truncated.starts_with('a'));
         assert!(!truncated.contains('€'));
+    }
+
+    #[tokio::test]
+    async fn sql_check_host_tool_confines_paths_to_the_project_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let canary = outside.path().join("canary.sql");
+        std::fs::write(&canary, "SELECT 1;").expect("canary");
+        std::fs::create_dir_all(root.path().join("sql")).expect("sql dir");
+        let tools = CliHostTools {
+            bin: None,
+            project_root: root.path().to_path_buf(),
+        };
+
+        let escaped = tools
+            .sql_check(&SqlCheckArgs {
+                path: Some(canary.display().to_string()),
+                dialect: None,
+                production: None,
+            })
+            .await
+            .expect_err("a path outside the project root must be rejected");
+        assert!(escaped.contains("escapes the project root"), "{escaped}");
+        assert!(
+            !escaped.contains("SELECT 1"),
+            "canary content must not leak"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canary, root.path().join("linked.sql")).expect("symlink");
+            let via_link = tools
+                .sql_check(&SqlCheckArgs {
+                    path: Some(root.path().join("linked.sql").display().to_string()),
+                    dialect: None,
+                    production: None,
+                })
+                .await
+                .expect_err("a symlink escaping the project root must be rejected");
+            assert!(via_link.contains("escapes the project root"), "{via_link}");
+        }
+
+        let not_sql = root.path().join("notes.txt");
+        std::fs::write(&not_sql, "not sql").expect("notes");
+        let err = tools
+            .sql_check(&SqlCheckArgs {
+                path: Some(not_sql.display().to_string()),
+                dialect: None,
+                production: None,
+            })
+            .await
+            .expect_err("non-SQL files must be rejected");
+        assert!(err.contains("only .sql"), "{err}");
+
+        tools
+            .sql_check(&SqlCheckArgs {
+                path: Some(root.path().join("sql").display().to_string()),
+                dialect: None,
+                production: None,
+            })
+            .await
+            .expect("a directory inside the project root is allowed");
     }
 }
