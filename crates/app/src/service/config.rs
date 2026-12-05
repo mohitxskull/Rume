@@ -384,6 +384,13 @@ impl ServiceRegistry {
     }
 }
 
+fn invalid_config(key: &str, err: impl std::fmt::Display) -> ServiceConfigError {
+    ServiceConfigError::InvalidValue {
+        key: key.to_string(),
+        message: err.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,12 +583,5 @@ max_attempts = 2
             )
             .expect_err("duplicate");
         assert!(matches!(err, ServiceError::Duplicate { .. }));
-    }
-}
-
-fn invalid_config(key: &str, err: impl std::fmt::Display) -> ServiceConfigError {
-    ServiceConfigError::InvalidValue {
-        key: key.to_string(),
-        message: err.to_string(),
     }
 }

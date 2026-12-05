@@ -479,8 +479,12 @@ where
     config_defaults: Vec<PackageConfigDefault>,
     service_error: Option<ServiceError>,
     package_error: Option<PackageError>,
-    _state: std::marker::PhantomData<fn() -> (E, C, S)>,
+    _state: StateMarker<E, C, S>,
 }
+
+/// Keeps the generic parameters of [`PackageState`] constrained without
+/// storing any value of them (invariant in `E`, `C`, and `S`).
+type StateMarker<E, C, S> = std::marker::PhantomData<fn() -> (E, C, S)>;
 
 /// Optional operational, development, realtime, and OpenAPI surfaces.
 struct SurfaceConfig {

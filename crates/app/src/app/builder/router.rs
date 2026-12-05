@@ -8,6 +8,7 @@ use super::{
     TransportConfig,
 };
 use crate::app::context::AppContext;
+#[cfg(feature = "static-embed")]
 use crate::package::PackageError;
 use rume_http::routing::RouteRegistry;
 use std::sync::Arc;

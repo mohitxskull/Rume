@@ -83,10 +83,9 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect in-memory sqlite");
-        let queue = SqliteJobQueue::connect_and_migrate(pool)
+        SqliteJobQueue::connect_and_migrate(pool)
             .await
-            .expect("init_schema");
-        queue
+            .expect("init_schema")
     }
 
     #[tokio::test]

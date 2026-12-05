@@ -103,8 +103,6 @@ impl AbacPolicy for AnyOfPolicy {
     }
 }
 
-/// Dynamic permission check backed by a live [`RoleStore`].
-
 #[cfg(test)]
 mod tests {
     use super::*;

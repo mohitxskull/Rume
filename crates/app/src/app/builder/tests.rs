@@ -1848,16 +1848,13 @@ async fn pre_drain_serves_routes_but_refuses_readiness() {
     // Poll until the listener answers and readiness is OK.
     let mut ready = 0;
     for _ in 0..200 {
-        match tokio::time::timeout(Duration::from_millis(100), status_of(addr, "/health/ready"))
-            .await
+        if let Ok(status) =
+            tokio::time::timeout(Duration::from_millis(100), status_of(addr, "/health/ready")).await
         {
-            Ok(status) => {
-                ready = status;
-                if status == 200 {
-                    break;
-                }
+            ready = status;
+            if status == 200 {
+                break;
             }
-            Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
