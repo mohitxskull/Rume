@@ -5,11 +5,12 @@ mod commands;
 mod prompts;
 mod ui;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, normalize_db_shortcuts};
 use clap::Parser;
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let args = normalize_db_shortcuts(std::env::args());
+    let cli = Cli::parse_from(args);
     commands::run(cli).await;
 }

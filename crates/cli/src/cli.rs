@@ -45,6 +45,24 @@ pub enum AiFormat {
     All,
 }
 
+/// Rewrites the documented hidden `db:*` shortcuts into `db <command>`.
+///
+/// Why: `rume db:migrate` predates the nested `db` subcommand and is still
+/// documented and scripted against; normalizing argv keeps one implementation
+/// of each command instead of duplicating dispatch.
+pub fn normalize_db_shortcuts(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| match arg.as_str() {
+            "db:status" => "db status".to_string(),
+            "db:migrate" => "db migrate".to_string(),
+            "db:rollback" => "db rollback".to_string(),
+            "db:seed" => "db seed".to_string(),
+            _ => arg,
+        })
+        .flat_map(|arg| arg.split(' ').map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
 #[derive(Parser)]
 #[command(name = "rume", version, about = "Rume framework CLI")]
 pub struct Cli {
@@ -494,6 +512,19 @@ pub enum ConfigCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_shortcuts_normalize_to_the_nested_subcommand() {
+        let args = normalize_db_shortcuts(["rume", "db:migrate", "--no-color"].map(String::from));
+        assert_eq!(args, ["rume", "db", "migrate", "--no-color"]);
+
+        let args = normalize_db_shortcuts(["rume", "db:status"].map(String::from));
+        assert_eq!(args, ["rume", "db", "status"]);
+
+        // Unrelated commands are untouched.
+        let args = normalize_db_shortcuts(["rume", "make:migration", "users"].map(String::from));
+        assert_eq!(args, ["rume", "make:migration", "users"]);
+    }
 
     #[test]
     fn parses_mcp_command_flags() {
