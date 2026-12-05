@@ -238,4 +238,3 @@ fn derive_has_openapi_schema_supports_unit_and_generic_structs() {
     assert_eq!(props["fallback"].r#type, "string");
     assert_eq!(env.required, Some(vec!["data".to_string()]));
 }
-
