@@ -112,19 +112,38 @@ fn interpolate_recursive(
     let chars: Vec<char> = value.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            // Escaped substitution: \${VAR} -> literal ${VAR}
-            if let Some((end, var)) = read_substitution(&chars[i + 1..]) {
+        if chars[i] == '\\' {
+            // Backslash parity: `n` backslashes before `${VAR}` expand the
+            // substitution iff `n` is even, collapsing each pair to one
+            // literal backslash. Any other run is emitted verbatim.
+            let start = i;
+            while i < chars.len() && chars[i] == '\\' {
+                i += 1;
+            }
+            let count = i - start;
+            let substitution = if i < chars.len() && chars[i] == '$' {
+                read_substitution(&chars[i..])
+            } else {
+                None
+            };
+            if let Some((end, var)) = substitution {
+                for _ in 0..count / 2 {
+                    out.push('\\');
+                }
+                if count % 2 == 0 {
+                    // Let the next iteration expand the substitution.
+                    continue;
+                }
                 budget.consume_bytes(3 + var.len(), current_var)?;
                 out.push_str("${");
                 out.push_str(&var);
                 out.push('}');
-                i += 1 + end;
+                i += end;
                 continue;
             }
-            budget.consume_bytes(1, current_var)?;
-            out.push('\\');
-            i += 1;
+            for _ in 0..count {
+                out.push('\\');
+            }
             continue;
         }
 
@@ -235,6 +254,29 @@ mod tests {
             interpolate_value("\\${NOT_AN_ENV_VARIABLE}", &vars).unwrap(),
             "${NOT_AN_ENV_VARIABLE}"
         );
+    }
+
+    #[test]
+    fn backslash_parity_controls_escaping() {
+        let vars = BTreeMap::from([("VAR".to_string(), "value".to_string())]);
+        let cases = [
+            // Odd runs escape the substitution and collapse pairs to one slash.
+            (r"\${VAR}", "${VAR}"),
+            (r"\\\${VAR}", r"\${VAR}"),
+            // Even runs leave the substitution live, with each pair collapsed.
+            (r"\\${VAR}", r"\value"),
+            (r"\\\\${VAR}", r"\\value"),
+            // Backslashes that do not precede a substitution are verbatim.
+            (r"C:\path\n", r"C:\path\n"),
+            (r"\\server\share", r"\\server\share"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                interpolate_value(input, &vars).unwrap(),
+                expected,
+                "input {input:?}"
+            );
+        }
     }
 
     #[test]

@@ -427,11 +427,16 @@ where
         })?;
 
         for (key, raw_value, is_single_quoted) in parse_dotenv(&content, &path)? {
-            let (value, is_file_sourced) =
+            // Why: single-quoted `.env` values are literal by definition; only
+            // double-quoted and bare values may use the `file:` indirection.
+            let (value, is_file_sourced) = if is_single_quoted {
+                (raw_value, false)
+            } else {
                 resolve_value(raw_value, dir).map_err(|source| EnvError::Io {
                     path: path.clone(),
                     source,
-                })?;
+                })?
+            };
 
             // Why: both single-quoted values and `file:`-sourced secrets must be treated
             // as literal values so `${...}` sequences inside secret files are never
@@ -453,6 +458,9 @@ where
     // `file_keys` because they did not originate from an env file.
     for (key, value) in process_vars {
         literal_file_keys.remove(&key);
+        // Why: an overridden key is process-sourced now; keeping it in
+        // `file_keys` misreports its provenance (and is_from_file).
+        file_keys.remove(&key);
         merged.insert(key, (value, "process env".to_string()));
     }
 
@@ -517,6 +525,13 @@ pub(crate) fn parse_dotenv(
     let mut entries = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
+        // Why: editors on Windows commonly write a UTF-8 BOM; it would otherwise
+        // become part of the first key (or break an initial comment).
+        let raw_line = if idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let trimmed = raw_line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -787,6 +802,56 @@ mod tests {
         assert_eq!(resolved.get("LITERAL"), Some("val${OTHER}"));
         assert_eq!(resolved.get("REF_LITERAL"), Some("pre-val${OTHER}"));
         assert_eq!(resolved.get("DOUBLE"), Some("valexpanded"));
+    }
+
+    #[test]
+    fn single_quoted_file_indirection_never_reads_the_disk() {
+        // Single quotes are literal by definition: `'file:x'` must stay the
+        // string `file:x`, not be resolved (and fail) as a secret file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "LITERAL_PATH='file:does_not_exist.key'\n",
+        )
+        .unwrap();
+
+        let resolved =
+            load_merged_map_for_env_with_vars(dir.path(), "test", std::iter::empty()).unwrap();
+        assert_eq!(
+            resolved.get("LITERAL_PATH"),
+            Some("file:does_not_exist.key")
+        );
+    }
+
+    #[test]
+    fn utf8_bom_on_the_first_line_does_not_corrupt_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "\u{feff}FIRST=one\nSECOND=two\n").unwrap();
+
+        let resolved =
+            load_merged_map_for_env_with_vars(dir.path(), "test", std::iter::empty()).unwrap();
+        assert_eq!(resolved.get("FIRST"), Some("one"));
+        assert_eq!(resolved.get("SECOND"), Some("two"));
+    }
+
+    #[test]
+    fn process_override_clears_file_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "HOST=file-host\nFILE_ONLY=kept\n").unwrap();
+
+        let resolved = load_merged_map_for_env_with_vars(
+            dir.path(),
+            "test",
+            [("HOST".to_string(), "process-host".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(resolved.get("HOST"), Some("process-host"));
+        assert!(
+            !resolved.is_from_file("HOST"),
+            "an overridden key is process-sourced, not file-sourced"
+        );
+        assert!(resolved.is_from_file("FILE_ONLY"));
     }
 
     #[test]
