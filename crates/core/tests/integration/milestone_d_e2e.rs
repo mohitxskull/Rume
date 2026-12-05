@@ -409,6 +409,8 @@ async fn milestone_d_rume_client_tracing_resilience_e2e() {
     }));
 
     let client = RumeClient::builder()
+        // The test server listens on loopback, which the SSRF guard blocks by default.
+        .allow_private_networks()
         .circuit_breaker(Arc::clone(&breaker))
         .retry(RetryConfig {
             max_attempts: 3,
