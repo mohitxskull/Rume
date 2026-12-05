@@ -62,3 +62,44 @@ impl ProjectPaths {
         self.root.join("migrations").join(path.as_ref())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_derives_every_directory_from_the_root() {
+        let paths = ProjectPaths::from_root("/srv/app");
+        assert_eq!(paths.root, PathBuf::from("/srv/app"));
+        assert_eq!(paths.config, PathBuf::from("/srv/app/config"));
+        assert_eq!(paths.tmp, PathBuf::from("/srv/app/tmp"));
+        assert_eq!(paths.public, PathBuf::from("/srv/app/public"));
+    }
+
+    #[test]
+    fn accessors_join_relative_paths() {
+        let paths = ProjectPaths::from_root("/srv/app");
+        assert_eq!(
+            paths.config_path("app.toml"),
+            PathBuf::from("/srv/app/config/app.toml")
+        );
+        assert_eq!(
+            paths.tmp_path("cache/x"),
+            PathBuf::from("/srv/app/tmp/cache/x")
+        );
+        assert_eq!(
+            paths.public_path("index.html"),
+            PathBuf::from("/srv/app/public/index.html")
+        );
+        assert_eq!(
+            paths.migrations_path("001.up.sql"),
+            PathBuf::from("/srv/app/migrations/001.up.sql")
+        );
+    }
+
+    #[test]
+    fn from_current_dir_uses_the_working_directory() {
+        let paths = ProjectPaths::from_current_dir();
+        assert_eq!(paths.root, std::env::current_dir().unwrap());
+    }
+}

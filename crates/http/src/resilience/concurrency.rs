@@ -138,3 +138,68 @@ where
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_capacity_sheds_everything() {
+        let limiter = ConcurrencyLimiter::new(0);
+        assert!(matches!(
+            limiter.acquire(),
+            Err(ResilienceError::LoadShed { .. })
+        ));
+        assert_eq!(limiter.current(), 0);
+    }
+
+    #[test]
+    fn permits_are_released_on_drop() {
+        let limiter = ConcurrencyLimiter::new(2);
+        let a = limiter.acquire().expect("first");
+        let _b = limiter.acquire().expect("second");
+        assert!(limiter.acquire().is_err());
+        assert_eq!(limiter.current(), 2);
+
+        drop(a);
+        assert_eq!(limiter.current(), 1);
+        let _c = limiter.acquire().expect("capacity is returned");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_cancelled_request_future_releases_the_permit() {
+        #[derive(Clone)]
+        struct Pending;
+
+        impl Service<Request<Body>> for Pending {
+            type Response = Response<Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::future::Pending<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: Request<Body>) -> Self::Future {
+                std::future::pending()
+            }
+        }
+
+        let limiter = ConcurrencyLimiter::new(1);
+        let mut svc = ConcurrencyLimitLayer {
+            limiter: limiter.clone(),
+        }
+        .layer(Pending);
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let fut = svc.call(req);
+
+        // Poll once (acquiring the permit), then cancel the request future.
+        let res = tokio::time::timeout(std::time::Duration::ZERO, fut).await;
+        assert!(res.is_err());
+        assert_eq!(
+            limiter.current(),
+            0,
+            "a cancelled request must not leak its permit"
+        );
+    }
+}

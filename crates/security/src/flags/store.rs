@@ -172,3 +172,78 @@ impl FeatureFlagStore for InMemoryFeatureFlags {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flags::{EvaluationContext, FeatureFlag};
+
+    #[tokio::test]
+    async fn in_memory_flags_crud_and_tenant_isolation() {
+        let store = InMemoryFeatureFlags::new();
+        store
+            .upsert_flag(FeatureFlag::new("dark", true))
+            .await
+            .unwrap();
+        store
+            .upsert_flag(FeatureFlag::new("dark", false).with_tenant_id("acme"))
+            .await
+            .unwrap();
+        store
+            .upsert_flag(FeatureFlag::new("beta", true).with_tenant_id("acme"))
+            .await
+            .unwrap();
+
+        assert!(store.get_flag("dark", None).await.unwrap().unwrap().enabled);
+        assert!(
+            !store
+                .get_flag("dark", Some("acme"))
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            store
+                .get_flag("dark", Some("other"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list_flags(None).await.unwrap().len(), 1);
+        assert_eq!(store.list_flags(Some("acme")).await.unwrap().len(), 2);
+
+        assert!(store.delete_flag("dark", Some("acme")).await.unwrap());
+        assert!(!store.delete_flag("dark", Some("acme")).await.unwrap());
+        assert!(store.get_flag("dark", None).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn in_memory_flags_evaluate_prefers_tenant_then_global() {
+        let store = InMemoryFeatureFlags::new();
+        store
+            .upsert_flag(FeatureFlag::new("checkout", false))
+            .await
+            .unwrap();
+        store
+            .upsert_flag(FeatureFlag::new("checkout", true).with_tenant_id("acme"))
+            .await
+            .unwrap();
+
+        let acme = EvaluationContext::new().with_tenant("acme");
+        let other = EvaluationContext::new().with_tenant("other");
+        assert!(store.evaluate("checkout", &acme).await.unwrap());
+        assert!(!store.evaluate("checkout", &other).await.unwrap());
+        assert!(!store.evaluate("missing", &acme).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn in_memory_flags_reject_empty_tenant() {
+        let store = InMemoryFeatureFlags::new();
+        let err = store
+            .upsert_flag(FeatureFlag::new("x", true).with_tenant_id(""))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FlagError::EmptyTenant));
+    }
+}
