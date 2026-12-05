@@ -33,6 +33,7 @@ minijinja = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+proptest-state-machine = "0.9.0"
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
