@@ -1,0 +1,5 @@
+error: Fill cannot be derived for unions
+ --> tests/ui/fill_union_rejected.rs:5:1
+  |
+5 | union BadUnion {
+  | ^^^^^

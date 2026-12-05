@@ -700,6 +700,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth2_callback_rejects_expired_state_and_still_consumes_it() {
+        let store = InMemoryOAuth2StateStore::new();
+        let client = OAuth2Client::new(OAuth2Config {
+            client_id: "rume-web".to_owned(),
+            client_secret: None,
+            authorization_endpoint: "https://idp.example.com/oauth2/authorize".to_owned(),
+            token_endpoint: "https://idp.example.com/oauth2/token".to_owned(),
+            redirect_uri: "https://app.example.com/callback".to_owned(),
+            scopes: vec!["profile".to_owned()],
+            issuer: Some("https://idp.example.com".to_owned()),
+            jwks_uri: None,
+        });
+
+        let now = current_epoch_secs();
+        let (_, auth_state) = client
+            .begin_authorization(&store, 60, now, None)
+            .await
+            .unwrap();
+
+        // `expires_at` is exclusive: the exact deadline is already expired.
+        assert!(matches!(
+            client
+                .validate_callback(&store, &auth_state.state, None, now + 60)
+                .await,
+            Err(AuthError::Expired)
+        ));
+
+        // Expiry must not leave the state replayable.
+        assert!(matches!(
+            client
+                .validate_callback(&store, &auth_state.state, None, now + 1)
+                .await,
+            Err(AuthError::InvalidCredentials(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn oidc_validate_callback_rejects_missing_nonce_when_openid_scope_requested() {
         let store = InMemoryOAuth2StateStore::new();
         let oidc_client = OAuth2Client::new(OAuth2Config {

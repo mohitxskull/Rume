@@ -1,0 +1,5 @@
+error: Fill cannot be derived for generic structs yet
+ --> tests/ui/fill_generic_struct_rejected.rs:5:15
+  |
+5 | struct Generic<T> {
+  |               ^^^

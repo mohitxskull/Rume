@@ -1,5 +1,4 @@
 use serde::Serialize;
-use std::collections::BTreeSet;
 
 #[derive(Serialize)]
 struct EnvCheckOutput {
@@ -21,57 +20,18 @@ pub fn run(all: bool, unredacted: bool, format: &str) {
 
     match rume::env::ResolvedEnv::load() {
         Ok(resolved) => {
-            let mut output = EnvCheckOutput {
-                environment: env_name,
-                resolved: Vec::new(),
-                process: Vec::new(),
-                hidden_count: 0,
-            };
-
-            // Collect all file-sourced keys (both plain and secret).
-            // Why: process-only secrets belong under `--all` (`process`) and
-            // `hidden_count`, not `resolved`.
-            let file_keys: BTreeSet<String> = resolved.file_keys().map(str::to_string).collect();
-
-            for key in file_keys {
-                let value = resolved.expose_value(&key).unwrap_or("");
-                let source = resolved.source(&key).unwrap_or("unknown");
-                let display = if unredacted {
-                    value.to_string()
-                } else {
-                    rume::env::redact_value(&key, value)
-                };
-                output.resolved.push(EnvVarEntry {
-                    key,
-                    value: display,
-                    source: source.to_string(),
-                });
-            }
-
-            if all {
-                // Show process-env-only variables (not from .env files).
-                for (key, entry) in resolved.entries() {
-                    if entry.is_from_file() {
-                        continue;
-                    }
-                    let value = entry.expose_value();
-                    let display = if unredacted {
-                        value.to_string()
-                    } else {
-                        rume::env::redact_value(key, value)
-                    };
-                    output.process.push(EnvVarEntry {
-                        key: key.to_string(),
-                        value: display,
-                        source: "process env".to_string(),
-                    });
-                }
-            } else {
-                output.hidden_count = resolved
-                    .entries()
-                    .filter(|(_, entry)| !entry.is_from_file())
-                    .count();
-            }
+            let entries: Vec<(&str, &str, &str, bool)> = resolved
+                .entries()
+                .map(|(key, entry)| {
+                    (
+                        key,
+                        entry.expose_value(),
+                        entry.source(),
+                        entry.is_from_file(),
+                    )
+                })
+                .collect();
+            let output = build_env_check_output(env_name, entries, all, unredacted);
 
             match format {
                 "json" => {
@@ -127,5 +87,106 @@ pub fn run(all: bool, unredacted: bool, format: &str) {
             }
             std::process::exit(1);
         }
+    }
+}
+
+/// Builds the report for `rume env check` from resolved entries.
+///
+/// Entries are `(key, value, source, from_file)`. File-sourced variables are
+/// always listed (sorted by key); process-only variables are listed with
+/// `all` or merely counted otherwise.
+fn build_env_check_output(
+    environment: String,
+    entries: Vec<(&str, &str, &str, bool)>,
+    all: bool,
+    unredacted: bool,
+) -> EnvCheckOutput {
+    let mut output = EnvCheckOutput {
+        environment,
+        resolved: Vec::new(),
+        process: Vec::new(),
+        hidden_count: 0,
+    };
+
+    let display = |key: &str, value: &str| {
+        if unredacted {
+            value.to_string()
+        } else {
+            rume::env::redact_value(key, value)
+        }
+    };
+
+    // Why: process-only secrets belong under `--all` (`process`) and
+    // `hidden_count`, not `resolved`.
+    let mut file_entries: Vec<_> = entries.iter().filter(|entry| entry.3).collect();
+    file_entries.sort_by_key(|entry| entry.0);
+    for (key, value, source, _) in file_entries {
+        output.resolved.push(EnvVarEntry {
+            key: key.to_string(),
+            value: display(key, value),
+            source: source.to_string(),
+        });
+    }
+
+    if all {
+        for (key, value, _, from_file) in entries {
+            if from_file {
+                continue;
+            }
+            output.process.push(EnvVarEntry {
+                key: key.to_string(),
+                value: display(key, value),
+                source: "process env".to_string(),
+            });
+        }
+    } else {
+        output.hidden_count = entries.iter().filter(|entry| !entry.3).count();
+    }
+
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> Vec<(&'static str, &'static str, &'static str, bool)> {
+        vec![
+            ("ZED", "z", ".env", true),
+            ("API_TOKEN", "super-secret", ".env.local", true),
+            ("ALPHA", "a", ".env", true),
+            ("PROCESS_ONLY", "p", "process env", false),
+        ]
+    }
+
+    #[test]
+    fn file_entries_are_sorted_and_redacted_by_default() {
+        let out = build_env_check_output("dev".into(), entries(), false, false);
+        let keys: Vec<_> = out.resolved.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["ALPHA", "API_TOKEN", "ZED"]);
+        let token = out.resolved.iter().find(|e| e.key == "API_TOKEN").unwrap();
+        assert_ne!(token.value, "super-secret");
+        assert_eq!(out.process.len(), 0);
+        assert_eq!(out.hidden_count, 1);
+    }
+
+    #[test]
+    fn all_lists_process_entries_and_unredacted_shows_raw_values() {
+        let out = build_env_check_output("dev".into(), entries(), true, true);
+        assert_eq!(out.hidden_count, 0);
+        assert_eq!(out.process.len(), 1);
+        assert_eq!(out.process[0].key, "PROCESS_ONLY");
+        assert_eq!(out.process[0].source, "process env");
+        let token = out.resolved.iter().find(|e| e.key == "API_TOKEN").unwrap();
+        assert_eq!(token.value, "super-secret");
+    }
+
+    #[test]
+    fn empty_input_yields_an_empty_report() {
+        let out = build_env_check_output("prod".into(), Vec::new(), false, false);
+        assert!(out.resolved.is_empty());
+        assert!(out.process.is_empty());
+        assert_eq!(out.hidden_count, 0);
+        assert_eq!(out.environment, "prod");
     }
 }

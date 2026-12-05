@@ -311,6 +311,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sql_and_in_memory_role_stores_agree_across_the_full_lifecycle() {
+        let backend = setup_sqlite().await;
+        let sql = SqlRoleStore::new(backend);
+        let memory = crate::auth::rbac::InMemoryRoleStore::new();
+
+        assert_eq!(
+            observe_role_lifecycle(&sql).await,
+            observe_role_lifecycle(&memory).await,
+            "SQL and in-memory RoleStore implementations must behave identically"
+        );
+    }
+
+    /// Normalizes a store result into a deterministic, comparable string.
+    fn observed<T: std::fmt::Debug>(result: &Result<T, AuthError>) -> String {
+        match result {
+            Ok(value) => format!("ok:{value:?}"),
+            Err(_) => "err".to_owned(),
+        }
+    }
+
+    async fn observe_role_lifecycle<S: RoleStore>(store: &S) -> Vec<String> {
+        let mut log = Vec::new();
+        let tenant = Some("tenant-1");
+
+        let role = Role {
+            id: "role-1".into(),
+            tenant_id: tenant.map(str::to_owned),
+            name: "admin".into(),
+            description: "tenant admin".into(),
+            permissions: vec!["a:read".into()],
+        };
+        log.push(format!(
+            "create={}",
+            observed(&store.create_role(&role).await)
+        ));
+        log.push(format!(
+            "create_duplicate={}",
+            observed(&store.create_role(&role).await)
+        ));
+
+        log.push(format!(
+            "assign={}",
+            observed(&store.assign_role("user-1", tenant, "role-1").await)
+        ));
+        log.push(format!(
+            "effective_after_assign={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+        log.push(format!(
+            "user_roles={:?}",
+            store.user_roles("user-1", tenant).await
+        ));
+
+        log.push(format!(
+            "grant={}",
+            observed(&store.grant_permission("role-1", "a:write").await)
+        ));
+        log.push(format!(
+            "effective_after_grant={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+        log.push(format!(
+            "revoke={}",
+            observed(&store.revoke_permission("role-1", "a:read").await)
+        ));
+        log.push(format!(
+            "effective_after_revoke={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+
+        log.push(format!(
+            "unassign={}",
+            observed(&store.unassign_role("user-1", tenant, "role-1").await)
+        ));
+        log.push(format!(
+            "effective_after_unassign={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+
+        log.push(format!(
+            "delete={}",
+            observed(&store.delete_role("role-1").await)
+        ));
+        log.push(format!(
+            "delete_again={}",
+            observed(&store.delete_role("role-1").await)
+        ));
+        log.push(format!(
+            "grant_missing={}",
+            observed(&store.grant_permission("role-1", "a:write").await)
+        ));
+
+        let global = Role {
+            id: "role-global".into(),
+            tenant_id: None,
+            name: "auditor".into(),
+            description: String::new(),
+            permissions: vec!["audit:read".into()],
+        };
+        log.push(format!(
+            "create_global={}",
+            observed(&store.create_role(&global).await)
+        ));
+        log.push(format!(
+            "assign_global={}",
+            observed(&store.assign_role("user-1", None, "role-global").await)
+        ));
+        log.push(format!(
+            "effective_tenant_sees_global={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+        log.push(format!(
+            "unassign_global={}",
+            observed(&store.unassign_role("user-1", None, "role-global").await)
+        ));
+        log.push(format!(
+            "effective_after_global_unassign={:?}",
+            store.effective_permissions("user-1", tenant).await
+        ));
+
+        log
+    }
+
+    #[tokio::test]
     async fn sql_role_store_enforces_tenant_isolation_for_roles_and_permissions() {
         let backend = setup_sqlite().await;
         let store = SqlRoleStore::new(backend);
