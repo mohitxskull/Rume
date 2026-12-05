@@ -68,6 +68,73 @@ struct PresenceConnectionsState {
     counts: HashMap<PresenceMembership, usize>,
     /// Reverse map: socket ID -> membership -> registrations owned by that socket.
     by_socket: HashMap<String, HashMap<PresenceMembership, usize>>,
+    /// When each socket last registered, used to expire never-attached handshakes.
+    last_seen: HashMap<String, std::time::Instant>,
+    /// Sockets that actually opened a WebSocket/SSE connection.
+    attached: std::collections::HashSet<String>,
+}
+
+/// How long an authorized-but-never-connected socket is tracked.
+///
+/// `/broadcasting/auth` can register a socket that never opens a connection;
+/// without expiry those entries leak memory and keep membership counts above zero.
+/// A socket that attaches is exempt until it releases.
+const ORPHAN_HANDSHAKE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hard bound on tracked sockets, so a flood of handshakes cannot grow the map
+/// without limit even inside the handshake TTL.
+const MAX_TRACKED_SOCKETS: usize = 10_000;
+
+impl PresenceConnectionsState {
+    /// Removes `socket_id`'s registrations, returning memberships that dropped to zero.
+    fn release(&mut self, socket_id: &str) -> Vec<PresenceMembership> {
+        let mut released = Vec::new();
+        self.attached.remove(socket_id);
+        self.last_seen.remove(socket_id);
+        let Some(owned) = self.by_socket.remove(socket_id) else {
+            return released;
+        };
+        for (membership, registrations) in owned {
+            let Some(count) = self.counts.get_mut(&membership) else {
+                continue;
+            };
+            *count = count.saturating_sub(registrations);
+            if *count == 0 {
+                self.counts.remove(&membership);
+                released.push(membership);
+            }
+        }
+        released
+    }
+
+    /// Expires unattached handshakes past the TTL and enforces the socket cap.
+    fn reap(&mut self, now: std::time::Instant) -> Vec<PresenceMembership> {
+        let mut released = Vec::new();
+        let stale: Vec<String> = self
+            .last_seen
+            .iter()
+            .filter(|(socket, seen)| {
+                !self.attached.contains(*socket)
+                    && now.duration_since(**seen) > ORPHAN_HANDSHAKE_TTL
+            })
+            .map(|(socket, _)| socket.clone())
+            .collect();
+        for socket in stale {
+            released.extend(self.release(&socket));
+        }
+        while self.by_socket.len() >= MAX_TRACKED_SOCKETS {
+            let Some(oldest) = self
+                .last_seen
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(socket, _)| socket.clone())
+            else {
+                break;
+            };
+            released.extend(self.release(&oldest));
+        }
+        released
+    }
 }
 
 /// Refcounted, tenant-scoped registry of presence memberships per socket.
@@ -112,8 +179,16 @@ impl PresenceConnections {
     ///
     /// `socket_id` must be the validated [`SocketId`](crate::realtime::auth::SocketId)
     /// value; callers must not pass client data that bypassed that validation.
+    ///
+    /// Registrations for sockets that never call [`Self::attach`] expire after
+    /// [`ORPHAN_HANDSHAKE_TTL`], and the registry is capped at
+    /// [`MAX_TRACKED_SOCKETS`].
     pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
+        let now = std::time::Instant::now();
+        let mut released = Vec::new();
         let mut state = self.state.lock();
+        released.extend(state.reap(now));
+        state.last_seen.insert(socket_id.to_string(), now);
         *state.counts.entry(membership.clone()).or_insert(0) += 1;
         *state
             .by_socket
@@ -121,6 +196,31 @@ impl PresenceConnections {
             .or_default()
             .entry(membership)
             .or_insert(0) += 1;
+        drop(state);
+        self.enqueue_leaves(released);
+    }
+
+    /// Marks `socket_id` as having an active connection.
+    ///
+    /// Attached sockets are exempt from handshake expiry until they release.
+    pub fn attach(&self, socket_id: &str) {
+        let mut state = self.state.lock();
+        if state.by_socket.contains_key(socket_id) {
+            state.attached.insert(socket_id.to_string());
+            state
+                .last_seen
+                .insert(socket_id.to_string(), std::time::Instant::now());
+        }
+    }
+
+    fn enqueue_leaves(&self, released: Vec<PresenceMembership>) {
+        for membership in released {
+            // Why: a full or closed queue must never block a disconnecting
+            // connection; the presence store's heartbeat TTL is the fallback.
+            if self.leaves.try_send(membership).is_err() {
+                tracing::debug!("presence leave queue unavailable; relying on heartbeat expiry");
+            }
+        }
     }
 
     /// Releases every membership owned by `socket_id`.
@@ -129,30 +229,11 @@ impl PresenceConnections {
     /// registry and enqueued for [`PresenceStore::leave`]. The returned vector
     /// contains exactly those released memberships.
     pub fn release_socket(&self, socket_id: &str) -> Vec<PresenceMembership> {
-        let mut released = Vec::new();
-        {
+        let released = {
             let mut state = self.state.lock();
-            let Some(owned) = state.by_socket.remove(socket_id) else {
-                return released;
-            };
-            for (membership, registrations) in owned {
-                let Some(count) = state.counts.get_mut(&membership) else {
-                    continue;
-                };
-                *count = count.saturating_sub(registrations);
-                if *count == 0 {
-                    state.counts.remove(&membership);
-                    released.push(membership);
-                }
-            }
-        }
-        for membership in &released {
-            // Why: a full or closed queue must never block a disconnecting
-            // connection; the presence store's heartbeat TTL is the fallback.
-            if self.leaves.try_send(membership.clone()).is_err() {
-                tracing::debug!("presence leave queue unavailable; relying on heartbeat expiry");
-            }
-        }
+            state.release(socket_id)
+        };
+        self.enqueue_leaves(released.clone());
         released
     }
 
@@ -287,7 +368,7 @@ impl RuntimeService for PresenceCleanupService {
             let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
 
             let guard = RuntimeTaskGuard::new(status_tx.clone(), shutdown_rx.clone());
-            let join = tokio::spawn(async move {
+            let mut join = tokio::spawn(async move {
                 let _guard = guard;
                 loop {
                     tokio::select! {
@@ -321,10 +402,22 @@ impl RuntimeService for PresenceCleanupService {
 
             Ok(RuntimeHandle::monitored(
                 "presence-cleanup",
-                move |_timeout| {
+                move |timeout| {
                     Box::pin(async move {
                         let _ = shutdown_tx.send(true);
-                        matches!(join.await, Ok(()))
+                        // Why: a stalled `PresenceStore::leave` must not hang shutdown;
+                        // abort the drain task once the caller's budget is spent.
+                        match tokio::time::timeout(timeout, &mut join).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "presence cleanup task failed");
+                                false
+                            }
+                            Err(_) => {
+                                join.abort();
+                                false
+                            }
+                        }
                     })
                 },
                 status_rx,
@@ -370,6 +463,93 @@ mod tests {
         assert_eq!(connections.connection_count(&membership), 0);
         assert_eq!(connections.tracked_memberships(), 0);
         assert_eq!(connections.tracked_sockets(), 0);
+    }
+
+    #[test]
+    fn orphaned_handshakes_expire_but_attached_sockets_survive() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let membership = membership("tenant-a", "presence-teams.7", "user-1");
+        let later = std::time::Instant::now() + ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1);
+
+        connections.register("ghost", membership.clone());
+        assert_eq!(connections.tracked_sockets(), 1);
+        let released = connections.state.lock().reap(later);
+        assert_eq!(released, vec![membership.clone()]);
+        assert_eq!(connections.tracked_sockets(), 0);
+        assert_eq!(connections.connection_count(&membership), 0);
+
+        connections.register("live", membership.clone());
+        connections.attach("live");
+        assert!(connections.state.lock().reap(later).is_empty());
+        assert_eq!(connections.connection_count(&membership), 1);
+    }
+
+    #[derive(Debug)]
+    struct StallingPresenceStore;
+
+    impl crate::broadcast::presence::PresenceStore for StallingPresenceStore {
+        fn join<'a>(
+            &'a self,
+            _tenant_id: &'a str,
+            _channel: &'a str,
+            _member: Member,
+        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn leave<'a>(
+            &'a self,
+            _tenant_id: &'a str,
+            _channel: &'a str,
+            _member_id: &'a str,
+        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+        }
+
+        fn members<'a>(
+            &'a self,
+            _tenant_id: &'a str,
+            _channel: &'a str,
+        ) -> crate::broadcast::presence::BoxFuture<'a, Result<Vec<Member>, crate::broadcast::presence::PresenceError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn heartbeat<'a>(
+            &'a self,
+            _tenant_id: &'a str,
+            _channel: &'a str,
+            _member_id: &'a str,
+            _ttl: Duration,
+        ) -> crate::broadcast::presence::BoxFuture<'a, Result<(), crate::broadcast::presence::PresenceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_shutdown_is_bounded_when_the_store_stalls() {
+        use rume_foundation::runtime::RuntimeService;
+
+        let (connections, cleanup) =
+            PresenceConnections::with_cleanup(Arc::new(StallingPresenceStore), 8);
+        connections.register(
+            "socket-a",
+            membership("tenant-a", "presence-teams.7", "user-1"),
+        );
+        // Queue a leave so shutdown has stalled work to drain.
+        connections.release_socket("socket-a");
+        let handle = cleanup.start().await.expect("cleanup starts");
+
+        let started = tokio::time::Instant::now();
+        let drained = handle.shutdown(Duration::from_millis(200)).await;
+        assert!(!drained, "a stalled leave must report an unclean drain");
+        assert!(
+            started.elapsed() <= Duration::from_millis(201),
+            "shutdown must honour its timeout, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

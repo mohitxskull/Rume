@@ -84,6 +84,8 @@ impl RealtimeConfig {
     fn normalized(mut self) -> Self {
         self.max_message_size = self.max_message_size.max(1);
         self.channel_capacity = self.channel_capacity.max(1);
+        // Why: `tokio::time::interval` panics on a zero period.
+        self.heartbeat_interval = self.heartbeat_interval.max(Duration::from_millis(1));
         self
     }
 
@@ -100,8 +102,10 @@ impl RealtimeConfig {
     }
 
     /// Sets the heartbeat ping / keep-alive interval.
+    ///
+    /// Clamped to at least 1ms: `tokio::time::interval` panics on a zero period.
     pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.heartbeat_interval = interval;
+        self.heartbeat_interval = interval.max(Duration::from_millis(1));
         self
     }
 
@@ -699,6 +703,22 @@ mod tests {
                 .with_max_message_size(0)
                 .max_message_size(),
             1
+        );
+        assert_eq!(
+            RealtimeConfig::default()
+                .with_heartbeat_interval(Duration::ZERO)
+                .heartbeat_interval(),
+            Duration::from_millis(1),
+            "a zero interval would panic tokio::time::interval"
+        );
+        assert_eq!(
+            RealtimeHub::new(RealtimeConfig {
+                heartbeat_interval: Duration::ZERO,
+                ..RealtimeConfig::default()
+            })
+            .config()
+            .heartbeat_interval(),
+            Duration::from_millis(1)
         );
     }
 

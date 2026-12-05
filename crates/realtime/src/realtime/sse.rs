@@ -31,8 +31,10 @@ pub async fn sse_handler(
     let keepalive_interval = hub.config().heartbeat_interval();
     let tenant_id = auth.tenant_id;
     let socket_id = socket_id.into_socket_id();
-    let presence_guard = presence
-        .map(|Extension(connections)| PresenceReleaseGuard::new(connections, socket_id.clone()));
+    let presence_guard = presence.map(|Extension(connections)| {
+        connections.attach(&socket_id);
+        PresenceReleaseGuard::new(connections, socket_id.clone())
+    });
 
     let stream = futures_util::stream::unfold(
         (

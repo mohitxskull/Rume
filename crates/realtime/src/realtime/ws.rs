@@ -66,6 +66,9 @@ async fn handle_ws_socket(
     presence: Option<Arc<PresenceConnections>>,
 ) {
     let _conn_guard = hub.track_connection();
+    if let Some(connections) = &presence {
+        connections.attach(&socket_id);
+    }
     let hb_interval = hub.config().heartbeat_interval();
     let hb_timeout = hub.config().heartbeat_timeout();
 
