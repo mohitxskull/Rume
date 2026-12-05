@@ -284,27 +284,30 @@ fn cancel_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     with_tenant_clause(dialect, base, 5, tenant)
 }
 
-fn retry_sql(dialect: SqlDialect) -> String {
+fn retry_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_RETRY,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
     };
-    format!("{base} AND tenant_id IS NULL")
+    with_tenant_clause(dialect, base, 3, tenant)
 }
 
-fn prune_sql(dialect: SqlDialect) -> String {
+fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_PRUNE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE,
     };
-    format!("{base} AND tenant_id IS NULL")
+    with_tenant_clause(dialect, base, 2, tenant)
 }
 
-fn overdue_sql(dialect: SqlDialect) -> String {
-    format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {} AND tenant_id IS NULL ORDER BY wake_at ASC, id ASC",
+fn overdue_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = format!(
+        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {}",
         dialect.placeholder(1)
-    )
+    );
+    let mut sql = with_tenant_clause(dialect, &base, 2, tenant);
+    sql.push_str(" ORDER BY wake_at ASC, id ASC");
+    sql
 }
 
 // Why: the recovery claim is system-wide and must see runs of every tenant;
@@ -552,40 +555,43 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
 
     fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let params = [
-                DbValue::Int(rume_foundation::time::now().timestamp_millis()),
-                DbValue::Text(id.as_str().to_string()),
-            ];
-            let affected = self
-                .backend
-                .execute_params(&retry_sql(self.backend.dialect()), &params)
-                .await
-                .map_err(persistence_error)?;
-            Ok(affected > 0)
-        })
+        Box::pin(async move { self.retry_scoped(&id, None).await })
+    }
+
+    fn retry_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.retry_scoped(&id, Some(&tenant)).await })
     }
 
     fn prune(&self, before: DateTime<Utc>) -> BoxFuture<'_, Result<u64, StoreError>> {
-        Box::pin(async move {
-            let params = [DbValue::Int(before.timestamp_millis())];
-            self.backend
-                .execute_params(&prune_sql(self.backend.dialect()), &params)
-                .await
-                .map_err(persistence_error)
-        })
+        Box::pin(async move { self.prune_scoped(before, None).await })
+    }
+
+    fn prune_for_tenant(
+        &self,
+        before: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.prune_scoped(before, Some(&tenant)).await })
     }
 
     fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
-        Box::pin(async move {
-            let params = [DbValue::Int(now.timestamp_millis())];
-            let rows = self
-                .backend
-                .fetch_all(&overdue_sql(self.backend.dialect()), &params)
-                .await
-                .map_err(persistence_error)?;
-            rows.into_iter().map(row_to_record).collect()
-        })
+        Box::pin(async move { self.overdue_scoped(now, None).await })
+    }
+
+    fn overdue_for_tenant(
+        &self,
+        now: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { self.overdue_scoped(now, Some(&tenant)).await })
     }
 
     fn claim_due(
@@ -954,6 +960,54 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             .map_err(persistence_error)?;
         Ok(affected > 0)
     }
+
+    async fn retry_scoped(&self, id: &RunId, tenant: Option<&str>) -> Result<bool, StoreError> {
+        let mut params = vec![
+            DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+            DbValue::Text(id.as_str().to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let affected = self
+            .backend
+            .execute_params(&retry_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(affected > 0)
+    }
+
+    async fn prune_scoped(
+        &self,
+        before: DateTime<Utc>,
+        tenant: Option<&str>,
+    ) -> Result<u64, StoreError> {
+        let mut params = vec![DbValue::Int(before.timestamp_millis())];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        self.backend
+            .execute_params(&prune_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)
+    }
+
+    async fn overdue_scoped(
+        &self,
+        now: DateTime<Utc>,
+        tenant: Option<&str>,
+    ) -> Result<Vec<RunRecord>, StoreError> {
+        let mut params = vec![DbValue::Int(now.timestamp_millis())];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        let rows = self
+            .backend
+            .fetch_all(&overdue_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
 }
 
 /// Release an execution claim lease for a saga in MySQL.
@@ -1162,10 +1216,19 @@ mod tests {
         assert!(cancel_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5"));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains('?'));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
-        assert!(retry_sql(SqlDialect::Postgres).contains("$2"));
-        assert!(prune_sql(SqlDialect::MySql).ends_with("updated_at < ? AND tenant_id IS NULL"));
-        assert!(overdue_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
-        assert!(overdue_sql(SqlDialect::Sqlite).contains("wake_at <= ?"));
+        assert!(retry_sql(SqlDialect::Postgres, None).contains("$2"));
+        assert!(retry_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $3"));
+        assert!(
+            prune_sql(SqlDialect::MySql, None).ends_with("updated_at < ? AND tenant_id IS NULL")
+        );
+        assert!(
+            prune_sql(SqlDialect::MySql, Some("acme"))
+                .ends_with("updated_at < ? AND tenant_id = ?")
+        );
+        assert!(overdue_sql(SqlDialect::Postgres, None).contains("wake_at <= $1"));
+        assert!(overdue_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $2"));
+        assert!(overdue_sql(SqlDialect::Sqlite, None).contains("wake_at <= ?"));
+        assert!(overdue_sql(SqlDialect::Sqlite, None).ends_with("ORDER BY wake_at ASC, id ASC"));
 
         assert!(claim_select_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
         assert!(claim_select_sql(SqlDialect::Postgres).ends_with("FOR UPDATE SKIP LOCKED"));
@@ -1696,6 +1759,140 @@ mod tests {
                 .cancel_for_tenant(&cancel_id, "tenant-a", Some("done".into()))
                 .await
                 .expect("cancel a")
+        );
+
+        // Maintenance helpers are tenant-scoped too: retry, overdue, prune.
+        let retry_id = RunId::from("tenant-retry");
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: retry_id.clone(),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(400),
+                },
+                "tenant-a",
+            )
+            .await
+            .expect("create for retry");
+        store
+            .commit_for_tenant(
+                &retry_id,
+                "tenant-a",
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Failed,
+                    wake_at: None,
+                    output: None,
+                    error: Some("boom".into()),
+                    lease_token: None,
+                    updated_at: at(410),
+                },
+            )
+            .await
+            .expect("commit failed");
+        assert!(
+            !store
+                .retry_for_tenant(&retry_id, "tenant-b")
+                .await
+                .expect("retry b")
+        );
+        assert!(
+            store
+                .retry_for_tenant(&retry_id, "tenant-a")
+                .await
+                .expect("retry a")
+        );
+        assert_eq!(
+            store
+                .load_for_tenant(&retry_id, "tenant-a")
+                .await
+                .expect("load retry")
+                .expect("exists")
+                .status,
+            RunStatus::Pending
+        );
+
+        let due_id = RunId::from("tenant-due");
+        store
+            .create_for_tenant(
+                NewRun {
+                    id: due_id.clone(),
+                    name: "wf".to_string(),
+                    input: b"{}".to_vec(),
+                    created_at: at(500),
+                },
+                "tenant-b",
+            )
+            .await
+            .expect("create due");
+        store
+            .commit_for_tenant(
+                &due_id,
+                "tenant-b",
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Sleeping,
+                    wake_at: Some(at(520)),
+                    output: None,
+                    error: None,
+                    lease_token: None,
+                    updated_at: at(510),
+                },
+            )
+            .await
+            .expect("commit sleeping");
+        assert!(
+            store
+                .overdue_for_tenant(at(600), "tenant-a")
+                .await
+                .expect("overdue a")
+                .is_empty()
+        );
+        let overdue = store
+            .overdue_for_tenant(at(600), "tenant-b")
+            .await
+            .expect("overdue b");
+        assert_eq!(
+            overdue.iter().map(|run| run.id.clone()).collect::<Vec<_>>(),
+            vec![due_id.clone()]
+        );
+        assert!(
+            store
+                .overdue(at(600))
+                .await
+                .expect("unscoped overdue")
+                .is_empty()
+        );
+
+        // `id` is completed at 220; nothing else of tenant-a is terminal yet.
+        assert_eq!(
+            store
+                .prune_for_tenant(at(300), "tenant-b")
+                .await
+                .expect("prune b"),
+            0
+        );
+        assert_eq!(
+            store
+                .prune_for_tenant(at(300), "tenant-a")
+                .await
+                .expect("prune a"),
+            1
+        );
+        assert!(
+            store
+                .load_for_tenant(&id, "tenant-a")
+                .await
+                .expect("load after prune")
+                .is_none()
+        );
+        assert!(
+            store
+                .load_for_tenant(&due_id, "tenant-b")
+                .await
+                .expect("due survives")
+                .is_some()
         );
     }
 }

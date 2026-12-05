@@ -410,6 +410,43 @@ pub trait Store: Send + Sync + 'static {
         let _ = (id, tenant, reason);
         Box::pin(async { Err(StoreError::TenantRequired) })
     }
+
+    /// Retries a failed run owned by `tenant`.
+    ///
+    /// Default: fail closed with [`StoreError::TenantRequired`].
+    fn retry_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let _ = (id, tenant);
+        Box::pin(async { Err(StoreError::TenantRequired) })
+    }
+
+    /// Deletes terminal runs owned by `tenant` last updated before `before`.
+    ///
+    /// Default: fail closed with [`StoreError::TenantRequired`].
+    fn prune_for_tenant(
+        &self,
+        before: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        let _ = (before, tenant);
+        Box::pin(async { Err(StoreError::TenantRequired) })
+    }
+
+    /// Returns sleeping runs owned by `tenant` whose wake time is at or before
+    /// `now`, earliest first.
+    ///
+    /// Default: fail closed with [`StoreError::TenantRequired`].
+    fn overdue_for_tenant(
+        &self,
+        now: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        let _ = (now, tenant);
+        Box::pin(async { Err(StoreError::TenantRequired) })
+    }
 }
 
 /// Lease deadline: `now` pushed forward by `lease`.
@@ -647,6 +684,56 @@ impl InMemoryStore {
         }
         records
     }
+
+    fn retry_scoped(&self, id: &RunId, tenant: Option<&str>) -> bool {
+        let mut runs = self
+            .runs
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(stored) = runs.get_mut(id) else {
+            return false;
+        };
+        if !stored.visible_to(tenant) || stored.record.status != RunStatus::Failed {
+            return false;
+        }
+        let run = &mut stored.record;
+        run.status = RunStatus::Pending;
+        run.wake_at = None;
+        run.error = None;
+        run.updated_at = rume_foundation::time::now();
+        true
+    }
+
+    fn prune_scoped(&self, before: DateTime<Utc>, tenant: Option<&str>) -> u64 {
+        let mut runs = self
+            .runs
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = runs.len();
+        runs.retain(|_, stored| {
+            !(stored.visible_to(tenant)
+                && stored.record.status.is_terminal()
+                && stored.record.updated_at < before)
+        });
+        (previous - runs.len()) as u64
+    }
+
+    fn overdue_scoped(&self, now: DateTime<Utc>, tenant: Option<&str>) -> Vec<RunRecord> {
+        let runs = self
+            .runs
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut records: Vec<RunRecord> = runs
+            .values()
+            .filter(|stored| stored.visible_to(tenant))
+            .map(|stored| &stored.record)
+            .filter(|run| run.status == RunStatus::Sleeping)
+            .filter(|run| run.wake_at.is_some_and(|wake_at| wake_at <= now))
+            .cloned()
+            .collect();
+        records.sort_by(|a, b| a.wake_at.cmp(&b.wake_at).then_with(|| a.id.cmp(&b.id)));
+        records
+    }
 }
 
 impl Store for InMemoryStore {
@@ -777,59 +864,43 @@ impl Store for InMemoryStore {
 
     fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let mut runs = self
-                .runs
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let Some(stored) = runs.get_mut(&id) else {
-                return Ok(false);
-            };
-            if !stored.visible_to(None) || stored.record.status != RunStatus::Failed {
-                return Ok(false);
-            }
-            let run = &mut stored.record;
-            run.status = RunStatus::Pending;
-            run.wake_at = None;
-            run.error = None;
-            run.updated_at = rume_foundation::time::now();
-            Ok(true)
-        })
+        Box::pin(async move { Ok(self.retry_scoped(&id, None)) })
+    }
+
+    fn retry_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        Box::pin(async move { Ok(self.retry_scoped(&id, Some(&tenant))) })
     }
 
     fn prune(&self, before: DateTime<Utc>) -> BoxFuture<'_, Result<u64, StoreError>> {
-        Box::pin(async move {
-            let mut runs = self
-                .runs
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let previous = runs.len();
-            runs.retain(|_, stored| {
-                !(stored.tenant.is_none()
-                    && stored.record.status.is_terminal()
-                    && stored.record.updated_at < before)
-            });
-            Ok((previous - runs.len()) as u64)
-        })
+        Box::pin(async move { Ok(self.prune_scoped(before, None)) })
+    }
+
+    fn prune_for_tenant(
+        &self,
+        before: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { Ok(self.prune_scoped(before, Some(&tenant))) })
     }
 
     fn overdue(&self, now: DateTime<Utc>) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
-        Box::pin(async move {
-            let runs = self
-                .runs
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let mut records: Vec<RunRecord> = runs
-                .values()
-                .filter(|stored| stored.visible_to(None))
-                .map(|stored| &stored.record)
-                .filter(|run| run.status == RunStatus::Sleeping)
-                .filter(|run| run.wake_at.is_some_and(|wake_at| wake_at <= now))
-                .cloned()
-                .collect();
-            records.sort_by(|a, b| a.wake_at.cmp(&b.wake_at).then_with(|| a.id.cmp(&b.id)));
-            Ok(records)
-        })
+        Box::pin(async move { Ok(self.overdue_scoped(now, None)) })
+    }
+
+    fn overdue_for_tenant(
+        &self,
+        now: DateTime<Utc>,
+        tenant: &str,
+    ) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
+        let tenant = tenant.to_string();
+        Box::pin(async move { Ok(self.overdue_scoped(now, Some(&tenant))) })
     }
 
     fn claim_due(
@@ -1408,6 +1479,115 @@ mod tests {
                 .expect("cancel a")
         );
     }
+
+    #[tokio::test]
+    async fn tenant_maintenance_helpers_are_isolated_in_memory() {
+        let store = InMemoryStore::new();
+        let failed = RunId::from("failed-a");
+        let due = RunId::from("due-a");
+        let other = RunId::from("failed-b");
+        for (id, tenant) in [
+            (&failed, "tenant-a"),
+            (&due, "tenant-a"),
+            (&other, "tenant-b"),
+        ] {
+            store
+                .create_for_tenant(
+                    NewRun {
+                        id: id.clone(),
+                        name: "wf".to_string(),
+                        input: b"{}".to_vec(),
+                        created_at: at(10),
+                    },
+                    tenant,
+                )
+                .await
+                .expect("create");
+        }
+
+        let commit = |status, wake_at, updated_at| Commit {
+            entries: Vec::new(),
+            status,
+            wake_at,
+            output: None,
+            error: None,
+            lease_token: None,
+            updated_at,
+        };
+        store
+            .commit_for_tenant(&failed, "tenant-a", commit(RunStatus::Failed, None, at(20)))
+            .await
+            .expect("commit failed");
+        store
+            .commit_for_tenant(
+                &due,
+                "tenant-a",
+                commit(RunStatus::Sleeping, Some(at(30)), at(20)),
+            )
+            .await
+            .expect("commit due");
+        store
+            .commit_for_tenant(&other, "tenant-b", commit(RunStatus::Failed, None, at(20)))
+            .await
+            .expect("commit other");
+
+        assert!(
+            !store
+                .retry_for_tenant(&other, "tenant-a")
+                .await
+                .expect("cross-tenant retry")
+        );
+        assert!(
+            store
+                .retry_for_tenant(&failed, "tenant-a")
+                .await
+                .expect("retry")
+        );
+        assert_eq!(
+            store
+                .record_for_tenant(&other, Some("tenant-b"))
+                .expect("other")
+                .status,
+            RunStatus::Failed,
+            "retry must not touch another tenant's run"
+        );
+
+        let overdue = store
+            .overdue_for_tenant(at(100), "tenant-a")
+            .await
+            .expect("overdue");
+        assert_eq!(
+            overdue.iter().map(|run| run.id.clone()).collect::<Vec<_>>(),
+            vec![due]
+        );
+        assert!(
+            store
+                .overdue_for_tenant(at(100), "tenant-b")
+                .await
+                .expect("overdue b")
+                .is_empty()
+        );
+        assert!(
+            store
+                .overdue(at(100))
+                .await
+                .expect("unscoped overdue")
+                .is_empty()
+        );
+
+        assert_eq!(
+            store
+                .prune_for_tenant(at(100), "tenant-b")
+                .await
+                .expect("prune b"),
+            1
+        );
+        assert!(store.record_for_tenant(&other, Some("tenant-b")).is_none());
+        assert!(
+            store.record_for_tenant(&failed, Some("tenant-a")).is_some(),
+            "prune must not touch another tenant's run"
+        );
+    }
     /// Store that keeps the default tenant-aware methods.
     struct DefaultTenantStore;
 
@@ -1512,6 +1692,18 @@ mod tests {
         ));
         assert!(matches!(
             store.list_for_tenant(RunFilter::new(), "tenant").await,
+            Err(StoreError::TenantRequired)
+        ));
+        assert!(matches!(
+            store.retry_for_tenant(&id, "tenant").await,
+            Err(StoreError::TenantRequired)
+        ));
+        assert!(matches!(
+            store.prune_for_tenant(at(1), "tenant").await,
+            Err(StoreError::TenantRequired)
+        ));
+        assert!(matches!(
+            store.overdue_for_tenant(at(1), "tenant").await,
             Err(StoreError::TenantRequired)
         ));
     }
