@@ -2467,3 +2467,10 @@ async fn test_postgres_security_sql_stores_conformance() {
     let (_container, pool) = setup_postgres_pool(4).await;
     crate::common::security_stores::run_security_store_conformance(pool.backend_arc()).await;
 }
+
+#[tokio::test]
+async fn test_postgres_sql_batch_store_conformance() {
+    let (_container, pool) = setup_postgres_pool(4).await;
+    crate::common::batches::sql_batch_store_round_trip(pool.backend().clone()).await;
+    pool.close_async().await;
+}

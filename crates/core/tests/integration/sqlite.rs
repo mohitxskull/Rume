@@ -550,3 +550,9 @@ async fn sqlite_transaction_raw_no_param_execute_and_error_mapping() {
         .expect_err("resolved tx must fail");
     assert!(matches!(after_err, PersistenceError::TransactionError(_)));
 }
+
+#[tokio::test]
+async fn sql_batch_store_conformance_sqlite() {
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    crate::common::batches::sql_batch_store_round_trip(backend).await;
+}

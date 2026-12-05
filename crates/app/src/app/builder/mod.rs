@@ -1552,14 +1552,6 @@ mod guard_tests {
         assert!(builder.runtime.observability_guard.is_none());
     }
 
-    #[tokio::test]
-    async fn shutting_down_without_an_owned_guard_is_a_noop() {
-        // Subsumed by the guard lifecycle tests above; kept only to pin that
-        // shutting down process-global state we do not own is never attempted.
-        shutdown_observability_guard(None).await;
-        assert!(Rume::new().runtime.observability_guard.is_none());
-    }
-
     fn test_builder() -> RumeBuilder<(), (), ()> {
         let ctx = AppContext::new(
             (),

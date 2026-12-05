@@ -416,3 +416,223 @@ fn rume_core_and_audit_migration_checksums_remain_unchanged() {
         assert_eq!(auth.migrations()[0].checksum(), expected, "{dialect:?}");
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_dirty_checksum_is_rejected_by_preflight_and_runner() {
+    let backend = crate::persistence::SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite");
+    let id = "20261201_001_dirty_checksum";
+    let original = Migrator::new().add_migration(Migration::from_sql(
+        id,
+        "dirty checksum fixture",
+        "CREATE TABLE dirty_items (id INTEGER PRIMARY KEY);",
+    ));
+    original.run_pending(&backend).await.expect("initial apply");
+    original
+        .verify_applied_checksums(&backend)
+        .await
+        .expect("matching checksum passes");
+
+    // Same id, different definition: the ledger's stored checksum is now dirty.
+    let tampered = Migrator::new().add_migration(Migration::from_sql(
+        id,
+        "dirty checksum fixture",
+        "CREATE TABLE dirty_items (id INTEGER PRIMARY KEY, injected TEXT);",
+    ));
+
+    for res in [
+        tampered.verify_applied_checksums(&backend).await,
+        tampered.verify_no_pending_backend(&backend).await,
+        tampered.run_pending_backend(&backend).await.map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(PersistenceError::MigrationChecksumMismatch {
+                    ref migration,
+                    ref expected,
+                    ref actual,
+                }) if migration == id && expected != actual
+            ),
+            "dirty checksum must be rejected, got: {res:?}"
+        );
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_out_of_order_application_is_detected_via_applied_order() {
+    let backend = crate::persistence::SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite");
+    let high = Migration::from_sql(
+        "20261202_002_high",
+        "higher version applied first",
+        "CREATE TABLE high_items (id INTEGER PRIMARY KEY);",
+    )
+    .with_down("DROP TABLE high_items;");
+    let low = Migration::from_sql(
+        "20261202_001_low",
+        "lower version applied later",
+        "CREATE TABLE low_items (id INTEGER PRIMARY KEY);",
+    )
+    .with_down("DROP TABLE low_items;");
+
+    Migrator::new()
+        .add_migration(high.clone())
+        .run_pending(&backend)
+        .await
+        .expect("apply higher version first");
+
+    // Registry order is ascending by version, but the lower version is still pending.
+    let migrator = Migrator::new()
+        .add_migration(low.clone())
+        .add_migration(high.clone());
+    let summary = migrator
+        .run_pending(&backend)
+        .await
+        .expect("apply lower version later");
+    assert_eq!(summary.applied, vec![low.id.clone()]);
+
+    // Version order says low < high, but `applied_order` records the real application order.
+    let applied = migrator
+        .applied_migrations(&backend)
+        .await
+        .expect("applied rows");
+    assert_eq!(
+        applied
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec![high.id.as_str(), low.id.as_str()]
+    );
+
+    let high_order = backend
+        .query_scalar("SELECT applied_order FROM rume_migrations WHERE id = '20261202_002_high';")
+        .await
+        .unwrap();
+    let low_order = backend
+        .query_scalar("SELECT applied_order FROM rume_migrations WHERE id = '20261202_001_low';")
+        .await
+        .unwrap();
+    assert_eq!(high_order.as_deref(), Some("1"));
+    assert_eq!(low_order.as_deref(), Some("2"));
+
+    // Rollback follows `applied_order`, not the version number.
+    let rolled_back = migrator
+        .rollback_last(&backend)
+        .await
+        .expect("rollback latest");
+    assert_eq!(rolled_back.as_deref(), Some(low.id.as_str()));
+    assert!(
+        backend
+            .query_scalar("SELECT count(*) FROM low_items")
+            .await
+            .is_err(),
+        "lower-version table must be dropped by rollback"
+    );
+    assert_eq!(
+        backend
+            .query_scalar("SELECT count(*) FROM high_items")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("0"),
+        "higher-version table must survive rollback of the later migration"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_partial_failure_rolls_back_ledger_and_is_retryable() {
+    let backend = crate::persistence::SqliteBackend::in_memory()
+        .await
+        .expect("in-memory sqlite");
+    backend
+        .execute(migrations_schema_ddl(SqlDialect::Sqlite))
+        .await
+        .expect("pre-create ledger table");
+
+    let first = Migration::from_sql(
+        "20261203_001_first",
+        "first migration succeeds",
+        "CREATE TABLE first_ok (id INTEGER PRIMARY KEY);",
+    );
+    let broken = Migration::from_sql(
+        "20261203_002_broken",
+        "second migration fails midway",
+        "CREATE TABLE broken_partial (id INTEGER PRIMARY KEY); INSERT INTO missing_table (id) VALUES (1);",
+    );
+
+    let failing = Migrator::new()
+        .add_migration(first.clone())
+        .add_migration(broken.clone());
+    let err = failing
+        .run_pending(&backend)
+        .await
+        .expect_err("mid-run failure must surface");
+    assert!(
+        matches!(
+            err,
+            PersistenceError::MigrationError { ref migration, .. } if migration == &broken.id
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // The SQLite run is one transaction: neither the successful nor the failed migration is
+    // recorded, and the failed migration's partial DDL is rolled back.
+    assert_eq!(
+        backend
+            .query_scalar("SELECT COUNT(*) FROM rume_migrations")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+    for table in ["first_ok", "broken_partial"] {
+        let found = backend
+            .query_scalar_params(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                &[DbValue::from(table)],
+            )
+            .await
+            .unwrap();
+        assert!(
+            found.is_none(),
+            "{table} must be rolled back with the failed run"
+        );
+    }
+
+    // Fixing the failed migration and retrying succeeds because no dirty checksum was recorded.
+    let fixed = Migration::from_sql(
+        broken.id.clone(),
+        broken.description.clone(),
+        "CREATE TABLE broken_partial (id INTEGER PRIMARY KEY);",
+    );
+    let retry = Migrator::new().add_migration(first).add_migration(fixed);
+    let summary = retry
+        .run_pending(&backend)
+        .await
+        .expect("retry after fixing the failed migration");
+    assert_eq!(
+        summary.applied,
+        vec![
+            "20261203_001_first".to_string(),
+            "20261203_002_broken".to_string()
+        ]
+    );
+    assert_eq!(
+        backend
+            .query_scalar("SELECT COUNT(*) FROM rume_migrations")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2")
+    );
+    retry
+        .verify_no_pending(&backend)
+        .await
+        .expect("ledger is consistent after retry");
+}

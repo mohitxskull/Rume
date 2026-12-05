@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+pub mod batches;
 pub mod containers;
 pub mod security_stores;
 

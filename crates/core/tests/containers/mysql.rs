@@ -1266,3 +1266,10 @@ async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolatio
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_mysql_sql_batch_store_conformance() {
+    let (_db_name, config) = common::containers::create_isolated_mysql_db().await;
+    let backend = rume::persistence::MysqlBackend::new(&config).expect("mysql backend");
+    crate::common::batches::sql_batch_store_round_trip(backend).await;
+}

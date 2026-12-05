@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::SigningKey as P256SigningKey;
+use p384::ecdsa::SigningKey as P384SigningKey;
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::traits::PublicKeyParts;
@@ -98,6 +99,82 @@ fn sign_es256(signer: &P256SigningKey, header: &Value, claims: &Value) -> String
     let p = b64(&serde_json::to_vec(claims).unwrap());
     let input = format!("{h}.{p}");
     let sig: p256::ecdsa::Signature = signer.sign(input.as_bytes());
+    format!("{input}.{}", b64(&sig.to_bytes()))
+}
+
+fn sign_rsa<S>(signer: &S, header: &Value, claims: &Value) -> String
+where
+    S: RandomizedSigner<rsa::pkcs1v15::Signature>,
+{
+    let h = b64(&serde_json::to_vec(header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let mut rng = rand::rng();
+    let sig = signer.sign_with_rng(&mut rng, input.as_bytes());
+    let sig_bytes: Box<[u8]> = sig.into();
+    format!("{input}.{}", b64(&sig_bytes))
+}
+
+fn rsa_jwk_from_public(kid: &str, alg: &str, pub_key: &rsa::PublicKey) -> Jwk {
+    Jwk {
+        kty: "RSA".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: Some(vec!["verify".to_owned()]),
+        alg: Some(alg.to_owned()),
+        n: Some(b64(&pub_key.n().as_ref().to_be_bytes())),
+        e: Some(b64(&pub_key.e().to_be_bytes())),
+        crv: None,
+        x: None,
+        y: None,
+        k: None,
+    }
+}
+
+fn generate_rsa_jwk_and_signer_sha384(kid: &str) -> (Jwk, RsaSigningKey<Sha384>) {
+    let mut rng = rand::rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let jwk = rsa_jwk_from_public(kid, "RS384", &priv_key.to_public_key());
+    (jwk, RsaSigningKey::<Sha384>::new(priv_key))
+}
+
+fn generate_rsa_jwk_and_signer_sha512(kid: &str) -> (Jwk, RsaSigningKey<Sha512>) {
+    let mut rng = rand::rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let jwk = rsa_jwk_from_public(kid, "RS512", &priv_key.to_public_key());
+    (jwk, RsaSigningKey::<Sha512>::new(priv_key))
+}
+
+fn generate_es384_jwk_and_signer(kid: &str) -> (Jwk, P384SigningKey) {
+    let mut sk_bytes = [0u8; 48];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut sk_bytes);
+    let signing_key = P384SigningKey::from_bytes(&sk_bytes.into()).unwrap();
+    let verifying_key = signing_key.verifying_key();
+    let sec1 = verifying_key.to_sec1_point(false);
+    let sec1_bytes = sec1.as_bytes();
+    // Uncompressed SEC1 point is 0x04 || X (48B) || Y (48B).
+    assert_eq!(sec1_bytes.len(), 97);
+    let jwk = Jwk {
+        kty: "EC".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: None,
+        alg: Some("ES384".to_owned()),
+        n: None,
+        e: None,
+        crv: Some("P-384".to_owned()),
+        x: Some(b64(&sec1_bytes[1..49])),
+        y: Some(b64(&sec1_bytes[49..97])),
+        k: None,
+    };
+    (jwk, signing_key)
+}
+
+fn sign_es384(signer: &P384SigningKey, header: &Value, claims: &Value) -> String {
+    let h = b64(&serde_json::to_vec(header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let sig: p384::ecdsa::Signature = signer.sign(input.as_bytes());
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
 
@@ -201,6 +278,199 @@ async fn jwt_verifier_verifies_hs256_rs256_and_es256_tokens_and_rejects_tampered
         asym_verifier.verify(&tampered_es, now).await,
         Err(AuthError::InvalidCredentials(_))
     ));
+}
+
+#[tokio::test]
+async fn jwt_verifier_round_trips_rs384_rs512_and_es384() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+
+    let (rs384_jwk, rs384_signer) = generate_rsa_jwk_and_signer_sha384("rsa-384");
+    let rs384_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rs384_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs384]),
+    )
+    .unwrap();
+    let rs384_tok = sign_rsa(
+        &rs384_signer,
+        &json!({"alg": "RS384", "kid": "rsa-384"}),
+        &claims,
+    );
+    assert_eq!(
+        rs384_verifier
+            .verify(&rs384_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+
+    let (rs512_jwk, rs512_signer) = generate_rsa_jwk_and_signer_sha512("rsa-512");
+    let rs512_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rs512_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs512]),
+    )
+    .unwrap();
+    let rs512_tok = sign_rsa(
+        &rs512_signer,
+        &json!({"alg": "RS512", "kid": "rsa-512"}),
+        &claims,
+    );
+    assert_eq!(
+        rs512_verifier
+            .verify(&rs512_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+
+    let (es384_jwk, es384_signer) = generate_es384_jwk_and_signer("ec-384");
+    let es384_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![es384_jwk],
+        },
+        config_with(&[JwtAlgorithm::Es384]),
+    )
+    .unwrap();
+    let es384_tok = sign_es384(
+        &es384_signer,
+        &json!({"alg": "ES384", "kid": "ec-384"}),
+        &claims,
+    );
+    assert_eq!(
+        es384_verifier
+            .verify(&es384_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+
+    // A tampered ES384 signature must fail verification.
+    let mut tampered = es384_tok;
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    assert!(matches!(
+        es384_verifier.verify(&tampered, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+}
+
+#[tokio::test]
+async fn jwt_verifier_rejects_hmac_public_key_and_cross_algorithm_confusion() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+
+    // Classic HMAC-with-public-key confusion: an HS256 token keyed with the RSA modulus must
+    // not be accepted by an RS384 verifier even when HS256 is an allowed algorithm.
+    let (mut rsa_jwk, rsa_signer) = generate_rsa_jwk_and_signer_sha384("rsa-confuse");
+    rsa_jwk.alg = None;
+    let n_bytes = URL_SAFE_NO_PAD
+        .decode(rsa_jwk.n.as_deref().unwrap())
+        .unwrap();
+    let rsa_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rsa_jwk],
+        },
+        config_with(&[JwtAlgorithm::Hs256, JwtAlgorithm::Rs384]),
+    )
+    .unwrap();
+
+    let confused_hs = sign_hs256(
+        &n_bytes,
+        &json!({"alg": "HS256", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(matches!(
+        rsa_verifier.verify(&confused_hs, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Sanity check: the same verifier still accepts a genuine RS384 token.
+    let legit_rs = sign_rsa(
+        &rsa_signer,
+        &json!({"alg": "RS384", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(rsa_verifier.verify(&legit_rs, now).await.is_ok());
+
+    // Conversely, an asymmetric token must be rejected by an HMAC-only verifier.
+    let secret = b"super-secret-hmac-key-32-bytes!!";
+    let hmac_verifier =
+        JwtVerifier::from_hmac_secret(secret, config_with(&[JwtAlgorithm::Hs384])).unwrap();
+    let rs384_tok = sign_rsa(
+        &rsa_signer,
+        &json!({"alg": "RS384", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(matches!(
+        hmac_verifier.verify(&rs384_tok, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+    let es384_tok = {
+        let (_, signer) = generate_es384_jwk_and_signer("ec-hmac");
+        sign_es384(&signer, &json!({"alg": "ES384", "kid": "ec-hmac"}), &claims)
+    };
+    assert!(matches!(
+        hmac_verifier.verify(&es384_tok, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Cross-key confusion: a valid signature must not be accepted when the token's `kid`
+    // points at a key of a different type, even if both algorithms are allowed.
+    let (mut rsa_jwk2, rsa_signer2) = generate_rsa_jwk_and_signer_sha384("rsa-cross");
+    rsa_jwk2.alg = None;
+    let (mut ec_jwk, ec_signer) = generate_es384_jwk_and_signer("ec-cross");
+    ec_jwk.alg = None;
+    let mixed_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rsa_jwk2, ec_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs384, JwtAlgorithm::Es384]),
+    )
+    .unwrap();
+
+    let es_with_rsa_kid = sign_es384(
+        &ec_signer,
+        &json!({"alg": "ES384", "kid": "rsa-cross"}),
+        &claims,
+    );
+    assert!(matches!(
+        mixed_verifier.verify(&es_with_rsa_kid, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    let rs_with_ec_kid = sign_rsa(
+        &rsa_signer2,
+        &json!({"alg": "RS384", "kid": "ec-cross"}),
+        &claims,
+    );
+    assert!(matches!(
+        mixed_verifier.verify(&rs_with_ec_kid, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Sanity check: matching kid and algorithm pairs both verify.
+    let es_ok = sign_es384(
+        &ec_signer,
+        &json!({"alg": "ES384", "kid": "ec-cross"}),
+        &claims,
+    );
+    assert!(mixed_verifier.verify(&es_ok, now).await.is_ok());
+    let rs_ok = sign_rsa(
+        &rsa_signer2,
+        &json!({"alg": "RS384", "kid": "rsa-cross"}),
+        &claims,
+    );
+    assert!(mixed_verifier.verify(&rs_ok, now).await.is_ok());
 }
 
 #[tokio::test]

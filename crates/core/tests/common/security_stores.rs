@@ -177,13 +177,48 @@ async fn feature_flag_store_round_trip<B: DatabaseBackend>(backend: Arc<B>) {
 async fn audit_logger_round_trip<B: DatabaseBackend + Clone>(backend: Arc<B>) {
     let logger = SqlAuditLogger::new((*backend).clone());
     logger
-        .record(AuditRecord::new("auth.login", "user", AuditStatus::Success))
+        .record(
+            AuditRecord::new("auth.login", "user", AuditStatus::Success)
+                .with_actor("user-1")
+                .with_target("target-1")
+                .with_meta("token", "super-secret"),
+        )
         .await
         .expect("record audit entry");
     logger
         .record(AuditRecord::new("auth.login", "user", AuditStatus::Denied))
         .await
         .expect("record denied audit entry");
+
+    // Read back: the write must be durable and the fields must round-trip.
+    assert_eq!(logger.count().await.expect("count"), 2);
+    assert_eq!(
+        backend
+            .query_scalar(
+                "SELECT actor_id FROM rume_audit_log WHERE action = 'auth.login' AND status = 'success'"
+            )
+            .await
+            .expect("read actor")
+            .as_deref(),
+        Some("user-1")
+    );
+    assert_eq!(
+        backend
+            .query_scalar("SELECT status FROM rume_audit_log WHERE target_id = 'target-1'")
+            .await
+            .expect("read status")
+            .as_deref(),
+        Some("success")
+    );
+    let metadata = backend
+        .query_scalar("SELECT metadata FROM rume_audit_log WHERE target_id = 'target-1'")
+        .await
+        .expect("read metadata")
+        .expect("metadata row");
+    assert!(
+        !metadata.contains("super-secret"),
+        "secret metadata must be redacted before storage: {metadata}"
+    );
 }
 
 async fn usage_meter_round_trip<B: DatabaseBackend>(backend: Arc<B>) {
