@@ -830,7 +830,11 @@ async fn outbox_relay_failed_transition_is_distinguished_and_drain_fails() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+// Why real time: the SQLite pool performs blocking I/O on worker threads. Under a
+// paused clock the runtime is idle while those threads run, so it auto-advances time
+// and the pool-acquire timeout fires during setup. The deterministic paused-clock
+// variant lives in rume-messaging (`outbox_relay_enforces_dispatch_timeout_and_try_drain_uses_tokio_time`).
+#[tokio::test]
 async fn outbox_relay_drain_timeout_enforced_with_stalled_dispatcher() {
     let repo = setup_real_outbox().await;
     let event = OrderPaidEvent {
@@ -859,7 +863,7 @@ async fn outbox_relay_drain_timeout_enforced_with_stalled_dispatcher() {
         "elapsed time ({elapsed:?}) should be at least timeout ({timeout_dur:?})"
     );
     assert!(
-        elapsed < Duration::from_millis(1000),
+        elapsed < Duration::from_secs(5),
         "drain must exit promptly without blocking indefinitely, took {elapsed:?}"
     );
 }
