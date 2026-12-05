@@ -174,8 +174,13 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     );
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    // Wait for crashed-worker-99 heartbeat to expire
-    sleep(Duration::from_millis(60)).await;
+    // Wait for crashed-worker-99's 50ms heartbeat TTL to expire by polling.
+    let heartbeats_ref = &heartbeats;
+    let expired = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        !heartbeats_ref.is_alive("crashed-worker-99").await.unwrap()
+    })
+    .await;
+    assert!(expired, "crashed worker heartbeat must expire");
     assert!(!heartbeats.is_alive("crashed-worker-99").await.unwrap());
 
     // Worker 1 starts with heartbeat and abandoned recovery

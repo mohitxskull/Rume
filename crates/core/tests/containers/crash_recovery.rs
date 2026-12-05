@@ -202,8 +202,13 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
     // 3. Abruptly kill Process A (simulating SIGKILL / crash)
     child_a.kill_and_wait();
 
-    // 4. Wait for the 400ms lease to expire in PostgreSQL
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // 4. Expire the 400ms lease deterministically by backdating the job row
+    // instead of sleeping past it.
+    sqlx::query("UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = $1")
+        .bind(&job_id)
+        .execute(&pool)
+        .await
+        .expect("expire crashed worker lease");
 
     // 5. Spawn Child Process B to recover and complete the job
     let output_b = Command::new(&bin)
@@ -318,8 +323,12 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
     // Terminate Process A2 abruptly
     child_a2.kill_and_wait();
 
-    // 3. Wait for 1-second outbox lease to expire
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // 3. Expire the 1-second outbox lease deterministically by backdating the
+    // in-flight claim instead of sleeping past it.
+    sqlx::query("UPDATE rume_outbox SET lease_expires_at = 0 WHERE status = 'inflight'")
+        .execute(&pool)
+        .await
+        .expect("expire outbox lease");
 
     // 4. Process B recovers expired outbox claim and dispatches it
     let output_b = Command::new(&bin)
@@ -425,8 +434,21 @@ async fn test_process_crash_distributed_leader_takeover() {
     // 2. Kill Process A abruptly via OS SIGKILL
     child_a.kill_and_wait();
 
-    // 3. Wait for TTL (600ms) to expire
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // 3. Wait for the 600ms TTL to expire by polling the leader record rather
+    // than sleeping a fixed 700ms.
+    let elector_ref = &test_elector;
+    let expired = common::containers::wait_until(Duration::from_secs(3), move || async move {
+        elector_ref
+            .get_leader(role)
+            .await
+            .expect("get_leader")
+            .is_none()
+    })
+    .await;
+    assert!(
+        expired,
+        "leader lease must expire after Process A is killed"
+    );
 
     // 4. Process B takes over leadership through Rume
     let output_b = Command::new(&bin)
@@ -528,19 +550,26 @@ async fn test_raw_redis_ttl_lock_recovery() {
         .unwrap_or(false);
     assert!(!failed, "competing lock acquisition is rejected");
 
-    // Wait for TTL expiration
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
-    // Node 2 successfully acquires after node 1 simulated crash / TTL expiration
-    let recovered: bool = redis::cmd("SET")
-        .arg(&key)
-        .arg("node-2")
-        .arg("NX")
-        .arg("PX")
-        .arg(300)
-        .query_async(&mut conn)
-        .await
-        .unwrap_or(false);
+    // Poll until the 300ms TTL expires and node 2 can take the lock, instead of
+    // sleeping a fixed 400ms.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut recovered = false;
+    while tokio::time::Instant::now() < deadline {
+        // Node 2 acquires after node 1's simulated crash / TTL expiration.
+        recovered = redis::cmd("SET")
+            .arg(&key)
+            .arg("node-2")
+            .arg("NX")
+            .arg("PX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(false);
+        if recovered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(recovered, "lock recovery after TTL expiration succeeds");
 }
 

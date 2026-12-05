@@ -3,6 +3,32 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+use std::time::Duration;
+
+/// Polls `condition` until it returns `true` or `timeout` elapses.
+///
+/// Why: tests that wait for a server-side TTL/lease/background state must not
+/// guess a wall-clock duration with a fixed `sleep`. Polling observes the real
+/// state transition and returns as soon as it happens, while the timeout keeps
+/// a broken condition from hanging the suite. Uses `tokio::time` so it also
+/// works under `#[tokio::test(start_paused = true)]`.
+pub async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use sqlx::AssertSqlSafe;
 #[cfg(any(feature = "postgres", feature = "redis"))]

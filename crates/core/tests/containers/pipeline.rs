@@ -481,6 +481,8 @@ impl rume::jobs::JobHandler<SlowDrainJob> for SlowDrainHandler {
         let started = Arc::clone(&self.started);
         Box::pin(async move {
             started.notify_one();
+            // Intentional slow handler: the test proves graceful drain waits for
+            // genuinely in-flight work, so the delay is the behavior under test.
             tokio::time::sleep(Duration::from_millis(250)).await;
             completed.store(true, Ordering::SeqCst);
             Ok(())
@@ -714,8 +716,12 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     assert_eq!(poll1.retried, 1);
     assert!(simulated_drop_occurred.load(Ordering::SeqCst));
 
-    // Wait for the 1-second backoff duration to elapse
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Deterministically make the scheduled retry due instead of sleeping
+    // through the 1-second backoff: clear the retry deadline in the outbox.
+    pg_backend
+        .execute("UPDATE rume_outbox SET next_retry_at = 0;")
+        .await
+        .expect("expedite outbox retry");
 
     // Pass 2: Retry succeeds -> enqueues second job (duplicate) and completes outbox
     let poll2 = relay.poll_and_dispatch(5).await.unwrap();
@@ -785,8 +791,15 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
         "peer worker cannot claim a job under an active unexpired lease"
     );
 
-    // Simulate Worker 1 crashing: sleep past the 1500ms lease duration
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    // Simulate Worker 1 crashing by expiring its lease deterministically:
+    // backdate the lease row instead of sleeping past the 1500ms duration.
+    pg_backend
+        .execute(&format!(
+            "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = '{}';",
+            job1.id
+        ))
+        .await
+        .expect("expire worker 1 job lease");
 
     // Worker 2 reclaims the expired job
     let job2 = queue
@@ -941,8 +954,14 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
         "standby node cannot steal active unexpired lease"
     );
 
-    // Node A crashes / hangs (stops renewing) -> sleep past lease expiration
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    // Node A crashes / hangs (stops renewing): expire its lease deterministically
+    // by backdating the leader row instead of sleeping past the TTL.
+    recovered_backend
+        .execute(&format!(
+            "UPDATE rume_leaders SET expires_at = 0 WHERE role = '{role}';"
+        ))
+        .await
+        .expect("expire leader lease");
 
     // Node B detects lease expiration and takes over leadership cleanly
     let lease_b = recovered_leader_elector
@@ -998,8 +1017,12 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     // Verify message remains inflight in database
     assert_eq!(recovered_pool.pending_count().await.unwrap(), 1);
 
-    // Wait for the 1-second lease to expire
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Expire the 1-second lease deterministically by backdating the claim
+    // instead of sleeping until it elapses.
+    recovered_backend
+        .execute("UPDATE rume_outbox SET lease_expires_at = 0 WHERE status = 'inflight';")
+        .await
+        .expect("expire relay 1 outbox lease");
 
     // Relay 2 starts up, recovers expired claims, and re-dispatches
     let recovered_claims = recovered_pool

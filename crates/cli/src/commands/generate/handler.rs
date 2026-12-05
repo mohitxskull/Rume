@@ -1,7 +1,7 @@
 use std::fs;
 
 pub fn run(name: &str) {
-    super::validate_identifier(name, "handler");
+    super::require_valid_identifier(name, "handler");
 
     let module_name = name.to_ascii_lowercase().replace('-', "_");
     let struct_name = rume::util::pascal_case(&module_name);
@@ -14,11 +14,15 @@ pub fn run(name: &str) {
 
     // Pre-flight check: ensure routes.rs is present and has the marker BEFORE creating files
     let routes_path = "src/routes.rs";
-    let route_line =
-        format!("    router = router.get(\"/{name}\", crate::handlers::{module_name}::index);\n");
+    let route_lines = [format!(
+        "    router = router.get(\"/{name}\", crate::handlers::{module_name}::index);\n"
+    )];
     let routes_content = match fs::read_to_string(routes_path) {
         Ok(existing) => {
-            if !existing.contains(&route_line) && !existing.contains("    // rume:routes") {
+            if matches!(
+                super::plan_route_registration(&existing, &route_lines),
+                super::RoutePlan::MissingMarker
+            ) {
                 eprintln!(
                     "error: could not find route marker `// rume:routes` in {routes_path}; \
                      add the marker or register the route manually"
@@ -85,13 +89,9 @@ pub async fn index() -> Json<{struct_name}Response> {{
 
     // Register the route with cleanup on failure
     if let Some(existing) = routes_content
-        && !existing.contains(&route_line)
-        && let Some(marker) = existing.find("    // rume:routes")
+        && let super::RoutePlan::Insert(updated) =
+            super::plan_route_registration(&existing, &route_lines)
     {
-        let mut updated = String::with_capacity(existing.len() + route_line.len());
-        updated.push_str(&existing[..marker]);
-        updated.push_str(&route_line);
-        updated.push_str(&existing[marker..]);
         if let Err(err) = fs::write(routes_path, updated) {
             let _ = fs::remove_file(&handler_path);
             if let Some(prev) = prev_mod_content {

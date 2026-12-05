@@ -258,6 +258,8 @@ impl JobHandler<SlowJob> for SlowJobHandler {
         let started = Arc::clone(&self.started);
         Box::pin(async move {
             started.notify_one();
+            // Intentional slow handler: the test proves graceful drain waits
+            // for in-flight work, so the delay is the behavior under test.
             sleep(Duration::from_millis(job.duration_ms)).await;
             self.finished.fetch_add(1, Ordering::SeqCst);
             Ok(())

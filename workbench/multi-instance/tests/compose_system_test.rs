@@ -495,7 +495,14 @@ async fn test_compose_multi_instance_system_qualification() {
     // Restart Redis
     let restart_redis = guard.run_cmd(&["restart", "redis"]);
     assert!(restart_redis.status.success(), "failed to restart redis");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Wait for both instances to recover by polling their health endpoints
+    // instead of sleeping a fixed 3 seconds.
+    wait_for_health("http://127.0.0.1:8081/health", timeout)
+        .await
+        .expect("instance 1 failed to recover after Redis restart");
+    wait_for_health("http://127.0.0.1:8082/health", timeout)
+        .await
+        .expect("instance 2 failed to recover after Redis restart");
 
     // Both instances still respond
     let r1 = client

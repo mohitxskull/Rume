@@ -286,6 +286,8 @@ async fn test_graceful_shutdown_with_active_in_flight_requests() {
             let entered = Arc::clone(&entered_clone);
             async move {
                 entered.notify_one();
+                // Intentional slow handler: the request must stay in flight
+                // while shutdown drains, so the delay is the behavior under test.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 "work-completed"
             }

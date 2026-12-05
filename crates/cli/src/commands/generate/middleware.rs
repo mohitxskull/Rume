@@ -3,7 +3,7 @@ use std::fs;
 const TEMPLATE: &str = include_str!("../../../templates/src/middleware.rs.tpl");
 
 pub fn run(name: &str) {
-    super::validate_identifier(name, "middleware");
+    super::require_valid_identifier(name, "middleware");
 
     let module_name = name.to_ascii_lowercase().replace('-', "_");
 

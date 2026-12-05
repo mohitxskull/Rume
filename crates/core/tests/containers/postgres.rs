@@ -1598,6 +1598,8 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
         _job: LongRunningWorkerJob,
     ) -> BoxFuture<'a, Result<(), JobError>> {
         Box::pin(async move {
+            // Intentional slow handler: the test proves the worker drains
+            // genuinely in-flight work, so the delay is the behavior under test.
             tokio::time::sleep(Duration::from_millis(1200)).await;
             self.completed.fetch_add(1, Ordering::SeqCst);
             self.done.notify_one();
@@ -1697,6 +1699,9 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
     let dispatched_clone = Arc::clone(&dispatched);
 
     // Dispatcher sleeps 2400ms (> initial 2s lease duration!)
+    // Why a real sleep: the test proves lease renewal keeps a genuinely
+    // long-running dispatch valid past the lease deadline; the delay is the
+    // scenario under test, and the heartbeat must run against real DB I/O.
     let relay = OutboxRelay::new(Arc::clone(&backend), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
         async move {
@@ -1751,6 +1756,8 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
     // Msg2 sits in batch queue during msg1's dispatch, then takes 1600ms.
     // Total time elapsed since msg2 was claimed is 2200ms (> initial 2s lease).
     // Pre-dispatch renewal before msg2 starts dispatch refreshes msg2's lease!
+    // Why real sleeps: the delays must outlast the real lease while the
+    // heartbeat runs against the DB; they are the scenario under test.
     let relay = OutboxRelay::new(Arc::clone(&backend), move |msg: &OutboxMessage| {
         let count = Arc::clone(&processed_clone);
         let msg_id = msg.id.clone();
@@ -1808,6 +1815,8 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
     // Dispatcher sleeps 2400ms (> initial 2s lease duration!)
     // Exercises lease renewal through DatabasePool<PostgresBackend> delegation
+    // Why a real sleep: the dispatch must outlast the lease while the heartbeat
+    // renews it against real DB I/O; the delay is the scenario under test.
     let relay = OutboxRelay::new(Arc::clone(&pool_arc), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
         async move {

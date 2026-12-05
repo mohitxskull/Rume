@@ -1,7 +1,7 @@
 use std::fs;
 
 pub fn run(name: &str) {
-    super::validate_identifier(name, "resource");
+    super::require_valid_identifier(name, "resource");
 
     let module_name = name.to_ascii_lowercase().replace('-', "_");
     let struct_name = rume::util::pascal_case(&module_name);
@@ -41,10 +41,12 @@ pub fn run(name: &str) {
             module_name = module_name
         ),
     ];
-    let routes_len: usize = route_lines.iter().map(|line| line.len()).sum();
     let routes_content = match fs::read_to_string(routes_path) {
         Ok(existing) => {
-            if !existing.contains(&route_lines[0]) && !existing.contains("    // rume:routes") {
+            if matches!(
+                super::plan_route_registration(&existing, &route_lines),
+                super::RoutePlan::MissingMarker
+            ) {
                 eprintln!(
                     "error: could not find route marker `// rume:routes` in {routes_path}; \
                      add the marker or register the routes manually"
@@ -170,15 +172,9 @@ pub async fn destroy(Path(id): Path<String>) -> Json<{struct_name}DestroyRespons
 
     // Register the routes with rollback on error.
     if let Some(existing) = routes_content
-        && !existing.contains(&route_lines[0])
-        && let Some(marker) = existing.find("    // rume:routes")
+        && let super::RoutePlan::Insert(updated) =
+            super::plan_route_registration(&existing, &route_lines)
     {
-        let mut updated = String::with_capacity(existing.len() + routes_len);
-        updated.push_str(&existing[..marker]);
-        for line in &route_lines {
-            updated.push_str(line);
-        }
-        updated.push_str(&existing[marker..]);
         if let Err(err) = fs::write(routes_path, updated) {
             let _ = fs::remove_file(&handler_path);
             if let Some(prev) = prev_mod_content {

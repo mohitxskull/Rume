@@ -105,8 +105,18 @@ async fn test_redis_cache_ttl_expiration() {
     let initial = backend.get("temp:token").await.expect("get failed");
     assert_eq!(initial.as_deref(), Some(b"ephemeral-data".as_slice()));
 
-    // Wait for Redis TTL eviction
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait for Redis TTL eviction by observing the key disappear, not by
+    // guessing how long the server's 150ms TTL takes to elapse.
+    let backend_ref = &backend;
+    let evicted = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        backend_ref
+            .get("temp:token")
+            .await
+            .expect("get failed")
+            .is_none()
+    })
+    .await;
+    assert!(evicted, "value must expire after its 150ms TTL");
 
     // Value must be expired by the Redis server
     let expired = backend.get("temp:token").await.expect("get failed");
@@ -337,14 +347,22 @@ async fn test_redis_sliding_window_rate_limiter() {
         .expect("other client");
     assert_eq!(other_client.remaining, 2);
 
-    // Wait for sliding window to elapse (550ms)
-    tokio::time::sleep(Duration::from_millis(550)).await;
+    // Wait for the sliding window to elapse by probing until the limiter
+    // admits the client again. Rejected probes do not consume a slot (the Lua
+    // script only records timestamps for admitted requests), so the first
+    // admitted probe is equivalent to the single post-sleep check.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let s_after = loop {
+        match limiter.check("client-10.0.0.1").await {
+            Ok(status) => break status,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("sliding window did not elapse: {err:?}"),
+        }
+    };
 
     // First client can make requests again!
-    let s_after = limiter
-        .check("client-10.0.0.1")
-        .await
-        .expect("check after window");
     assert_eq!(s_after.remaining, 2);
 }
 
@@ -501,8 +519,13 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
     assert!(registry.is_alive("worker-1").await.expect("is alive 1"));
     assert!(registry.is_alive("worker-2").await.expect("is alive 2"));
 
-    // Wait for worker-1 to expire
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait for worker-1's 100ms heartbeat TTL to expire by polling liveness.
+    let registry_ref = &registry;
+    let expired = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        !registry_ref.is_alive("worker-1").await.expect("is alive 1")
+    })
+    .await;
+    assert!(expired, "worker-1 heartbeat must expire");
 
     assert!(!registry.is_alive("worker-1").await.expect("is alive 1"));
     assert!(registry.is_alive("worker-2").await.expect("is alive 2"));
@@ -771,7 +794,20 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     let expired_session = Session::new("session_to_expire", "user_exp", 1);
     server_1.save(expired_session).await.expect("save expired");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Poll the read path until the 1-second session TTL has elapsed.
+    let server_ref = &server_1;
+    let expired = common::containers::wait_until(Duration::from_secs(3), move || async move {
+        server_ref
+            .load("session_to_expire")
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    assert!(
+        expired,
+        "session must expire before regeneration is attempted"
+    );
     let expired_err = server_1
         .regenerate_id("session_to_expire")
         .await
@@ -877,8 +913,14 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
         .await
         .expect("set key N");
 
-    // Advance 1.2s so B expires, but tag set must NOT shrink below A's or N's lifetime
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Wait for B's 1-second TTL to elapse by observing the key disappear; the
+    // tag set must NOT shrink below A's or N's lifetime.
+    let backend_ref = &backend;
+    let expired = common::containers::wait_until(Duration::from_secs(3), move || async move {
+        backend_ref.get("key_b").await.unwrap().is_none()
+    })
+    .await;
+    assert!(expired, "key_b must expire after its 1-second TTL");
 
     // B has expired
     assert!(backend.get("key_b").await.unwrap().is_none());

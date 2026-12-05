@@ -1041,6 +1041,9 @@ async fn sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid
     };
 
     // Dispatcher runs for 1200ms (> initial 1s lease)
+    // Why a real sleep: the test proves lease renewal keeps a genuinely
+    // long-running dispatch valid past the lease deadline; the delay is the
+    // scenario under test and the heartbeat runs against real DB I/O.
     let relay = OutboxRelay::new(Arc::clone(&repo), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
         async move {
@@ -1145,6 +1148,8 @@ async fn database_pool_sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_
         ..Default::default()
     };
 
+    // Why a real sleep: same heartbeat-renewal scenario as above, exercised
+    // through DatabasePool; the dispatch must outlast the lease.
     let relay = OutboxRelay::new(Arc::clone(&pool), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
         async move {
