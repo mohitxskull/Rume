@@ -392,14 +392,6 @@ impl<M: Model> core::fmt::Debug for ModelUpdate<M> {
     }
 }
 
-/// Fetches a row by primary key.
-pub(crate) async fn fetch_by_key<M: Model, B: DatabaseBackend + ?Sized>(
-    backend: &B,
-    key: DbValue,
-) -> Result<Option<M>, PersistenceError> {
-    fetch_by_column::<M, B>(backend, M::PRIMARY_KEY, key).await
-}
-
 /// Fetches a row by an arbitrary key column.
 async fn fetch_by_column<M: Model, B: DatabaseBackend + ?Sized>(
     backend: &B,
