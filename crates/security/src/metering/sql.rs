@@ -519,10 +519,8 @@ mod tests {
             }
         }
 
-        let db_path = std::env::temp_dir().join(format!(
-            "rume-metering-rc12-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let db_dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = db_dir.path().join("metering.sqlite");
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
@@ -616,9 +614,6 @@ mod tests {
         assert_eq!(meter_a.flush(sink.as_ref()).await.unwrap(), 0);
 
         backend.close().await;
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[tokio::test]
@@ -659,10 +654,8 @@ mod tests {
             }
         }
 
-        let db_path = std::env::temp_dir().join(format!(
-            "rume-metering-rc04-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let db_dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = db_dir.path().join("metering.sqlite");
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
@@ -711,9 +704,6 @@ mod tests {
         assert_eq!(total, 6);
 
         backend.close().await;
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[tokio::test]

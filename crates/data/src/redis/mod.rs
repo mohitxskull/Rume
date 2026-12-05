@@ -448,14 +448,13 @@ mod tests {
 
         #[test]
         fn namespace_scoped_keys_are_injective(
-            ns in "[a-z:]{1,12}",
+            ns in "[a-z][a-z:]{0,11}",
             sub1 in ".*",
             sub2 in ".*",
             id1 in ".*",
             id2 in ".*",
         ) {
             let ns = ns.trim_matches(':');
-            prop_assume!(!ns.is_empty());
             let namespace = RedisNamespace::new(ns).unwrap();
             let k1 = namespace.namespace_scoped(&sub1, &id1);
             let k2 = namespace.namespace_scoped(&sub2, &id2);
@@ -464,14 +463,13 @@ mod tests {
 
         #[test]
         fn entity_scoped_keys_are_injective(
-            ns in "[a-z:]{1,12}",
+            ns in "[a-z][a-z:]{0,11}",
             entity1 in ".*",
             entity2 in ".*",
             suffix1 in ".*",
             suffix2 in ".*",
         ) {
             let ns = ns.trim_matches(':');
-            prop_assume!(!ns.is_empty());
             let namespace = RedisNamespace::new(ns).unwrap();
             let k1 = namespace.entity_scoped(&entity1, &suffix1);
             let k2 = namespace.entity_scoped(&entity2, &suffix2);
@@ -479,9 +477,8 @@ mod tests {
         }
 
         #[test]
-        fn namespace_keys_share_the_hash_tag(ns in "[a-z:]{1,12}", a in ".*", b in ".*") {
+        fn namespace_keys_share_the_hash_tag(ns in "[a-z][a-z:]{0,11}", a in ".*", b in ".*") {
             let ns = ns.trim_matches(':');
-            prop_assume!(!ns.is_empty());
             let namespace = RedisNamespace::new(ns).unwrap();
             let k1 = namespace.namespace_scoped(&a, &b);
             let k2 = namespace.namespace_scoped(&b, &a);
@@ -490,9 +487,8 @@ mod tests {
         }
 
         #[test]
-        fn entity_keys_share_the_hash_tag(ns in "[a-z:]{1,12}", entity in ".*", a in ".*", b in ".*") {
+        fn entity_keys_share_the_hash_tag(ns in "[a-z][a-z:]{0,11}", entity in ".*", a in ".*", b in ".*") {
             let ns = ns.trim_matches(':');
-            prop_assume!(!ns.is_empty());
             let namespace = RedisNamespace::new(ns).unwrap();
             let k1 = namespace.entity_scoped(&entity, &a);
             let k2 = namespace.entity_scoped(&entity, &b);

@@ -865,16 +865,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_manifest_subdir_rejects_backslash_on_unix() {
-        let dir =
-            std::env::temp_dir().join(format!("rume_macro_backslash_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sql/archive")).unwrap();
-        std::fs::create_dir_all(dir.join(r"sql\archive")).unwrap();
-        std::fs::write(dir.join("sql/archive/q.sql"), "SELECT 1;").unwrap();
-        std::fs::write(dir.join(r"sql\archive/q.sql"), "SELECT 2;").unwrap();
+        // RAII: a panic must not leave the directory (or a symlink cycle) behind.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("sql/archive")).unwrap();
+        std::fs::create_dir_all(dir.path().join(r"sql\archive")).unwrap();
+        std::fs::write(dir.path().join("sql/archive/q.sql"), "SELECT 1;").unwrap();
+        std::fs::write(dir.path().join(r"sql\archive/q.sql"), "SELECT 2;").unwrap();
 
         let err = resolve_manifest_subdir(
-            dir.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
             r"sql\archive",
             "sql_assets!",
             proc_macro2::Span::call_site(),
@@ -963,22 +962,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn walk_sql_files_skips_directory_symlink_cycles() {
-        let dir = std::env::temp_dir().join(format!(
-            "rume_macro_symlink_cycle_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("users")).unwrap();
-        std::fs::write(dir.join("users/list.sql"), "SELECT 1;").unwrap();
-        std::os::unix::fs::symlink(&dir, dir.join("users/loop")).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("users")).unwrap();
+        std::fs::write(dir.path().join("users/list.sql"), "SELECT 1;").unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("users/loop")).unwrap();
 
         let mut out = Vec::new();
-        walk_sql_files(&dir, proc_macro2::Span::call_site(), &mut out)
+        walk_sql_files(dir.path(), proc_macro2::Span::call_site(), &mut out)
             .expect("walk_sql_files must skip symlink cycles");
         assert_eq!(out.len(), 1);
         assert!(out[0].ends_with("users/list.sql"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

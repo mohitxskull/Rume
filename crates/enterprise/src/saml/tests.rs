@@ -5,6 +5,9 @@ mod saml_parser_and_iso8601_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        // Security parsers get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
         #[test]
         fn parse_unverified_never_panics_on_arbitrary_utf8(xml in "\\PC*") {
             let _ = SamlParser::parse_unverified(&xml);
@@ -25,7 +28,7 @@ mod saml_parser_and_iso8601_proptests {
         fn parse_iso8601_strict_converts_valid_rfc3339_instants_and_rejects_pre_epoch(
             year in 1970i32..=2099,
             month in 1u32..=12,
-            day in 1u32..=28,
+            day in 1u32..=31,
             hour in 0u32..=23,
             minute in 0u32..=59,
             second in 0u32..=59,
@@ -34,8 +37,11 @@ mod saml_parser_and_iso8601_proptests {
             off_h in 0u32..=23,
             off_m in 0u32..=59,
         ) {
-            let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
-                .unwrap()
+            // Why full day range: 1..=28 never generated month ends or Feb 29.
+            let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+                return Ok(());
+            };
+            let naive = date
                 .and_hms_opt(hour, minute, second)
                 .unwrap();
 

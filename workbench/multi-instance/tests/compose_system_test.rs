@@ -68,6 +68,12 @@ async fn wait_for_health(url: &str, timeout: Duration) -> Result<(), String> {
 #[tokio::test]
 async fn test_compose_multi_instance_system_qualification() {
     if !is_docker_available() {
+        // Why fail in CI: a silent return turns a broken Docker runner into a
+        // green qualification job. Locally, skipping is intentional.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Docker is required for the compose qualification job but is unavailable"
+        );
         eprintln!("[compose_system_test] Docker daemon is not available; skipping compose test.");
         return;
     }

@@ -146,7 +146,17 @@ proptest! {
     }
 
     #[test]
-    fn parse_bytes_roundtrips_formatted_bytes(n in 0u64..100_000_000_000_000u64) {
+    fn parse_bytes_roundtrips_formatted_bytes(
+        n in prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(999u64),
+            Just(1000u64),
+            Just(1023u64),
+            Just(1024u64),
+            0u64..100_000_000_000_000u64,
+        ],
+    ) {
         let formatted = format_bytes(n);
         let parsed = parse_bytes(&formatted);
         prop_assert!(parsed.is_ok(), "failed to parse formatted bytes '{formatted}' for {n}");
@@ -168,7 +178,15 @@ proptest! {
 
     #[test]
     fn parse_duration_roundtrips_formatted_duration(
-        millis in 0u64..3_600_000_u64,
+        millis in prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(999u64),
+            Just(1000u64),
+            Just(59_999u64),
+            Just(3_600_000u64),
+            0u64..3_600_000_u64,
+        ],
     ) {
         let dur = Duration::from_millis(millis);
         let formatted = format_duration(dur);

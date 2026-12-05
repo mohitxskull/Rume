@@ -830,7 +830,7 @@ async fn outbox_relay_failed_transition_is_distinguished_and_drain_fails() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbox_relay_drain_timeout_enforced_with_stalled_dispatcher() {
     let repo = setup_real_outbox().await;
     let event = OrderPaidEvent {
@@ -1308,7 +1308,7 @@ impl OutboxRepository for StalledPendingCountRepo {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_outbox_relay_drain_times_out_when_pending_count_stalls() {
     let repo = Arc::new(StalledPendingCountRepo);
     let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });

@@ -385,10 +385,17 @@ mod tests {
         RedisIdempotencyStore::new(RedisPool::from_url("redis://127.0.0.1:6379").expect("pool"))
     }
 
+    fn cached_store() -> &'static RedisIdempotencyStore {
+        // Why OnceLock: the property body runs once per case; rebuilding the
+        // pool 256 times was pure overhead.
+        static STORE: std::sync::OnceLock<RedisIdempotencyStore> = std::sync::OnceLock::new();
+        STORE.get_or_init(store)
+    }
+
     proptest! {
         #[test]
         fn keys_with_braces_and_colons_stay_collision_free(k1 in ".*", k2 in ".*") {
-            let store = store();
+            let store = cached_store();
             let a = store.key(&k1);
             let b = store.key(&k2);
             prop_assert_eq!(a == b, k1 == k2);
