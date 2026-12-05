@@ -82,6 +82,8 @@ pub struct JobWorker<Q: JobQueue> {
     abort_requested: Arc<AtomicBool>,
     abort_tx: Arc<tokio::sync::watch::Sender<bool>>,
     active_tasks: Arc<AtomicU32>,
+    /// Publishes the fate of the spawned worker/heartbeat/recovery tasks.
+    status_tx: tokio::sync::watch::Sender<rume_foundation::runtime::RuntimeStatus>,
     #[cfg(test)]
     pub(super) join_set_len: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -113,6 +115,7 @@ impl<Q: JobQueue> Clone for JobWorker<Q> {
             abort_requested: Arc::clone(&self.abort_requested),
             abort_tx: Arc::clone(&self.abort_tx),
             active_tasks: Arc::clone(&self.active_tasks),
+            status_tx: self.status_tx.clone(),
             #[cfg(test)]
             join_set_len: Arc::clone(&self.join_set_len),
         }
@@ -157,6 +160,8 @@ impl<Q: JobQueue> JobWorker<Q> {
         let (poll_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (liveness_shutdown_tx, _) = tokio::sync::watch::channel(false);
         let (abort_tx, _) = tokio::sync::watch::channel(false);
+        let (status_tx, _) =
+            tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
         let worker_id = format!("worker-{}", rume_foundation::id::uuid_v4());
         Self {
             worker_id,
@@ -183,6 +188,7 @@ impl<Q: JobQueue> JobWorker<Q> {
             abort_requested: Arc::new(AtomicBool::new(false)),
             abort_tx: Arc::new(abort_tx),
             active_tasks: Arc::new(AtomicU32::new(0)),
+            status_tx,
             #[cfg(test)]
             join_set_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -301,8 +307,13 @@ impl<Q: JobQueue> JobWorker<Q> {
             let interval = self.heartbeat_interval;
             let hb_loop = Arc::clone(&heartbeat);
 
+            let hb_status = rume_foundation::runtime::RuntimeTaskGuard::new(
+                self.status_tx.clone(),
+                shutdown_rx.clone(),
+            );
             heartbeat_task = Some(tokio::spawn(async move {
                 let _guard = hb_guard;
+                let _status = hb_status;
                 while !*shutdown_rx.borrow() {
                     if let Err(e) = hb_loop.record_heartbeat(&hb_worker_id, ttl).await {
                         tracing::warn!(
@@ -325,8 +336,13 @@ impl<Q: JobQueue> JobWorker<Q> {
                 let rec_guard = ActiveTaskGuard::acquire(&self.active_tasks);
                 let hb_reap = Arc::clone(&heartbeat);
 
+                let rec_status = rume_foundation::runtime::RuntimeTaskGuard::new(
+                    self.status_tx.clone(),
+                    shutdown_rx.clone(),
+                );
                 recovery_task = Some(tokio::spawn(async move {
                     let _guard = rec_guard;
+                    let _status = rec_status;
                     // Why: `reap_dead_workers` removes expired worker IDs from Redis before
                     // returning them. Only reap a new batch when `pending_dead` is empty so a
                     // Postgres outage cannot grow `pending_dead` without bound; drop any worker
@@ -415,8 +431,13 @@ impl<Q: JobQueue> JobWorker<Q> {
         let in_flight_count = Arc::clone(&self.in_flight_count);
         let in_flight_zero = Arc::clone(&self.in_flight_zero);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let worker_status = rume_foundation::runtime::RuntimeTaskGuard::new(
+            self.status_tx.clone(),
+            poll_shutdown_tx.subscribe(),
+        );
         let worker_task = tokio::spawn(async move {
             let _guard = worker_task_guard;
+            let _status = worker_status;
             self.run_loop(run_worker_id).await;
         });
 
@@ -1359,18 +1380,11 @@ impl<Q: JobQueue> rume_foundation::runtime::RuntimeService for JobWorker<Q> {
         Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
     > {
         Box::pin(async move {
+            let status_rx = self.status_tx.subscribe();
             let handle = self.clone().start();
-            let (status_tx, status_rx) =
-                tokio::sync::watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
             Ok(rume_foundation::runtime::RuntimeHandle::monitored(
                 "job-worker",
-                move |timeout| {
-                    Box::pin(async move {
-                        let drained = handle.shutdown(timeout).await;
-                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
-                        drained
-                    })
-                },
+                move |timeout| Box::pin(async move { handle.shutdown(timeout).await }),
                 status_rx,
             ))
         })

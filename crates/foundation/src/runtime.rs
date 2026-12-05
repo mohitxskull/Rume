@@ -134,6 +134,55 @@ pub enum RuntimeStatus {
     Failed(String),
 }
 
+/// Bridges a service's background task to its status watch.
+///
+/// A task holds this guard for its whole lifetime. Dropping it publishes
+/// [`RuntimeStatus::Stopped`] when shutdown was requested, or
+/// [`RuntimeStatus::Failed`] when the task ends unexpectedly (including panic
+/// unwinding). Call [`Self::complete`] on a clean, intentional exit.
+#[derive(Debug)]
+pub struct RuntimeTaskGuard {
+    status: watch::Sender<RuntimeStatus>,
+    shutdown: watch::Receiver<bool>,
+    completed: bool,
+}
+
+impl RuntimeTaskGuard {
+    /// Creates a guard publishing into `status` and reading `shutdown`.
+    pub fn new(status: watch::Sender<RuntimeStatus>, shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            status,
+            shutdown,
+            completed: false,
+        }
+    }
+
+    /// Marks the task as cleanly completed and publishes its final status.
+    pub fn complete(mut self) {
+        self.publish();
+        self.completed = true;
+    }
+
+    fn publish(&self) {
+        let status = if *self.shutdown.borrow() {
+            RuntimeStatus::Stopped
+        } else if std::thread::panicking() {
+            RuntimeStatus::Failed("runtime task panicked".to_string())
+        } else {
+            RuntimeStatus::Failed("runtime task exited unexpectedly".to_string())
+        };
+        self.status.send_replace(status);
+    }
+}
+
+impl Drop for RuntimeTaskGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.publish();
+        }
+    }
+}
+
 /// Errors returned while starting a runtime service.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -710,6 +759,19 @@ mod tests {
         assert_eq!(handles.failed_services(), vec!["early-exit"]);
 
         let _ = handles.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn task_guard_publishes_failed_on_unexpected_exit_and_stopped_on_shutdown() {
+        let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        drop(RuntimeTaskGuard::new(status_tx, shutdown_rx));
+        assert!(matches!(&*status_rx.borrow(), RuntimeStatus::Failed(_)));
+
+        let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        drop(RuntimeTaskGuard::new(status_tx, shutdown_rx));
+        assert_eq!(&*status_rx.borrow(), &RuntimeStatus::Stopped);
     }
 
     #[tokio::test]

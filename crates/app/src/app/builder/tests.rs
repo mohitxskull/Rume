@@ -1804,6 +1804,80 @@ async fn plain_http_shutdown_completes_within_shutdown_timeout_with_stalled_conn
 }
 
 #[tokio::test]
+async fn pre_drain_serves_routes_but_refuses_readiness() {
+    use rume_http::routing::health_routes;
+
+    async fn status_of(addr: std::net::SocketAddr, path: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status code")
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        Rume::new()
+            .shutdown_timeout(Duration::from_millis(600))
+            .shutdown_pre_drain_delay(Duration::from_millis(400))
+            .router(health_routes())
+            .get("/ok", || async { "ok" })
+            .run_with_listener_and_signal(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Poll until the listener answers and readiness is OK.
+    let mut ready = 0;
+    for _ in 0..200 {
+        match tokio::time::timeout(Duration::from_millis(100), status_of(addr, "/health/ready"))
+            .await
+        {
+            Ok(status) => {
+                ready = status;
+                if status == 200 {
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ready, 200, "server must be ready before shutdown");
+
+    let _ = shutdown_tx.send(());
+
+    // During pre-drain the listener still serves normal routes, but
+    // readiness refuses traffic so load balancers stop routing to it.
+    assert_eq!(status_of(addr, "/health/ready").await, 503);
+    assert_eq!(status_of(addr, "/ok").await, 200);
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("shutdown must not hang")
+        .expect("server task must not panic")
+        .expect("server should shut down cleanly");
+}
+
+#[tokio::test]
 async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderName, Request, StatusCode};
