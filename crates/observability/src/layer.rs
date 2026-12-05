@@ -395,7 +395,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_layer_extracts_w3c_traceparent_into_otel_span_and_response() {
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let incoming_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
         let incoming_span_id = "00f067aa0ba902b7";
         let captured_handler_tp = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
@@ -462,12 +461,9 @@ mod tests {
         let incoming_span_id = "00f067aa0ba902b7";
         let incoming_tp = format!("00-{incoming_trace_id}-{incoming_span_id}-01");
 
-        // Why: `observability_try_init_tracing_is_idempotent_and_non_panicking` installs a global
-        // tracing subscriber, and `#[tokio::test]` defaults to `current_thread` so `.set_default()`
-        // stays bound to this thread; serialize with `OTEL_TEST_LOCK` so concurrent tests don't
-        // swap the global propagator/subscriber mid-assertion.
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
-
+        // Why: install explicit thread-local subscribers (`set_default`) instead of relying on the
+        // process-global one; `#[tokio::test]` defaults to `current_thread`, so the guards stay
+        // bound to this thread and no global lock is needed.
         // (a) Incoming traceparent without OpenTelemetryLayer
         // Install an explicit no-OTel subscriber on this thread so a previously initialized
         // global OTel subscriber from another test cannot intercept part (a).
@@ -592,8 +588,6 @@ mod tests {
         use axum::routing::get;
         use tower::ServiceExt;
 
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
-
         let router = axum::Router::new()
             .route("/users/{id}", get(|| async { "user" }))
             .route_layer(axum::middleware::from_fn(
@@ -631,7 +625,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_service_preserves_body_on_invalid_problem_details_json() {
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let raw_payload = b"this is not valid json problem details";
         let mut svc = ObservabilityLayer::new().layer(tower::service_fn(
             move |_req: Request<Body>| async move {
@@ -661,7 +654,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_service_preserves_body_on_oversized_stream() {
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let chunk_size = 64 * 1024;
         let num_chunks = 24;
         let chunks: Vec<axum::body::Bytes> = (0..num_chunks)
@@ -705,7 +697,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_service_injects_request_id_into_valid_problem_details() {
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let raw_problem = serde_json::json!({
             "type": "https://example.com/probs/out-of-credit",
             "title": "You do not have enough credit.",
@@ -742,7 +733,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_service_preserves_stream_error_on_inspected_problem_details() {
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let mut svc = ObservabilityLayer::new().layer(tower::service_fn(|_req: Request<Body>| {
             let stream = futures_util::stream::iter(vec![
                 Ok(axum::body::Bytes::from_static(b"{\"title\":\"partial\"")),
@@ -777,6 +767,9 @@ mod tests {
         use opentelemetry::propagation::TextMapCompositePropagator;
         use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 
+        // Why: installs a composite propagator into the process-global OTel propagator and reads
+        // propagated baggage; the propagator cannot be read back as a value, so serialize with
+        // the other tests that mutate or consume it.
         let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         // Ensure no global OTel tracing layer intercepts this fallback test.
         let _no_otel_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
@@ -858,6 +851,8 @@ mod tests {
         use opentelemetry_sdk::trace::SdkTracerProvider;
         use tracing_subscriber::layer::SubscriberExt as _;
 
+        // Why: mutates the process-global OTel propagator to a composite that carries baggage;
+        // serialize with the other tests that mutate or consume the global propagator.
         let _global_guard = crate::otel::test_global_otel_lock().lock().await;
 
         let composite = TextMapCompositePropagator::new(vec![
@@ -954,7 +949,6 @@ mod tests {
             }
         }
 
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(EventCaptureLayer {
             events: Arc::clone(&captured),
@@ -1021,11 +1015,6 @@ mod tests {
 
     #[tokio::test]
     async fn observability_layer_with_redaction_preserves_streaming_response() {
-        // Why: serialize with `test_global_otel_lock()` so this test's `with_log_headers(true)`
-        // debug callsites cannot race `tracing-core` callsite interest registration against
-        // sibling tests that install a thread-local `set_default` subscriber.
-        let _global_guard = crate::otel::test_global_otel_lock().lock().await;
-
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
         tx.send(Ok(axum::body::Bytes::from_static(b"chunk-1-")))
             .await

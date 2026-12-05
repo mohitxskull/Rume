@@ -427,6 +427,8 @@ mod tests {
 
     #[test]
     fn observability_try_init_tracing_is_idempotent_and_non_panicking() {
+        // Why: installs the process-global `tracing` subscriber and global OTel propagator, which
+        // cannot be uninstalled; serialize with the other tests that mutate or depend on them.
         let _global_guard = test_global_otel_lock().blocking_lock();
         init_tracing();
         init_tracing();
@@ -436,13 +438,21 @@ mod tests {
 
     #[test]
     fn failed_reinit_preserves_custom_global_propagator() {
+        use opentelemetry::propagation::TextMapCompositePropagator;
         use opentelemetry_sdk::propagation::BaggagePropagator;
 
+        // Why: mutates the process-global OTel propagator and installs the global subscriber;
+        // serialize with the other tests that mutate or depend on that global state.
         let _global_guard = test_global_otel_lock().blocking_lock();
         init_tracing();
 
-        // Install a custom propagator (BaggagePropagator injects `baggage`, not `traceparent`).
-        global::set_text_map_propagator(BaggagePropagator::new());
+        // Install a custom propagator that injects `baggage` in addition to `traceparent`.
+        // Keeping `TraceContextPropagator` in the composite means concurrently running
+        // traceparent extraction tests are unaffected while this test holds the global.
+        global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+            Box::new(TraceContextPropagator::new()),
+            Box::new(BaggagePropagator::new()),
+        ]));
 
         // Calling init_tracing() again must fail to install a subscriber and must NOT overwrite
         // the global propagator back to TraceContextPropagator.
@@ -453,7 +463,7 @@ mod tests {
             global::get_text_map_propagator(|p| p.fields().map(str::to_string).collect());
         assert!(
             fields.iter().any(|f| f == "baggage"),
-            "custom BaggagePropagator should survive failed try_init, got fields: {fields:?}"
+            "custom composite propagator should survive failed try_init, got fields: {fields:?}"
         );
 
         // Restore TraceContextPropagator for subsequent tests.
@@ -478,7 +488,6 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_registry_from_guard_shares_provider_without_shutting_it_down() {
-        let _global_guard = test_global_otel_lock().lock().await;
         let resource = Resource::builder().with_service_name("test").build();
         let (tracer_provider, meter_provider, logger_provider, manual_reader) =
             ObservabilityBuilder::new()
