@@ -9,10 +9,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use rume_data::coordination::LeaderElector;
+use rume_foundation::time::{Clock, MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::Instant;
 use tracing::{debug, error, warn};
 
 use crate::cron::spec::{CronError, CronJobSpec};
@@ -200,8 +200,12 @@ impl CronScheduler {
     ) -> CronSchedulerHandle {
         let (job_shutdown_tx, job_shutdown_rx) = watch::channel(false);
         let (election_shutdown_tx, mut election_shutdown_rx) = watch::channel(false);
-        let (leader_tx, leader_rx) = watch::channel::<Option<Instant>>(None);
+        let (leader_tx, leader_rx) = watch::channel::<Option<MonotonicInstant>>(None);
         let mut job_tasks = JoinSet::new();
+        // Why: `CURRENT_CLOCK` is a task-local, so it is not inherited by the spawned
+        // election/job loops. Capture it here (in the caller's task) and re-install it
+        // inside each spawned task below.
+        let clock = rume_foundation::time::try_clock();
 
         let elector = self.elector;
         let role = self.role;
@@ -214,15 +218,19 @@ impl CronScheduler {
                 election_shutdown_rx.clone(),
             )
         });
+        let election_clock = clock.clone();
         let election_task = tokio::spawn(async move {
             let _guard = election_guard;
-            run_election_loop(
-                elector,
-                role,
-                candidate_id,
-                lease_ttl,
-                leader_tx,
-                &mut election_shutdown_rx,
+            with_clock(
+                election_clock,
+                run_election_loop(
+                    elector,
+                    role,
+                    candidate_id,
+                    lease_ttl,
+                    leader_tx,
+                    &mut election_shutdown_rx,
+                ),
             )
             .await;
         });
@@ -236,9 +244,14 @@ impl CronScheduler {
                     job_shutdown.clone(),
                 )
             });
+            let job_clock = clock.clone();
             job_tasks.spawn(async move {
                 let _guard = job_guard;
-                run_job_loop(job, &mut job_leader, &mut job_shutdown).await;
+                with_clock(
+                    job_clock,
+                    run_job_loop(job, &mut job_leader, &mut job_shutdown),
+                )
+                .await;
             });
         }
 
@@ -251,10 +264,25 @@ impl CronScheduler {
     }
 }
 
-fn is_leader_valid(leader_rx: &watch::Receiver<Option<Instant>>) -> bool {
+/// Runs `future` with `clock` installed as the task-local clock, if one was captured.
+///
+/// Why: `CURRENT_CLOCK` is task-local and is not inherited across `tokio::spawn`, so each
+/// spawned loop re-installs the clock captured by [`CronScheduler::start_guarded`] instead of
+/// silently falling back to the system clock.
+async fn with_clock<F>(clock: Option<Arc<dyn Clock>>, future: F) -> F::Output
+where
+    F: Future,
+{
+    match clock {
+        Some(clock) => rume_foundation::time::scope(clock, future).await,
+        None => future.await,
+    }
+}
+
+fn is_leader_valid(leader_rx: &watch::Receiver<Option<MonotonicInstant>>) -> bool {
     leader_rx
         .borrow()
-        .is_some_and(|deadline| Instant::now() < deadline)
+        .is_some_and(|deadline| monotonic_now() < deadline)
 }
 
 async fn run_election_loop(
@@ -262,15 +290,15 @@ async fn run_election_loop(
     role: String,
     candidate_id: String,
     lease_ttl: Duration,
-    leader_tx: watch::Sender<Option<Instant>>,
+    leader_tx: watch::Sender<Option<MonotonicInstant>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     // Why: renew at 1/3 of lease TTL (minimum 10ms) so transient jitter does not expire
     // leadership before the next renewal, while short test TTLs still fail over quickly.
     let renew_interval = (lease_ttl / 3).max(Duration::from_millis(10));
-    // Why: these local deadlines bound `tokio::time::timeout`, so they stay on
-    // `tokio::time::Instant` and are not routed through the injectable `Clock`.
-    let mut leader_deadline: Option<Instant> = None;
+    // Why: the local lease deadline is a time reading, so it uses the injectable
+    // monotonic clock. The waits themselves stay on `tokio::time`.
+    let mut leader_deadline: Option<MonotonicInstant> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -278,7 +306,7 @@ async fn run_election_loop(
         }
 
         if let Some(deadline) = leader_deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(monotonic_now());
             if remaining.is_zero() {
                 warn!(role = %role, candidate_id = %candidate_id, "cron leadership lease expired locally");
                 leader_deadline = None;
@@ -289,7 +317,7 @@ async fn run_election_loop(
             // coordinator/network call cannot keep `leader_tx` armed past lease expiry
             // and cause split-brain double-firing. Measure `call_start` before the RPC so
             // network latency never inflates our local belief beyond server expiry.
-            let call_start = Instant::now();
+            let call_start = monotonic_now();
             let renew_res = tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
@@ -323,7 +351,7 @@ async fn run_election_loop(
                 }
             }
         } else {
-            let call_start = Instant::now();
+            let call_start = monotonic_now();
             let acquire_res = tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
@@ -372,7 +400,7 @@ async fn run_election_loop(
 
 async fn run_job_loop(
     job: RegisteredCronJob,
-    leader_rx: &mut watch::Receiver<Option<Instant>>,
+    leader_rx: &mut watch::Receiver<Option<MonotonicInstant>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let mut next_scheduled = match job.spec.next_tick(rume_foundation::time::now()) {
@@ -425,7 +453,7 @@ async fn run_job_loop(
             let wait = (next_scheduled - now).to_std().unwrap_or(Duration::ZERO);
             let remaining_lease = leader_rx
                 .borrow()
-                .map(|d| d.saturating_duration_since(Instant::now()))
+                .map(|d| d.saturating_duration_since(monotonic_now()))
                 .unwrap_or(Duration::ZERO);
             if remaining_lease.is_zero() {
                 was_leader = false;
@@ -507,7 +535,11 @@ impl CronSchedulerHandle {
     /// Signals shutdown, drains in-flight job handlers while keeping leadership renewal active,
     /// and only then resigns leadership — all bounded by `timeout` (`RC-10`).
     pub async fn shutdown(mut self, timeout: Duration) -> Result<(), CronError> {
-        let deadline = Instant::now() + timeout;
+        // Why: measure elapsed time on the injectable monotonic clock so the remaining
+        // budget stays consistent with the clock used by the scheduler loops.
+        let started = monotonic_now();
+        let elapsed = || monotonic_now().saturating_duration_since(started);
+        let deadline = tokio::time::Instant::now() + timeout.saturating_sub(elapsed());
 
         // Why: stop scheduling new job ticks first while keeping `election_task` renewing
         // the lease so another node cannot acquire leadership and double-fire a cron job
@@ -530,7 +562,7 @@ impl CronSchedulerHandle {
 
         // Now resign leadership and wait for the election loop to finish within remaining budget.
         let _ = self.election_shutdown_tx.send(true);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = timeout.saturating_sub(elapsed());
         if remaining.is_zero() {
             self.election_task.abort();
             return Err(CronError::Execution(
