@@ -199,16 +199,18 @@ where
             Ok(handles) => handles,
             Err(err) => {
                 tracing::error!(error = %err, "failed to start runtime services; shutting down");
-                serve_ctx
-                    .availability
-                    .set(AvailabilityState::RefusingTraffic);
                 crate::app::lifecycle::run_shutdown(
                     &serve_ctx,
                     on_shutdown,
-                    shutdown_modules,
+                    // Why: no module has run `on_start` yet, so none may run
+                    // `on_shutdown`; only application hooks tear down here.
+                    Vec::new(),
                     shutdown_timeout,
                 )
                 .await;
+                // Why: keep the failure diagnosable after cleanup (run_shutdown
+                // normally resets availability to Unknown).
+                serve_ctx.availability.set(AvailabilityState::Broken);
                 shutdown_observability_guard(observability_guard).await;
                 return Err(std::io::Error::other(err));
             }

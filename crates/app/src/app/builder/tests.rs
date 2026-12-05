@@ -317,6 +317,78 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
 }
 
 #[tokio::test]
+async fn failed_runtime_service_start_never_shuts_down_unstarted_modules() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+
+    #[derive(Debug)]
+    struct FailingRuntime;
+
+    impl RuntimeService for FailingRuntime {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                Err(RuntimeError::Start {
+                    service: "failing",
+                    message: "boom".to_string(),
+                })
+            })
+        }
+    }
+
+    struct RecordingModule {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::module::Module for RecordingModule {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn on_start<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, crate::module::ModuleHookResult> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("start".to_string());
+                Ok(())
+            })
+        }
+
+        fn on_shutdown<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("shutdown".to_string());
+            })
+        }
+    }
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = RumeBuilder::new(test_ctx())
+        .module(RecordingModule {
+            events: std::sync::Arc::clone(&events),
+        })
+        .service(FailingRuntime)
+        .run_with_listener_and_signal(listener, std::future::pending())
+        .await
+        .expect_err("a failed service start must abort the boot");
+
+    assert!(err.to_string().contains("boom"), "{err}");
+    assert_eq!(
+        *events.lock().unwrap(),
+        Vec::<String>::new(),
+        "a module that never started must never be shut down"
+    );
+}
+
+#[tokio::test]
 async fn worker_role_runs_only_matching_services_and_skips_http_binding() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
