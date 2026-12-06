@@ -773,8 +773,9 @@ mod tests {
         let mut keys = Vec::new();
         let mut candidate = 0u64;
         while keys.len() < 1_000 {
-            let key = format!("ip:10.0.{}.{}", candidate / 256, candidate % 256);
-            if hasher_state.hash_one(&key) as usize % shards.len() == 0 {
+            let (octet, last) = (candidate / 256, candidate % 256);
+            let key = format!("ip:10.0.{octet}.{last}");
+            if (hasher_state.hash_one(&key) as usize).is_multiple_of(shards.len()) {
                 keys.push(key);
             }
             candidate += 1;

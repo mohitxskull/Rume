@@ -1618,3 +1618,126 @@ async fn p2_16_conditional_304_preserves_headers_empty_host_is_ambiguous_and_non
         .unwrap();
     assert_eq!(put_res.status(), StatusCode::PRECONDITION_FAILED);
 }
+
+#[test]
+fn cached_response_binary_envelope_round_trips_and_stays_compact() {
+    use super::response::CachedHttpResponse;
+
+    // Includes every byte value, so the body is not valid UTF-8.
+    let body: Vec<u8> = (0..10 * 1024).map(|i| (i % 256) as u8).collect();
+    let cached = CachedHttpResponse {
+        status: 200,
+        headers: vec![(
+            "content-type".to_string(),
+            b"application/octet-stream".to_vec(),
+        )],
+        body: body.clone(),
+        etag: "\"v1\"".to_string(),
+    };
+
+    let encoded = cached.encode().expect("encode");
+    assert!(
+        encoded.len() < 11 * 1024,
+        "a 10 KiB body must not expand beyond 11 KiB, got {}",
+        encoded.len()
+    );
+
+    let decoded = CachedHttpResponse::decode(&encoded).expect("round trip");
+    assert_eq!(decoded.body, body, "binary body must survive byte-for-byte");
+    assert_eq!(decoded.status, 200);
+    assert_eq!(decoded.etag, "\"v1\"");
+    assert_eq!(decoded.headers, cached.headers);
+
+    // Corrupt or unknown-version bytes are a cache miss, never a panic.
+    let mut unknown = encoded.clone();
+    unknown[0] = 99;
+    assert!(CachedHttpResponse::decode(&unknown).is_none());
+    assert!(CachedHttpResponse::decode(&encoded[..6]).is_none());
+}
+
+#[tokio::test]
+async fn post_skips_the_generation_lookup() {
+    use rume_data::cache::backend::BoxFuture;
+    use rume_data::cache::{CacheBackend, CacheError};
+
+    #[derive(Debug)]
+    struct CountingBackend {
+        inner: InMemoryCacheBackend,
+        gets: Arc<AtomicUsize>,
+    }
+
+    impl CacheBackend for CountingBackend {
+        fn get(&self, key: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, CacheError>> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(key)
+        }
+
+        fn set(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'_, Result<(), CacheError>> {
+            self.inner.set(key, value, ttl)
+        }
+
+        fn set_with_tags(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            tags: &[&str],
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'_, Result<(), CacheError>> {
+            self.inner.set_with_tags(key, value, tags, ttl)
+        }
+
+        fn delete(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
+            self.inner.delete(key)
+        }
+
+        fn exists(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
+            self.inner.exists(key)
+        }
+
+        fn invalidate_tag_keys(&self, tag: &str) -> BoxFuture<'_, Result<Vec<String>, CacheError>> {
+            self.inner.invalidate_tag_keys(tag)
+        }
+
+        fn clear(&self) -> BoxFuture<'_, Result<(), CacheError>> {
+            self.inner.clear()
+        }
+
+        fn ping(&self) -> BoxFuture<'_, Result<(), CacheError>> {
+            self.inner.ping()
+        }
+    }
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(CountingBackend {
+        inner: InMemoryCacheBackend::new(),
+        gets: Arc::clone(&gets),
+    });
+    let app = Router::new()
+        .route("/mutate", axum::routing::post(|| async { "ok" }))
+        .layer(HttpCacheLayer::new(
+            backend,
+            HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
+        ));
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mutate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        0,
+        "a POST must not pay for a generation lookup"
+    );
+}
