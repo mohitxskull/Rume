@@ -67,7 +67,11 @@ fn sanitize_non_nested_block_comments_inner<'a>(
     dialect: &dyn sqlparser::dialect::Dialect,
     reject_mysql_exec_comments: bool,
 ) -> Result<std::borrow::Cow<'a, str>, PersistenceError> {
-    if dialect.is::<sqlparser::dialect::PostgreSqlDialect>() || !statement.contains("/*") {
+    // Why: PostgreSQL's `sqlparser` dialect already handles nested comments, so it needs no
+    // sanitizing. Every other dialect is scanned even without `/*`: the MySQL string scan also
+    // rejects backslash-escaped quotes, which are ambiguous under `NO_BACKSLASH_ESCAPES` and can
+    // hide a transaction-control keyword regardless of whether the statement has a comment.
+    if dialect.is::<sqlparser::dialect::PostgreSqlDialect>() {
         return Ok(std::borrow::Cow::Borrowed(statement));
     }
 
@@ -85,6 +89,20 @@ fn sanitize_non_nested_block_comments_inner<'a>(
                 i += 1;
                 while i < bytes.len() {
                     if is_mysql && (quote == b'\'' || quote == b'"') && bytes[i] == b'\\' {
+                        // Why: MySQL only treats `\` as an escape inside strings when
+                        // `NO_BACKSLASH_ESCAPES` is off, and the session mode is not visible at
+                        // validation time. `\'`/`\"` parses as an escaped quote in one mode and
+                        // as a literal backslash followed by the string's closing quote in the
+                        // other, so a static scan cannot agree with both. Reject instead of
+                        // guessing: a wrong guess could hide `/*! COMMIT */` inside a string
+                        // that the server actually treats as code. Doubled quotes (`''`) are
+                        // unambiguous and remain allowed.
+                        if matches!(bytes.get(i + 1), Some(b'\'' | b'"')) {
+                            return Err(PersistenceError::TransactionError(
+                                "backslash-escaped quote in a MySQL string is ambiguous under NO_BACKSLASH_ESCAPES; use a doubled quote instead"
+                                    .into(),
+                            ));
+                        }
                         i = (i + 2).min(bytes.len());
                         continue;
                     }
@@ -140,9 +158,15 @@ fn sanitize_non_nested_block_comments_inner<'a>(
                 // delimiters like `/* /*/; COMMIT; /* */` and nested-comment payloads like
                 // `/* /* */ ; COMMIT; /* */ */` always close at the exact byte offset the
                 // database engine uses.
-                if reject_mysql_exec_comments && is_mysql && bytes.get(i + 2) == Some(&b'!') {
+                // Why: MariaDB executes `/*M! ... */` (and the versioned `/*M!100100 ... */`)
+                // just like MySQL's `/*! ... */`, so both must be rejected before tokenization.
+                if reject_mysql_exec_comments
+                    && is_mysql
+                    && (bytes.get(i + 2) == Some(&b'!')
+                        || (bytes.get(i + 2) == Some(&b'M') && bytes.get(i + 3) == Some(&b'!')))
+                {
                     return Err(PersistenceError::TransactionError(
-                        "MySQL executable comments (`/*! ... */`) are not allowed in managed transactions or migrations"
+                        "MySQL/MariaDB executable comments (`/*! ... */`, `/*M! ... */`) are not allowed in managed transactions or migrations"
                             .into(),
                     ));
                 }
@@ -220,10 +244,10 @@ fn tokenize_sql_filtered(
     for tok in raw_tokens {
         match tok {
             Token::Whitespace(Whitespace::MultiLineComment(ref content))
-                if is_mysql && content.starts_with('!') =>
+                if is_mysql && (content.starts_with('!') || content.starts_with("M!")) =>
             {
                 return Err(PersistenceError::TransactionError(
-                    "MySQL executable comments (`/*! ... */`) are not allowed in managed transactions or migrations"
+                    "MySQL/MariaDB executable comments (`/*! ... */`, `/*M! ... */`) are not allowed in managed transactions or migrations"
                         .into(),
                 ));
             }
@@ -842,6 +866,37 @@ mod tests {
             validate_managed_transaction_sql(sql, &pg)
                 .unwrap_or_else(|e| panic!("expected '{sql}' to be allowed, got: {e:?}"));
         }
+    }
+
+    #[test]
+    fn rejects_mariadb_executable_comments_and_ambiguous_backslash_quotes() {
+        let mysql = sqlparser::dialect::MySqlDialect {};
+        for sql in [
+            "/*M! COMMIT */",
+            "SELECT 1; /*M!100100 COMMIT */",
+            "/*!50000 COMMIT */",
+        ] {
+            let err = validate_managed_transaction_sql(sql, &mysql).expect_err(&format!(
+                "expected MariaDB/MySQL exec comment rejection for: {sql}"
+            ));
+            assert!(
+                matches!(err, PersistenceError::TransactionError(_)),
+                "expected TransactionError for {sql}, got {err:?}"
+            );
+        }
+
+        // Why: under NO_BACKSLASH_ESCAPES `\'` is a literal backslash plus the closing quote,
+        // while in the default mode it is an escaped quote. A static validator cannot agree
+        // with both, so it must fail closed instead of guessing.
+        let err = validate_managed_transaction_sql("SELECT 'it\\'s COMMIT';", &mysql)
+            .expect_err("ambiguous backslash quote must be rejected");
+        assert!(matches!(err, PersistenceError::TransactionError(_)));
+
+        // Non-quote escapes and doubled quotes stay unambiguous and allowed.
+        validate_managed_transaction_sql("SELECT 'it''s a COMMIT';", &mysql)
+            .expect("doubled quote must pass");
+        validate_managed_transaction_sql("SELECT 'line\\nnext';", &mysql)
+            .expect("non-quote backslash escape must pass");
     }
 
     #[test]

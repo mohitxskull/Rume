@@ -55,6 +55,22 @@ pub(super) const MYSQL_MIGRATIONS_SCHEMA: &str =
 pub(super) const SQLITE_MIGRATIONS_SCHEMA: &str =
     include_str!("../../../sql/sqlite/migrations_schema.sql");
 
+pub(super) const PG_MIGRATION_LEDGER_EXISTS: &str =
+    include_str!("../../../sql/postgres/migration_ledger_exists.sql");
+pub(super) const MYSQL_MIGRATION_LEDGER_EXISTS: &str =
+    include_str!("../../../sql/mysql/migration_ledger_exists.sql");
+pub(super) const SQLITE_MIGRATION_LEDGER_EXISTS: &str =
+    include_str!("../../../sql/sqlite/migration_ledger_exists.sql");
+
+/// Returns a read-only query that reports whether the migration ledger table exists.
+pub(super) fn migration_ledger_exists_query(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_MIGRATION_LEDGER_EXISTS,
+        SqlDialect::MySql => MYSQL_MIGRATION_LEDGER_EXISTS,
+        SqlDialect::Sqlite => SQLITE_MIGRATION_LEDGER_EXISTS,
+    }
+}
+
 /// Canonical DDL for the migration tracking ledger table across all database backends.
 pub const CREATE_MIGRATIONS_TABLE_DDL: &str = PG_MIGRATIONS_SCHEMA;
 

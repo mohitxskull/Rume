@@ -152,6 +152,9 @@ pub enum ObjectStoreError {
     /// An I/O error occurred.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The object exceeds the configured maximum read size.
+    #[error("object too large: {0}")]
+    TooLarge(String),
     /// The remote service returned an HTTP error.
     #[error("HTTP error: {0}")]
     Http(String),

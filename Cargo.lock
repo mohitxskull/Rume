@@ -5826,6 +5826,7 @@ dependencies = [
  "deadpool-redis",
  "hex",
  "hmac 0.13.0",
+ "libc",
  "proptest",
  "quick-xml",
  "redis",

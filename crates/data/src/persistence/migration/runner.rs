@@ -11,8 +11,8 @@ use super::preflight::{
     LIST_APPLIED_MIGRATIONS_SQL, PG_ADVISORY_LOCK, PG_CLOCK, SQLITE_BUSY_TIMEOUT, SQLITE_CLOCK,
     audit_migrations, core_migrations, delete_migration_query, ensure_applied_order_column_backend,
     ensure_applied_order_column_tx, fetch_applied_order_rows_tx, find_checksum_query,
-    insert_migration_query, migrations_schema_ddl, next_applied_order_tx, parse_clock_or_now,
-    select_rollback_target,
+    insert_migration_query, migration_ledger_exists_query, migrations_schema_ddl,
+    next_applied_order_tx, parse_clock_or_now, select_rollback_target,
 };
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use crate::persistence::builder::SqlDialect;
@@ -42,6 +42,11 @@ pub struct Migration {
     pub up_sql: Option<String>,
     /// Down statement to execute on rollback.
     pub down_sql: Option<String>,
+    /// Whether the up statement must run outside a transaction (PostgreSQL only).
+    ///
+    /// Why: statements such as `CREATE INDEX CONCURRENTLY` cannot run inside a transaction
+    /// block. On other dialects the migration still runs in the normal transactional path.
+    pub non_transactional: bool,
 }
 
 impl std::fmt::Debug for Migration {
@@ -51,6 +56,7 @@ impl std::fmt::Debug for Migration {
             .field("description", &self.description)
             .field("up_sql", &self.up_sql)
             .field("down_sql", &self.down_sql)
+            .field("non_transactional", &self.non_transactional)
             .finish()
     }
 }
@@ -67,12 +73,22 @@ impl Migration {
             description: description.into(),
             up_sql: Some(up_sql.into()),
             down_sql: None,
+            non_transactional: false,
         }
     }
 
     /// Attaches a down statement for rollback support.
     pub fn with_down(mut self, down_sql: impl Into<String>) -> Self {
         self.down_sql = Some(down_sql.into());
+        self
+    }
+
+    /// Marks the migration as requiring execution outside a transaction on PostgreSQL.
+    ///
+    /// Use this for statements such as `CREATE INDEX CONCURRENTLY` that PostgreSQL rejects
+    /// inside a transaction block.
+    pub fn non_transactional(mut self) -> Self {
+        self.non_transactional = true;
         self
     }
 
@@ -133,20 +149,49 @@ impl Migrator {
         let mut migrations = core_migrations(dialect);
         migrations.extend(audit_migrations(dialect));
         migrations.extend(self.migrations);
+        Self::assert_unique_ids(&migrations);
         self.migrations = migrations;
         self
     }
 
     /// Registers a migration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a migration with the same ID is already registered: duplicate IDs make the
+    /// applied-migration ledger ambiguous (one row could satisfy two definitions), so they
+    /// are rejected at registration time rather than silently applied twice.
     pub fn add_migration(mut self, migration: Migration) -> Self {
+        assert!(
+            !self.migrations.iter().any(|m| m.id == migration.id),
+            "duplicate migration id: {}",
+            migration.id
+        );
         self.migrations.push(migration);
         self
     }
 
     /// Registers every migration yielded by `migrations`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a migration ID is duplicated (see [`Self::add_migration`]).
     pub fn add_migrations(mut self, migrations: impl IntoIterator<Item = Migration>) -> Self {
-        self.migrations.extend(migrations);
+        for migration in migrations {
+            self = self.add_migration(migration);
+        }
         self
+    }
+
+    fn assert_unique_ids(migrations: &[Migration]) {
+        let mut seen = std::collections::HashSet::with_capacity(migrations.len());
+        for migration in migrations {
+            assert!(
+                seen.insert(migration.id.as_str()),
+                "duplicate migration id: {}",
+                migration.id
+            );
+        }
     }
 
     /// Returns registered migrations.
@@ -154,13 +199,29 @@ impl Migrator {
         &self.migrations
     }
 
+    /// Returns whether the migration ledger table already exists, without creating it.
+    ///
+    /// Why: inspection APIs (`pending_migrations`, `applied_migrations`,
+    /// `verify_applied_checksums`) must be read-only: they can run against a replica or a
+    /// least-privilege connection that has no DDL rights.
+    async fn ledger_exists<B: DatabaseBackend>(backend: &B) -> Result<bool, PersistenceError> {
+        let value = backend
+            .query_scalar(migration_ledger_exists_query(backend.dialect()))
+            .await?;
+        Ok(match backend.dialect() {
+            SqlDialect::Postgres => value.as_deref().is_some_and(|v| !v.is_empty()),
+            SqlDialect::MySql | SqlDialect::Sqlite => value.as_deref().is_some_and(|v| v != "0"),
+        })
+    }
+
     /// Finds all registered migrations that have not yet been applied to the given database backend.
     pub async fn pending_migrations<B: DatabaseBackend>(
         &self,
         backend: &B,
     ) -> Result<Vec<String>, PersistenceError> {
-        let ddl = migrations_schema_ddl(backend.dialect());
-        backend.execute(ddl).await?;
+        if !Self::ledger_exists(backend).await? {
+            return Ok(self.migrations.iter().map(|m| m.id.clone()).collect());
+        }
 
         let check_sql = find_checksum_query(backend.dialect());
         let mut pending = Vec::new();
@@ -188,9 +249,9 @@ impl Migrator {
         &self,
         backend: &B,
     ) -> Result<Vec<(String, i64)>, PersistenceError> {
-        let ddl = migrations_schema_ddl(backend.dialect());
-        backend.execute(ddl).await?;
-        ensure_applied_order_column_backend(backend).await?;
+        if !Self::ledger_exists(backend).await? {
+            return Ok(Vec::new());
+        }
         let rows = backend.fetch_all(LIST_APPLIED_MIGRATIONS_SQL, &[]).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -235,8 +296,9 @@ impl Migrator {
         &self,
         backend: &B,
     ) -> Result<(), PersistenceError> {
-        let ddl = migrations_schema_ddl(backend.dialect());
-        backend.execute(ddl).await?;
+        if !Self::ledger_exists(backend).await? {
+            return Ok(());
+        }
 
         let check_sql = find_checksum_query(backend.dialect());
         for migration in &self.migrations {
@@ -267,7 +329,7 @@ impl Migrator {
         let insert_sql = insert_migration_query(dialect);
 
         if dialect == SqlDialect::Postgres {
-            let tx = backend.begin_transaction().await?;
+            let mut tx = backend.begin_transaction().await?;
             tx.execute(PG_ADVISORY_LOCK).await?;
             tx.execute(ddl).await?;
             ensure_applied_order_column_tx(&tx, dialect).await?;
@@ -285,27 +347,58 @@ impl Migrator {
                             actual,
                         });
                     }
-                } else {
-                    if let Some(sql) = &migration.up_sql {
-                        tx.execute(sql)
-                            .await
-                            .map_err(|err| PersistenceError::MigrationError {
-                                migration: migration.id.clone(),
-                                message: err.to_string(),
-                            })?;
-                    }
-                    let now = parse_clock_or_now(tx.query_scalar(PG_CLOCK).await);
-                    let next_order = next_applied_order_tx(&tx).await?;
-                    let params = [
-                        DbValue::from(migration.id.as_str()),
-                        DbValue::from(migration.description.as_str()),
-                        DbValue::Int(now),
-                        DbValue::from(migration.checksum().as_str()),
-                        DbValue::Int(next_order),
-                    ];
-                    tx.execute_params(insert_sql, &params).await?;
-                    applied.push(migration.id.clone());
+                    continue;
                 }
+
+                if migration.non_transactional {
+                    // Why: `CREATE INDEX CONCURRENTLY` and similar statements cannot run
+                    // inside a transaction block. Commit the ledger transaction (releasing
+                    // the transaction-scoped advisory lock), run the statement directly, then
+                    // reopen the ledger transaction and re-check under the lock.
+                    let Some(sql) = &migration.up_sql else {
+                        continue;
+                    };
+                    tx.commit().await?;
+                    backend
+                        .execute(sql)
+                        .await
+                        .map_err(|err| PersistenceError::MigrationError {
+                            migration: migration.id.clone(),
+                            message: err.to_string(),
+                        })?;
+                    tx = backend.begin_transaction().await?;
+                    tx.execute(PG_ADVISORY_LOCK).await?;
+                    if let Some(actual) = tx.query_scalar_params(check_sql, &id_param).await? {
+                        let expected = migration.checksum();
+                        if actual.is_empty() || actual != expected {
+                            return Err(PersistenceError::MigrationChecksumMismatch {
+                                migration: migration.id.clone(),
+                                expected,
+                                actual,
+                            });
+                        }
+                        continue;
+                    }
+                } else if let Some(sql) = &migration.up_sql {
+                    tx.execute(sql)
+                        .await
+                        .map_err(|err| PersistenceError::MigrationError {
+                            migration: migration.id.clone(),
+                            message: err.to_string(),
+                        })?;
+                }
+
+                let now = parse_clock_or_now(tx.query_scalar(PG_CLOCK).await);
+                let next_order = next_applied_order_tx(&tx).await?;
+                let params = [
+                    DbValue::from(migration.id.as_str()),
+                    DbValue::from(migration.description.as_str()),
+                    DbValue::Int(now),
+                    DbValue::from(migration.checksum().as_str()),
+                    DbValue::Int(next_order),
+                ];
+                tx.execute_params(insert_sql, &params).await?;
+                applied.push(migration.id.clone());
             }
             tx.commit().await?;
             return Ok(MigrationSummary { applied });
@@ -555,7 +648,7 @@ impl Migrator {
         let delete_sql = delete_migration_query(dialect);
 
         if dialect == SqlDialect::Postgres {
-            let tx = backend.begin_transaction().await?;
+            let mut tx = backend.begin_transaction().await?;
             tx.execute(PG_ADVISORY_LOCK).await?;
             tx.execute(ddl).await?;
             ensure_applied_order_column_tx(&tx, dialect).await?;
@@ -567,12 +660,27 @@ impl Migrator {
                     .as_deref()
                     .ok_or_else(|| PersistenceError::IrreversibleMigration(migration.id.clone()))?;
                 let id_param = [DbValue::from(migration.id.as_str())];
-                tx.execute(down_sql)
-                    .await
-                    .map_err(|err| PersistenceError::MigrationError {
-                        migration: migration.id.clone(),
-                        message: err.to_string(),
+                if migration.non_transactional {
+                    // Why: a non-transactional up statement (e.g. `CREATE INDEX CONCURRENTLY`)
+                    // pairs with a non-transactional down statement (e.g. `DROP INDEX
+                    // CONCURRENTLY`), which PostgreSQL also rejects inside a transaction.
+                    tx.commit().await?;
+                    backend.execute(down_sql).await.map_err(|err| {
+                        PersistenceError::MigrationError {
+                            migration: migration.id.clone(),
+                            message: err.to_string(),
+                        }
                     })?;
+                    tx = backend.begin_transaction().await?;
+                    tx.execute(PG_ADVISORY_LOCK).await?;
+                } else {
+                    tx.execute(down_sql)
+                        .await
+                        .map_err(|err| PersistenceError::MigrationError {
+                            migration: migration.id.clone(),
+                            message: err.to_string(),
+                        })?;
+                }
                 tx.execute_params(delete_sql, &id_param).await?;
                 tx.commit().await?;
                 return Ok(Some(migration.id.clone()));
@@ -907,11 +1015,21 @@ impl MysqlMigrationLockGuard {
         };
         let lock_res =
             mysql_conn_query_scalar_params(guard.conn_mut()?, MYSQL_MIGRATION_LOCK, &[]).await?;
-        if lock_res.as_deref() != Some("1") {
-            // Definitive non-acquisition (`0` or `NULL`): session does not hold the lock,
-            // so it is safe to return the connection to the pool.
-            guard.state = MysqlLockState::Released;
-            return Err(PersistenceError::Timeout);
+        match lock_res.as_deref() {
+            Some("1") => {}
+            // The lock SQL returns this sentinel when the session has no selected database,
+            // because `DATABASE()` (used to derive the lock name) is NULL. Surface it as an
+            // explicit error instead of an indistinguishable acquisition timeout.
+            Some(msg) if msg.starts_with("rume_migration_lock:") => {
+                guard.state = MysqlLockState::Released;
+                return Err(PersistenceError::TransactionError(msg.to_string()));
+            }
+            _ => {
+                // Definitive non-acquisition (`0` or `NULL`): session does not hold the lock,
+                // so it is safe to return the connection to the pool.
+                guard.state = MysqlLockState::Released;
+                return Err(PersistenceError::Timeout);
+            }
         }
         guard.state = MysqlLockState::Locked;
         Ok(guard)
@@ -986,5 +1104,26 @@ impl Drop for MysqlMigrationLockGuard {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
+mod mysql_migration_lock_tests {
+    use super::{MYSQL_MIGRATION_LOCK, MYSQL_MIGRATION_UNLOCK};
+
+    #[test]
+    fn migration_lock_name_is_shared_and_within_get_lock_limit() {
+        const NAME_EXPR: &str = "CONCAT('rume_mig:', SUBSTRING(SHA2(DATABASE(), 224), 1, 55))";
+        assert!(
+            MYSQL_MIGRATION_LOCK.contains(NAME_EXPR),
+            "lock SQL must derive the hashed lock name"
+        );
+        assert!(
+            MYSQL_MIGRATION_UNLOCK.contains(NAME_EXPR),
+            "unlock SQL must derive the same hashed lock name"
+        );
+        // `GET_LOCK` rejects names longer than 64 characters, so the fixed prefix plus the
+        // truncated 224-bit hash digest must fit exactly.
+        assert!("rume_mig:".len() + 55 <= 64);
     }
 }

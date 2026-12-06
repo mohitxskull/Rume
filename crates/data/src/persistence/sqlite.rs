@@ -31,6 +31,13 @@ const SQLITE_BEGIN_IMMEDIATE: &str = include_str!("../../sql/sqlite/sqlite_begin
 #[derive(Clone)]
 pub struct SqliteBackend {
     pool: SqlitePool,
+    /// Whether to reset `busy_timeout` on every acquired connection.
+    ///
+    /// A caller-owned pool cannot be given an `after_release` hook after it was built, so
+    /// `from_pool` cleans each connection on acquire instead: a connection leaked at
+    /// `busy_timeout = 60000` by a cancelled `begin_immediate_transaction` is restored to
+    /// the 5000ms default before its next use.
+    reset_busy_timeout_on_acquire: bool,
 }
 
 impl Debug for SqliteBackend {
@@ -65,7 +72,10 @@ impl SqliteBackend {
             .await
             .map_err(|e| PersistenceError::ConnectionFailed(e.to_string()))?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            reset_busy_timeout_on_acquire: false,
+        })
     }
 
     /// Opens an SQLite database at the given file path.
@@ -114,13 +124,35 @@ impl SqliteBackend {
                 .await
                 .map_err(|e| PersistenceError::ConnectionFailed(e.to_string()))?;
 
-            Ok(Self { pool })
+            Ok(Self {
+                pool,
+                reset_busy_timeout_on_acquire: false,
+            })
         }
     }
 
     /// Creates a backend directly from an existing `SqlitePool`.
+    ///
+    /// Because the pool is already built, an `after_release` hook cannot be attached; the
+    /// backend instead resets `PRAGMA busy_timeout = 5000` on every connection it acquires
+    /// (see [`Self::acquire`]).
     pub fn from_pool(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            reset_busy_timeout_on_acquire: true,
+        }
+    }
+
+    /// Acquires a pooled connection, restoring the default `busy_timeout` when needed.
+    async fn acquire(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>, PersistenceError> {
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+        if self.reset_busy_timeout_on_acquire {
+            sqlx::query(SQLITE_BUSY_TIMEOUT_RESET)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        Ok(conn)
     }
 
     /// Returns a reference to the underlying `SqlitePool`.
@@ -191,8 +223,9 @@ impl DatabaseBackend for SqliteBackend {
     fn ping(&self) -> BoxFuture<'_, Result<(), PersistenceError>> {
         Box::pin(async move {
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut conn = self.acquire().await?;
                 sqlx::query(SQLITE_PING_SQL)
-                    .execute(&self.pool)
+                    .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_error)
             })
@@ -211,15 +244,16 @@ impl DatabaseBackend for SqliteBackend {
         let params_vec = params.to_vec();
         Box::pin(async move {
             validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let mut conn = self.acquire().await?;
             if params_vec.is_empty() {
                 let res = sqlx::raw_sql(AssertSqlSafe(statement.clone()))
-                    .execute(&self.pool)
+                    .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_error)?;
                 Ok(res.rows_affected())
             } else {
                 let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
-                let res = query.execute(&self.pool).await.map_err(map_sqlx_error)?;
+                let res = query.execute(&mut *conn).await.map_err(map_sqlx_error)?;
                 Ok(res.rows_affected())
             }
         })
@@ -234,9 +268,10 @@ impl DatabaseBackend for SqliteBackend {
         let params_vec = params.to_vec();
         Box::pin(async move {
             validate_sqlite_placeholders(&query, params_vec.len())?;
+            let mut conn = self.acquire().await?;
             let query_obj = bind_sqlite_params(sqlx::query(AssertSqlSafe(query)), &params_vec);
             let row: Option<SqliteRow> = query_obj
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(map_sqlx_error)?;
 
@@ -253,8 +288,9 @@ impl DatabaseBackend for SqliteBackend {
         let params_vec = params.to_vec();
         Box::pin(async move {
             validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let mut conn = self.acquire().await?;
             let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
-            let rows: Vec<SqliteRow> = query.fetch_all(&self.pool).await.map_err(map_sqlx_error)?;
+            let rows: Vec<SqliteRow> = query.fetch_all(&mut *conn).await.map_err(map_sqlx_error)?;
             rows.iter().map(sqlx_sqlite_row_to_db_row).collect()
         })
     }
@@ -268,9 +304,10 @@ impl DatabaseBackend for SqliteBackend {
         let params_vec = params.to_vec();
         Box::pin(async move {
             validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let mut conn = self.acquire().await?;
             let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
             let row: Option<SqliteRow> = query
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(map_sqlx_error)?;
             row.as_ref().map(sqlx_sqlite_row_to_db_row).transpose()
@@ -298,6 +335,7 @@ impl DatabaseBackend for SqliteBackend {
         let ip_address = ip_address.map(|s| s.to_string());
         let metadata = metadata.to_string();
         Box::pin(async move {
+            let mut conn = self.acquire().await?;
             sqlx::query(SQLITE_AUDIT_INSERT_SQL)
                 .bind(id)
                 .bind(action)
@@ -308,7 +346,7 @@ impl DatabaseBackend for SqliteBackend {
                 .bind(ip_address)
                 .bind(metadata)
                 .bind(created_at)
-                .execute(&self.pool)
+                .execute(&mut *conn)
                 .await
                 .map_err(map_sqlx_error)?;
             Ok(())
@@ -317,7 +355,10 @@ impl DatabaseBackend for SqliteBackend {
 
     fn begin_transaction(&self) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
         Box::pin(async move {
-            let tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            let conn = self.acquire().await?;
+            let tx = sqlx::Transaction::begin(conn, None)
+                .await
+                .map_err(map_sqlx_error)?;
             Ok(SqliteTransaction {
                 tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
                 restore_busy_timeout: false,
@@ -335,7 +376,7 @@ impl DatabaseBackend for SqliteBackend {
             // Deferred `BEGIN` followed by a read and then a write fails immediately
             // with `SQLITE_BUSY_SNAPSHOT` regardless of `busy_timeout`; `BEGIN IMMEDIATE`
             // acquires the RESERVED write lock up front so `busy_timeout` serializes callers.
-            let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+            let mut conn = self.acquire().await?;
             sqlx::query(SQLITE_BUSY_TIMEOUT_MIGRATION)
                 .execute(&mut *conn)
                 .await

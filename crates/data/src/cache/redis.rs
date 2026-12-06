@@ -32,50 +32,78 @@ impl Debug for RedisCacheBackend {
 /// Chunk size for `SSCAN` + pipelined `UNLINK` during tag invalidation (`RC-22`).
 const TAG_INVALIDATION_SCAN_COUNT: usize = 256;
 
-/// O(1) Lua script that atomically detaches a tag set by renaming it to a unique staging key
-/// and unlinking its persist marker. All three keys are declared in `KEYS` and share the
-/// backend's `{...}` cluster hash tag so it never triggers `CROSSSLOT` or blocks Redis with
-/// `SMEMBERS` + `DEL` (`RC-22`).
+/// Version marker for the value envelope: a generation followed by the payload.
+///
+/// Why: the generation used to live in a sibling key, but Redis `maxmemory` can evict that
+/// key independently of the value. Embedding both in one string means an eviction (or TTL)
+/// always removes them together, so tag invalidation can never see a stale generation for a
+/// live value or a live generation for a missing value.
+const VALUE_ENVELOPE_PREFIX: &[u8] = b"RUME1";
+
+/// Length of the generation (uuid v4 simple hex) stored after the envelope prefix.
+const GENERATION_LEN: usize = 32;
+
+/// Header length of an enveloped value: `RUME1` plus the generation.
+const VALUE_ENVELOPE_HEADER_LEN: usize = VALUE_ENVELOPE_PREFIX.len() + GENERATION_LEN;
+
+/// O(1) Lua script that atomically detaches a tag set into a fresh staging key and records it
+/// in the per-tag pending set so a crash mid-drain can resume. All keys are declared in `KEYS`
+/// and share the backend's `{...}` cluster hash tag so it never triggers `CROSSSLOT` or blocks
+/// Redis with `SMEMBERS` + `DEL` (`RC-22`).
 const DETACH_TAG_SCRIPT_SRC: &str = r#"
-    if redis.call('EXISTS', KEYS[1]) == 0 then
-        redis.call('UNLINK', KEYS[3])
-        return 0
+    local created = 0
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+        redis.call('RENAME', KEYS[1], KEYS[4])
+        redis.call('SADD', KEYS[3], KEYS[4])
+        -- Why: the staging key is drained client-side, which can be cancelled or
+        -- fail mid-way. Persisting it (and remembering it in KEYS[3]) until the
+        -- drain completes guarantees no tagged key is stranded.
+        redis.call('PERSIST', KEYS[4])
+        created = 1
     end
-    redis.call('RENAME', KEYS[1], KEYS[2])
-    redis.call('UNLINK', KEYS[3])
-    -- Why: the staging key is drained client-side, which can be cancelled or
-    -- fail mid-way; a bounded TTL guarantees it is reclaimed regardless.
-    redis.call('PEXPIRE', KEYS[2], 300000)
-    return 1
+    redis.call('UNLINK', KEYS[2])
+    return created
 "#;
 
 static DETACH_TAG_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(DETACH_TAG_SCRIPT_SRC));
 
+/// Forgets a fully drained staging key: removes it from the pending set and unlinks it.
+const CLEANUP_STAGING_SCRIPT_SRC: &str = r#"
+    redis.call('SREM', KEYS[1], KEYS[2])
+    redis.call('UNLINK', KEYS[2])
+    return 1
+"#;
+
+static CLEANUP_STAGING_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CLEANUP_STAGING_SCRIPT_SRC));
+
 /// Atomically validates each tag member's generation and unlinks stale values.
 ///
-/// `KEYS` holds `(value_key, generation_key)` pairs and `ARGV` the generation
-/// each member was tagged with (`''` for legacy members). Checking the
-/// generation and deleting in one script closes the check-then-delete race:
-/// a value overwritten in between carries a new generation and survives.
+/// `KEYS` holds value keys and `ARGV` the generation each member was tagged with (`''` for
+/// legacy members). The generation is read from the value's envelope inside the same script
+/// that deletes it, closing the check-then-delete race: a value overwritten in between
+/// carries a new generation and survives.
 const INVALIDATE_TAG_MEMBERS_SCRIPT_SRC: &str = r#"
     local deleted = {}
-    for i = 1, #ARGV do
-        local value_key = KEYS[(i - 1) * 2 + 1]
-        local gen_key = KEYS[(i - 1) * 2 + 2]
+    for i = 1, #KEYS do
+        local value_key = KEYS[i]
         local expected = ARGV[i]
-        local current = redis.call('GET', gen_key)
+        local raw = redis.call('GET', value_key)
         local still_current
-        if expected == '' then
-            still_current = (current == false)
+        if raw == false then
+            still_current = false
+        elseif string.sub(raw, 1, 5) == 'RUME1' then
+            local current = string.sub(raw, 6, 37)
+            still_current = (expected ~= '' and current == expected)
         else
-            still_current = (current == expected)
+            -- Legacy value without an envelope: only an untagged member matches.
+            still_current = (expected == '')
         end
         if still_current then
             -- Only report the value when this script actually removed it: an
             -- already-expired legacy member must not count as deleted.
             local removed = redis.call('UNLINK', value_key)
-            redis.call('UNLINK', gen_key)
             if removed > 0 then
                 table.insert(deleted, value_key)
             end
@@ -88,10 +116,10 @@ static INVALIDATE_TAG_MEMBERS_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(INVALIDATE_TAG_MEMBERS_SCRIPT_SRC));
 
 const SET_WITH_TAGS_SCRIPT_SRC: &str = r#"
-    for i = 3, #KEYS, 2 do
+    for i = 2, #KEYS, 2 do
         local tk = KEYS[i]
         local pk = KEYS[i + 1]
-        if tk == KEYS[1] or pk == KEYS[1] or tk == KEYS[2] or pk == KEYS[2] then
+        if tk == KEYS[1] or pk == KEYS[1] then
             return redis.error_reply('WRONGTYPE value key collides with a tag key')
         end
         local tt = redis.call('TYPE', tk)['ok']
@@ -103,19 +131,27 @@ const SET_WITH_TAGS_SCRIPT_SRC: &str = r#"
             return redis.error_reply('WRONGTYPE tag persist key is not a string')
         end
     end
+    local old = redis.call('GET', KEYS[1])
+    local old_gen = false
+    if old and string.sub(old, 1, 5) == 'RUME1' then
+        old_gen = string.sub(old, 6, 37)
+    end
     local val_ttl = tonumber(ARGV[2])
     if val_ttl < 0 then
         redis.call('SET', KEYS[1], ARGV[1])
-        redis.call('SET', KEYS[2], ARGV[4])
     else
         redis.call('SET', KEYS[1], ARGV[1], 'PX', val_ttl)
-        redis.call('SET', KEYS[2], ARGV[4], 'PX', val_ttl)
     end
     local member = KEYS[1] .. '|' .. ARGV[4]
     local tag_ttl = tonumber(ARGV[3])
-    for i = 3, #KEYS, 2 do
+    for i = 2, #KEYS, 2 do
         local tk = KEYS[i]
         local pk = KEYS[i + 1]
+        -- Why: an overwrite would otherwise leave the previous `key|old_gen` member in
+        -- every tag set it was written to, so tag sets grow forever with dead members.
+        if old_gen and old_gen ~= ARGV[4] then
+            redis.call('SREM', tk, KEYS[1] .. '|' .. old_gen)
+        end
         redis.call('SADD', tk, member)
         if tag_ttl < 0 then
             redis.call('SET', pk, '1')
@@ -132,28 +168,30 @@ const SET_WITH_TAGS_SCRIPT_SRC: &str = r#"
     return 1
 "#;
 
-/// Sets a value and its generation marker atomically.
-///
-/// The generation lets tag invalidation skip members written before an
-/// overwrite: a tag set entry is only honored while the value key still
-/// carries the generation it was tagged with.
-const SET_VALUE_SCRIPT_SRC: &str = r#"
-    local val_ttl = tonumber(ARGV[3])
-    if val_ttl < 0 then
-        redis.call('SET', KEYS[1], ARGV[1])
-        redis.call('SET', KEYS[2], ARGV[2])
-    else
-        redis.call('SET', KEYS[1], ARGV[1], 'PX', val_ttl)
-        redis.call('SET', KEYS[2], ARGV[2], 'PX', val_ttl)
-    end
-    return 1
-"#;
-
-static SET_VALUE_SCRIPT: LazyLock<redis::Script> =
-    LazyLock::new(|| redis::Script::new(SET_VALUE_SCRIPT_SRC));
-
 static SET_WITH_TAGS_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(SET_WITH_TAGS_SCRIPT_SRC));
+
+/// Wraps `value` with `generation` so both are stored (and evicted) as one Redis string.
+fn encode_value_envelope(generation: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VALUE_ENVELOPE_HEADER_LEN + value.len());
+    out.extend_from_slice(VALUE_ENVELOPE_PREFIX);
+    out.extend_from_slice(generation.as_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+/// Splits a stored value into its generation (when enveloped) and its payload.
+///
+/// Values written before the envelope existed carry no generation and are returned unchanged.
+fn decode_value_envelope(raw: &[u8]) -> (Option<&str>, &[u8]) {
+    if raw.len() >= VALUE_ENVELOPE_HEADER_LEN && raw.starts_with(VALUE_ENVELOPE_PREFIX) {
+        let generation = &raw[VALUE_ENVELOPE_PREFIX.len()..VALUE_ENVELOPE_HEADER_LEN];
+        if let Ok(generation) = std::str::from_utf8(generation) {
+            return (Some(generation), &raw[VALUE_ENVELOPE_HEADER_LEN..]);
+        }
+    }
+    (None, raw)
+}
 
 impl RedisCacheBackend {
     /// Creates a new Redis cache backend from a connection URL (e.g. `"redis://127.0.0.1:6379"`).
@@ -215,25 +253,20 @@ impl RedisCacheBackend {
             .namespace_scoped("tag_evict", &format!("{tag}:{token}"))
     }
 
+    /// Set of staging keys for `tag` that still need draining (written before a drain finished).
+    fn tag_evict_pending_key(&self, tag: &str) -> String {
+        // Why: `tag_evict:<tag>:pending` shares the `tag_evict:<tag>:` prefix with staging keys,
+        // so the existing `tag_evict:` clear-prefix pattern reclaims it too. Staging tokens are
+        // uuid hex, so they can never collide with `pending`.
+        self.namespace
+            .namespace_scoped("tag_evict", &format!("{tag}:pending"))
+    }
+
     fn tag_persist_key(&self, tag: &str) -> String {
         // Why: place persist markers in a disjoint `tag_persist:` subspace rather than
         // `tag:<t>:persist` so a user tag literally named `"foo:persist"` can never
         // collide with the persist marker for tag `"foo"` and trigger `WRONGTYPE` (`RC-23`).
         self.namespace.namespace_scoped("tag_persist", tag)
-    }
-
-    /// Generation marker for a value key, rewritten on every `set`.
-    fn generation_key(&self, key: &str) -> String {
-        self.namespace.namespace_scoped("gen", key)
-    }
-
-    /// Maps a fully-prefixed value key (`{ns}:val:<key>`) to its generation key.
-    fn generation_key_from_value_key(&self, value_key: &str) -> String {
-        let val_prefix = format!("{{{}}}:val:", self.namespace.prefix());
-        match value_key.strip_prefix(&val_prefix) {
-            Some(key) => self.generation_key(key),
-            None => value_key.to_string(),
-        }
     }
 
     /// Splits a tag-set member (`<value key>|<generation>`) back into its parts.
@@ -297,6 +330,94 @@ impl RedisCacheBackend {
         }
         Ok(())
     }
+
+    /// Drains every staging key recorded in `pending_key`, then forgets it.
+    ///
+    /// A staging key is removed from the pending set only after its drain completes, so a
+    /// crash (or cancellation) leaves it registered for the next invalidation of the tag.
+    /// Concurrent drainers are safe: members are validated against the value's envelope in
+    /// one atomic script, and a drainer only unlinks a staging key after scanning it fully.
+    async fn drain_pending(
+        &self,
+        conn: &mut crate::redis::RedisConnection,
+        pending_key: &str,
+        deleted: &mut Vec<String>,
+    ) -> Result<(), CacheError> {
+        let staging_keys: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(pending_key)
+            .query_async(&mut **conn)
+            .await
+            .map_err(|e| CacheError::Backend(e.to_string()))?;
+
+        for staging_key in staging_keys {
+            self.drain_staging(conn, &staging_key, deleted).await?;
+            let _: i32 = CLEANUP_STAGING_SCRIPT
+                .key(pending_key)
+                .key(&staging_key)
+                .invoke_async(&mut **conn)
+                .await
+                .map_err(|e| CacheError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Scans one detached tag set and evicts the values whose generation still matches.
+    async fn drain_staging(
+        &self,
+        conn: &mut crate::redis::RedisConnection,
+        staging_key: &str,
+        deleted: &mut Vec<String>,
+    ) -> Result<(), CacheError> {
+        let val_prefix = format!("{{{}}}:val:", self.namespace.prefix());
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor: u64 = 0;
+
+        loop {
+            let (next_cursor, members): (u64, Vec<String>) = redis::cmd("SSCAN")
+                .arg(staging_key)
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(TAG_INVALIDATION_SCAN_COUNT)
+                .query_async(&mut **conn)
+                .await
+                .map_err(|e| CacheError::Backend(e.to_string()))?;
+
+            let batch: Vec<String> = members
+                .into_iter()
+                .filter(|m| seen.insert(m.clone()))
+                .collect();
+
+            if !batch.is_empty() {
+                // Why: the generation check and the UNLINK must be one atomic script. Two
+                // round trips let a concurrent overwrite (new generation, new tags) land in
+                // between and be evicted by the stale invalidation.
+                let mut invalidate = INVALIDATE_TAG_MEMBERS_SCRIPT.prepare_invoke();
+                for member in &batch {
+                    let (value_key, member_gen) = self.split_tag_member(member);
+                    invalidate
+                        .key(&value_key)
+                        .arg(member_gen.as_deref().unwrap_or(""));
+                }
+                let deleted_keys: Vec<String> = invalidate
+                    .invoke_async(&mut **conn)
+                    .await
+                    .map_err(|e| CacheError::Backend(e.to_string()))?;
+                for member_key in deleted_keys {
+                    let logical = member_key
+                        .strip_prefix(&val_prefix)
+                        .unwrap_or(&member_key)
+                        .to_string();
+                    deleted.push(logical);
+                }
+            }
+
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Upper bound on millisecond TTLs sent to Redis (`i64::MAX / 2` ≈ 146 million years).
@@ -349,7 +470,7 @@ impl CacheBackend for RedisCacheBackend {
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
-            Ok(val)
+            Ok(val.map(|raw| decode_value_envelope(&raw).1.to_vec()))
         })
     }
 
@@ -360,8 +481,8 @@ impl CacheBackend for RedisCacheBackend {
         ttl: Option<Duration>,
     ) -> BoxFuture<'_, Result<(), CacheError>> {
         let k = self.prefixed_key(key);
-        let generation_key = self.generation_key(key);
         let generation = rume_foundation::id::uuid_v4().simple().to_string();
+        let envelope = encode_value_envelope(&generation, &value);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -369,17 +490,12 @@ impl CacheBackend for RedisCacheBackend {
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
-            // Why: the value and its generation marker must change together;
-            // an overwritten value that kept its old generation would still be
-            // evicted by tags it no longer belongs to.
-            let ttl_ms = ttl.map(clamp_redis_ttl_ms).unwrap_or(-1);
-            SET_VALUE_SCRIPT
-                .key(&k)
-                .key(&generation_key)
-                .arg(&value)
-                .arg(&generation)
-                .arg(ttl_ms)
-                .invoke_async::<()>(&mut *conn)
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(&k).arg(&envelope);
+            if let Some(ttl) = ttl {
+                cmd.arg("PX").arg(clamp_redis_ttl_ms(ttl));
+            }
+            cmd.query_async::<()>(&mut *conn)
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
@@ -395,8 +511,8 @@ impl CacheBackend for RedisCacheBackend {
         ttl: Option<Duration>,
     ) -> BoxFuture<'_, Result<(), CacheError>> {
         let k = self.prefixed_key(key);
-        let generation_key = self.generation_key(key);
         let generation = rume_foundation::id::uuid_v4().simple().to_string();
+        let envelope = encode_value_envelope(&generation, &value);
         let tag_key_pairs: Vec<(String, String)> = tags
             .iter()
             .map(|t| (self.tag_set_key(t), self.tag_persist_key(t)))
@@ -409,14 +525,12 @@ impl CacheBackend for RedisCacheBackend {
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
             if tag_key_pairs.is_empty() {
-                let ttl_ms = ttl.map(clamp_redis_ttl_ms).unwrap_or(-1);
-                SET_VALUE_SCRIPT
-                    .key(&k)
-                    .key(&generation_key)
-                    .arg(&value)
-                    .arg(&generation)
-                    .arg(ttl_ms)
-                    .invoke_async::<()>(&mut *conn)
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(&k).arg(&envelope);
+                if let Some(ttl) = ttl {
+                    cmd.arg("PX").arg(clamp_redis_ttl_ms(ttl));
+                }
+                cmd.query_async::<()>(&mut *conn)
                     .await
                     .map_err(|e| CacheError::Backend(e.to_string()))?;
                 return Ok(());
@@ -434,12 +548,12 @@ impl CacheBackend for RedisCacheBackend {
             let (val_ttl_arg, tag_ttl_arg) = redis_ttl_args(ttl);
 
             let mut invocation = SET_WITH_TAGS_SCRIPT.prepare_invoke();
-            invocation.key(&k).key(&generation_key);
+            invocation.key(&k);
             for (tk, persist_key) in &tag_key_pairs {
                 invocation.key(tk).key(persist_key);
             }
             invocation
-                .arg(&value)
+                .arg(&envelope)
                 .arg(val_ttl_arg)
                 .arg(tag_ttl_arg)
                 .arg(&generation)
@@ -453,7 +567,6 @@ impl CacheBackend for RedisCacheBackend {
 
     fn delete(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
         let k = self.prefixed_key(key);
-        let generation_key = self.generation_key(key);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -463,7 +576,6 @@ impl CacheBackend for RedisCacheBackend {
 
             let affected: u64 = redis::cmd("DEL")
                 .arg(&k)
-                .arg(&generation_key)
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
@@ -496,7 +608,7 @@ impl CacheBackend for RedisCacheBackend {
         let staging_key =
             self.tag_evict_key(tag, &rume_foundation::id::uuid_v4().simple().to_string());
         let persist_key = self.tag_persist_key(tag);
-        let val_prefix = format!("{{{}}}:val:", self.namespace.prefix());
+        let pending_key = self.tag_evict_pending_key(tag);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -504,80 +616,33 @@ impl CacheBackend for RedisCacheBackend {
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
-            // Why: atomically detach the tag set in O(1) via `RENAME` + `UNLINK` inside Lua
-            // (all 3 keys declared in `KEYS` and co-located in one `{...}` cluster hash slot),
-            // then drain members outside Lua via chunked `SSCAN` + pipelined `UNLINK` so tag
-            // invalidation never blocks Redis with `O(N)` `SMEMBERS`/`DEL` in Lua and never
-            // triggers `CROSSSLOT` on Redis Cluster (`RC-22`).
+            let mut deleted = Vec::new();
+
+            // Resume staging sets left by an earlier cancelled or crashed invalidation before
+            // detaching the current tag set, so a crash can never strand tagged keys.
+            self.drain_pending(&mut conn, &pending_key, &mut deleted)
+                .await?;
+
+            // Why: atomically detach the tag set in O(1) via `RENAME` inside Lua (all keys
+            // declared in `KEYS` and co-located in one `{...}` cluster hash slot), then drain
+            // members outside Lua via chunked `SSCAN` + pipelined `UNLINK` so tag invalidation
+            // never blocks Redis with `O(N)` `SMEMBERS`/`DEL` in Lua and never triggers
+            // `CROSSSLOT` on Redis Cluster (`RC-22`).
             let detached: i32 = DETACH_TAG_SCRIPT
                 .key(&tk)
-                .key(&staging_key)
                 .key(&persist_key)
+                .key(&pending_key)
+                .key(&staging_key)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| CacheError::Backend(e.to_string()))?;
 
             if detached == 0 {
-                return Ok(Vec::new());
+                return Ok(deleted);
             }
 
-            let mut deleted = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut cursor: u64 = 0;
-
-            loop {
-                let (next_cursor, members): (u64, Vec<String>) = redis::cmd("SSCAN")
-                    .arg(&staging_key)
-                    .arg(cursor)
-                    .arg("COUNT")
-                    .arg(TAG_INVALIDATION_SCAN_COUNT)
-                    .query_async(&mut *conn)
-                    .await
-                    .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-                let batch: Vec<String> = members
-                    .into_iter()
-                    .filter(|m| seen.insert(m.clone()))
-                    .collect();
-
-                if !batch.is_empty() {
-                    // Why: the generation check and the UNLINK must be one
-                    // atomic script. Two round trips let a concurrent
-                    // overwrite (new generation, new tags) land in between and
-                    // be evicted by the stale invalidation.
-                    let mut invalidate = INVALIDATE_TAG_MEMBERS_SCRIPT.prepare_invoke();
-                    for member in &batch {
-                        let (value_key, member_gen) = self.split_tag_member(member);
-                        invalidate
-                            .key(&value_key)
-                            .key(self.generation_key_from_value_key(&value_key))
-                            .arg(member_gen.as_deref().unwrap_or(""));
-                    }
-                    let deleted_keys: Vec<String> = invalidate
-                        .invoke_async(&mut *conn)
-                        .await
-                        .map_err(|e| CacheError::Backend(e.to_string()))?;
-                    for member_key in deleted_keys {
-                        let logical = member_key
-                            .strip_prefix(&val_prefix)
-                            .unwrap_or(&member_key)
-                            .to_string();
-                        deleted.push(logical);
-                    }
-                }
-
-                cursor = next_cursor;
-                if cursor == 0 {
-                    break;
-                }
-            }
-
-            let _: () = redis::cmd("UNLINK")
-                .arg(&staging_key)
-                .query_async(&mut *conn)
-                .await
-                .map_err(|e| CacheError::Backend(e.to_string()))?;
-
+            self.drain_pending(&mut conn, &pending_key, &mut deleted)
+                .await?;
             Ok(deleted)
         })
     }
@@ -772,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn tag_members_carry_the_generation_and_staging_keys_expire() {
+    fn tag_members_carry_the_generation_and_pending_staging_keys_persist() {
         let backend = RedisCacheBackend::new("redis://127.0.0.1:6379").expect("pool");
         let value_key = backend.prefixed_key("k1");
         let member = format!("{value_key}|gen123");
@@ -780,21 +845,47 @@ mod tests {
         let (parsed, generation) = backend.split_tag_member(&member);
         assert_eq!(parsed, value_key);
         assert_eq!(generation.as_deref(), Some("gen123"));
-        assert_eq!(
-            backend.generation_key_from_value_key(&value_key),
-            backend.generation_key("k1"),
-            "the generation must live in the same namespace subspace"
-        );
 
         // A legacy member has no generation and still parses.
         let (legacy, generation) = backend.split_tag_member(&value_key);
         assert_eq!(legacy, value_key);
         assert_eq!(generation, None);
 
-        // A cancelled drain must not leak its staging key forever.
+        // Why: a staging key must survive a crash mid-drain, so it is persisted and tracked in
+        // the pending set instead of expiring on a TTL.
         assert!(
-            DETACH_TAG_SCRIPT_SRC.contains("PEXPIRE"),
-            "the staging key needs a bounded TTL"
+            DETACH_TAG_SCRIPT_SRC.contains("PERSIST"),
+            "the staging key must not expire before it is drained"
         );
+        assert!(DETACH_TAG_SCRIPT_SRC.contains("SADD"));
+        assert!(
+            CLEANUP_STAGING_SCRIPT_SRC.contains("SREM")
+                && CLEANUP_STAGING_SCRIPT_SRC.contains("UNLINK"),
+            "a drained staging key must leave the pending set and be unlinked"
+        );
+        assert_eq!(
+            backend.tag_evict_pending_key("users"),
+            "{rume:cache}:tag_evict:users:pending"
+        );
+    }
+
+    #[test]
+    fn value_envelope_round_trips_and_tolerates_legacy_values() {
+        let generation = "0123456789abcdef0123456789abcdef";
+        let envelope = encode_value_envelope(generation, b"payload");
+        let (decoded_gen, payload) = decode_value_envelope(&envelope);
+        assert_eq!(decoded_gen, Some(generation));
+        assert_eq!(payload, b"payload");
+
+        // Legacy values (and short/malformed envelopes) are returned untouched.
+        for raw in [
+            b"payload".as_slice(),
+            b"RUME1short".as_slice(),
+            b"RUME1".as_slice(),
+        ] {
+            let (decoded_gen, payload) = decode_value_envelope(raw);
+            assert_eq!(decoded_gen, None);
+            assert_eq!(payload, raw);
+        }
     }
 }

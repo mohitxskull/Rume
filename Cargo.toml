@@ -66,6 +66,7 @@ axum = "0.8.9"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", default-features = false, features = ["cors", "compression-gzip", "compression-br", "compression-zstd", "limit"] }
 tokio = { version = "1.54.1", features = ["full"] }
+libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

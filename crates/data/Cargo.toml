@@ -32,6 +32,10 @@ url = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 
+# Why: `O_NOFOLLOW` for the local object store's atomic writes and reads (Unix only).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true

@@ -656,3 +656,58 @@ async fn sqlite_partial_failure_rolls_back_ledger_and_is_retryable() {
         .await
         .expect("ledger is consistent after retry");
 }
+
+#[tokio::test]
+async fn read_only_inspection_never_creates_the_ledger() {
+    use crate::persistence::SqliteBackend;
+
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    let migrator = Migrator::new().add_migration(Migration::from_sql(
+        "20261206_001_app",
+        "app",
+        "CREATE TABLE app_items (id INT);",
+    ));
+
+    assert_eq!(
+        migrator
+            .pending_migrations(&backend)
+            .await
+            .expect("pending"),
+        vec!["20261206_001_app".to_string()]
+    );
+    assert!(
+        migrator
+            .applied_migrations(&backend)
+            .await
+            .expect("applied")
+            .is_empty()
+    );
+    migrator
+        .verify_applied_checksums(&backend)
+        .await
+        .expect("verify");
+
+    let exists = backend
+        .query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rume_migrations'",
+        )
+        .await
+        .expect("count")
+        .expect("row");
+    assert_eq!(exists, "0", "read-only inspection must not run ledger DDL");
+}
+
+#[test]
+#[should_panic(expected = "duplicate migration id")]
+fn duplicate_migration_ids_are_rejected_at_registration() {
+    let _ = Migrator::new()
+        .add_migration(Migration::from_sql("001_same", "first", "SELECT 1;"))
+        .add_migration(Migration::from_sql("001_same", "second", "SELECT 2;"));
+}
+
+#[test]
+fn non_transactional_migration_flag_is_opt_in() {
+    let normal = Migration::from_sql("001", "normal", "SELECT 1;");
+    assert!(!normal.non_transactional);
+    assert!(normal.non_transactional().non_transactional);
+}
