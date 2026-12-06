@@ -201,6 +201,17 @@ impl HealthChecks {
         Ok(())
     }
 
+    /// Merges `other`'s checks into this registry, skipping duplicate names.
+    ///
+    /// The receiver keeps its timeout, cache and observer configuration.
+    pub fn merge(&mut self, other: HealthChecks) {
+        for check in other.checks {
+            if self.names.insert(check.name().to_string()) {
+                self.checks.push(check);
+            }
+        }
+    }
+
     /// Add a health check by mutable reference, returning an error on a duplicate name.
     pub fn add(&mut self, check: impl HealthCheck + 'static) -> Result<(), String> {
         self.try_add(check)

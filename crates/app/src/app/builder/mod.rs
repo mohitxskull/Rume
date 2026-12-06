@@ -65,6 +65,8 @@ pub enum BuildError {
     Service(ServiceError),
     /// Package registration, config-default, or boot error.
     Package(PackageError),
+    /// Invalid process-level configuration (environment or argv).
+    Config(String),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -84,6 +86,7 @@ impl std::fmt::Display for BuildError {
             Self::Dev(msg) => write!(f, "dev instrumentation error: {msg}"),
             Self::Service(err) => write!(f, "{err}"),
             Self::Package(err) => write!(f, "{err}"),
+            Self::Config(msg) => write!(f, "configuration error: {msg}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -215,6 +218,9 @@ where
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOverrides {
     role: Option<rume_foundation::runtime::RuntimeRole>,
+    /// Raw invalid role value, kept so the run boundary fails closed instead
+    /// of silently falling back to `RuntimeRole::All`.
+    role_error: Option<String>,
     mode: Option<ApplicationMode>,
     task_name: Option<String>,
     task_list: bool,
@@ -265,14 +271,26 @@ impl ProcessOverrides {
             None
         };
 
-        let role = env("RUME_ROLE")
-            .and_then(|value| rume_foundation::runtime::RuntimeRole::parse(&value))
-            .or_else(|| {
-                args.iter().find_map(|arg| {
-                    arg.strip_prefix("--rume-role=")
-                        .and_then(rume_foundation::runtime::RuntimeRole::parse)
-                })
-            });
+        let role_value = args
+            .iter()
+            .enumerate()
+            .find_map(|(index, arg)| {
+                arg.strip_prefix("--rume-role=")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (arg == "--rume-role")
+                            .then(|| args.get(index + 1).cloned())
+                            .flatten()
+                    })
+            })
+            .or_else(|| env("RUME_ROLE"));
+        let (role, role_error) = match role_value {
+            Some(value) => match rume_foundation::runtime::RuntimeRole::parse(&value) {
+                Some(role) => (Some(role), None),
+                None => (None, Some(value)),
+            },
+            None => (None, None),
+        };
 
         let task_name = args
             .iter()
@@ -301,6 +319,7 @@ impl ProcessOverrides {
 
         Self {
             role,
+            role_error,
             mode,
             task_name,
             task_list,
@@ -312,6 +331,7 @@ impl ProcessOverrides {
 
     fn is_empty(&self) -> bool {
         self.role.is_none()
+            && self.role_error.is_none()
             && self.mode.is_none()
             && self.task_name.is_none()
             && !self.task_list
@@ -868,9 +888,17 @@ where
     }
 
     /// Reads process env/argv once at the run boundary.
-    fn apply_process_overrides(&mut self) {
+    ///
+    /// Fails closed when a role value is present but unknown instead of
+    /// silently running every role.
+    fn apply_process_overrides(&mut self) -> Result<(), BuildError> {
         if self.runtime.process.is_empty() {
             self.runtime.process = ProcessOverrides::from_env_and_args();
+        }
+        if let Some(value) = self.runtime.process.role_error.clone() {
+            return Err(BuildError::Config(format!(
+                "unknown runtime role '{value}' (expected all, server, worker, scheduler or relay)"
+            )));
         }
         if self.surface.dev.is_none() {
             self.surface.dev = self.runtime.process.dev.clone();
@@ -878,6 +906,7 @@ where
         if self.runtime.environment.is_none() {
             self.runtime.environment = self.runtime.process.environment.clone();
         }
+        Ok(())
     }
 
     /// Sets the environment used to render error responses.
@@ -899,7 +928,7 @@ where
 
     /// Decomposes the builder into the parts a test application needs.
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         let modules = self.modules.clone();
         let resolved_modules = self.prepare_application(false)?;
         let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
@@ -1483,7 +1512,7 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1519,7 +1548,7 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1565,7 +1594,7 @@ mod guard_tests {
     }
 
     #[test]
-    fn process_overrides_parse_precedence_matches_previous_behavior() {
+    fn process_overrides_parse_prefers_argv_over_env() {
         use rume_foundation::runtime::RuntimeRole;
 
         let env = |key: &str| match key {
@@ -1580,11 +1609,31 @@ mod guard_tests {
         ];
         let overrides = ProcessOverrides::parse(env, &args, None);
 
-        // Env wins over argv for the role (previous `effective_role` order).
-        assert_eq!(overrides.role, Some(RuntimeRole::Worker));
+        // Argv wins over env for the role, matching the task-name precedence.
+        assert_eq!(overrides.role, Some(RuntimeRole::Relay));
         // Argv wins over env for the task name (previous `resolve_cli_task_name` order).
         assert_eq!(overrides.task_name.as_deref(), Some("other"));
         assert_eq!(overrides.mode, Some(ApplicationMode::Task));
+    }
+
+    #[test]
+    fn unknown_rume_role_fails_closed() {
+        let overrides = ProcessOverrides::parse(
+            |key| (key == "RUME_ROLE").then(|| "bogus".to_string()),
+            &["app".to_string()],
+            None,
+        );
+        let err = match test_builder()
+            .process_overrides(overrides)
+            .into_test_parts()
+        {
+            Ok(_) => panic!("an unknown role must abort the boot"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("bogus"),
+            "error must name the invalid value: {err}"
+        );
     }
 
     #[test]

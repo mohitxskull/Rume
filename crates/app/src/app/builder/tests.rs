@@ -563,6 +563,70 @@ async fn http_mode_module_startup_failure_never_starts_background_services() {
 }
 
 #[tokio::test]
+async fn build_router_preserves_bound_services_and_health_checks() {
+    use std::sync::Arc;
+
+    use rume_foundation::health::{HealthCheck, HealthCheckResult};
+
+    trait Greeter: Send + Sync {
+        fn greet(&self) -> &'static str;
+    }
+
+    struct Hello;
+
+    impl Greeter for Hello {
+        fn greet(&self) -> &'static str {
+            "hello"
+        }
+    }
+
+    #[derive(Debug)]
+    struct AlwaysOk;
+
+    impl HealthCheck for AlwaysOk {
+        fn name(&self) -> &str {
+            "always-ok"
+        }
+
+        fn run(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthCheckResult> + Send>>
+        {
+            Box::pin(async { HealthCheckResult::ok("always-ok", "fine") })
+        }
+    }
+
+    let mut ctx = test_ctx();
+    ctx.services
+        .register::<dyn Greeter>(Arc::new(Hello))
+        .expect("register greeter");
+    ctx.health_checks = ctx
+        .health_checks
+        .register(AlwaysOk)
+        .expect("register health check");
+
+    let parts = RumeBuilder::new(ctx)
+        .into_test_parts()
+        .expect("builder parts");
+
+    assert_eq!(
+        parts
+            .ctx
+            .services
+            .get::<dyn Greeter>()
+            .expect("greeter survives")
+            .greet(),
+        "hello"
+    );
+    let report = parts.ctx.health_checks.run().await;
+    assert!(
+        report.checks.iter().any(|check| check.name == "always-ok"),
+        "health check survives the router build: {:?}",
+        report.checks
+    );
+}
+
+#[tokio::test]
 async fn worker_role_runs_only_matching_services_and_skips_http_binding() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
