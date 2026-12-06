@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::entry::Entry;
+use crate::entry::{Entry, StepStatus};
 
 /// Pinned boxed future used by store and workflow contracts.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -289,6 +289,26 @@ pub trait Store: Send + Sync + 'static {
         entry: Entry,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
+    /// Releases the advance lease held by `token`, leaving the run unchanged.
+    ///
+    /// Used when an advance aborts before committing (panic, decode or replay
+    /// failure) so the run is reclaimable immediately instead of after the
+    /// lease expires. Releasing a stale token is a no-op.
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Releases `tenant`'s advance lease held by `token`.
+    ///
+    /// Default: fail closed with [`StoreError::TenantRequired`].
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let _ = (id, tenant, token);
+        Box::pin(async { Err(StoreError::TenantRequired) })
+    }
+
     /// Lists runs matching `filter`, newest first.
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
 
@@ -464,6 +484,24 @@ pub trait Store: Send + Sync + 'static {
 }
 
 /// Lease deadline: `now` pushed forward by `lease`.
+/// Drops the trailing failed step entries so a retry re-executes them.
+///
+/// A failed step is the terminal journal entry of a failed run; replaying it
+/// would deterministically return the recorded failure without running the
+/// step again. Entries before the failed tail stay untouched so completed work
+/// is still replayed.
+pub(crate) fn strip_failed_tail(entries: &mut Vec<Entry>) {
+    while matches!(
+        entries.last(),
+        Some(Entry::Step {
+            status: StepStatus::Failed,
+            ..
+        })
+    ) {
+        entries.pop();
+    }
+}
+
 pub(crate) fn lease_deadline(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
     let millis = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
     now.checked_add_signed(chrono::Duration::milliseconds(millis))
@@ -655,6 +693,26 @@ impl InMemoryStore {
         Ok(())
     }
 
+    fn release_lease_scoped(&self, id: &RunId, tenant: Option<&str>, token: &str) -> bool {
+        let mut runs = self
+            .runs
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(stored) = runs.get_mut(id) else {
+            return false;
+        };
+        if !stored.visible_to(tenant) {
+            return false;
+        }
+        let run = &mut stored.record;
+        if run.lease_token.as_deref() != Some(token) {
+            return false;
+        }
+        run.lease_token = None;
+        run.leased_until = None;
+        true
+    }
+
     fn cancel_scoped(&self, id: &RunId, tenant: Option<&str>, reason: Option<String>) -> bool {
         let mut runs = self
             .runs
@@ -719,6 +777,7 @@ impl InMemoryStore {
         run.wake_at = None;
         run.error = None;
         run.updated_at = rume_foundation::time::now();
+        strip_failed_tail(&mut run.entries);
         true
     }
 
@@ -875,6 +934,30 @@ impl Store for InMemoryStore {
                 return Err(StoreError::LeaseLost(id));
             }
             run.entries.push(entry);
+            Ok(())
+        })
+    }
+
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move {
+            self.release_lease_scoped(&id, None, &token);
+            Ok(())
+        })
+    }
+
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        let token = token.to_string();
+        Box::pin(async move {
+            self.release_lease_scoped(&id, Some(&tenant), &token);
             Ok(())
         })
     }
@@ -1755,6 +1838,14 @@ mod tests {
             _tenant: Option<&str>,
             _lease_token: &str,
             _entry: Entry,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn release_lease(
+            &self,
+            _id: &RunId,
+            _token: &str,
         ) -> BoxFuture<'_, Result<(), StoreError>> {
             Box::pin(async { Ok(()) })
         }

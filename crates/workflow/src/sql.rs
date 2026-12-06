@@ -93,6 +93,9 @@ const PG_WORKFLOW_UPDATE: &str = include_str!("../sql/postgres/workflow_runs_upd
 const WORKFLOW_UPDATE: &str = include_str!("../sql/common/workflow_runs_update.sql");
 const PG_WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/postgres/workflow_runs_renew_lease.sql");
 const WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/common/workflow_runs_renew_lease.sql");
+const PG_WORKFLOW_RELEASE_LEASE: &str =
+    include_str!("../sql/postgres/workflow_runs_release_lease.sql");
+const WORKFLOW_RELEASE_LEASE: &str = include_str!("../sql/common/workflow_runs_release_lease.sql");
 const PG_WORKFLOW_CANCEL: &str = include_str!("../sql/postgres/workflow_runs_cancel.sql");
 const WORKFLOW_CANCEL: &str = include_str!("../sql/common/workflow_runs_cancel.sql");
 const PG_WORKFLOW_RETRY: &str = include_str!("../sql/postgres/workflow_runs_retry.sql");
@@ -277,6 +280,14 @@ fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     with_tenant_clause(dialect, &base, 4, tenant)
 }
 
+fn release_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_RELEASE_LEASE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RELEASE_LEASE,
+    };
+    with_tenant_clause(dialect, base, 3, tenant)
+}
+
 fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
     list_sql_scoped(dialect, filter, None)
 }
@@ -340,7 +351,7 @@ fn retry_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_RETRY,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
     };
-    with_tenant_clause(dialect, base, 3, tenant)
+    with_tenant_clause(dialect, base, 4, tenant)
 }
 
 fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -623,6 +634,24 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
             self.renew_lease_scoped(&id, Some(&tenant), &token, lease, now)
                 .await
         })
+    }
+
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move { self.release_lease_scoped(&id, None, &token).await })
+    }
+
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        let token = token.to_string();
+        Box::pin(async move { self.release_lease_scoped(&id, Some(&tenant), &token).await })
     }
 
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
@@ -1049,6 +1078,26 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         Ok(affected > 0)
     }
 
+    async fn release_lease_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        token: &str,
+    ) -> Result<(), StoreError> {
+        let mut params = vec![
+            DbValue::Text(id.as_str().to_string()),
+            DbValue::Text(token.to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        self.backend
+            .execute_params(&release_lease_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(())
+    }
+
     async fn commit_scoped(
         &self,
         id: &RunId,
@@ -1202,19 +1251,86 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
     }
 
     async fn retry_scoped(&self, id: &RunId, tenant: Option<&str>) -> Result<bool, StoreError> {
+        let dialect = self.backend.dialect();
+        let tx = self
+            .backend
+            .begin_immediate_transaction()
+            .await
+            .map_err(persistence_error)?;
+
+        let mut select_params = vec![DbValue::Text(id.as_str().to_string())];
+        if let Some(tenant) = tenant {
+            select_params.push(DbValue::Text(tenant.to_string()));
+        }
+        let row = match tx
+            .fetch_optional(
+                &select_commit_state_for_update_sql(dialect, tenant),
+                &select_params,
+            )
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        };
+        let existing = match row.get::<String>("entries") {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let mut entries: Vec<Entry> = match serde_json::from_str(&existing) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "corrupt workflow entries: {err}"
+                )));
+            }
+        };
+        crate::store::strip_failed_tail(&mut entries);
+        let entries = match serde_json::to_string(&entries) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "failed to serialize workflow entries: {err}"
+                )));
+            }
+        };
+
         let mut params = vec![
+            DbValue::Text(entries),
             DbValue::Int(rume_foundation::time::now().timestamp_millis()),
             DbValue::Text(id.as_str().to_string()),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
         }
-        let affected = self
-            .backend
-            .execute_params(&retry_sql(self.backend.dialect(), tenant), &params)
+        let affected = match tx
+            .execute_params(&retry_sql(dialect, tenant), &params)
             .await
-            .map_err(persistence_error)?;
-        Ok(affected > 0)
+        {
+            Ok(affected) => affected,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if affected == 0 {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+
+        tx.commit().await.map_err(persistence_error)?;
+        Ok(true)
     }
 
     async fn prune_scoped(
@@ -1468,8 +1584,8 @@ mod tests {
         assert!(cancel_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5"));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains('?'));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
-        assert!(retry_sql(SqlDialect::Postgres, None).contains("$2"));
-        assert!(retry_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $3"));
+        assert!(retry_sql(SqlDialect::Postgres, None).contains("$3"));
+        assert!(retry_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4"));
         assert!(
             prune_sql(SqlDialect::MySql, None).ends_with("updated_at < ? AND tenant_id IS NULL")
         );
@@ -2096,6 +2212,40 @@ mod tests {
                 .await
                 .expect("renew")
         );
+
+        // A terminal run rejects the commit even while its lease is valid.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'completed' WHERE id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("terminal status");
+        let err = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token.clone()),
+                    updated_at: Utc::now(),
+                },
+            )
+            .await
+            .expect_err("terminal run must not commit");
+        assert_eq!(err, StoreError::LeaseLost(id.clone()));
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'pending' WHERE id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("restore status");
 
         // Expire the lease in the database: renew and commit must both fence.
         store

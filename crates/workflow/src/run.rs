@@ -334,6 +334,11 @@ impl Run {
         self.commit_entry(entry).await
     }
 
+    /// Suspension recorded by a step or sleep, if any.
+    pub(crate) fn suspension(&self) -> Option<Error> {
+        self.current_suspension()
+    }
+
     fn current_suspension(&self) -> Option<Error> {
         if self.suspended.load(Ordering::SeqCst) {
             let wake_at = *self

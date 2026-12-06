@@ -34,6 +34,15 @@ pub enum Error {
     #[error("non-deterministic workflow: {0}")]
     NonDeterministic(String),
 
+    /// The run was advanced as a different workflow type than it was started as.
+    #[error("workflow type mismatch: run is '{expected}', advanced as '{actual}'")]
+    WorkflowMismatch {
+        /// Workflow name stored with the run.
+        expected: String,
+        /// Workflow type used for this advance.
+        actual: String,
+    },
+
     /// The backing store failed.
     #[error("workflow store error: {0}")]
     Store(String),
