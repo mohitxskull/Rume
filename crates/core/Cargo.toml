@@ -107,6 +107,8 @@ workflow = ["dep:rume-workflow"]
 # feature unification propagates backend `sqlx/*` drivers from `rume-data`/`rume-messaging`
 # when tests enable `postgres`, `sqlite`, or `mysql`.
 tokio = { workspace = true, features = ["test-util"] }
+# Why: deterministic simulation testing (DST) drives seeded fault injection entirely
+# in-process from a single seeded PRNG; test-only.
 sqlx.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
 deadpool-redis.workspace = true

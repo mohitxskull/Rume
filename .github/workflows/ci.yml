@@ -181,6 +181,25 @@ jobs:
         # to failing in that case, so keep the old behavior but surface a warning.
         run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --all-targets --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
 
+  dst:
+    name: dst (seeded simulation)
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy]
+    # Why: PRs sweep 200 seeds for a fast signal; the weekly schedule sweeps 5000.
+    env:
+      RUME_DST_SEEDS: ${{ github.event_name == 'schedule' && '5000' || '200' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: nextest@0.9.152
+      - name: Run seeded DST scenarios
+        run: cargo nextest run --locked -p rume --test dst --all-features --profile ci
+
   containers:
     name: rume containers (all backends)
     runs-on: ubuntu-latest
