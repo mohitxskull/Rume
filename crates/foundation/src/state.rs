@@ -164,13 +164,32 @@ impl Lifecycle {
     }
 
     /// Sets the lifecycle state.
+    ///
+    /// Transitions are monotonic: a lifecycle never moves backwards (for
+    /// example `Terminated` can never return to `Ready`), even under
+    /// concurrent writers.
     pub fn set(&self, state: LifecycleState) {
         // The type system guarantees only valid variants reach here through
         // safe code, but guard the stored discriminant anyway so an out-of-range
         // u8 can never be observed through `state()`.
         let value = state as u8;
-        if value <= Self::MAX_DISCRIMINANT {
-            self.inner.store(value, Ordering::SeqCst);
+        if value > Self::MAX_DISCRIMINANT {
+            return;
+        }
+        let mut current = self.inner.load(Ordering::SeqCst);
+        loop {
+            if value < current {
+                break;
+            }
+            match self.inner.compare_exchange_weak(
+                current,
+                value,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
     }
 
@@ -328,6 +347,17 @@ mod tests {
         assert_eq!(lifecycle.state(), LifecycleState::Created);
         lifecycle.set(LifecycleState::Ready);
         assert!(lifecycle.is_ready());
+    }
+
+    #[test]
+    fn lifecycle_transitions_are_monotonic() {
+        let lifecycle = Lifecycle::new();
+        lifecycle.set(LifecycleState::Terminated);
+        lifecycle.set(LifecycleState::Ready);
+        assert_eq!(lifecycle.state(), LifecycleState::Terminated);
+
+        lifecycle.set(LifecycleState::Booted);
+        assert_eq!(lifecycle.state(), LifecycleState::Terminated);
     }
 
     #[test]

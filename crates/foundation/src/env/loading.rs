@@ -282,7 +282,45 @@ where
     T: DeserializeOwned,
     I: IntoIterator<Item = (String, String)>,
 {
-    let resolved = load_merged_map_for_env_with_vars(dir, env_name, process_vars)?;
+    load_for_env_with_options(dir, env_name, process_vars, &EnvLoadOptions::default())
+}
+
+/// Options controlling how environment files are resolved.
+#[derive(Debug, Clone, Default)]
+pub struct EnvLoadOptions {
+    /// Absolute directory from which `file:` values may be read.
+    ///
+    /// By default `file:` indirection is confined to the project directory;
+    /// set this to an explicit mount such as `/run/secrets` (Docker/Kubernetes
+    /// secret mounts) to allow absolute paths inside it.
+    pub allow_absolute_secret_dir: Option<PathBuf>,
+}
+
+impl EnvLoadOptions {
+    /// Allows absolute `file:` paths inside `dir` (for example `/run/secrets`).
+    pub fn allow_absolute_secret_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.allow_absolute_secret_dir = Some(dir.into());
+        self
+    }
+}
+
+/// Loads and validates a typed environment with explicit [`EnvLoadOptions`].
+pub fn load_for_env_with_options<T, I>(
+    dir: &Path,
+    env_name: &str,
+    process_vars: I,
+    options: &EnvLoadOptions,
+) -> Result<T, EnvError>
+where
+    T: DeserializeOwned,
+    I: IntoIterator<Item = (String, String)>,
+{
+    let resolved = load_merged_map_with_secret_dir(
+        dir,
+        env_name,
+        process_vars,
+        options.allow_absolute_secret_dir.as_deref(),
+    )?;
     load_from_resolved(resolved)
 }
 
@@ -405,6 +443,18 @@ fn load_merged_map_for_env_with_vars<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    load_merged_map_with_secret_dir(dir, env_name, process_vars, None)
+}
+
+fn load_merged_map_with_secret_dir<I>(
+    dir: &Path,
+    env_name: &str,
+    process_vars: I,
+    allowed_absolute_dir: Option<&Path>,
+) -> Result<ResolvedEnv, EnvError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     validate_env_name(env_name)?;
 
     // Collect raw values from all file sources, lowest to highest priority.
@@ -432,9 +482,11 @@ where
             let (value, is_file_sourced) = if is_single_quoted {
                 (raw_value, false)
             } else {
-                resolve_value(raw_value, dir).map_err(|source| EnvError::Io {
-                    path: path.clone(),
-                    source,
+                resolve_value(raw_value, dir, allowed_absolute_dir).map_err(|source| {
+                    EnvError::Io {
+                        path: path.clone(),
+                        source,
+                    }
                 })?
             };
 
@@ -740,25 +792,41 @@ fn dotenv_candidates(dir: &Path, env_name: &str) -> Vec<(PathBuf, String)> {
     candidates
 }
 
-fn resolve_value(value: String, dir: &Path) -> std::io::Result<(String, bool)> {
+fn resolve_value(
+    value: String,
+    dir: &Path,
+    allowed_absolute_dir: Option<&Path>,
+) -> std::io::Result<(String, bool)> {
     // Escaped literal: "file\:not-a-path" -> "file:not-a-path".
     if let Some(rest) = value.strip_prefix("file\\:") {
         return Ok((format!("file:{rest}"), false));
     }
 
     if let Some(path) = value.strip_prefix("file:") {
-        let full = if Path::new(path).is_absolute() {
+        let absolute = Path::new(path).is_absolute();
+        let full = if absolute {
             PathBuf::from(path)
         } else {
             dir.join(path)
         };
 
-        // Resolve canonical path and enforce that it stays within `dir` to
-        // prevent path traversal (e.g. `file:../../etc/secrets/app.key`).
+        // Resolve canonical path and enforce that it stays within `dir` (or the
+        // explicitly allowed absolute secret directory) to prevent path
+        // traversal (e.g. `file:../../etc/secrets/app.key`).
         // Why: fail closed on `fs::canonicalize` errors instead of falling back to raw paths,
         // and read `&canonical_full` rather than `&full` so dangling targets or symlink escapes
         // cannot bypass directory containment.
-        let canonical_dir = fs::canonicalize(dir)?;
+        let root = if absolute {
+            allowed_absolute_dir.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("file: absolute path is not allowed: {path}"),
+                )
+            })?
+        } else {
+            dir
+        };
+        let canonical_dir = fs::canonicalize(root)?;
         let canonical_full = fs::canonicalize(&full)?;
         if !canonical_full.starts_with(&canonical_dir) {
             return Err(std::io::Error::new(
@@ -768,14 +836,9 @@ fn resolve_value(value: String, dir: &Path) -> std::io::Result<(String, bool)> {
         }
 
         let contents = fs::read_to_string(&canonical_full)?;
-        // Environment values conventionally do not carry a trailing newline.
-        Ok((
-            contents
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_string(),
-            true,
-        ))
+        // Environment values conventionally do not carry a trailing newline;
+        // strip any CR/LF mix (e.g. `\r\n\r\n`) in one pass.
+        Ok((contents.trim_end_matches(['\r', '\n']).to_string(), true))
     } else {
         Ok((value, false))
     }
@@ -816,6 +879,24 @@ mod tests {
         assert_eq!(resolved.get("LITERAL"), Some("val${OTHER}"));
         assert_eq!(resolved.get("REF_LITERAL"), Some("pre-val${OTHER}"));
         assert_eq!(resolved.get("DOUBLE"), Some("valexpanded"));
+    }
+
+    #[test]
+    fn absolute_secret_dir_is_opt_in() {
+        let project = tempfile::tempdir().unwrap();
+        let secrets = tempfile::tempdir().unwrap();
+        let secret = secrets.path().join("token");
+        std::fs::write(&secret, "s3cr3t\r\n\r\n").unwrap();
+        let value = format!("file:{}", secret.display());
+
+        // Without the opt-in an absolute path is rejected.
+        assert!(resolve_value(value.clone(), project.path(), None).is_err());
+
+        // With it, the file is read and CR/LF endings are stripped in one pass.
+        let (resolved, from_file) =
+            resolve_value(value, project.path(), Some(secrets.path())).unwrap();
+        assert_eq!(resolved, "s3cr3t");
+        assert!(from_file);
     }
 
     #[test]
@@ -871,13 +952,20 @@ mod tests {
     #[test]
     fn file_value_traversal_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(resolve_value("file:../../etc/secrets/app.key".to_string(), dir.path()).is_err());
+        assert!(
+            resolve_value(
+                "file:../../etc/secrets/app.key".to_string(),
+                dir.path(),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn file_value_absolute_path_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(resolve_value("file:/etc/passwd".to_string(), dir.path()).is_err());
+        assert!(resolve_value("file:/etc/passwd".to_string(), dir.path(), None).is_err());
     }
 
     #[test]
@@ -885,7 +973,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("rume_env_test_file.txt");
         std::fs::write(&file_path, "test content").unwrap();
-        let result = resolve_value("file:rume_env_test_file.txt".to_string(), dir.path());
+        let result = resolve_value("file:rume_env_test_file.txt".to_string(), dir.path(), None);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), ("test content".to_string(), true));
     }
@@ -916,12 +1004,12 @@ mod tests {
     fn file_value_nonexistent_and_symlink_escape_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
 
-        let missing_err = resolve_value("file:does_not_exist.key".to_string(), dir.path())
+        let missing_err = resolve_value("file:does_not_exist.key".to_string(), dir.path(), None)
             .expect_err("missing file: target must fail closed");
         assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
 
         let missing_dir = dir.path().join("nonexistent_subdir");
-        let missing_dir_err = resolve_value("file:secret.key".to_string(), &missing_dir)
+        let missing_dir_err = resolve_value("file:secret.key".to_string(), &missing_dir, None)
             .expect_err("nonexistent base dir must fail closed");
         assert_eq!(missing_dir_err.kind(), std::io::ErrorKind::NotFound);
 
@@ -934,7 +1022,7 @@ mod tests {
             let escape_link = dir.path().join("escape.key");
             std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
 
-            let escape_err = resolve_value("file:escape.key".to_string(), dir.path())
+            let escape_err = resolve_value("file:escape.key".to_string(), dir.path(), None)
                 .expect_err("symlink pointing outside dir must be rejected");
             assert_eq!(escape_err.kind(), std::io::ErrorKind::PermissionDenied);
         }
