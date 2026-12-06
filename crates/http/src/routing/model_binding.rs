@@ -71,6 +71,14 @@ where
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if M::TENANT_COLUMN.is_some() {
+            // Why: querying a tenant-owned row by key alone would serve another
+            // tenant's data; require the tenant-scoped extractor instead.
+            return Err(AppError::internal(format!(
+                "ModelPath used with tenant-scoped model '{}': use TenantModelPath",
+                M::TABLE
+            )));
+        }
         let Path(key) = Path::<M::Key>::from_request_parts(parts, state)
             .await
             .map_err(|_| AppError::bad_request("invalid path parameter"))?;
