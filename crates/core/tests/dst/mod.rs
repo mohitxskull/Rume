@@ -3,7 +3,9 @@
 pub mod fault_injector;
 pub mod scenarios_cache;
 pub mod scenarios_jobs;
+pub mod scenarios_outbox;
 pub mod scenarios_saga;
+pub mod scenarios_turmoil;
 pub mod scenarios_workflow;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -107,5 +109,21 @@ fn dst_workflow_crash_clock_skew_and_recovery() {
     run_seeded(
         "dst_workflow_crash_clock_skew_and_recovery",
         scenarios_workflow::run,
+    );
+}
+
+#[test]
+fn dst_outbox_relay_duplication_and_lease_loss() {
+    run_seeded(
+        "dst_outbox_relay_duplication_and_lease_loss",
+        scenarios_outbox::run,
+    );
+}
+
+#[test]
+fn dst_turmoil_network_partitions_and_host_bounce() {
+    run_seeded(
+        "dst_turmoil_network_partitions_and_host_bounce",
+        scenarios_turmoil::run,
     );
 }
