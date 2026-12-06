@@ -190,9 +190,28 @@ where
         }
         let _signal_guard = AbortOnDrop(signal_handle);
 
-        // --- Step 6: Start supervised runtime services before publishing Ready ---
-        // Why: readiness must not be advertised until every owned background service
-        // has started, so a failed start never serves traffic as ready.
+        // --- Step 3–6b: Boot, module on_start, application on_ready, and Ready transition ---
+        // Why: modules start before background services so shutdown observes the
+        // exact reverse (LIFO) order: services drain first, then module hooks.
+        if let Err(err) = crate::app::lifecycle::run_startup(
+            &serve_ctx,
+            &startup_modules,
+            on_ready,
+            &mut on_shutdown,
+            shutdown_timeout,
+            Some(shutdown_rx.clone()),
+        )
+        .await
+        {
+            // Why: `run_startup` already rolled back the started modules and their
+            // hooks, and no background service has started yet.
+            shutdown_observability_guard(observability_guard).await;
+            return Err(err.into());
+        }
+
+        // --- Step 6: Start supervised runtime services after startup hooks ---
+        // Why: startup is LIFO, so modules must be up before services start;
+        // shutdown then drains services before running module hooks.
         let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
         for service in runtime_services {
             if role.includes(service.role()) {
@@ -203,12 +222,12 @@ where
             Ok(handles) => handles,
             Err(err) => {
                 tracing::error!(error = %err, "failed to start runtime services; shutting down");
+                // Why: every module's `on_start` has already run, so roll them
+                // back in reverse order before returning the failure.
                 crate::app::lifecycle::run_shutdown(
                     &serve_ctx,
                     on_shutdown,
-                    // Why: no module has run `on_start` yet, so none may run
-                    // `on_shutdown`; only application hooks tear down here.
-                    Vec::new(),
+                    startup_modules,
                     shutdown_timeout,
                 )
                 .await;
@@ -237,30 +256,6 @@ where
             }
         });
         let _failure_guard = AbortOnDrop(failure_task);
-
-        // --- Step 3–6b: Boot, module on_start, application on_ready, and Ready transition ---
-        if let Err(err) = crate::app::lifecycle::run_startup(
-            &serve_ctx,
-            &startup_modules,
-            on_ready,
-            &mut on_shutdown,
-            shutdown_timeout,
-            Some(shutdown_rx.clone()),
-        )
-        .await
-        {
-            let report = runtime_handles.shutdown(shutdown_timeout).await;
-            if !report.all_drained() {
-                tracing::error!(
-                    failed = ?report.failed().collect::<Vec<_>>(),
-                    "runtime services failed to drain after startup failure"
-                );
-            }
-            // Why: `run_startup` already rolled back the started modules and their
-            // hooks; running the full shutdown here would shut them down twice.
-            shutdown_observability_guard(observability_guard).await;
-            return Err(err.into());
-        }
 
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();

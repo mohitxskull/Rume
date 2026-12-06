@@ -398,7 +398,7 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
 }
 
 #[tokio::test]
-async fn failed_runtime_service_start_never_shuts_down_unstarted_modules() {
+async fn failed_runtime_service_start_rolls_back_started_modules() {
     use rume_foundation::runtime::{
         BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
     };
@@ -464,8 +464,101 @@ async fn failed_runtime_service_start_never_shuts_down_unstarted_modules() {
     assert!(err.to_string().contains("boom"), "{err}");
     assert_eq!(
         *events.lock().unwrap(),
-        Vec::<String>::new(),
-        "a module that never started must never be shut down"
+        vec!["start".to_string(), "shutdown".to_string()],
+        "modules that started before the service must be rolled back"
+    );
+}
+
+#[tokio::test]
+async fn http_mode_starts_and_stops_modules_and_services_in_strict_lifo_order() {
+    struct OrderModule(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::module::Module for OrderModule {
+        fn name(&self) -> &str {
+            "order"
+        }
+
+        fn on_start<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, crate::module::ModuleHookResult> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push("module:start".to_string());
+                Ok(())
+            })
+        }
+
+        fn on_shutdown<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push("module:shutdown".to_string());
+            })
+        }
+    }
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .module(OrderModule(std::sync::Arc::clone(&log)))
+        .service(RecordingRuntime::new(
+            "svc",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("application runs");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "module:start".to_string(),
+            "start:svc".to_string(),
+            "drain:svc".to_string(),
+            "module:shutdown".to_string(),
+        ],
+        "modules must start before services and shut down after them"
+    );
+}
+
+#[tokio::test]
+async fn http_mode_module_startup_failure_never_starts_background_services() {
+    struct FailingModule;
+
+    impl crate::module::Module for FailingModule {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn on_start<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, crate::module::ModuleHookResult> {
+            Box::pin(async { Err("module boom".into()) })
+        }
+    }
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(test_ctx())
+        .module(FailingModule)
+        .service(RecordingRuntime::new(
+            "svc",
+            rume_foundation::runtime::RuntimeRole::Worker,
+            std::sync::Arc::clone(&log),
+        ))
+        .run_with_listener_and_signal(listener, std::future::pending())
+        .await
+        .expect_err("startup failure must abort the boot");
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "a service must never start when module startup fails: {:?}",
+        log.lock().unwrap()
     );
 }
 

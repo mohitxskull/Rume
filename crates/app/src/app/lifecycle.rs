@@ -309,7 +309,9 @@ async fn execute_cleanup<E, C, S>(
 
     ctx.lifecycle.set(LifecycleState::Terminated);
     if let Some(availability) = end_availability {
-        ctx.availability.set(availability);
+        // Why: the terminal reset intentionally leaves the drain state, which
+        // `set` now refuses monotonically; `force_set` is the explicit reset.
+        ctx.availability.force_set(availability);
     }
 }
 
