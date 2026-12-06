@@ -64,8 +64,6 @@ async fn bad_request_returns_problem_details() {
     {
       "code": "INVALID_INPUT",
       "detail": "The request could not be processed.",
-      "instance": null,
-      "request_id": null,
       "status": 400,
       "title": "Bad Request",
       "type": "about:blank"
@@ -93,8 +91,6 @@ async fn not_found_returns_problem_details() {
     {
       "code": "NOT_FOUND",
       "detail": "The requested resource was not found.",
-      "instance": null,
-      "request_id": null,
       "status": 404,
       "title": "Not Found",
       "type": "about:blank"

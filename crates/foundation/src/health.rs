@@ -497,7 +497,8 @@ impl Default for HealthChecks {
 }
 
 fn current_timestamp() -> String {
-    crate::time::now().timestamp().max(0).to_string()
+    // RFC 3339, matching the other machine-readable timestamps in the framework.
+    crate::time::now().to_rfc3339()
 }
 
 fn debug_info() -> BTreeMap<String, serde_json::Value> {

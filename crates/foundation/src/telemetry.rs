@@ -99,10 +99,13 @@ where
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         if let Some(id) = parts.extensions.get::<RequestId>() {
-            Ok(id.clone())
-        } else {
-            Ok(RequestId::generate())
+            return Ok(id.clone());
         }
+        // Why: cache the freshly minted ID so every extractor in this request
+        // observes the same value instead of generating a new one each time.
+        let id = RequestId::generate();
+        parts.extensions.insert(id.clone());
+        Ok(id)
     }
 }
 
@@ -123,6 +126,23 @@ pub fn is_valid_request_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn request_id_extraction_is_stable_within_one_request() {
+        use axum::extract::FromRequestParts;
+
+        let (mut parts, _) = axum::http::Request::new(()).into_parts();
+        let first = RequestId::from_request_parts(&mut parts, &())
+            .await
+            .expect("infallible");
+        let second = RequestId::from_request_parts(&mut parts, &())
+            .await
+            .expect("infallible");
+        assert_eq!(
+            first, second,
+            "every extractor in a request must observe the same id"
+        );
+    }
 
     #[test]
     fn request_id_generate_produces_distinct_valid_ids() {
