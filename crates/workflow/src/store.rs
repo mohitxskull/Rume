@@ -469,6 +469,10 @@ impl StoredRun {
     }
 }
 
+/// Pending runs younger than this are not recovered: a worker may have
+/// created the run and not yet enqueued its advance job.
+pub(crate) const CLAIM_PENDING_GRACE_MS: i64 = 5_000;
+
 /// In-memory store for tests and local tooling.
 ///
 /// It is process-local and loses state on restart; it is never the production
@@ -921,15 +925,34 @@ impl Store for InMemoryStore {
 
             // Why: recovery is system-wide, so it deliberately claims due runs
             // from every tenant instead of the unscoped NULL-tenant view.
+            //
+            // Mirrors the SQL predicate: a due wake time, an expired advance
+            // lease when no wake time is set, or an old pending run that has no
+            // wake time at all (crashed before enqueueing its advance job).
+            let grace_cutoff = now - chrono::Duration::milliseconds(CLAIM_PENDING_GRACE_MS);
             let mut due: Vec<(DateTime<Utc>, RunId)> = runs
                 .values()
                 .filter(|stored| !stored.record.status.is_terminal())
                 .filter_map(|stored| {
-                    stored
-                        .record
-                        .wake_at
-                        .filter(|wake_at| *wake_at <= now)
-                        .map(|wake_at| (wake_at, stored.record.id.clone()))
+                    let record = &stored.record;
+                    let lease_expired = record
+                        .leased_until
+                        .is_none_or(|leased_until| leased_until <= now);
+                    let due_wake = record.wake_at.is_some_and(|wake_at| wake_at <= now);
+                    let expired_lease = record.wake_at.is_none()
+                        && record
+                            .leased_until
+                            .is_some_and(|leased_until| leased_until <= now);
+                    let pending_grace = record.status == RunStatus::Pending
+                        && record.wake_at.is_none()
+                        && lease_expired
+                        && record.updated_at <= grace_cutoff;
+                    (due_wake || expired_lease || pending_grace).then(|| {
+                        (
+                            record.wake_at.unwrap_or(record.updated_at),
+                            record.id.clone(),
+                        )
+                    })
                 })
                 .collect();
             due.sort();
@@ -1270,6 +1293,63 @@ mod tests {
                 .expect("claim")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn claim_due_recovers_null_wakes_and_expired_leases_but_not_active_ones() {
+        fn set_lease(store: &InMemoryStore, id: &str, leased_until: i64) {
+            let mut runs = store.runs.write().unwrap();
+            runs.get_mut(&RunId::from(id))
+                .expect("seeded run")
+                .record
+                .leased_until = Some(at(leased_until));
+        }
+
+        let store = InMemoryStore::new();
+        for id in [
+            "sleeping",
+            "pending-old",
+            "pending-new",
+            "lease-expired",
+            "lease-active",
+        ] {
+            seed(&store, id, "wf", 100).await;
+        }
+
+        set_status(
+            &store,
+            "sleeping",
+            RunStatus::Sleeping,
+            Some(100),
+            None,
+            100,
+        )
+        .await;
+        set_status(&store, "pending-old", RunStatus::Pending, None, None, 100).await;
+        set_status(&store, "pending-new", RunStatus::Pending, None, None, 199).await;
+        set_status(
+            &store,
+            "lease-expired",
+            RunStatus::Sleeping,
+            None,
+            None,
+            100,
+        )
+        .await;
+        set_lease(&store, "lease-expired", 150);
+        set_status(&store, "lease-active", RunStatus::Pending, None, None, 100).await;
+        set_lease(&store, "lease-active", 250);
+
+        let claimed = store
+            .claim_due(at(200), Duration::from_secs(60), 10)
+            .await
+            .expect("claim");
+        let ids: Vec<&str> = claimed.iter().map(|run| run.id.as_str()).collect();
+        assert!(ids.contains(&"sleeping"), "{ids:?}");
+        assert!(ids.contains(&"pending-old"), "{ids:?}");
+        assert!(ids.contains(&"lease-expired"), "{ids:?}");
+        assert!(!ids.contains(&"pending-new"), "inside grace: {ids:?}");
+        assert!(!ids.contains(&"lease-active"), "active lease: {ids:?}");
     }
 
     #[tokio::test]
