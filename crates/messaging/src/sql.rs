@@ -428,6 +428,30 @@ pub const PG_WEBHOOK_DELIVERIES_SCHEMA: &str =
 pub const MYSQL_WEBHOOK_DELIVERIES_SCHEMA: &str =
     include_str!("../sql/mysql/webhook_deliveries_schema.sql");
 
+/// Additive lease columns and endpoint index for webhook deliveries in SQLite.
+pub const SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA: &str =
+    include_str!("../sql/sqlite/webhook_deliveries_lease_schema.sql");
+
+/// Down migration for the webhook delivery lease columns in SQLite.
+pub const SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN: &str =
+    include_str!("../sql/sqlite/webhook_deliveries_lease_down.sql");
+
+/// Additive lease columns and endpoint index for webhook deliveries in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA: &str =
+    include_str!("../sql/postgres/webhook_deliveries_lease_schema.sql");
+
+/// Down migration for the webhook delivery lease columns in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_LEASE_DOWN: &str =
+    include_str!("../sql/postgres/webhook_deliveries_lease_down.sql");
+
+/// Additive lease columns and endpoint index for webhook deliveries in MySQL.
+pub const MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA: &str =
+    include_str!("../sql/mysql/webhook_deliveries_lease_schema.sql");
+
+/// Down migration for the webhook delivery lease columns in MySQL.
+pub const MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN: &str =
+    include_str!("../sql/mysql/webhook_deliveries_lease_down.sql");
+
 /// Upsert a webhook delivery record in SQLite.
 pub const SQLITE_WEBHOOK_DELIVERIES_UPSERT: &str =
     include_str!("../sql/sqlite/webhook_deliveries_upsert.sql");
@@ -447,6 +471,14 @@ pub const SQLITE_WEBHOOK_DELIVERIES_LIST_DUE: &str =
 /// Atomically claim due pending or lease-expired webhook delivery records in SQLite.
 pub const SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE: &str =
     include_str!("../sql/sqlite/webhook_deliveries_claim_due.sql");
+
+/// Transition a locked webhook delivery record to `in_flight` in SQLite.
+pub const SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE: &str =
+    include_str!("../sql/sqlite/webhook_deliveries_claim_due_update.sql");
+
+/// Dead-letter a poison-pill webhook delivery in SQLite.
+pub const SQLITE_WEBHOOK_DELIVERIES_CLAIM_FAIL: &str =
+    include_str!("../sql/sqlite/webhook_deliveries_claim_fail.sql");
 
 /// Conditionally finalize an in-flight webhook delivery record in SQLite.
 pub const SQLITE_WEBHOOK_DELIVERIES_COMPLETE: &str =
@@ -492,6 +524,18 @@ pub const MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT: &str =
 pub const MYSQL_WEBHOOK_DELIVERIES_LIST_DUE: &str =
     include_str!("../sql/mysql/webhook_deliveries_list_due.sql");
 
+/// Select and lock due webhook delivery records in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT: &str =
+    include_str!("../sql/postgres/webhook_deliveries_claim_due_select.sql");
+
+/// Transition a locked webhook delivery record to `in_flight` in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE: &str =
+    include_str!("../sql/postgres/webhook_deliveries_claim_due_update.sql");
+
+/// Dead-letter a poison-pill webhook delivery in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_CLAIM_FAIL: &str =
+    include_str!("../sql/postgres/webhook_deliveries_claim_fail.sql");
+
 /// Select and lock due webhook delivery records in MySQL.
 pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT: &str =
     include_str!("../sql/mysql/webhook_deliveries_claim_due_select.sql");
@@ -499,6 +543,10 @@ pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT: &str =
 /// Transition a locked webhook delivery record to `in_flight` in MySQL.
 pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE: &str =
     include_str!("../sql/mysql/webhook_deliveries_claim_due_update.sql");
+
+/// Dead-letter a poison-pill webhook delivery in MySQL.
+pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_FAIL: &str =
+    include_str!("../sql/mysql/webhook_deliveries_claim_fail.sql");
 
 /// Conditionally finalize an in-flight webhook delivery record in MySQL.
 pub const MYSQL_WEBHOOK_DELIVERIES_COMPLETE: &str =

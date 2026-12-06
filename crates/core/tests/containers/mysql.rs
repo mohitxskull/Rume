@@ -951,6 +951,7 @@ async fn test_mysql_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_i
         attempt: 0,
         next_attempt_at: Some(at(next)),
         last_response: None,
+        lease_token: None,
         created_at: at(created),
         updated_at: at(created),
     };

@@ -336,6 +336,7 @@ impl WebhookDispatcher {
                             attempt: 0,
                             next_attempt_at: Some(lease_until),
                             last_response: None,
+                            lease_token: None,
                             created_at: now,
                             updated_at: now,
                         };
@@ -766,6 +767,7 @@ mod tests {
                     attempt: 0,
                     next_attempt_at: Some(now - chrono::Duration::seconds(5)),
                     last_response: None,
+                    lease_token: None,
                     created_at: now + chrono::Duration::milliseconds(i),
                     updated_at: now,
                 })
@@ -821,6 +823,7 @@ mod tests {
             attempt: 0,
             next_attempt_at: lease_a,
             last_response: None,
+            lease_token: None,
             created_at: now - chrono::Duration::seconds(60),
             updated_at: now - chrono::Duration::seconds(60),
         };

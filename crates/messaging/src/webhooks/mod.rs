@@ -255,6 +255,7 @@ mod tests {
             attempt: 1,
             next_attempt_at: Some(now - chrono::Duration::seconds(5)),
             last_response: Some("HTTP 502".into()),
+            lease_token: None,
             created_at: now,
             updated_at: now,
         };

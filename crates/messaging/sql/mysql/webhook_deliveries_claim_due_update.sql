@@ -1,5 +1,7 @@
 UPDATE rume_webhook_deliveries
 SET status = 'in_flight',
-    next_attempt_at = CAST(? AS DATETIME(6)),
-    updated_at = CAST(? AS DATETIME(6))
+    attempt = ?,
+    lease_token = ?,
+    lease_expires_at = DATE_ADD(NOW(6), INTERVAL ? MICROSECOND),
+    updated_at = NOW(6)
 WHERE id = ?;
