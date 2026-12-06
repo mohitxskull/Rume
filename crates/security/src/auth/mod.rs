@@ -63,6 +63,9 @@ pub use rbac::{
 pub use schemes::{
     ApiKeyScheme, AuthenticationScheme, BearerTokenScheme, JwtClaimsMapper, SessionScheme,
 };
-pub use session::{InMemorySessionStore, Session, SessionStore};
+pub use session::{
+    InMemorySessionStore, MIN_SESSION_ID_LEN, Session, SessionCookieConfig, SessionStore,
+    SessionTtlPolicy, hash_session_id,
+};
 pub use sql_session::SqlSessionStore;
 pub use tokens::{SignedTokenClaims, SignedUrl, TokenSigner};

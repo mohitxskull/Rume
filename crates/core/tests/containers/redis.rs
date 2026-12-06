@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rume::auth::{RedisSessionStore, Session, SessionStore};
+use rume::auth::{RedisSessionStore, Session, SessionStore, hash_session_id};
 use rume::cache::redis::RedisCacheBackend;
 use rume::cache::{Cache, CacheBackend, CacheConfig, CacheError};
 use rume::coordination::{
@@ -694,8 +694,19 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     {
         let mut conn = pool.get().await.expect("redis conn");
+        let key = format!("{{rume:session}}:{}", hash_session_id("session_temp"));
+        assert!(!key.contains("session_temp"), "raw ID must never be a key");
+        let stored: Vec<u8> = deadpool_redis::redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut *conn)
+            .await
+            .expect("GET");
+        assert!(
+            !String::from_utf8_lossy(&stored).contains("session_temp"),
+            "raw ID must never be stored in the session value"
+        );
         let pttl: i64 = deadpool_redis::redis::cmd("PTTL")
-            .arg("{rume:session}:session_temp")
+            .arg(&key)
             .query_async(&mut *conn)
             .await
             .expect("PTTL");
@@ -704,7 +715,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
             "expected positive session TTL <= 60_000ms, got {pttl}"
         );
         let expired: i64 = deadpool_redis::redis::cmd("PEXPIREAT")
-            .arg("{rume:session}:session_temp")
+            .arg(&key)
             .arg(1_i64)
             .query_async(&mut *conn)
             .await
@@ -820,7 +831,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         ),
     ] {
         let _: () = redis::cmd("SET")
-            .arg(format!("{{rume:session}}:{bad_id}"))
+            .arg(format!("{{rume:session}}:{}", hash_session_id(bad_id)))
             .arg(bad_payload)
             .arg("EX")
             .arg(60)

@@ -327,19 +327,56 @@ impl GrpcTransport {
         Ok(Self { channel, config })
     }
 
-    /// Connects to `endpoint` and builds a transport.
+    /// Connects to `endpoint` over TLS and builds a transport.
+    ///
+    /// The endpoint must use the `https` scheme; plaintext `http://` endpoints
+    /// are rejected. Local development and tests can opt in to plaintext with
+    /// [`GrpcTransport::connect_plaintext_insecure`].
     ///
     /// Connection failures are logged locally and returned as an opaque
     /// [`AppError`]; raw tonic/socket diagnostics never reach the caller.
     ///
     /// # Errors
-    /// Returns an opaque [`AppError`] for invalid configuration or when the
-    /// channel cannot be established.
+    /// Returns an opaque [`AppError`] for invalid configuration, a non-TLS
+    /// endpoint, or when the channel cannot be established.
     pub async fn connect(
         endpoint: Endpoint,
         config: GrpcTransportConfig,
     ) -> Result<Self, AppError> {
+        Self::connect_with_options(endpoint, config, false).await
+    }
+
+    /// Connects to `endpoint` allowing plaintext `http://` (no TLS).
+    ///
+    /// This is an explicit opt-in for local development and tests only; never
+    /// use it against a networked deployment.
+    ///
+    /// # Errors
+    /// Returns an opaque [`AppError`] for invalid configuration or when the
+    /// channel cannot be established.
+    pub async fn connect_plaintext_insecure(
+        endpoint: Endpoint,
+        config: GrpcTransportConfig,
+    ) -> Result<Self, AppError> {
+        Self::connect_with_options(endpoint, config, true).await
+    }
+
+    async fn connect_with_options(
+        endpoint: Endpoint,
+        config: GrpcTransportConfig,
+        allow_plaintext: bool,
+    ) -> Result<Self, AppError> {
         validate_config(&config)?;
+        if !allow_plaintext {
+            let scheme = endpoint.uri().scheme_str();
+            if scheme != Some("https") {
+                tracing::error!(
+                    scheme = scheme.unwrap_or("<none>"),
+                    "rejected plaintext gRPC endpoint; use https or connect_plaintext_insecure"
+                );
+                return Err(AppError::internal("gRPC transport requires TLS"));
+            }
+        }
         let channel = endpoint
             .connect_timeout(config.connect_timeout)
             .connect()
@@ -531,11 +568,20 @@ fn inject_context(
 
     insert_metadata(metadata, X_SERVICE_IDENTITY, &config.service_identity);
     insert_metadata(metadata, X_API_VERSION, &config.api_version);
-    if let Some(tenant) = &context.tenant_id {
-        insert_metadata(metadata, X_TENANT_ID, tenant);
-    }
-    if let Some(subject) = &context.on_behalf_of {
-        insert_metadata(metadata, X_ON_BEHALF_OF, subject);
+    set_or_remove_metadata(metadata, X_TENANT_ID, context.tenant_id.as_deref());
+    set_or_remove_metadata(metadata, X_ON_BEHALF_OF, context.on_behalf_of.as_deref());
+}
+
+/// Inserts `value` under `key`, or removes any pre-existing entry when absent.
+///
+/// Why: caller-supplied metadata must never smuggle a tenant or delegated
+/// subject into a call whose context does not carry one.
+fn set_or_remove_metadata(metadata: &mut MetadataMap, key: &'static str, value: Option<&str>) {
+    match value {
+        Some(value) => insert_metadata(metadata, key, value),
+        None => {
+            let _ = metadata.remove(MetadataKey::from_static(key));
+        }
     }
 }
 
@@ -898,6 +944,117 @@ mod tests {
     }
 
     const ECHO_PATH: &str = "/rume.test.Echo/Echo";
+
+    #[tokio::test]
+    async fn connect_rejects_plaintext_http_by_default() {
+        // Scheme validation runs before any I/O, so nothing listens on port 1.
+        let endpoint = Endpoint::from_static("http://127.0.0.1:1");
+        let err = GrpcTransport::connect(endpoint, config())
+            .await
+            .expect_err("plaintext endpoint must be rejected by default");
+        assert!(matches!(err, AppError::Internal { .. }));
+    }
+
+    #[tokio::test]
+    async fn inject_context_strips_stale_tenant_and_delegation_metadata_when_absent() {
+        let server = TestServer::spawn().await;
+        let transport = GrpcTransport::new(
+            server.channel().await,
+            GrpcTransportConfig::new("orders-service").expect("valid config"),
+        )
+        .expect("transport");
+
+        let mut request = Request::new(echo("hello", Code::Ok));
+        request.metadata_mut().insert(
+            MetadataKey::from_static(X_TENANT_ID),
+            MetadataValue::try_from("stale-tenant").expect("valid metadata"),
+        );
+        request.metadata_mut().insert(
+            MetadataKey::from_static(X_ON_BEHALF_OF),
+            MetadataValue::try_from("stale-user").expect("valid metadata"),
+        );
+
+        transport
+            .unary(
+                ECHO_PATH,
+                request,
+                &GrpcCallContext::new(),
+                TestCodec::<EchoRequest, EchoResponse>::new(),
+                GrpcCallOptions::default(),
+            )
+            .await
+            .expect("echo call");
+
+        let metadata = server.state.last_metadata();
+        assert!(
+            metadata.get(X_TENANT_ID).is_none(),
+            "pre-existing tenant metadata must be stripped when the context has none"
+        );
+        assert!(
+            metadata.get(X_ON_BEHALF_OF).is_none(),
+            "pre-existing delegation metadata must be stripped when the context has none"
+        );
+        assert_eq!(
+            metadata
+                .get(X_SERVICE_IDENTITY)
+                .and_then(|value| value.to_str().ok()),
+            Some("orders-service")
+        );
+
+        drop(transport);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inject_context_overwrites_stale_metadata_when_present() {
+        let server = TestServer::spawn().await;
+        let transport = GrpcTransport::new(
+            server.channel().await,
+            GrpcTransportConfig::new("orders-service").expect("valid config"),
+        )
+        .expect("transport");
+
+        let mut request = Request::new(echo("hello", Code::Ok));
+        request.metadata_mut().insert(
+            MetadataKey::from_static(X_TENANT_ID),
+            MetadataValue::try_from("stale-tenant").expect("valid metadata"),
+        );
+        request.metadata_mut().insert(
+            MetadataKey::from_static(X_ON_BEHALF_OF),
+            MetadataValue::try_from("stale-user").expect("valid metadata"),
+        );
+
+        let context = GrpcCallContext::new()
+            .with_tenant("acme")
+            .with_on_behalf_of("user-42");
+        transport
+            .unary(
+                ECHO_PATH,
+                request,
+                &context,
+                TestCodec::<EchoRequest, EchoResponse>::new(),
+                GrpcCallOptions::default(),
+            )
+            .await
+            .expect("echo call");
+
+        let metadata = server.state.last_metadata();
+        assert_eq!(
+            metadata
+                .get(X_TENANT_ID)
+                .and_then(|value| value.to_str().ok()),
+            Some("acme")
+        );
+        assert_eq!(
+            metadata
+                .get(X_ON_BEHALF_OF)
+                .and_then(|value| value.to_str().ok()),
+            Some("user-42")
+        );
+
+        drop(transport);
+        server.shutdown().await;
+    }
 
     #[tokio::test]
     async fn config_and_context_validation_fails_closed() {

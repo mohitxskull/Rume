@@ -5885,6 +5885,7 @@ dependencies = [
  "rume-data",
  "rume-foundation",
  "rume-observability",
+ "rume-security",
  "saml-rs",
  "secrecy",
  "serde",
@@ -6080,6 +6081,7 @@ name = "rume-realtime"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "futures-util",
  "parking_lot 0.13.0",
  "redis",

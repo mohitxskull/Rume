@@ -872,7 +872,7 @@ mod tests {
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
         let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
-        let token_for_a = config.generate_token_for_session("sid:sess-A");
+        let token_for_a = config.generate_token_for_session("sid:sess-A-01");
 
         let app = Router::new()
             .route("/mutate", post(|| async { StatusCode::OK }))
@@ -887,7 +887,7 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-A", "user-A", 60))
+                    .extension(Session::new("sess-A-01", "user-A", 60))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -903,7 +903,7 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-B", "user-B", 60))
+                    .extension(Session::new("sess-B-01", "user-B", 60))
                     .body(Body::empty())
                     .unwrap(),
             )

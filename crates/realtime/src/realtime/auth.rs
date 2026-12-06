@@ -1,11 +1,17 @@
 //! Ticket and session authentication/tenancy extractors for real-time endpoints.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::extract::FromRequestParts;
-use axum::http::header::AUTHORIZATION;
+use axum::http::HeaderMap;
+use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use axum::http::request::Parts;
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use rume_security::auth::{AuthUser, Session, SignedTokenClaims, TokenSigner};
 use rume_security::tenant::Tenant;
-use std::collections::BTreeMap;
 
 use crate::broadcast::channel::Channel;
 use crate::broadcast::registry::{BroadcastAuthContext, ChannelAuthorization, ChannelRegistry};
@@ -26,6 +32,21 @@ fn now_epoch_secs() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
 }
 
+fn epoch_to_datetime(epoch_secs: u64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(i64::try_from(epoch_secs).ok()?, 0)
+}
+
+/// Origin of the identity attached to a real-time request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeAuthSource {
+    /// A signed real-time ticket (query parameter or `Authorization: Bearer`).
+    Ticket,
+    /// An [`AuthUser`] inserted by upstream authentication middleware.
+    AuthUser,
+    /// A [`Session`] inserted by upstream authentication middleware.
+    Session,
+}
+
 /// Verified claims extracted from a real-time ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RealtimeTicket {
@@ -39,20 +60,92 @@ pub struct RealtimeTicket {
     pub socket_id: Option<String>,
     /// Expiration timestamp (UNIX epoch seconds).
     pub expires_at: u64,
+    /// Unique ticket nonce, used for optional single-use replay rejection.
+    pub nonce: String,
+}
+
+/// Pluggable single-use tracking for ticket nonces.
+///
+/// Implementations return `Ok(true)` the first time a nonce is seen and
+/// `Ok(false)` for a replay. Implementations must be safe to share across
+/// connection tasks.
+pub trait TicketNonceStore: std::fmt::Debug + Send + Sync {
+    /// Atomically records `nonce` (expiring at `expires_at`) and reports
+    /// whether it was previously unseen.
+    fn consume(&self, nonce: &str, expires_at: u64) -> Result<bool, RealtimeError>;
+}
+
+/// Process-local [`TicketNonceStore`] backed by a mutex-guarded map.
+///
+/// Expired entries are pruned opportunistically on each `consume` call, so the
+/// map is bounded by the number of unexpired tickets seen by this process.
+#[derive(Debug, Default)]
+pub struct InMemoryTicketNonceStore {
+    seen: Mutex<HashMap<String, u64>>,
+}
+
+impl InMemoryTicketNonceStore {
+    /// Creates an empty nonce store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl TicketNonceStore for InMemoryTicketNonceStore {
+    fn consume(&self, nonce: &str, expires_at: u64) -> Result<bool, RealtimeError> {
+        let now = now_epoch_secs();
+        let mut seen = self.seen.lock();
+        seen.retain(|_, expires| *expires > now);
+        match seen.entry(nonce.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => Ok(false),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(expires_at);
+                Ok(true)
+            }
+        }
+    }
 }
 
 /// HMAC-SHA256 signer and verifier for [`RealtimeTicket`]s.
 #[derive(Debug, Clone)]
 pub struct RealtimeTicketSigner {
     signer: TokenSigner,
+    nonce_store: Option<Arc<dyn TicketNonceStore>>,
 }
 
 impl RealtimeTicketSigner {
     /// Creates a new ticket signer (minimum 32-byte secret).
+    ///
+    /// No nonce store is attached by default: one ticket may legitimately open
+    /// more than one transport (for example SSE followed by WebSocket). Call
+    /// [`Self::with_in_memory_ticket_nonce_store`] to enforce single use.
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self, RealtimeError> {
         let signer =
             TokenSigner::new(secret).map_err(|e| RealtimeError::Unauthorized(e.to_string()))?;
-        Ok(Self { signer })
+        Ok(Self {
+            signer,
+            nonce_store: None,
+        })
+    }
+
+    /// Adds a previous signing key so tickets signed before a rotation still verify.
+    pub fn with_previous_key(mut self, key: impl AsRef<[u8]>) -> Result<Self, RealtimeError> {
+        self.signer = self
+            .signer
+            .with_previous_key(key)
+            .map_err(|e| RealtimeError::Unauthorized(e.to_string()))?;
+        Ok(self)
+    }
+
+    /// Enables single-use ticket replay rejection with a custom [`TicketNonceStore`].
+    pub fn with_ticket_nonce_store(mut self, store: Arc<dyn TicketNonceStore>) -> Self {
+        self.nonce_store = Some(store);
+        self
+    }
+
+    /// Enables single-use ticket replay rejection with an in-memory store.
+    pub fn with_in_memory_ticket_nonce_store(self) -> Self {
+        self.with_ticket_nonce_store(Arc::new(InMemoryTicketNonceStore::new()))
     }
 
     /// Issues a signed ticket string for `(subject, tenant_id)` with optional room scope.
@@ -82,7 +175,7 @@ impl RealtimeTicketSigner {
         let tenant_id = tenant_id.into();
         RealtimeHub::validate_segment("tenant_id", &tenant_id)?;
         let now = now_epoch_secs();
-        let mut metadata = BTreeMap::new();
+        let mut metadata = std::collections::BTreeMap::new();
         metadata.insert("tenant_id".to_string(), tenant_id);
         if let Some(r) = room {
             RealtimeHub::validate_segment("room", &r)?;
@@ -107,11 +200,21 @@ impl RealtimeTicketSigner {
     }
 
     /// Verifies a signed ticket string.
+    ///
+    /// When a [`TicketNonceStore`] is configured the ticket nonce is consumed
+    /// here, so a replayed ticket is rejected with a 401.
     pub fn verify(&self, token: &str) -> Result<RealtimeTicket, RealtimeError> {
         let claims = self
             .signer
             .verify(token, REALTIME_TICKET_PURPOSE, now_epoch_secs())
             .map_err(|e| RealtimeError::Unauthorized(e.to_string()))?;
+        if let Some(store) = &self.nonce_store
+            && !store.consume(&claims.nonce, claims.expires_at)?
+        {
+            return Err(RealtimeError::Unauthorized(
+                "realtime ticket already used".to_string(),
+            ));
+        }
         let tenant_id = claims
             .metadata
             .get("tenant_id")
@@ -126,8 +229,32 @@ impl RealtimeTicketSigner {
             room,
             socket_id,
             expires_at: claims.expires_at,
+            nonce: claims.nonce,
         })
     }
+}
+
+/// Computes the absolute instant at which a connection must close.
+///
+/// Combines the credential expiry with an optional hard connection TTL,
+/// whichever comes first. Credential expiry is measured with the injectable
+/// wall clock; the returned instant is on the `tokio` time driver.
+pub(crate) fn expiry_deadline(
+    expires_at: Option<DateTime<Utc>>,
+    max_ttl: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    let remaining = expires_at.map(|at| {
+        (at - rume_foundation::time::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+    });
+    let ttl = match (remaining, max_ttl) {
+        (Some(remaining), Some(cap)) => Some(remaining.min(cap)),
+        (Some(remaining), None) => Some(remaining),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    };
+    ttl.map(|ttl| tokio::time::Instant::now() + ttl)
 }
 
 /// Axum extractor authenticating a real-time WebSocket or SSE request and binding its `tenant_id`.
@@ -141,6 +268,10 @@ pub struct RealtimeAuth {
     pub room: Option<String>,
     /// Server-issued socket ID bound into a signed ticket, if any.
     pub socket_id: Option<String>,
+    /// Absolute expiry of the ticket or session, when known.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Where this identity came from.
+    pub source: RealtimeAuthSource,
 }
 
 impl RealtimeAuth {
@@ -160,6 +291,60 @@ impl RealtimeAuth {
 /// Returns `true` for channels that require explicit subscription authorization.
 pub fn is_protected_room(room: &str) -> bool {
     room.starts_with("private-") || room.starts_with("presence-")
+}
+
+/// Rejects cross-site WebSocket/SSE upgrades that ride cookie-based identity.
+///
+/// Ticket and bearer-only requests are not origin-checked (they cannot be
+/// replayed by a browser ambiently). Cookie/session requests fail closed when
+/// `Origin` is missing, when it is not in `allowed_origins`, or when
+/// `Sec-Fetch-Site: cross-site` is present.
+pub fn enforce_cookie_origin(
+    headers: &HeaderMap,
+    auth: &RealtimeAuth,
+    allowed_origins: &[String],
+) -> Result<(), RealtimeError> {
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+
+    // Why: only ambient (cookie/session) identity is CSWSH-replayable. Ticket and
+    // bearer credentials are not attached by the browser automatically.
+    let cookie_based = auth.source == RealtimeAuthSource::Session
+        || (auth.source == RealtimeAuthSource::AuthUser && headers.contains_key(COOKIE));
+    if !cookie_based {
+        return Ok(());
+    }
+
+    if sec_fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+        return Err(RealtimeError::Forbidden(
+            "cross-site realtime upgrade rejected".to_string(),
+        ));
+    }
+
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty());
+    let Some(origin) = origin else {
+        return Err(RealtimeError::Forbidden(
+            "cookie-authenticated realtime upgrade requires an Origin header".to_string(),
+        ));
+    };
+    let normalized = origin.trim_end_matches('/');
+    let allowed = allowed_origins.iter().any(|candidate| {
+        candidate
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(normalized)
+    });
+    if !allowed {
+        return Err(RealtimeError::Forbidden(
+            "origin is not allowed for cookie-authenticated realtime upgrades".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Single choke-point authorizing a WebSocket/SSE room subscription.
@@ -249,24 +434,72 @@ impl<S: Send + Sync> FromRequestParts<S> for SocketId {
             .get(SOCKET_ID_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let from_query = parts
             .uri
             .query()
             .and_then(|query| extract_query_param(query, SOCKET_ID_QUERY_PARAM));
 
         match from_header.or(from_query) {
-            Some(value) => Ok(Self(Some(validate_socket_id(value)?.to_string()))),
+            Some(value) => Ok(Self(Some(validate_socket_id(&value)?.to_string()))),
             None => Ok(Self(None)),
         }
     }
 }
 
-fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key && !v.is_empty()).then_some(v)
-    })
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes `%XX` sequences, leaving malformed escapes untouched.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push(high * 16 + low);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_values(query: &str, key: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k) == key).then(|| percent_decode(v))
+        })
+        .collect()
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    query_values(query, key)
+        .into_iter()
+        .find(|value| !value.is_empty())
+}
+
+fn strip_bearer(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
 }
 
 fn check_cross_tenant_override(
@@ -295,23 +528,32 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
     type Rejection = RealtimeError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let bearer_token = parts
-            .headers
-            .get(AUTHORIZATION)
+        let query = parts.uri.query().unwrap_or("");
+        if query_values(query, "ticket").len() > 1 {
+            return Err(RealtimeError::InvalidRequest(
+                "duplicate ticket query parameter".to_string(),
+            ));
+        }
+        if query_values(query, "tenant_id").len() > 1 {
+            return Err(RealtimeError::InvalidRequest(
+                "duplicate tenant_id query parameter".to_string(),
+            ));
+        }
+
+        let mut auth_headers = parts.headers.get_all(AUTHORIZATION).iter();
+        let authorization = auth_headers.next();
+        if auth_headers.next().is_some() {
+            return Err(RealtimeError::Unauthorized(
+                "multiple Authorization headers".to_string(),
+            ));
+        }
+        let bearer_token = authorization
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                s.strip_prefix("Bearer ")
-                    .or_else(|| s.strip_prefix("bearer "))
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .and_then(strip_bearer);
 
-        let query_token = parts
-            .uri
-            .query()
-            .and_then(|q| extract_query_param(q, "ticket"));
+        let query_token = extract_query_param(query, "ticket");
 
-        if let Some(token) = bearer_token.or(query_token) {
+        if let Some(token) = bearer_token.or(query_token.as_deref()) {
             let signer = parts
                 .extensions
                 .get::<RealtimeTicketSigner>()
@@ -325,6 +567,8 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 tenant_id: ticket.tenant_id,
                 room: ticket.room,
                 socket_id: ticket.socket_id,
+                expires_at: epoch_to_datetime(ticket.expires_at),
+                source: RealtimeAuthSource::Ticket,
             });
         }
 
@@ -338,6 +582,8 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 tenant_id,
                 room: None,
                 socket_id: None,
+                expires_at: None,
+                source: RealtimeAuthSource::AuthUser,
             });
         }
 
@@ -354,6 +600,8 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 tenant_id,
                 room: None,
                 socket_id: None,
+                expires_at: epoch_to_datetime(session.effective_expires_at()),
+                source: RealtimeAuthSource::Session,
             });
         }
 
@@ -375,9 +623,8 @@ pub fn redact_ticket_query(uri: &str) -> String {
     let redacted_pairs: Vec<String> = query
         .split('&')
         .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=')
-                && k == "ticket"
-            {
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            if key.eq_ignore_ascii_case("ticket") {
                 "ticket=[REDACTED]".to_string()
             } else {
                 pair.to_string()

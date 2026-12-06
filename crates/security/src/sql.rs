@@ -25,6 +25,10 @@ pub const PG_AUTH_SESSION_DELETE: &str = include_str!("../sql/postgres/auth_sess
 pub const PG_AUTH_SESSION_PRUNE_EXPIRED: &str =
     include_str!("../sql/postgres/auth_session_prune_expired.sql");
 
+/// Delete every session for a user in PostgreSQL.
+pub const PG_AUTH_SESSION_DELETE_USER: &str =
+    include_str!("../sql/postgres/auth_session_delete_user.sql");
+
 /// Insert an API key record in PostgreSQL.
 pub const PG_AUTH_API_KEY_INSERT: &str = include_str!("../sql/postgres/auth_api_key_insert.sql");
 
@@ -103,6 +107,10 @@ pub const MYSQL_AUTH_SESSION_DELETE: &str = include_str!("../sql/mysql/auth_sess
 /// Prune expired sessions in MySQL.
 pub const MYSQL_AUTH_SESSION_PRUNE_EXPIRED: &str =
     include_str!("../sql/mysql/auth_session_prune_expired.sql");
+
+/// Delete every session for a user in MySQL.
+pub const MYSQL_AUTH_SESSION_DELETE_USER: &str =
+    include_str!("../sql/mysql/auth_session_delete_user.sql");
 
 /// Insert an API key record in MySQL.
 pub const MYSQL_AUTH_API_KEY_INSERT: &str = include_str!("../sql/mysql/auth_api_key_insert.sql");
@@ -189,6 +197,10 @@ pub const SQLITE_AUTH_SESSION_DELETE: &str = include_str!("../sql/sqlite/auth_se
 /// Prune expired sessions in SQLite.
 pub const SQLITE_AUTH_SESSION_PRUNE_EXPIRED: &str =
     include_str!("../sql/sqlite/auth_session_prune_expired.sql");
+
+/// Delete every session for a user in SQLite.
+pub const SQLITE_AUTH_SESSION_DELETE_USER: &str =
+    include_str!("../sql/sqlite/auth_session_delete_user.sql");
 
 /// Insert an API key record in SQLite.
 pub const SQLITE_AUTH_API_KEY_INSERT: &str = include_str!("../sql/sqlite/auth_api_key_insert.sql");

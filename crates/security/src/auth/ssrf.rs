@@ -10,10 +10,22 @@ use crate::auth::error::AuthError;
 
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Ports allowed for outbound auth URLs when HTTPS is required.
+pub(crate) const DEFAULT_ALLOWED_AUTH_PORTS: &[u16] = &[443];
+
 pub(crate) fn validate_outbound_url(
     parsed: &Url,
     allow_http: bool,
     label: &str,
+) -> Result<(), AuthError> {
+    validate_outbound_url_with_ports(parsed, allow_http, label, DEFAULT_ALLOWED_AUTH_PORTS)
+}
+
+pub(crate) fn validate_outbound_url_with_ports(
+    parsed: &Url,
+    allow_http: bool,
+    label: &str,
+    allowed_ports: &[u16],
 ) -> Result<(), AuthError> {
     if allow_http {
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -27,6 +39,12 @@ pub(crate) fn validate_outbound_url(
         )));
     }
 
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err(AuthError::InvalidCredentials(format!(
+            "{label} must not contain userinfo"
+        )));
+    }
+
     let Some(host) = parsed.host_str() else {
         return Err(AuthError::InvalidCredentials(format!(
             "{label} missing host"
@@ -37,6 +55,13 @@ pub(crate) fn validate_outbound_url(
         validate_host(host).map_err(|reason| {
             AuthError::InvalidCredentials(format!("{label} blocked by SSRF protection: {reason}"))
         })?;
+
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if !allowed_ports.contains(&port) {
+            return Err(AuthError::InvalidCredentials(format!(
+                "{label} port {port} is not an allowed outbound auth port"
+            )));
+        }
     }
 
     Ok(())
@@ -70,6 +95,7 @@ pub(crate) fn build_hardened_client(
 ) -> Result<reqwest::Client, AuthError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(timeout);
     if !allow_http {

@@ -10,6 +10,7 @@ description = "Enterprise SAML 2.0 and SCIM 2.0 integrations for Rume."
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data = { workspace = true, optional = true }
+rume-security = { workspace = true, optional = true }
 tokio.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -36,7 +37,7 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
+scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle", "dep:rume-security"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
 redis = ["dep:rume-data", "rume-data/redis", "dep:redis"]
 enterprise = ["saml"]

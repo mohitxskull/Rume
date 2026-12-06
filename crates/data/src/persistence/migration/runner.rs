@@ -27,6 +27,10 @@ pub const RUME_AUDIT_MIGRATION_ID: &str = "20261104_002_rume_audit_schema";
 /// Canonical migration identifier for the Rume auth and multi-tenancy schemas.
 pub const RUME_AUTH_MIGRATION_ID: &str = "20261126_001_rume_auth_schemas";
 
+/// Canonical migration identifier for the session absolute-expiry column.
+pub const RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID: &str =
+    "20261206_001_rume_auth_session_absolute_expiry";
+
 /// A single versioned database migration step.
 #[derive(Clone)]
 pub struct Migration {

@@ -137,3 +137,77 @@ fn non_secret_error_retains_diagnostic_clarity() {
         "non-secret error should not be redacted"
     );
 }
+
+mod internal_error_leaks {
+    use rume::error::AppError;
+    use rume_foundation::state::Environment;
+
+    /// Renders the HTTP problem-details body exactly as a client would see it.
+    async fn detail(err: AppError) -> String {
+        let response = err.into_response_in_env(&Environment::new("development"));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("problem json");
+        value["detail"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn persistence_error_hides_driver_details() {
+        let raw = "connection to db.internal:5432 failed: password=hunter2";
+        let app: AppError = rume::persistence::PersistenceError::QueryFailed(raw.into()).into();
+        let detail = detail(app).await;
+        assert_eq!(detail, "Internal Error: database operation failed");
+        assert!(!detail.contains("db.internal") && !detail.contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn auth_provider_error_is_opaque() {
+        let app: AppError =
+            rume::auth::AuthError::ProviderError("oidc host oidp.internal: invalid".into()).into();
+        let detail = detail(app).await;
+        assert_eq!(detail, "Internal Error: authentication service unavailable");
+        assert!(!detail.contains("oidp.internal"));
+    }
+
+    #[tokio::test]
+    async fn tenant_internal_error_is_opaque() {
+        let app: AppError =
+            rume::tenant::TenantError::Internal("redis://user:pass@cache.internal".into()).into();
+        let detail = detail(app).await;
+        assert_eq!(detail, "Internal Error: tenant service unavailable");
+        assert!(!detail.contains("cache.internal") && !detail.contains("pass"));
+    }
+
+    #[tokio::test]
+    async fn resilience_backend_error_is_opaque() {
+        let app: AppError =
+            rume::resilience::ResilienceError::Backend("redis://secret@limiter.internal".into())
+                .into();
+        let detail = detail(app).await;
+        assert_eq!(detail, "Internal Error: rate limiter backend unavailable");
+        assert!(!detail.contains("limiter.internal") && !detail.contains("secret"));
+    }
+
+    #[cfg(feature = "grpc")]
+    #[tokio::test]
+    async fn grpc_peer_precondition_and_aborted_messages_are_opaque() {
+        for status in [
+            tonic::Status::failed_precondition("raw peer db error: host pg.internal"),
+            tonic::Status::aborted("raw peer tx error: password=hunter2"),
+        ] {
+            let app = rume::grpc::error::status_to_app_error(&status);
+            let detail = detail(app).await;
+            assert!(!detail.contains("pg.internal"), "{detail}");
+            assert!(!detail.contains("hunter2"), "{detail}");
+            assert!(!detail.contains("raw peer"), "{detail}");
+        }
+    }
+
+    #[cfg(feature = "saml")]
+    #[test]
+    fn saml_replay_store_error_is_opaque() {
+        let rendered = rume_enterprise::saml::SamlError::ReplayStoreUnavailable.to_string();
+        assert_eq!(rendered, "SAML replay protection is unavailable");
+    }
+}

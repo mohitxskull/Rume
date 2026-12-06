@@ -515,14 +515,17 @@ impl<B: DatabaseBackend> HealthCheck for DatabaseHealthCheck<B> {
                     cached: false,
                     duration_ms: None,
                 },
-                Ok(Err(err)) => HealthCheckResult {
-                    name,
-                    status: HealthStatus::Failed,
-                    message: format!("database connection check failed: {err}"),
-                    meta,
-                    cached: false,
-                    duration_ms: None,
-                },
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "database health check failed");
+                    HealthCheckResult {
+                        name,
+                        status: HealthStatus::Failed,
+                        message: "database connection check failed".to_string(),
+                        meta,
+                        cached: false,
+                        duration_ms: None,
+                    }
+                }
                 Err(_) => HealthCheckResult {
                     name,
                     status: HealthStatus::Failed,

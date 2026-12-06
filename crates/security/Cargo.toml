@@ -50,6 +50,8 @@ redis = ["rume-data/redis", "dep:redis"]
 http-client = ["dep:reqwest"]
 # Exposes internal parsers to the `fuzz/` workspace; never enable in shipped builds.
 fuzzing = []
+# Relaxed schemes/costs for downstream integration tests; never enable in production.
+test-utils = []
 
 [lints]
 workspace = true

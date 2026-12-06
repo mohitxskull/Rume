@@ -18,20 +18,40 @@ use tokio::sync::{Notify, broadcast, watch};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RealtimeConfig {
     max_message_size: usize,
+    max_frame_size: usize,
+    max_write_buffer_size: usize,
     channel_capacity: usize,
     heartbeat_interval: Duration,
     heartbeat_timeout: Duration,
     shutdown_drain_timeout: Duration,
+    sse_write_timeout: Duration,
+    max_client_pings_per_interval: u32,
+    max_connections_global: usize,
+    max_connections_per_tenant: usize,
+    max_rooms_per_tenant: usize,
+    max_consecutive_lagged: usize,
+    max_connection_ttl: Option<Duration>,
+    allowed_origins: Vec<String>,
 }
 
 impl Default for RealtimeConfig {
     fn default() -> Self {
         Self {
             max_message_size: 64 * 1024,
+            max_frame_size: 64 * 1024,
+            max_write_buffer_size: 64 * 1024,
             channel_capacity: 256,
             heartbeat_interval: Duration::from_secs(30),
             heartbeat_timeout: Duration::from_secs(10),
             shutdown_drain_timeout: Duration::from_secs(5),
+            sse_write_timeout: Duration::from_secs(30),
+            max_client_pings_per_interval: 10,
+            max_connections_global: 10_000,
+            max_connections_per_tenant: 1_000,
+            max_rooms_per_tenant: 1_000,
+            max_consecutive_lagged: 3,
+            max_connection_ttl: None,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -42,9 +62,59 @@ impl RealtimeConfig {
         self.max_message_size
     }
 
+    /// Maximum inbound WebSocket frame size in bytes.
+    pub fn max_frame_size(&self) -> usize {
+        self.max_frame_size
+    }
+
+    /// Maximum outbound WebSocket write buffer in bytes.
+    pub fn max_write_buffer_size(&self) -> usize {
+        self.max_write_buffer_size
+    }
+
     /// Per-room local broadcast channel capacity.
     pub fn channel_capacity(&self) -> usize {
         self.channel_capacity
+    }
+
+    /// Maximum time to wait for the next SSE chunk before emitting a keep-alive.
+    pub fn sse_write_timeout(&self) -> Duration {
+        self.sse_write_timeout
+    }
+
+    /// Maximum client Ping frames answered per heartbeat interval.
+    pub fn max_client_pings_per_interval(&self) -> u32 {
+        self.max_client_pings_per_interval
+    }
+
+    /// Maximum concurrent WebSocket/SSE connections across all tenants.
+    pub fn max_connections_global(&self) -> usize {
+        self.max_connections_global
+    }
+
+    /// Maximum concurrent WebSocket/SSE connections per tenant.
+    pub fn max_connections_per_tenant(&self) -> usize {
+        self.max_connections_per_tenant
+    }
+
+    /// Maximum concurrently subscribed rooms per tenant.
+    pub fn max_rooms_per_tenant(&self) -> usize {
+        self.max_rooms_per_tenant
+    }
+
+    /// Consecutive `Lagged` notifications tolerated before a subscriber is evicted.
+    pub fn max_consecutive_lagged(&self) -> usize {
+        self.max_consecutive_lagged
+    }
+
+    /// Hard cap on a single connection's lifetime, independent of ticket expiry.
+    pub fn max_connection_ttl(&self) -> Option<Duration> {
+        self.max_connection_ttl
+    }
+
+    /// Origins permitted for cookie-authenticated WebSocket/SSE upgrades.
+    pub fn allowed_origins(&self) -> &[String] {
+        &self.allowed_origins
     }
 
     /// Interval between server-initiated WebSocket Ping frames / SSE keep-alives.
@@ -74,6 +144,29 @@ impl RealtimeConfig {
                 "max_message_size must be non-zero".into(),
             ));
         }
+        if self.max_frame_size == 0 {
+            return Err(RealtimeError::Config(
+                "max_frame_size must be non-zero".into(),
+            ));
+        }
+        if self.max_write_buffer_size == 0 {
+            return Err(RealtimeError::Config(
+                "max_write_buffer_size must be non-zero".into(),
+            ));
+        }
+        if self.max_connections_global == 0
+            || self.max_connections_per_tenant == 0
+            || self.max_rooms_per_tenant == 0
+        {
+            return Err(RealtimeError::Config(
+                "connection and room limits must be non-zero".into(),
+            ));
+        }
+        if self.max_consecutive_lagged == 0 {
+            return Err(RealtimeError::Config(
+                "max_consecutive_lagged must be non-zero".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -83,9 +176,92 @@ impl RealtimeConfig {
     /// last line before `broadcast::channel` (which panics on zero capacity).
     fn normalized(mut self) -> Self {
         self.max_message_size = self.max_message_size.max(1);
+        self.max_frame_size = self.max_frame_size.max(1);
+        // Why 2: tungstenite requires `max_write_buffer_size > write_buffer_size`,
+        // and the handler derives a write buffer of at least 1.
+        self.max_write_buffer_size = self.max_write_buffer_size.max(2);
         self.channel_capacity = self.channel_capacity.max(1);
+        self.max_connections_global = self.max_connections_global.max(1);
+        self.max_connections_per_tenant = self.max_connections_per_tenant.max(1);
+        self.max_rooms_per_tenant = self.max_rooms_per_tenant.max(1);
+        self.max_consecutive_lagged = self.max_consecutive_lagged.max(1);
+        self.max_client_pings_per_interval = self.max_client_pings_per_interval.max(1);
+        self.sse_write_timeout = self.sse_write_timeout.max(Duration::from_millis(1));
+        self.allowed_origins = self
+            .allowed_origins
+            .into_iter()
+            .map(|origin| origin.trim().trim_end_matches('/').to_string())
+            .filter(|origin| !origin.is_empty())
+            .collect();
         // Why: `tokio::time::interval` panics on a zero period.
         self.heartbeat_interval = self.heartbeat_interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Sets the maximum inbound WebSocket frame size in bytes.
+    pub fn with_max_frame_size(mut self, bytes: usize) -> Self {
+        self.max_frame_size = bytes.max(1);
+        self
+    }
+
+    /// Sets the maximum outbound WebSocket write buffer in bytes.
+    pub fn with_max_write_buffer_size(mut self, bytes: usize) -> Self {
+        self.max_write_buffer_size = bytes.max(1);
+        self
+    }
+
+    /// Sets the per-chunk SSE timeout before a keep-alive comment is emitted.
+    pub fn with_sse_write_timeout(mut self, timeout: Duration) -> Self {
+        self.sse_write_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Sets the maximum client Ping frames answered per heartbeat interval.
+    pub fn with_max_client_pings_per_interval(mut self, limit: u32) -> Self {
+        self.max_client_pings_per_interval = limit.max(1);
+        self
+    }
+
+    /// Sets the global connection cap.
+    pub fn with_max_connections_global(mut self, limit: usize) -> Self {
+        self.max_connections_global = limit.max(1);
+        self
+    }
+
+    /// Sets the per-tenant connection cap.
+    pub fn with_max_connections_per_tenant(mut self, limit: usize) -> Self {
+        self.max_connections_per_tenant = limit.max(1);
+        self
+    }
+
+    /// Sets the per-tenant room cap.
+    pub fn with_max_rooms_per_tenant(mut self, limit: usize) -> Self {
+        self.max_rooms_per_tenant = limit.max(1);
+        self
+    }
+
+    /// Sets how many consecutive `Lagged` notifications evict a subscriber.
+    pub fn with_max_consecutive_lagged(mut self, limit: usize) -> Self {
+        self.max_consecutive_lagged = limit.max(1);
+        self
+    }
+
+    /// Caps a connection's lifetime independently of ticket expiry.
+    pub fn with_max_connection_ttl(mut self, ttl: Duration) -> Self {
+        self.max_connection_ttl = Some(ttl);
+        self
+    }
+
+    /// Sets the origins allowed for cookie-authenticated upgrades.
+    ///
+    /// An empty list fails closed: cookie/session upgrades are rejected until
+    /// at least one origin is configured.
+    pub fn with_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_origins = origins.into_iter().map(Into::into).collect();
         self
     }
 
@@ -172,6 +348,47 @@ impl RealtimeEvent {
     pub fn is_excluded_for(&self, socket_id: &str) -> bool {
         self.socket_id.as_deref() == Some(socket_id)
     }
+
+    /// Rejects event names/IDs that would corrupt the SSE wire format.
+    ///
+    /// `\r`, `\n`, and `\0` are forbidden because they can terminate or inject
+    /// SSE `event:`/`id:` lines.
+    pub fn validate(&self) -> Result<(), RealtimeError> {
+        validate_wire_field("event", &self.event)?;
+        if let Some(id) = &self.id {
+            validate_wire_field("event_id", id)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_wire_field(kind: &'static str, value: &str) -> Result<(), RealtimeError> {
+    if value.contains(['\r', '\n', '\0']) {
+        // Why: sanitize before echoing; the raw value contains control characters
+        // that could corrupt logs or the SSE wire.
+        let sanitized: String = value
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .take(64)
+            .collect();
+        return Err(RealtimeError::InvalidIdentifier {
+            kind,
+            value: sanitized,
+        });
+    }
+    Ok(())
+}
+
+/// Server-to-connection control signals broadcast by [`RealtimeHub`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealtimeControl {
+    /// Close every connection belonging to `(tenant_id, subject)`.
+    DisconnectSubject {
+        /// Tenant that owns the subject.
+        tenant_id: String,
+        /// Subject whose connections must close.
+        subject: String,
+    },
 }
 
 /// Errors returned by [`RealtimeHub`], auth extractors, and handlers.
@@ -200,6 +417,12 @@ pub enum RealtimeError {
     /// Invalid hub configuration.
     #[error("invalid realtime configuration: {0}")]
     Config(String),
+    /// Malformed client request (for example duplicate query parameters).
+    #[error("invalid realtime request: {0}")]
+    InvalidRequest(String),
+    /// A configured connection, room, or subscription limit was exceeded.
+    #[error("realtime limit exceeded: {0}")]
+    LimitExceeded(String),
 }
 
 impl IntoResponse for RealtimeError {
@@ -223,6 +446,8 @@ impl IntoResponse for RealtimeError {
                 tracing::error!(error = %msg, "invalid realtime configuration");
                 AppError::internal("invalid realtime configuration").into_response()
             }
+            Self::InvalidRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+            Self::LimitExceeded(msg) => (StatusCode::TOO_MANY_REQUESTS, msg).into_response(),
         }
     }
 }
@@ -238,6 +463,36 @@ pub enum RealtimeRecv {
     Shutdown,
     /// The underlying broadcast channel closed.
     Closed,
+}
+
+/// Counts consecutive `Lagged` notifications so a slow subscriber can be evicted.
+#[derive(Debug, Clone)]
+pub(crate) struct LagTracker {
+    consecutive: usize,
+    limit: usize,
+}
+
+impl LagTracker {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            consecutive: 0,
+            limit: limit.max(1),
+        }
+    }
+
+    /// Records a receive outcome and returns `true` when the subscriber must be evicted.
+    pub(crate) fn record(&mut self, recv: &RealtimeRecv) -> bool {
+        match recv {
+            RealtimeRecv::Lagged(_) => {
+                self.consecutive += 1;
+                self.consecutive >= self.limit
+            }
+            _ => {
+                self.consecutive = 0;
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -305,10 +560,24 @@ impl Drop for RealtimeSubscription {
 #[derive(Debug)]
 pub(crate) struct ConnectionGuard {
     inner: Arc<RealtimeHubInner>,
+    tenant_id: Option<String>,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
+        if let Some(tenant_id) = &self.tenant_id {
+            let mut counts = self.inner.tenant_connections.lock();
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                counts.entry(tenant_id.clone())
+            {
+                let next = entry.get().saturating_sub(1);
+                if next == 0 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() = next;
+                }
+            }
+        }
         if self.inner.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.inner.drain_notify.notify_waiters();
         }
@@ -324,6 +593,8 @@ pub(crate) struct RealtimeHubInner {
     pubsub_tasks: Mutex<HashMap<(String, String), tokio::task::JoinHandle<()>>>,
     shutdown_tx: watch::Sender<bool>,
     active_connections: AtomicUsize,
+    tenant_connections: Mutex<HashMap<String, usize>>,
+    control_tx: broadcast::Sender<RealtimeControl>,
     drain_notify: Notify,
 }
 
@@ -344,6 +615,7 @@ impl RealtimeHub {
     pub fn new(config: RealtimeConfig) -> Self {
         let config = config.normalized();
         let (shutdown_tx, _) = watch::channel(false);
+        let (control_tx, _) = broadcast::channel(64);
         Self {
             inner: Arc::new(RealtimeHubInner {
                 config,
@@ -353,6 +625,8 @@ impl RealtimeHub {
                 pubsub_tasks: Mutex::new(HashMap::new()),
                 shutdown_tx,
                 active_connections: AtomicUsize::new(0),
+                tenant_connections: Mutex::new(HashMap::new()),
+                control_tx,
                 drain_notify: Notify::new(),
             }),
         }
@@ -361,6 +635,7 @@ impl RealtimeHub {
     /// Attaches a distributed [`PubSub`] backplane for multi-instance fan-out.
     pub fn with_pubsub(self, pubsub: Arc<dyn PubSub>) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let (control_tx, _) = broadcast::channel(64);
         Self {
             inner: Arc::new(RealtimeHubInner {
                 config: self.inner.config.clone(),
@@ -370,6 +645,8 @@ impl RealtimeHub {
                 pubsub_tasks: Mutex::new(HashMap::new()),
                 shutdown_tx,
                 active_connections: AtomicUsize::new(0),
+                tenant_connections: Mutex::new(HashMap::new()),
+                control_tx,
                 drain_notify: Notify::new(),
             }),
         }
@@ -390,15 +667,87 @@ impl RealtimeHub {
         *self.inner.shutdown_tx.borrow()
     }
 
-    pub(crate) fn track_connection(&self) -> ConnectionGuard {
-        self.inner.active_connections.fetch_add(1, Ordering::AcqRel);
-        ConnectionGuard {
-            inner: Arc::clone(&self.inner),
+    pub(crate) fn try_track_connection(
+        &self,
+        tenant_id: &str,
+    ) -> Result<ConnectionGuard, RealtimeError> {
+        let mut counts = self.inner.tenant_connections.lock();
+        if self.inner.active_connections.load(Ordering::Acquire)
+            >= self.inner.config.max_connections_global()
+        {
+            return Err(RealtimeError::LimitExceeded(
+                "global connection limit reached".to_string(),
+            ));
         }
+        match counts.entry(tenant_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if *entry.get() >= self.inner.config.max_connections_per_tenant() {
+                    return Err(RealtimeError::LimitExceeded(
+                        "tenant connection limit reached".to_string(),
+                    ));
+                }
+                *entry.get_mut() += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(1);
+            }
+        }
+        self.inner.active_connections.fetch_add(1, Ordering::AcqRel);
+        Ok(ConnectionGuard {
+            inner: Arc::clone(&self.inner),
+            tenant_id: Some(tenant_id.to_string()),
+        })
+    }
+
+    /// Subscribes to server-to-connection control signals.
+    pub(crate) fn subscribe_control(&self) -> broadcast::Receiver<RealtimeControl> {
+        self.inner.control_tx.subscribe()
+    }
+
+    /// Requests that every active connection for `(tenant_id, subject)` close.
+    ///
+    /// Returns the number of connections that received the signal. Connections
+    /// subscribe to the control channel when they start, so the count is a
+    /// best-effort delivery metric, not a hard guarantee.
+    pub fn disconnect_subject(
+        &self,
+        tenant_id: &str,
+        subject: &str,
+    ) -> Result<usize, RealtimeError> {
+        Self::validate_segment("tenant_id", tenant_id)?;
+        if subject.is_empty() || subject.chars().any(char::is_control) {
+            return Err(RealtimeError::InvalidIdentifier {
+                kind: "subject",
+                value: subject
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect(),
+            });
+        }
+        Ok(self
+            .inner
+            .control_tx
+            .send(RealtimeControl::DisconnectSubject {
+                tenant_id: tenant_id.to_string(),
+                subject: subject.to_string(),
+            })
+            .unwrap_or(0))
     }
 
     pub(crate) fn validate_segment(kind: &'static str, value: &str) -> Result<(), RealtimeError> {
-        if value.is_empty() || value.contains(':') || value.chars().any(char::is_control) {
+        const MAX_SEGMENT_LEN: usize = 200;
+        // Why: '.' is allowed inside names such as `private-orders.42`; only the
+        // traversal segments `.` and `..` are rejected.
+        let rejects = value.is_empty()
+            || value.len() > MAX_SEGMENT_LEN
+            || value.contains(':')
+            || value == "."
+            || value == ".."
+            || value.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '*' | '?' | '>' | '[' | ']')
+            });
+        if rejects {
             return Err(RealtimeError::InvalidIdentifier {
                 kind,
                 value: value.to_string(),
@@ -470,7 +819,15 @@ impl RealtimeHub {
                                 // Why: ignore messages published by this node to prevent echo loops
                                 // since local subscribers already received them directly via `tx.send`.
                                 if env.origin_node_id != node_id {
-                                    let _ = tx.send(env.event);
+                                    if let Err(err) = env.event.validate() {
+                                        tracing::warn!(
+                                            error = %err,
+                                            topic = %ps_msg.topic,
+                                            "dropping invalid pubsub realtime event"
+                                        );
+                                    } else {
+                                        let _ = tx.send(env.event);
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -519,6 +876,7 @@ impl RealtimeHub {
     ) -> Result<usize, RealtimeError> {
         Self::validate_segment("tenant_id", tenant_id)?;
         Self::validate_segment("room", room)?;
+        event.validate()?;
         if self.is_shutting_down() {
             return Err(RealtimeError::ShuttingDown);
         }
@@ -570,6 +928,17 @@ impl RealtimeHub {
         // and any pump error automatically cleans up via `Drop`.
         let (tx, rx) = {
             let mut guard = self.inner.channels.write();
+            if !guard.contains_key(&key) {
+                let tenant_rooms = guard
+                    .keys()
+                    .filter(|(tenant, _)| tenant == tenant_id)
+                    .count();
+                if tenant_rooms >= self.inner.config.max_rooms_per_tenant() {
+                    return Err(RealtimeError::LimitExceeded(
+                        "tenant room limit reached".to_string(),
+                    ));
+                }
+            }
             let tx = guard
                 .entry(key.clone())
                 .or_insert_with(|| broadcast::channel(self.inner.config.channel_capacity()).0)
@@ -805,7 +1174,9 @@ mod tests {
         );
 
         for _ in 0..50 {
-            let guard = hub.track_connection();
+            let guard = hub
+                .try_track_connection("test-tenant")
+                .expect("connection within limits");
             let hub_clone = hub.clone();
             let waiter = tokio::spawn(async move {
                 let start = tokio::time::Instant::now();
@@ -824,6 +1195,36 @@ mod tests {
                 "wait_drained took {elapsed:?}, expected prompt wakeup well below 10s timeout"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connection_and_room_caps_are_enforced() {
+        let hub = RealtimeHub::new(
+            RealtimeConfig::default()
+                .with_max_connections_per_tenant(1)
+                .with_max_rooms_per_tenant(1),
+        );
+
+        let guard = hub
+            .try_track_connection("acme")
+            .expect("first connection fits");
+        assert!(matches!(
+            hub.try_track_connection("acme"),
+            Err(RealtimeError::LimitExceeded(_))
+        ));
+        drop(guard);
+        assert!(
+            hub.try_track_connection("acme").is_ok(),
+            "dropping a connection frees its slot"
+        );
+
+        let sub = hub.subscribe("acme", "room-1").await.expect("first room");
+        assert!(matches!(
+            hub.subscribe("acme", "room-2").await,
+            Err(RealtimeError::LimitExceeded(_))
+        ));
+        drop(sub);
+        assert!(hub.subscribe("acme", "room-2").await.is_ok());
     }
 
     #[tokio::test]

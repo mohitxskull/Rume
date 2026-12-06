@@ -66,6 +66,27 @@ pub fn extract_request_context(headers: &HeaderMap) -> RequestContext {
     RequestContext { trace, request_id }
 }
 
+/// Redacts `ticket=` query parameters from a URI before it is recorded in a span.
+///
+/// The realtime ticket is a bearer credential; it must never reach traces/logs.
+pub fn redact_ticket_query(uri: &str) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            if key.eq_ignore_ascii_case("ticket") {
+                "ticket=[REDACTED]".to_string()
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    format!("{path}?{}", redacted.join("&"))
+}
+
 struct HeaderMapExtractor<'a>(&'a HeaderMap);
 
 impl Extractor for HeaderMapExtractor<'_> {
@@ -170,6 +191,7 @@ where
                 parent: None,
                 "http_request",
                 request_id = %request_id,
+                uri = %redact_ticket_query(&req.uri().to_string()),
                 traceparent = tracing::field::Empty,
                 tracestate = tracing::field::Empty,
                 method = %req.method(),
@@ -1056,5 +1078,19 @@ mod tests {
             .await
             .expect("stream body readable");
         assert_eq!(bytes.as_ref(), b"chunk-1-chunk-2");
+    }
+
+    #[test]
+    fn ticket_query_param_is_redacted_before_span_recording() {
+        let redacted = redact_ticket_query(
+            "/ws/lobby?ticket=super-secret-ticket&socket_id=tab-a&TICKET=another",
+        );
+        assert!(!redacted.contains("super-secret-ticket"));
+        assert!(!redacted.contains("another"));
+        assert_eq!(
+            redacted,
+            "/ws/lobby?ticket=[REDACTED]&socket_id=tab-a&ticket=[REDACTED]"
+        );
+        assert_eq!(redact_ticket_query("/health"), "/health");
     }
 }

@@ -969,6 +969,10 @@ pub struct ReqwestJwksFetcher {
     allow_http: bool,
     timeout: Duration,
     max_bytes: usize,
+    allowed_ports: Vec<u16>,
+    /// One pooled client per fetcher: rebuilding it per request threw away the
+    /// connection pool and the TLS session cache.
+    client: Option<reqwest::Client>,
 }
 
 #[cfg(feature = "http-client")]
@@ -978,9 +982,14 @@ impl ReqwestJwksFetcher {
         let jwks_url = jwks_url.into();
         let parsed = url::Url::parse(&jwks_url)
             .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
-        if !matches!(parsed.scheme(), "https" | "http") {
+        if parsed.scheme() != "https" {
             return Err(AuthError::InvalidCredentials(
-                "JWKS URL must use http or https".to_owned(),
+                "JWKS URL must use HTTPS".to_owned(),
+            ));
+        }
+        if parsed.username() != "" || parsed.password().is_some() {
+            return Err(AuthError::InvalidCredentials(
+                "JWKS URL must not contain userinfo".to_owned(),
             ));
         }
         Ok(Self {
@@ -988,13 +997,38 @@ impl ReqwestJwksFetcher {
             allow_http: false,
             timeout: DEFAULT_JWKS_TIMEOUT,
             max_bytes: MAX_JWKS_RESPONSE_BYTES,
+            allowed_ports: crate::auth::ssrf::DEFAULT_ALLOWED_AUTH_PORTS.to_vec(),
+            client: None,
         })
     }
 
+    /// Restricts (or widens) the outbound auth ports, default `[443]`.
+    pub fn with_allowed_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.allowed_ports = ports.into_iter().collect();
+        self
+    }
+
     /// Allows plain HTTP URLs for local tests only.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn allow_http_for_tests(mut self) -> Self {
         self.allow_http = true;
         self
+    }
+
+    /// Creates a fetcher over plain HTTP for local tests only.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_http_for_tests(jwks_url: impl Into<String>) -> Result<Self, AuthError> {
+        let jwks_url = jwks_url.into();
+        url::Url::parse(&jwks_url)
+            .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
+        Ok(Self {
+            jwks_url,
+            allow_http: true,
+            timeout: DEFAULT_JWKS_TIMEOUT,
+            max_bytes: MAX_JWKS_RESPONSE_BYTES,
+            allowed_ports: crate::auth::ssrf::DEFAULT_ALLOWED_AUTH_PORTS.to_vec(),
+            client: None,
+        })
     }
 }
 
@@ -1004,9 +1038,17 @@ impl JwksFetcher for ReqwestJwksFetcher {
         Box::pin(async move {
             let parsed = url::Url::parse(&self.jwks_url)
                 .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
-            crate::auth::ssrf::validate_outbound_url(&parsed, self.allow_http, "JWKS URL")?;
+            crate::auth::ssrf::validate_outbound_url_with_ports(
+                &parsed,
+                self.allow_http,
+                "JWKS URL",
+                &self.allowed_ports,
+            )?;
 
-            let client = crate::auth::ssrf::build_hardened_client(self.timeout, self.allow_http)?;
+            let client = match &self.client {
+                Some(client) => client.clone(),
+                None => crate::auth::ssrf::build_hardened_client(self.timeout, self.allow_http)?,
+            };
 
             let resp = client
                 .get(parsed)

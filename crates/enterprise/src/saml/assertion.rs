@@ -1,3 +1,4 @@
+use super::limits::{SamlXmlLimits, enforce_xml_limits};
 use super::verify::{SamlError, SamlSignatureVerifier};
 use super::xmldsig::is_valid_xml_ncname;
 use chrono::{DateTime, Utc};
@@ -197,7 +198,15 @@ impl SamlParser {
     /// Parses an XML string containing a SAML 2.0 Assertion without signature verification.
     /// Explicitly intended for offline tests and diagnostics.
     pub fn parse_unverified(xml: &str) -> Result<SamlAssertion, SamlError> {
-        Self::parse_internal(xml, None, true)
+        Self::parse_internal(xml, None, true, SamlXmlLimits::default())
+    }
+
+    /// Parses an unverified assertion with explicit XML resource limits.
+    pub fn parse_unverified_with_limits(
+        xml: &str,
+        limits: SamlXmlLimits,
+    ) -> Result<SamlAssertion, SamlError> {
+        Self::parse_internal(xml, None, true, limits)
     }
 
     /// Parses an XML string containing a SAML 2.0 Assertion with mandatory cryptographic signature verification.
@@ -205,7 +214,17 @@ impl SamlParser {
         xml: &str,
         verifier: &dyn SamlSignatureVerifier,
     ) -> Result<VerifiedSamlAssertion, SamlError> {
-        Self::parse_internal(xml, Some(verifier), false).map(VerifiedSamlAssertion)
+        Self::parse_internal(xml, Some(verifier), false, SamlXmlLimits::default())
+            .map(VerifiedSamlAssertion)
+    }
+
+    /// Parses and verifies a signed assertion with explicit XML resource limits.
+    pub fn parse_signed_with_limits(
+        xml: &str,
+        verifier: &dyn SamlSignatureVerifier,
+        limits: SamlXmlLimits,
+    ) -> Result<VerifiedSamlAssertion, SamlError> {
+        Self::parse_internal(xml, Some(verifier), false, limits).map(VerifiedSamlAssertion)
     }
 
     /// Parses an XML string containing a SAML 2.0 Assertion using a namespace-aware XML parser
@@ -215,7 +234,8 @@ impl SamlParser {
         verifier: Option<&dyn SamlSignatureVerifier>,
     ) -> Result<VerifiedSamlAssertion, SamlError> {
         match verifier {
-            Some(v) => Self::parse_internal(xml, Some(v), false).map(VerifiedSamlAssertion),
+            Some(v) => Self::parse_internal(xml, Some(v), false, SamlXmlLimits::default())
+                .map(VerifiedSamlAssertion),
             None => Err(SamlError::MissingSignatureVerifier),
         }
     }
@@ -224,7 +244,10 @@ impl SamlParser {
         xml: &str,
         verifier: Option<&dyn SamlSignatureVerifier>,
         allow_unverified: bool,
+        limits: SamlXmlLimits,
     ) -> Result<SamlAssertion, SamlError> {
+        enforce_xml_limits(xml, limits)?;
+
         let mut reader = NsReader::from_str(xml);
         // Why: keep internal whitespace intact across text, CDATA, comment, and entity-ref
         // boundaries; outer whitespace is trimmed once when each captured claim element closes.
@@ -237,6 +260,7 @@ impl SamlParser {
         let mut destination: Option<String> = None;
         let mut has_response_envelope = false;
         let mut response_in_response_to: Option<String> = None;
+        let mut status_code_value: Option<String> = None;
         let mut subject_confirmations: Vec<SamlSubjectConfirmationData> = Vec::new();
         let mut current_sc_is_bearer: Option<bool> = None;
         let mut current_audience_group: Option<usize> = None;
@@ -357,7 +381,10 @@ impl SamlParser {
                             xsi_type_raw = Some(trimmed.to_string());
                         }
                         if is_unqualified {
-                            if k == "ID" && !v.is_empty() && !seen_ids.insert(v.clone()) {
+                            if matches!(k.as_str(), "ID" | "Id" | "id" | "AssertionID")
+                                && !v.is_empty()
+                                && !seen_ids.insert(v.clone())
+                            {
                                 return Err(SamlError::SignatureWrappingDetected(format!(
                                     "duplicate ID attribute '{v}' detected; possible XML signature wrapping attack"
                                 )));
@@ -366,10 +393,35 @@ impl SamlParser {
                         }
                     }
 
+                    if new_depth > limits.max_depth {
+                        return Err(SamlError::Malformed(format!(
+                            "SAML XML nesting depth exceeds {}",
+                            limits.max_depth
+                        )));
+                    }
+                    if parsed_attrs.len() > limits.max_attrs_per_element {
+                        return Err(SamlError::Malformed(format!(
+                            "SAML XML element has more than {} attributes",
+                            limits.max_attrs_per_element
+                        )));
+                    }
+
                     if local_name == "Assertion" {
                         if !is_saml_ns {
                             return Err(SamlError::SignatureWrappingDetected(
                                 "Assertion element has invalid or foreign namespace URI".into(),
+                            ));
+                        }
+                        // Why: a SAML assertion is either the document root or a direct
+                        // child of the root `<samlp:Response>`. Anything deeper (e.g. inside
+                        // `<Extensions>`/`<Status>`) is an XSW injection.
+                        let anchored = element_stack.is_empty()
+                            || (element_stack.len() == 1
+                                && matches!(parent, Some(("Response", XmlNs::Protocol))));
+                        if !anchored {
+                            return Err(SamlError::SignatureWrappingDetected(
+                                "Assertion is not anchored at the document root or as a direct child of Response"
+                                    .into(),
                             ));
                         }
                         assertion_count += 1;
@@ -382,7 +434,9 @@ impl SamlParser {
                         assertion_start_offset = Some(event_start);
 
                         for (k, v) in &parsed_attrs {
-                            if k == "ID" {
+                            if matches!(k.as_str(), "ID" | "Id" | "id" | "AssertionID")
+                                && assertion_id.is_none()
+                            {
                                 assertion_id = Some(v.clone());
                             }
                         }
@@ -399,6 +453,17 @@ impl SamlParser {
                                 destination = Some(v.clone());
                             } else if k == "InResponseTo" {
                                 response_in_response_to = Some(v.clone());
+                            }
+                        }
+                    } else if local_name == "StatusCode"
+                        && is_protocol_ns
+                        && matches!(parent, Some(("Status", XmlNs::Protocol)))
+                        && matches!(grandparent, Some(("Response", XmlNs::Protocol)))
+                        && element_stack.len() == 2
+                    {
+                        for (k, v) in &parsed_attrs {
+                            if k == "Value" {
+                                status_code_value = Some(v.clone());
                             }
                         }
                     } else if local_name == "Reference" && is_dsig_ns {
@@ -760,6 +825,22 @@ impl SamlParser {
             return Err(SamlError::Malformed(
                 "missing Assertion element in SAML payload".into(),
             ));
+        }
+
+        // Why: a `<samlp:Response>` carrying a signed assertion must never report a
+        // failure status; otherwise a signed Failure/NoPassive response with a valid
+        // assertion could be treated as a login. A missing `<Status>` is a protocol
+        // violation but not a trust bypass, so it stays accepted for interop while a
+        // declared status must be Success.
+        if signed_mode && has_response_envelope {
+            const SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
+            if let Some(other) = status_code_value.as_deref()
+                && other != SUCCESS
+            {
+                return Err(SamlError::Malformed(format!(
+                    "SAML Response StatusCode is not Success: {other}"
+                )));
+            }
         }
 
         // Validate signature references against assertion ID or response ID.

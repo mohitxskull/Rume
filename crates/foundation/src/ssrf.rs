@@ -75,6 +75,14 @@ pub fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     let is_link_local = (s[0] & 0xffc0) == 0xfe80;
     let is_site_local = (s[0] & 0xffc0) == 0xfec0;
     let is_multicast = (s[0] & 0xff00) == 0xff00;
+    // Additional IANA special-purpose blocks (RFC 6890 registry).
+    let is_ipv4_translated =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff;
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+    let is_orb = s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010;
+    let is_drone = s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020;
+    let is_global_reserved = s[0] == 0x3fff && (s[1] & 0xf000) == 0;
+    let is_srv6 = s[0] == 0x5f00;
 
     ip.is_unspecified()
         || ip.is_loopback()
@@ -90,6 +98,12 @@ pub fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || is_link_local
         || is_site_local
         || is_multicast
+        || is_ipv4_translated
+        || is_benchmarking
+        || is_orb
+        || is_drone
+        || is_global_reserved
+        || is_srv6
 }
 
 /// Returns `true` if `ip` is a forbidden RFC 6890 special-purpose IP address.
@@ -179,6 +193,8 @@ pub fn validate_host(host: &str) -> Result<(), String> {
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower == "home.arpa"
     {
         return Err(format!("forbidden host '{host}'"));
     }
@@ -319,6 +335,16 @@ mod tests {
             "fe80::1",
             "fec0::1",
             "ff02::1",
+            "::ffff:0:0",
+            "::ffff:102:304",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1f::1",
+            "2001:20::1",
+            "2001:2f::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "5f00::1",
         ];
         for raw in blocked {
             let ip: Ipv6Addr = raw.parse().unwrap();
@@ -351,6 +377,8 @@ mod tests {
             "sub.localhost",
             "sub.localhost.",
             "printer.local",
+            "device.home.arpa",
+            "home.arpa",
             "printer.local.",
             "metadata.google.internal",
             "metadata.google.internal.",

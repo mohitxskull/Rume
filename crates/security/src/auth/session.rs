@@ -5,11 +5,40 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use sha2::{Digest, Sha256};
+
+/// Hashes a raw bearer session ID for storage and lookup.
+///
+/// Lowercase hex SHA-256: a database or Redis dump never contains a usable
+/// cookie value.
+pub fn hash_session_id(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// Pinned boxed future type alias for async session store operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn current_timestamp() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
+}
+
+/// Shortest caller-supplied session ID accepted by [`Session::new`].
+///
+/// Issued IDs are 43 characters (32 CSPRNG bytes, base64url); this floor only
+/// rejects obviously low-entropy placeholders.
+pub const MIN_SESSION_ID_LEN: usize = 8;
+
+pub(crate) fn random_b64_token(len: usize) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut bytes = vec![0u8; len];
+    rume_foundation::id::fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// An active authenticated user session.
@@ -19,7 +48,7 @@ fn current_timestamp() -> u64 {
 /// encodes empty Lua tables as `{}`; omitting empty optional collections in Lua during session
 /// rotation while keeping `id`, `user_id`, and `expires_at` mandatory preserves structural JSON
 /// round-tripping without string-hacking.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     /// Unique session identifier (e.g. cookie value).
     pub id: String,
@@ -36,28 +65,80 @@ pub struct Session {
     pub permissions: Vec<String>,
     /// Epoch timestamp when this session expires.
     pub expires_at: u64,
+    /// Hard deadline that sliding expiry can never extend past.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_expires_at: Option<u64>,
     /// Arbitrary session payload data.
     #[serde(default)]
     pub data: BTreeMap<String, String>,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("roles", &self.roles)
+            .field("permissions", &self.permissions)
+            .field("expires_at", &self.expires_at)
+            .field("absolute_expires_at", &self.absolute_expires_at)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl Session {
     /// Creates a new session with an expiration duration from now.
+    ///
+    /// The ID must be at least [`MIN_SESSION_ID_LEN`] bytes. Prefer
+    /// [`Self::issue`] for new sessions so the ID carries 256 bits of CSPRNG
+    /// entropy.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` is shorter than [`MIN_SESSION_ID_LEN`].
     pub fn new(id: impl Into<String>, user_id: impl Into<String>, ttl_secs: u64) -> Self {
+        let id = id.into();
+        assert!(
+            id.len() >= MIN_SESSION_ID_LEN,
+            "session ID must be at least {MIN_SESSION_ID_LEN} bytes"
+        );
         Self {
-            id: id.into(),
+            id,
             user_id: user_id.into(),
             tenant_id: None,
             roles: Vec::new(),
             permissions: Vec::new(),
             expires_at: current_timestamp().saturating_add(ttl_secs),
+            absolute_expires_at: None,
             data: BTreeMap::new(),
+        }
+    }
+
+    /// Issues a session with a fresh 256-bit base64url ID.
+    pub fn issue(user_id: impl Into<String>, ttl_secs: u64) -> Self {
+        Self::new(random_b64_token(32), user_id, ttl_secs)
+    }
+
+    /// Sets a hard deadline that sliding expiry can never extend past.
+    pub fn with_absolute_expiry(mut self, absolute_epoch_sec: u64) -> Self {
+        self.absolute_expires_at = Some(absolute_epoch_sec);
+        self.expires_at = self.expires_at.min(absolute_epoch_sec);
+        self
+    }
+
+    /// Effective expiry: the earlier of the sliding and absolute deadlines.
+    pub fn effective_expires_at(&self) -> u64 {
+        match self.absolute_expires_at {
+            Some(absolute) => self.expires_at.min(absolute),
+            None => self.expires_at,
         }
     }
 
     /// Checks if this session has passed its expiration timestamp.
     pub fn is_expired(&self) -> bool {
-        current_timestamp() >= self.expires_at
+        current_timestamp() >= self.effective_expires_at()
     }
 
     /// Appends a role to this session.
@@ -103,6 +184,103 @@ pub trait SessionStore: Send + Sync + 'static {
     /// non-atomic default permits logout resurrection (TOCTOU) and leaves pre-rotation IDs valid
     /// if `destroy` fails.
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>>;
+
+    /// Revokes every active session belonging to `user_id`.
+    fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>>;
+
+    /// Saves a session after applying sliding + absolute TTL policy.
+    fn save_with_ttl(
+        &self,
+        mut session: Session,
+        ttl: SessionTtlPolicy,
+    ) -> BoxFuture<'_, Result<(), AuthError>>
+    where
+        Self: Sized,
+    {
+        let now = current_timestamp();
+        session.expires_at = ttl.expiry_for(now, session.absolute_expires_at);
+        self.save(session)
+    }
+}
+
+/// Sliding (`idle`) plus optional absolute session lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTtlPolicy {
+    /// Lifetime extended on activity.
+    pub idle: u64,
+    /// Hard cap from now, independent of activity.
+    pub absolute: Option<u64>,
+}
+
+impl SessionTtlPolicy {
+    /// Computes the effective expiry, never exceeding either deadline.
+    pub fn expiry_for(&self, now: u64, stored_absolute: Option<u64>) -> u64 {
+        let absolute = match (
+            self.absolute.map(|a| now.saturating_add(a)),
+            stored_absolute,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        let sliding = now.saturating_add(self.idle);
+        match absolute {
+            Some(absolute) => sliding.min(absolute),
+            None => sliding,
+        }
+    }
+}
+
+/// Cookie attributes for the session ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCookieConfig {
+    /// Cookie name (use `__Host-` only with `Path=/`, `Secure`, and no `Domain`).
+    pub name: String,
+    /// `Secure` attribute.
+    pub secure: bool,
+    /// `SameSite` value.
+    pub same_site: &'static str,
+    /// `Path` attribute.
+    pub path: String,
+    /// `HttpOnly` attribute.
+    pub http_only: bool,
+}
+
+impl Default for SessionCookieConfig {
+    fn default() -> Self {
+        Self {
+            name: "rume_session".to_string(),
+            secure: true,
+            same_site: "Lax",
+            path: "/".to_string(),
+            http_only: true,
+        }
+    }
+}
+
+impl SessionCookieConfig {
+    /// Builds a `Set-Cookie` header for a raw session ID.
+    pub fn build_set_cookie(
+        &self,
+        raw_id: &str,
+        max_age: std::time::Duration,
+    ) -> axum::http::HeaderValue {
+        let mut cookie = format!(
+            "{}={}; Max-Age={}; Path={}; SameSite={}",
+            self.name,
+            raw_id,
+            max_age.as_secs(),
+            self.path,
+            self.same_site
+        );
+        if self.http_only {
+            cookie.push_str("; HttpOnly");
+        }
+        if self.secure {
+            cookie.push_str("; Secure");
+        }
+        axum::http::HeaderValue::from_str(&cookie).expect("cookie attributes are validated")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -178,7 +356,8 @@ impl InMemorySessionStore {
 
 impl SessionStore for InMemorySessionStore {
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
-        let id = id.to_string();
+        let raw_id = id.to_string();
+        let id = hash_session_id(id);
         Box::pin(async move {
             let expired = {
                 let state = self.inner.read().await;
@@ -186,7 +365,9 @@ impl SessionStore for InMemorySessionStore {
                     if session.is_expired() {
                         true
                     } else {
-                        return Ok(Some(session.clone()));
+                        let mut session = session.clone();
+                        session.id = raw_id;
+                        return Ok(Some(session));
                     }
                 } else {
                     return Ok(None);
@@ -203,6 +384,9 @@ impl SessionStore for InMemorySessionStore {
     }
 
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
+        let raw_id = session.id.clone();
+        let mut session = session;
+        session.id = hash_session_id(&raw_id);
         Box::pin(async move {
             let now = current_timestamp();
             let mut state = self.inner.write().await;
@@ -219,8 +403,26 @@ impl SessionStore for InMemorySessionStore {
         })
     }
 
+    fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
+        let user_id = user_id.to_string();
+        Box::pin(async move {
+            let mut state = self.inner.write().await;
+            let ids: Vec<String> = state
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.user_id == user_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let removed = ids.len() as u64;
+            for id in ids {
+                state.remove(&id);
+            }
+            Ok(removed)
+        })
+    }
+
     fn destroy(&self, id: &str) -> BoxFuture<'_, Result<(), AuthError>> {
-        let id = id.to_string();
+        let id = hash_session_id(id);
         Box::pin(async move {
             let mut state = self.inner.write().await;
             state.remove(&id);
@@ -232,7 +434,7 @@ impl SessionStore for InMemorySessionStore {
     /// under a single write lock, so no interleaved destroy can resurrect
     /// the old id (session-fixation race).
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
-        let old_id = old_id.to_string();
+        let old_id = hash_session_id(old_id);
         Box::pin(async move {
             let now = current_timestamp();
             let mut state = self.inner.write().await;
@@ -251,18 +453,23 @@ impl SessionStore for InMemorySessionStore {
 
             state.prune_expired(now);
 
+            let new_raw_id = random_b64_token(32);
             let new_session = Session {
-                id: rume_foundation::id::uuid_v4().to_string(),
+                id: hash_session_id(&new_raw_id),
                 user_id: existing.user_id,
                 tenant_id: existing.tenant_id.clone(),
                 roles: existing.roles,
                 permissions: existing.permissions,
                 data: existing.data,
                 expires_at: existing.expires_at,
+                absolute_expires_at: existing.absolute_expires_at,
             };
             state.insert(new_session.clone());
             state.remove(&old_id);
-            Ok(new_session)
+            Ok(Session {
+                id: new_raw_id,
+                ..new_session
+            })
         })
     }
 }
@@ -274,10 +481,10 @@ mod tests {
     #[tokio::test]
     async fn in_memory_session_store_evicts_expired_sessions() {
         let store = InMemorySessionStore::new();
-        let mut expired = Session::new("s-old", "u1", 0);
+        let mut expired = Session::new("s-old-001", "u1", 0);
         expired.expires_at = 0;
         store.save(expired).await.unwrap();
-        assert!(store.load("s-old").await.unwrap().is_none());
+        assert!(store.load("s-old-001").await.unwrap().is_none());
         let state = store.inner.read().await;
         assert_eq!(state.sessions.len(), 0);
         assert_eq!(state.expiry_index.len(), 0);
@@ -288,7 +495,10 @@ mod tests {
         use std::sync::Arc;
 
         let store = Arc::new(InMemorySessionStore::new());
-        store.save(Session::new("s-old", "u1", 3600)).await.unwrap();
+        store
+            .save(Session::new("s-old-001", "u1", 3600))
+            .await
+            .unwrap();
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
@@ -297,7 +507,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                store.regenerate_id("s-old").await
+                store.regenerate_id("s-old-001").await
             }));
         }
 
@@ -306,38 +516,128 @@ mod tests {
             match task.await.unwrap() {
                 Ok(session) => {
                     ok += 1;
-                    assert_ne!(session.id, "s-old");
+                    assert_ne!(session.id, "s-old-001");
                 }
                 Err(_) => err += 1,
             }
         }
         assert_eq!((ok, err), (1, 1), "exactly one regeneration may win");
         assert!(
-            store.load("s-old").await.unwrap().is_none(),
+            store.load("s-old-001").await.unwrap().is_none(),
             "the old session must be gone"
         );
     }
 
     #[test]
+    fn session_debug_redacts_id_and_data() {
+        let session = Session::new("sess-0001", "u1", 60).with_data("secret", "value");
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("sess-0001"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(!debug.contains("value"), "{debug}");
+        assert!(debug.contains("u1"));
+    }
+
+    #[test]
+    fn absolute_ttl_caps_sliding_expiry() {
+        let now = current_timestamp();
+        let session = Session::new("sess-0001", "u1", 300).with_absolute_expiry(now + 10);
+        assert_eq!(session.effective_expires_at(), now + 10);
+
+        let policy = SessionTtlPolicy {
+            idle: 300,
+            absolute: Some(1000),
+        };
+        assert_eq!(policy.expiry_for(now, Some(now + 5)), now + 5);
+        assert_eq!(policy.expiry_for(now, None), now + 300);
+    }
+
+    #[tokio::test]
+    async fn destroy_all_for_user_revokes_only_that_users_sessions() {
+        let store = InMemorySessionStore::new();
+        store
+            .save(Session::new("sess-a-01", "alice", 300))
+            .await
+            .unwrap();
+        store
+            .save(Session::new("sess-a-02", "alice", 300))
+            .await
+            .unwrap();
+        store
+            .save(Session::new("sess-b-01", "bob", 300))
+            .await
+            .unwrap();
+
+        assert_eq!(store.destroy_all_for_user("alice").await.unwrap(), 2);
+        assert!(store.load("sess-a-01").await.unwrap().is_none());
+        assert!(store.load("sess-a-02").await.unwrap().is_none());
+        assert!(store.load("sess-b-01").await.unwrap().is_some());
+    }
+
+    #[test]
+    fn issue_generates_unique_256_bit_base64url_ids() {
+        let a = Session::issue("u1", 60);
+        let b = Session::issue("u1", 60);
+        assert_eq!(a.id.len(), 43, "32 bytes base64url without padding");
+        assert_ne!(a.id, b.id);
+        assert!(
+            a.id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+    }
+
+    #[tokio::test]
+    async fn save_with_ttl_never_exceeds_absolute_deadline() {
+        let store = InMemorySessionStore::new();
+        let now = current_timestamp();
+        let session = Session::new("sess-0001", "u1", 10_000).with_absolute_expiry(now + 5);
+        store
+            .save_with_ttl(
+                session,
+                SessionTtlPolicy {
+                    idle: 10_000,
+                    absolute: Some(10_000),
+                },
+            )
+            .await
+            .unwrap();
+        let loaded = store.load("sess-0001").await.unwrap().unwrap();
+        assert!(loaded.expires_at <= now + 5);
+        assert_eq!(loaded.effective_expires_at(), loaded.expires_at);
+    }
+
+    #[test]
     fn session_new_saturates_expiry_on_overflow() {
-        let s = Session::new("s1", "u1", u64::MAX);
+        let s = Session::new("sess-0001", "u1", u64::MAX);
         assert_eq!(s.expires_at, u64::MAX);
     }
 
     #[tokio::test]
     async fn in_memory_session_store_enforces_max_entries_and_prunes_expired() {
         let store = InMemorySessionStore::new().with_max_entries(2);
-        store.save(Session::new("s1", "u1", 300)).await.unwrap();
-        store.save(Session::new("s2", "u2", 300)).await.unwrap();
+        store
+            .save(Session::new("sess-0001", "u1", 300))
+            .await
+            .unwrap();
+        store
+            .save(Session::new("sess-0002", "u2", 300))
+            .await
+            .unwrap();
 
-        let err = store.save(Session::new("s3", "u3", 300)).await.unwrap_err();
+        let err = store
+            .save(Session::new("sess-0003", "u3", 300))
+            .await
+            .unwrap_err();
         assert!(matches!(err, AuthError::ProviderError(ref m) if m.contains("capacity")));
 
         // Mark s1 expired; next save prunes expired entries and admits s3.
-        let mut expired_s1 = Session::new("s1", "u1", 0);
+        let mut expired_s1 = Session::new("sess-0001", "u1", 0);
         expired_s1.expires_at = 0;
         store.save(expired_s1).await.unwrap();
-        store.save(Session::new("s3", "u3", 300)).await.unwrap();
-        assert!(store.load("s3").await.unwrap().is_some());
+        store
+            .save(Session::new("sess-0003", "u3", 300))
+            .await
+            .unwrap();
+        assert!(store.load("sess-0003").await.unwrap().is_some());
     }
 }

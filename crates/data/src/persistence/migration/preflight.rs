@@ -3,7 +3,8 @@
 //! backend.
 
 use super::runner::{
-    Migration, RUME_AUDIT_MIGRATION_ID, RUME_AUTH_MIGRATION_ID, RUME_CORE_MIGRATION_ID,
+    Migration, RUME_AUDIT_MIGRATION_ID, RUME_AUTH_MIGRATION_ID,
+    RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID, RUME_CORE_MIGRATION_ID,
 };
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction};
 use crate::persistence::builder::SqlDialect;
@@ -33,6 +34,19 @@ pub(super) const MYSQL_AUTH_SCHEMA: &str = include_str!("../../../sql/mysql/auth
 pub(super) const MYSQL_AUTH_DOWN: &str = include_str!("../../../sql/mysql/auth_down.sql");
 pub(super) const SQLITE_AUTH_SCHEMA: &str = include_str!("../../../sql/sqlite/auth_schema.sql");
 pub(super) const SQLITE_AUTH_DOWN: &str = include_str!("../../../sql/sqlite/auth_down.sql");
+
+pub(super) const PG_AUTH_SESSION_ABSOLUTE_EXPIRY: &str =
+    include_str!("../../../sql/postgres/auth_session_absolute_expiry.sql");
+pub(super) const PG_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN: &str =
+    include_str!("../../../sql/postgres/auth_session_absolute_expiry_down.sql");
+pub(super) const MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY: &str =
+    include_str!("../../../sql/mysql/auth_session_absolute_expiry.sql");
+pub(super) const MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN: &str =
+    include_str!("../../../sql/mysql/auth_session_absolute_expiry_down.sql");
+pub(super) const SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY: &str =
+    include_str!("../../../sql/sqlite/auth_session_absolute_expiry.sql");
+pub(super) const SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN: &str =
+    include_str!("../../../sql/sqlite/auth_session_absolute_expiry_down.sql");
 
 pub(super) const PG_MIGRATIONS_SCHEMA: &str =
     include_str!("../../../sql/postgres/migrations_schema.sql");
@@ -167,6 +181,23 @@ pub fn auth_migrations(dialect: SqlDialect) -> Vec<Migration> {
         SqlDialect::MySql => (MYSQL_AUTH_SCHEMA, MYSQL_AUTH_DOWN),
         SqlDialect::Sqlite => (SQLITE_AUTH_SCHEMA, SQLITE_AUTH_DOWN),
     };
+    // Why a second migration: the original auth migration is already applied in
+    // deployed databases and must never be rewritten; the absolute session
+    // deadline column is added on top of it.
+    let (absolute_up, absolute_down) = match dialect {
+        SqlDialect::Postgres => (
+            PG_AUTH_SESSION_ABSOLUTE_EXPIRY,
+            PG_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+        ),
+        SqlDialect::MySql => (
+            MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY,
+            MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+        ),
+        SqlDialect::Sqlite => (
+            SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY,
+            SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+        ),
+    };
     vec![
         Migration::from_sql(
             RUME_AUTH_MIGRATION_ID,
@@ -174,6 +205,12 @@ pub fn auth_migrations(dialect: SqlDialect) -> Vec<Migration> {
             up_sql,
         )
         .with_down(down_sql),
+        Migration::from_sql(
+            RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID,
+            "Add absolute expiry to Rume sessions",
+            absolute_up,
+        )
+        .with_down(absolute_down),
     ]
 }
 

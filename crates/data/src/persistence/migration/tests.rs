@@ -305,7 +305,13 @@ async fn rume_auth_migration_applies_and_rolls_back_on_sqlite() {
         .run_pending(&backend)
         .await
         .expect("auth migration applies");
-    assert_eq!(summary.applied, vec![RUME_AUTH_MIGRATION_ID.to_string()]);
+    assert_eq!(
+        summary.applied,
+        vec![
+            RUME_AUTH_MIGRATION_ID.to_string(),
+            RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID.to_string(),
+        ]
+    );
 
     // Re-running is idempotent.
     let summary_again = migrator
@@ -333,7 +339,17 @@ async fn rume_auth_migration_applies_and_rolls_back_on_sqlite() {
         assert_eq!(found.as_deref(), Some(table), "expected table {table}");
     }
 
-    // Rollback drops all 6 tables cleanly.
+    // The first rollback removes the absolute-expiry column.
+    let rolled_back = migrator
+        .rollback_last(&backend)
+        .await
+        .expect("rollback succeeds");
+    assert_eq!(
+        rolled_back.as_deref(),
+        Some(RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID)
+    );
+
+    // The second rollback drops all 6 tables cleanly.
     let rolled_back = migrator
         .rollback_last(&backend)
         .await
@@ -382,10 +398,14 @@ fn rume_core_and_audit_migration_checksums_remain_unchanged() {
         .add_migrations(core_migrations(SqlDialect::Sqlite))
         .add_migrations(audit_migrations(SqlDialect::Sqlite))
         .add_migrations(auth_migrations(SqlDialect::Sqlite));
-    assert_eq!(combined.migrations().len(), 3);
+    assert_eq!(combined.migrations().len(), 4);
     assert_eq!(combined.migrations()[0].id, RUME_CORE_MIGRATION_ID);
     assert_eq!(combined.migrations()[1].id, RUME_AUDIT_MIGRATION_ID);
     assert_eq!(combined.migrations()[2].id, RUME_AUTH_MIGRATION_ID);
+    assert_eq!(
+        combined.migrations()[3].id,
+        RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID
+    );
     assert_eq!(
         combined.migrations()[0].checksum(),
         sqlite_core.migrations()[0].checksum()

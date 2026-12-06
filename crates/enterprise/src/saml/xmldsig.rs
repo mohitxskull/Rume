@@ -8,6 +8,7 @@ use bergshamra::keys::loader::{load_x509_cert_der, load_x509_cert_pem};
 use bergshamra::xml::uppsala::{self, Document, NodeId};
 use bergshamra::{DsigContext, KeysManager, VerifyResult};
 
+use super::limits::{SamlXmlLimits, enforce_xml_limits};
 use super::verify::{SamlError, SamlSignatureVerifier};
 
 const SAML2_ASSERTION_NS: &str = saml_rs::constants::namespace::ASSERTION;
@@ -31,7 +32,9 @@ pub(super) fn is_valid_xml_ncname(id: &str) -> bool {
 /// Cryptographic XML-DSig verifier backed by `bergshamra` (`rustcrypto`) and pinned X.509 certs.
 #[derive(Debug, Clone)]
 pub struct XmlDsigSamlVerifier {
-    trusted_der_certs: Vec<Vec<u8>>,
+    /// One DER chain per configured signer: leaf first, then intermediates, then the anchor.
+    trusted_chains: Vec<Vec<Vec<u8>>>,
+    limits: SamlXmlLimits,
 }
 
 impl XmlDsigSamlVerifier {
@@ -51,7 +54,8 @@ impl XmlDsigSamlVerifier {
             SamlError::InvalidSignature(format!("invalid trusted X.509 DER certificate: {e}"))
         })?;
         Ok(Self {
-            trusted_der_certs: vec![der],
+            trusted_chains: vec![vec![der]],
+            limits: SamlXmlLimits::default(),
         })
     }
 
@@ -62,19 +66,43 @@ impl XmlDsigSamlVerifier {
                 "at least one trusted X.509 certificate is required".into(),
             ));
         }
-        let mut trusted_der_certs = Vec::with_capacity(pems.len());
+        let mut trusted_chains = Vec::with_capacity(pems.len());
         for pem in pems {
-            let key = load_x509_cert_pem(pem.as_bytes()).map_err(|e| {
-                SamlError::InvalidSignature(format!("invalid trusted X.509 PEM certificate: {e}"))
-            })?;
-            let der = key.x509_chain.into_iter().next().ok_or_else(|| {
-                SamlError::InvalidSignature(
+            // Why split bundles: `load_x509_cert_pem` decodes exactly one RFC
+            // 7468 block, so a leaf+intermediate+root bundle must be decoded
+            // block by block to preserve the whole chain.
+            let blocks = split_pem_certificates(pem);
+            if blocks.is_empty() {
+                return Err(SamlError::InvalidSignature(
+                    "no CERTIFICATE block in trusted X.509 PEM".into(),
+                ));
+            }
+            let mut chain = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                let key = load_x509_cert_pem(block.as_bytes()).map_err(|e| {
+                    SamlError::InvalidSignature(format!(
+                        "invalid trusted X.509 PEM certificate: {e}"
+                    ))
+                })?;
+                chain.extend(key.x509_chain);
+            }
+            if chain.is_empty() {
+                return Err(SamlError::InvalidSignature(
                     "parsed X.509 PEM certificate did not yield DER bytes".into(),
-                )
-            })?;
-            trusted_der_certs.push(der);
+                ));
+            }
+            trusted_chains.push(chain);
         }
-        Ok(Self { trusted_der_certs })
+        Ok(Self {
+            trusted_chains,
+            limits: SamlXmlLimits::default(),
+        })
+    }
+
+    /// Overrides the XML resource limits used during verification.
+    pub fn with_limits(mut self, limits: SamlXmlLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
@@ -96,6 +124,7 @@ impl SamlSignatureVerifier for XmlDsigSamlVerifier {
             )));
         }
 
+        enforce_xml_limits(raw_xml, self.limits)?;
         reject_doctype(raw_xml)?;
 
         let doc = uppsala::parse(raw_xml)
@@ -111,12 +140,24 @@ impl SamlSignatureVerifier for XmlDsigSamlVerifier {
         validate_signature_structure(&doc)?;
 
         let mut keys_manager = KeysManager::new();
-        for der in &self.trusted_der_certs {
-            let key = load_x509_cert_der(der).map_err(|e| {
+        for chain in &self.trusted_chains {
+            let Some((leaf, rest)) = chain.split_first() else {
+                continue;
+            };
+            let key = load_x509_cert_der(leaf).map_err(|e| {
                 SamlError::InvalidSignature(format!("failed to load pinned X.509 cert: {e}"))
             })?;
             keys_manager.add_key(key);
-            keys_manager.add_trusted_cert(der.clone());
+            if rest.is_empty() {
+                // Self-signed pinned cert: trust and time-check it directly.
+                keys_manager.add_trusted_cert(leaf.clone());
+            } else {
+                let (anchor, intermediates) = rest.split_last().expect("rest is non-empty");
+                for intermediate in intermediates {
+                    keys_manager.add_untrusted_cert(intermediate.clone());
+                }
+                keys_manager.add_trusted_cert(anchor.clone());
+            }
         }
 
         // Why: `DsigContext::new` sets `trusted_keys_only = true`, `strict_verification = true`,
@@ -183,6 +224,23 @@ impl SamlSignatureVerifier for XmlDsigSamlVerifier {
     }
 }
 
+/// Splits a PEM bundle into individual `CERTIFICATE` blocks, preserving order.
+fn split_pem_certificates(pem: &str) -> Vec<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut blocks = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let Some(end_rel) = rest[start..].find(END) else {
+            break;
+        };
+        let end = start + end_rel + END.len();
+        blocks.push(rest[start..end].to_string());
+        rest = &rest[end..];
+    }
+    blocks
+}
+
 fn reject_doctype(raw_xml: &str) -> Result<(), SamlError> {
     let mut reader = quick_xml::Reader::from_str(raw_xml);
     loop {
@@ -229,7 +287,9 @@ fn is_target_assertion(doc: &Document<'_>, node: NodeId, assertion_id: &str) -> 
     };
     el.name.local_name.as_ref() == "Assertion"
         && el.name.namespace_uri.as_deref() == Some(SAML2_ASSERTION_NS)
-        && el.get_attribute("ID") == Some(assertion_id)
+        && ["ID", "Id", "id", "AssertionID"]
+            .iter()
+            .any(|attr| el.get_attribute(attr) == Some(assertion_id))
 }
 
 fn validate_signature_structure(doc: &Document<'_>) -> Result<(), SamlError> {

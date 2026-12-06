@@ -463,14 +463,22 @@ where
                     Ok(response)
                 }
                 Err(err) => {
+                    // Why: `Retry-After` only describes a real throttle. A
+                    // backend failure is a 500 and must not tell clients to
+                    // retry after a fixed delay.
                     let retry_secs = match &err {
-                        ResilienceError::RateLimited { retry_after_secs } => *retry_after_secs,
-                        _ => 60,
+                        ResilienceError::RateLimited { retry_after_secs } => {
+                            Some(*retry_after_secs)
+                        }
+                        _ => None,
                     };
 
                     let app_err: AppError = err.into();
                     let mut response = app_err.into_response();
-                    if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+                    if let (Some(retry_secs), true) =
+                        (retry_secs, response.status().is_client_error())
+                        && let Ok(val) = HeaderValue::from_str(&retry_secs.to_string())
+                    {
                         response
                             .headers_mut()
                             .insert(axum::http::header::RETRY_AFTER, val);

@@ -157,6 +157,9 @@ async fn session_scheme_caps_cookie_candidate_store_lookups() {
         ) -> BoxFuture<'a, Result<Session, AuthError>> {
             Box::pin(async { Err(AuthError::InvalidCredentials("unused".into())) })
         }
+        fn destroy_all_for_user(&self, _user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
+            Box::pin(async { Ok(0) })
+        }
     }
 
     let loads = Arc::new(AtomicUsize::new(0));

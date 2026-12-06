@@ -11,4 +11,7 @@ pub use self::api::ScimStore;
 pub use self::error::ScimStoreError;
 pub use self::etag::if_match_satisfies;
 pub use self::memory::InMemoryScimStore;
-pub use self::query::{ScimListQuery, ScimPatchOp, ScimPatchRequest};
+pub use self::query::{
+    MAX_LIST_COUNT, MAX_MULTI_VALUED, MAX_PATCH_OPERATIONS, ScimListQuery, ScimPatchOp,
+    ScimPatchRequest,
+};

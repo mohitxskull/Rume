@@ -12,10 +12,7 @@ use std::process::Command;
 use crate::util::workspace_root;
 
 /// Raw internal messages that the redaction sweep removes in PR 4.
-const APP_ERROR_INTERNAL_ALLOW: &[&str] = &[
-    // TODO(T-035-01): log the detail and pass a static opaque message.
-    "crates/http/src/resilience/error.rs",
-];
+const APP_ERROR_INTERNAL_ALLOW: &[&str] = &[];
 
 /// Dynamically composed SQL that moves to `sea-query` in PR 5.
 const DYNAMIC_SQL_ALLOW: &[&str] = &[

@@ -6,10 +6,13 @@ pub mod sse;
 pub mod ws;
 
 pub use auth::{
-    MAX_SOCKET_ID_LEN, RealtimeAuth, RealtimeTicket, RealtimeTicketSigner, SOCKET_ID_HEADER,
-    SOCKET_ID_QUERY_PARAM, SocketId, redact_ticket_query,
+    InMemoryTicketNonceStore, MAX_SOCKET_ID_LEN, RealtimeAuth, RealtimeAuthSource, RealtimeTicket,
+    RealtimeTicketSigner, SOCKET_ID_HEADER, SOCKET_ID_QUERY_PARAM, SocketId, TicketNonceStore,
+    redact_ticket_query,
 };
-pub use hub::{RealtimeConfig, RealtimeError, RealtimeEvent, RealtimeHub, RealtimeRecv};
+pub use hub::{
+    RealtimeConfig, RealtimeControl, RealtimeError, RealtimeEvent, RealtimeHub, RealtimeRecv,
+};
 pub use sse::sse_handler;
 pub use ws::ws_handler;
 
@@ -60,6 +63,26 @@ mod tests {
         build_test_router(hub, signer).layer(Extension(Arc::new(registry)))
     }
 
+    async fn inject_session(
+        mut req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        req.extensions_mut().insert(
+            rume_security::auth::Session::new("sess-0001", "session-user", 60)
+                .with_tenant_id("tenant-session"),
+        );
+        next.run(req).await
+    }
+
+    fn build_session_router(hub: RealtimeHub, signer: RealtimeTicketSigner) -> Router {
+        Router::new()
+            .route("/ws/{room}", get(ws_handler))
+            .route("/sse/{room}", get(sse_handler))
+            .layer(axum::middleware::from_fn(inject_session))
+            .layer(Extension(hub))
+            .layer(Extension(signer))
+    }
+
     async fn spawn_test_server(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -85,17 +108,30 @@ mod tests {
 
     impl TestWsClient {
         async fn connect(addr: SocketAddr, path_and_query: &str) -> Result<Self, u16> {
+            Self::connect_with_headers(addr, path_and_query, &[]).await
+        }
+
+        async fn connect_with_headers(
+            addr: SocketAddr,
+            path_and_query: &str,
+            extra_headers: &[(&str, &str)],
+        ) -> Result<Self, u16> {
             let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
             // RFC 6455 §1.3 example key and its deterministic Sec-WebSocket-Accept.
             let key = "dGhlIHNhbXBsZSBub25jZQ==";
             let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+            let mut extra = String::new();
+            for (name, value) in extra_headers {
+                extra.push_str(&format!("{name}: {value}\r\n"));
+            }
             let req = format!(
                 "GET {path_and_query} HTTP/1.1\r\n\
                  Host: {addr}\r\n\
                  Upgrade: websocket\r\n\
                  Connection: Upgrade\r\n\
                  Sec-WebSocket-Key: {key}\r\n\
-                 Sec-WebSocket-Version: 13\r\n\r\n"
+                 Sec-WebSocket-Version: 13\r\n\
+                 {extra}\r\n"
             );
             stream
                 .write_all(req.as_bytes())
@@ -814,7 +850,7 @@ mod tests {
             .unwrap();
         req_session
             .extensions_mut()
-            .insert(Session::new("s1", "u2", 60).with_tenant_id("t2"));
+            .insert(Session::new("sess-0001", "u2", 60).with_tenant_id("t2"));
         let (mut parts_s, _) = req_session.into_parts();
         let auth_s = RealtimeAuth::from_request_parts(&mut parts_s, &())
             .await
@@ -891,5 +927,338 @@ mod tests {
         assert!(texts_received > 0, "expected broadcast text frames");
         publisher.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_ws_cookie_session_upgrade_is_forbidden() {
+        let hub = RealtimeHub::new(
+            RealtimeConfig::default().with_allowed_origins(["https://app.example.com"]),
+        );
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let (addr, server) = spawn_test_server(build_session_router(hub, signer)).await;
+
+        let cross_origin = TestWsClient::connect_with_headers(
+            addr,
+            "/ws/lobby",
+            &[
+                ("Cookie", "session=abc123"),
+                ("Origin", "https://evil.example.com"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            cross_origin.err(),
+            Some(403),
+            "cross-origin cookie upgrade must be forbidden"
+        );
+
+        let missing_origin =
+            TestWsClient::connect_with_headers(addr, "/ws/lobby", &[("Cookie", "session=abc123")])
+                .await;
+        assert_eq!(
+            missing_origin.err(),
+            Some(403),
+            "cookie upgrade without Origin must fail closed"
+        );
+
+        let cross_site = TestWsClient::connect_with_headers(
+            addr,
+            "/ws/lobby",
+            &[
+                ("Cookie", "session=abc123"),
+                ("Origin", "https://app.example.com"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            cross_site.err(),
+            Some(403),
+            "Sec-Fetch-Site: cross-site must be rejected"
+        );
+
+        let allowed = TestWsClient::connect_with_headers(
+            addr,
+            "/ws/lobby",
+            &[
+                ("Cookie", "session=abc123"),
+                ("Origin", "https://app.example.com"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+        )
+        .await;
+        assert!(
+            allowed.is_ok(),
+            "same-origin cookie upgrade from an allowed origin must succeed"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_ticket_closes_active_ws_connection() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 2).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let mut ws = TestWsClient::connect(addr, &format!("/ws/expiring?ticket={ticket}"))
+            .await
+            .expect("ws connect");
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.read_frame())
+            .await
+            .expect("expired connection must close, not hang")
+            .expect("close frame expected");
+        assert_eq!(frame, WsFrame::Close);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_ticket_ends_active_sse_connection() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 2).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+        let client = reqwest::Client::new();
+
+        let mut sse = client
+            .get(format!("http://{addr}/sse/expiring?ticket={ticket}"))
+            .send()
+            .await
+            .expect("sse connect");
+        assert_eq!(sse.status(), reqwest::StatusCode::OK);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(deadline, sse.chunk())
+                .await
+                .expect("expired sse stream must end, not hang")
+            {
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(err) => panic!("unexpected sse stream error: {err}"),
+            }
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replayed_ticket_nonce_is_rejected() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET)
+            .expect("signer")
+            .with_in_memory_ticket_nonce_store();
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let first = TestWsClient::connect(addr, &format!("/ws/once?ticket={ticket}"))
+            .await
+            .expect("first ticket use succeeds");
+        drop(first);
+
+        let replayed = TestWsClient::connect(addr, &format!("/ws/once?ticket={ticket}")).await;
+        assert_eq!(
+            replayed.err(),
+            Some(401),
+            "a replayed ticket nonce must be rejected"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_tenant_id_query_param_is_rejected() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let duplicate = TestWsClient::connect(
+            addr,
+            &format!("/ws/lobby?ticket={ticket}&tenant_id=acme&tenant_id=acme"),
+        )
+        .await;
+        assert_eq!(
+            duplicate.err(),
+            Some(400),
+            "duplicate tenant_id query params must be rejected"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_subject_closes_matching_connection() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub.clone(), signer)).await;
+
+        let mut ws = TestWsClient::connect(addr, &format!("/ws/revoke?ticket={ticket}"))
+            .await
+            .expect("ws connect");
+        // Let the upgraded connection subscribe to the control channel.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let receivers = hub
+            .disconnect_subject("acme", "user-1")
+            .expect("disconnect signal");
+        assert!(receivers >= 1, "connection must be subscribed to controls");
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.read_frame())
+            .await
+            .expect("revoked connection must close")
+            .expect("close frame expected");
+        assert_eq!(frame, WsFrame::Close);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wildcard_and_dot_segment_room_names_are_rejected() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+
+        for room in ["*", "?", ">", "[", "]", ".", "..", "has space", "a\tb"] {
+            let result = hub.subscribe("acme", room).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(RealtimeError::InvalidIdentifier { kind: "room", .. })
+                ),
+                "room {room:?} must be rejected"
+            );
+        }
+
+        // Dots inside legitimate room names stay valid.
+        assert!(hub.subscribe("acme", "private-orders.42").await.is_ok());
+        assert!(hub.subscribe("acme", "presence-teams.7").await.is_ok());
+    }
+
+    #[test]
+    fn slow_consumer_is_evicted_after_three_lagged_events() {
+        use crate::realtime::hub::LagTracker;
+
+        let mut tracker = LagTracker::new(3);
+        assert!(!tracker.record(&RealtimeRecv::Lagged(1)));
+        assert!(!tracker.record(&RealtimeRecv::Lagged(2)));
+        assert!(tracker.record(&RealtimeRecv::Lagged(3)));
+
+        // A delivered event resets the consecutive-lag count.
+        let mut tracker = LagTracker::new(3);
+        assert!(!tracker.record(&RealtimeRecv::Lagged(1)));
+        assert!(!tracker.record(&RealtimeRecv::Lagged(1)));
+        assert!(!tracker.record(&RealtimeRecv::Event(RealtimeEvent::new(
+            "ok",
+            serde_json::json!({})
+        ))));
+        assert!(!tracker.record(&RealtimeRecv::Lagged(1)));
+        assert!(!tracker.record(&RealtimeRecv::Lagged(1)));
+        assert!(tracker.record(&RealtimeRecv::Lagged(1)));
+    }
+
+    #[tokio::test]
+    async fn sse_event_with_crlf_or_nul_is_rejected_without_panicking() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+
+        for event in ["line\r\ninjected", "nul\0byte", "bare\nnewline"] {
+            let result = hub
+                .publish(
+                    "acme",
+                    "room",
+                    RealtimeEvent::new(event, serde_json::json!({})),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(RealtimeError::InvalidIdentifier { kind: "event", .. })
+                ),
+                "event {event:?} must be rejected"
+            );
+        }
+
+        let bad_id = RealtimeEvent::new("ok", serde_json::json!({})).with_id("bad\0id");
+        assert!(matches!(
+            bad_id.validate(),
+            Err(RealtimeError::InvalidIdentifier {
+                kind: "event_id",
+                ..
+            })
+        ));
+
+        // A valid event still builds an SSE event without panicking.
+        let valid = RealtimeEvent::new("ok", serde_json::json!({"n": 1})).with_id("id-1");
+        assert!(valid.validate().is_ok());
+        let _ = axum::response::sse::Event::default()
+            .event(valid.event)
+            .data(valid.data.to_string());
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_headers_are_rejected() {
+        use axum::extract::FromRequestParts;
+        use axum::http::header::AUTHORIZATION;
+
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let mut req = axum::http::Request::builder()
+            .uri("/ws/lobby")
+            .header(AUTHORIZATION, "Bearer first")
+            .header(AUTHORIZATION, "Bearer second")
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(signer);
+        let (mut parts, _) = req.into_parts();
+
+        let result = RealtimeAuth::from_request_parts(&mut parts, &()).await;
+        assert!(
+            matches!(result, Err(RealtimeError::Unauthorized(_))),
+            "duplicate Authorization headers must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_ticket_query_param_is_decoded() {
+        use axum::extract::FromRequestParts;
+
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let encoded = ticket.replace('.', "%2E");
+        let mut req = axum::http::Request::builder()
+            .uri(format!("/ws/lobby?ticket={encoded}"))
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(signer);
+        let (mut parts, _) = req.into_parts();
+
+        let auth = RealtimeAuth::from_request_parts(&mut parts, &())
+            .await
+            .expect("percent-encoded ticket must verify");
+        assert_eq!(auth.tenant_id, "acme");
+        assert_eq!(auth.subject, "user-1");
+    }
+
+    #[test]
+    fn realtime_ticket_signer_supports_previous_key_rotation() {
+        const OLD_KEY: &[u8] = b"old-key-material-0123456789abcdef";
+        const NEW_KEY: &[u8] = b"new-key-material-0123456789abcdef";
+        const OTHER_KEY: &[u8] = b"other-key-material-0123456789abc";
+
+        let old = RealtimeTicketSigner::new(OLD_KEY).expect("old signer");
+        let ticket = old.issue("user-1", "acme", None, 60).expect("ticket");
+
+        let rotated = RealtimeTicketSigner::new(NEW_KEY)
+            .expect("new signer")
+            .with_previous_key(OLD_KEY)
+            .expect("previous key");
+        assert!(
+            rotated.verify(&ticket).is_ok(),
+            "rotated signer must accept tickets signed with the previous key"
+        );
+
+        let unrelated = RealtimeTicketSigner::new(OTHER_KEY).expect("unrelated signer");
+        assert!(unrelated.verify(&ticket).is_err());
     }
 }
