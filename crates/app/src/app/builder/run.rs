@@ -135,9 +135,22 @@ where
         .await;
         // Why: the OTel flush must not outlive the shutdown budget; a hung
         // exporter would otherwise stall worker-role exit past the timeout.
-        let _ = budget
-            .run(shutdown_observability_guard(observability_guard))
-            .await;
+        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
+            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        );
+        if let Some(guard) = observability_guard {
+            // Why: dropping the guard un-polled would run its synchronous
+            // `shutdown()` (block_in_place). Always drive the async flush, even
+            // past the slice, and only warn when it exceeds the budget.
+            if otel_budget.remaining().is_zero() {
+                tracing::warn!(
+                    "OTel flush budget exhausted; awaiting the async flush to avoid a blocking drop"
+                );
+                guard.shutdown_async().await;
+            } else if otel_budget.run(guard.shutdown_async()).await.is_none() {
+                tracing::warn!("OTel flush exceeded its shutdown slice");
+            }
+        }
         Ok(())
     }
 
@@ -272,7 +285,13 @@ where
             serve_budget
                 .borrow()
                 .as_ref()
-                .map_or(shutdown_timeout, |budget| budget.remaining())
+                .map_or(shutdown_timeout, |budget| {
+                    // Why: cap the HTTP drain at its reserved share so a stalled
+                    // request cannot eat the slices services/modules/OTel need.
+                    budget
+                        .remaining()
+                        .min(budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Http))
+                })
         };
 
         let graceful_signal = async move {
@@ -343,7 +362,12 @@ where
         let budget = (*budget_rx.borrow())
             .unwrap_or_else(|| rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout));
 
-        let runtime_report = runtime_handles.shutdown_with_budget(budget).await;
+        let services_budget = rume_foundation::runtime::ShutdownBudget::new(
+            budget
+                .phase_slice(rume_foundation::runtime::ShutdownPhase::Services)
+                .max(rume_foundation::runtime::MIN_SERVICE_SHUTDOWN),
+        );
+        let runtime_report = runtime_handles.shutdown_with_budget(services_budget).await;
         if !runtime_report.all_drained() {
             tracing::error!(
                 failed = ?runtime_report.failed().collect::<Vec<_>>(),
@@ -359,10 +383,13 @@ where
         // service handle cannot express the Extension mount or that early/late
         // split without changing serve semantics.
         if let Some(hub) = realtime {
+            let realtime_budget = rume_foundation::runtime::ShutdownBudget::new(
+                budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Realtime),
+            );
             if *drain_check_rx.borrow() {
-                let _ = budget.run(hub.wait_drained()).await;
+                let _ = realtime_budget.run(hub.wait_drained()).await;
             } else {
-                let _ = budget.run(hub.shutdown()).await;
+                let _ = realtime_budget.run(hub.shutdown()).await;
             }
         }
 
@@ -371,15 +398,28 @@ where
             &serve_ctx,
             on_shutdown,
             shutdown_modules,
-            budget.remaining(),
+            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Modules),
         )
         .await;
 
         // --- Step 9: Flush and shut down the OpenTelemetry guard this app owns, if any (`RC-06`) ---
         // Why: the provider flush must not outlive the shutdown budget either.
-        let _ = budget
-            .run(shutdown_observability_guard(observability_guard))
-            .await;
+        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
+            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        );
+        if let Some(guard) = observability_guard {
+            // Why: dropping the guard un-polled would run its synchronous
+            // `shutdown()` (block_in_place). Always drive the async flush, even
+            // past the slice, and only warn when it exceeds the budget.
+            if otel_budget.remaining().is_zero() {
+                tracing::warn!(
+                    "OTel flush budget exhausted; awaiting the async flush to avoid a blocking drop"
+                );
+                guard.shutdown_async().await;
+            } else if otel_budget.run(guard.shutdown_async()).await.is_none() {
+                tracing::warn!("OTel flush exceeded its shutdown slice");
+            }
+        }
 
         result.map_err(|err| {
             std::io::Error::new(err.kind(), format!("server error on {addr}: {err}"))

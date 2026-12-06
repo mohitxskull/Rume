@@ -2154,6 +2154,107 @@ async fn plain_http_shutdown_completes_within_shutdown_timeout_with_stalled_conn
     drop(tcp);
 }
 
+#[tokio::test]
+async fn stalled_http_request_does_not_starve_service_or_module_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let handler_entered = Arc::new(tokio::sync::Notify::new());
+    let handler_entered_clone = Arc::clone(&handler_entered);
+    let service_drained = Arc::new(AtomicBool::new(false));
+    let module_shutdown = Arc::new(AtomicBool::new(false));
+
+    #[derive(Debug)]
+    struct RecordingService(Arc<AtomicBool>);
+
+    impl RuntimeService for RecordingService {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let flag = Arc::clone(&self.0);
+            Box::pin(async move {
+                Ok(RuntimeHandle::new("recording", move |_timeout| {
+                    let flag = Arc::clone(&flag);
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        true
+                    })
+                }))
+            })
+        }
+    }
+
+    struct RecordingModule(Arc<AtomicBool>);
+
+    impl crate::module::Module for RecordingModule {
+        fn name(&self) -> &str {
+            "recording-module"
+        }
+
+        fn on_shutdown<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let service_flag = Arc::clone(&service_drained);
+    let module_flag = Arc::clone(&module_shutdown);
+    let server = tokio::spawn(async move {
+        Rume::new()
+            .shutdown_timeout(Duration::from_millis(200))
+            .service(RecordingService(service_flag))
+            .module(RecordingModule(module_flag))
+            .get("/stall", move || {
+                let entered = Arc::clone(&handler_entered_clone);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<&'static str>().await
+                }
+            })
+            .run_with_listener_and_signal(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    handler_entered.notified().await;
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("a stalled request must not starve the later shutdown phases")
+        .expect("server task")
+        .expect("clean shutdown");
+
+    assert!(
+        service_drained.load(Ordering::SeqCst),
+        "the runtime service must still receive its shutdown signal"
+    );
+    assert!(
+        module_shutdown.load(Ordering::SeqCst),
+        "module on_shutdown must still run"
+    );
+    drop(tcp);
+}
+
 #[tokio::test(start_paused = true)]
 async fn total_shutdown_stays_within_one_shutdown_timeout() {
     use rume_foundation::runtime::{

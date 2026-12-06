@@ -74,7 +74,40 @@ pub const START_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ShutdownBudget {
     deadline: Instant,
     pre_drain_delay: Duration,
+    total: Duration,
 }
+
+/// One phase of the shutdown sequence, each with a reserved share of the
+/// total budget so a stalled phase cannot starve the phases after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownPhase {
+    /// Draining in-flight HTTP/TLS connections.
+    Http,
+    /// Signalling and draining supervised runtime services.
+    Services,
+    /// Draining the realtime hub.
+    Realtime,
+    /// Running module and application `on_shutdown` hooks.
+    Modules,
+    /// Flushing the async OpenTelemetry providers.
+    Otel,
+}
+
+impl ShutdownPhase {
+    /// Reserved percentage of the total budget.
+    const fn weight(self) -> u32 {
+        match self {
+            Self::Http => 50,
+            Self::Services => 25,
+            Self::Realtime => 10,
+            Self::Modules => 10,
+            Self::Otel => 5,
+        }
+    }
+}
+
+/// Guaranteed time to at least poll a runtime service's shutdown closure.
+pub const MIN_SERVICE_SHUTDOWN: Duration = Duration::from_millis(250);
 
 impl ShutdownBudget {
     /// Creates a budget of `total` starting now.
@@ -82,7 +115,18 @@ impl ShutdownBudget {
         Self {
             deadline: Instant::now() + total,
             pre_drain_delay: Duration::ZERO,
+            total,
         }
+    }
+
+    /// Reserved slice for `phase`, capped by the remaining budget.
+    ///
+    /// Phases run in order; an earlier phase that finished early leaves its
+    /// unused time available through [`Self::remaining`], so later phases
+    /// naturally inherit the slack.
+    pub fn phase_slice(&self, phase: ShutdownPhase) -> Duration {
+        let reserved = self.total * phase.weight() / 100;
+        reserved.min(self.remaining())
     }
 
     /// Sets an optional delay applied before any draining starts.
@@ -447,8 +491,20 @@ impl RuntimeSupervisor {
 #[derive(Debug)]
 pub struct RuntimeHandles {
     handles: Vec<RuntimeHandle>,
+    /// Monitor tasks observing each service's status; aborted on drop.
+    monitors: Vec<tokio::task::JoinHandle<()>>,
     /// First service that reported a fatal exit, if any.
     failure_rx: watch::Receiver<Option<&'static str>>,
+}
+
+impl Drop for RuntimeHandles {
+    fn drop(&mut self) {
+        // Why: a monitor parked on `status.changed()` would otherwise leak for
+        // the process lifetime once the handles are gone.
+        for monitor in &self.monitors {
+            monitor.abort();
+        }
+    }
 }
 
 impl RuntimeHandles {
@@ -457,13 +513,14 @@ impl RuntimeHandles {
     /// returned failure watch.
     fn from_handles(handles: Vec<RuntimeHandle>) -> Self {
         let (failure_tx, failure_rx) = watch::channel(None);
+        let mut monitors = Vec::new();
         for handle in &handles {
             let Some(mut status) = handle.status_receiver() else {
                 continue;
             };
             let failure_tx = failure_tx.clone();
             let service = handle.service();
-            tokio::spawn(async move {
+            monitors.push(tokio::spawn(async move {
                 loop {
                     let reported_failure = match &*status.borrow() {
                         RuntimeStatus::Failed(_) => true,
@@ -484,10 +541,11 @@ impl RuntimeHandles {
                         break;
                     }
                 }
-            });
+            }));
         }
         Self {
             handles,
+            monitors,
             failure_rx,
         }
     }
@@ -542,13 +600,16 @@ impl RuntimeHandles {
             let service = handle.service();
             let remaining = budget.remaining();
 
-            let drained = if remaining.is_zero() {
-                false
+            // Why: every service must at least receive the shutdown signal even
+            // when an earlier phase consumed the whole budget.
+            let slice = if remaining.is_zero() {
+                MIN_SERVICE_SHUTDOWN
             } else {
-                tokio::time::timeout(remaining, handle.shutdown(remaining))
-                    .await
-                    .unwrap_or_default()
+                remaining
             };
+            let drained = tokio::time::timeout(slice, handle.shutdown(remaining))
+                .await
+                .unwrap_or_default();
 
             outcomes.push(RuntimeDrainOutcome { service, drained });
         }
@@ -853,6 +914,51 @@ mod tests {
             })
             .await;
         assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn shutdown_budget_reserves_phase_slices() {
+        let budget = ShutdownBudget::new(Duration::from_secs(10));
+        assert_eq!(
+            budget.phase_slice(ShutdownPhase::Http),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            budget.phase_slice(ShutdownPhase::Services),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            budget.phase_slice(ShutdownPhase::Realtime),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            budget.phase_slice(ShutdownPhase::Modules),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            budget.phase_slice(ShutdownPhase::Otel),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_budget_still_signals_every_service() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = RuntimeSupervisor::new()
+            .with_service(RecordingService::new("a", Arc::clone(&log)))
+            .with_service(RecordingService::new("b", Arc::clone(&log)));
+        let handles = supervisor.start().await.expect("starts");
+
+        let budget = ShutdownBudget::new(Duration::from_secs(1))
+            .with_pre_drain_delay(Duration::from_secs(1));
+        budget.pre_drain().await;
+        assert!(budget.remaining().is_zero());
+
+        let report = handles.shutdown_with_budget(budget).await;
+        assert!(report.all_drained(), "{report:?}");
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|entry| entry == "drain:b"), "{log:?}");
+        assert!(log.iter().any(|entry| entry == "drain:a"), "{log:?}");
     }
 
     #[tokio::test(start_paused = true)]

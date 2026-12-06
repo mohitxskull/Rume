@@ -112,6 +112,9 @@ where
     // cannot spawn unbounded Tokio tasks before handshakes time out (`RC-06`).
     let conn_semaphore = Arc::new(Semaphore::new(tls_config.max_connections));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Why: track connection tasks so the ones still running when the drain
+    // slice expires can be aborted instead of leaking past shutdown.
+    let mut connections = tokio::task::JoinSet::new();
 
     tokio::pin!(shutdown_signal);
 
@@ -165,7 +168,7 @@ where
                 let conn_builder = conn_builder.clone();
                 let mut task_shutdown = shutdown_rx.clone();
 
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _permit = permit;
                     let mut tls_stream = tokio::select! {
                         biased;
@@ -226,7 +229,11 @@ where
             timeout_secs = remaining.as_secs_f64(),
             "TLS graceful shutdown drain timed out; forcing remaining connections closed"
         );
+        connections.abort_all();
     }
+    // Reap every task (finished or aborted) so connection permits are released
+    // before the listener returns.
+    while connections.join_next().await.is_some() {}
 
     Ok(())
 }
