@@ -641,7 +641,7 @@ impl InMemoryStore {
             .filter(|stored| stored.visible_to(tenant))
             .ok_or_else(|| StoreError::NotFound(id.clone()))?;
         let run = &mut stored.record;
-        if run.lease_token != commit.lease_token {
+        if run.status.is_terminal() || run.lease_token != commit.lease_token {
             return Err(StoreError::LeaseLost(id.clone()));
         }
         run.entries.extend(commit.entries);

@@ -264,7 +264,8 @@ fn update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_UPDATE,
     };
-    with_tenant_clause(dialect, base, 8, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 8, tenant)
 }
 
 fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -272,7 +273,8 @@ fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_RENEW_LEASE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RENEW_LEASE,
     };
-    with_tenant_clause(dialect, base, 5, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 4, tenant)
 }
 
 fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
@@ -448,7 +450,8 @@ fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_LEASE_UPDATE,
     };
-    with_tenant_clause(dialect, base, 5, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 4, tenant)
 }
 
 fn persistence_error(err: PersistenceError) -> StoreError {
@@ -921,16 +924,18 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         id: &RunId,
         tenant: Option<&str>,
         lease: Duration,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<Option<RunRecord>, StoreError> {
         let dialect = self.backend.dialect();
-        let now_ms = now.timestamp_millis();
-        let leased_until = lease_deadline(now, lease);
+        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let token = rume_foundation::id::uuid_v4().to_string();
 
         // Why: the read and the lease stamp share one transaction. On
         // PostgreSQL/MySQL the row lock serializes competing claims;
-        // SQLite's `BEGIN IMMEDIATE` serializes writers instead.
+        // SQLite's `BEGIN IMMEDIATE` serializes writers instead. Both the
+        // expiry check and the new deadline use the database clock, so a
+        // skewed worker can neither steal a live lease nor strand an
+        // expired one.
         let tx = self
             .backend
             .begin_immediate_transaction()
@@ -956,23 +961,22 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             let _ = tx.rollback().await;
             return Ok(None);
         };
-        let mut record = match row_to_record(row) {
+        let record = match row_to_record(row) {
             Ok(record) => record,
             Err(err) => {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
         };
-        if record.status.is_terminal() || record.leased_until.is_some_and(|until| until > now) {
+        if record.status.is_terminal() {
             let _ = tx.rollback().await;
             return Ok(None);
         }
 
         let mut params = vec![
-            DbValue::Text(token.clone()),
-            DbValue::Int(leased_until.timestamp_millis()),
+            DbValue::Text(token),
+            DbValue::Int(lease_ms),
             DbValue::Text(id.as_str().to_string()),
-            DbValue::Int(now_ms),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
@@ -992,9 +996,31 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             return Ok(None);
         }
 
+        // Re-read so the returned lease deadline is the database's, not the
+        // caller's.
+        let row = match tx
+            .fetch_optional(&select_for_update_sql(dialect, tenant), &select_params)
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let record = match row_to_record(row) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+
         tx.commit().await.map_err(persistence_error)?;
-        record.lease_token = Some(token);
-        record.leased_until = Some(leased_until);
         Ok(Some(record))
     }
 
@@ -1004,13 +1030,13 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         tenant: Option<&str>,
         token: &str,
         lease: Duration,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let mut params = vec![
-            DbValue::Int(lease_deadline(now, lease).timestamp_millis()),
+            DbValue::Int(lease_ms),
             DbValue::Text(id.as_str().to_string()),
             DbValue::Text(token.to_string()),
-            DbValue::Int(now.timestamp_millis()),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
@@ -1114,12 +1140,21 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             params.push(DbValue::Text(tenant.to_string()));
         }
 
-        if let Err(err) = tx
+        let affected = match tx
             .execute_params(&update_sql(dialect, tenant), &params)
             .await
         {
+            Ok(affected) => affected,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if affected == 0 {
+            // The row was selected under its lock, so a zero update means the
+            // lease expired on the database clock or the run turned terminal.
             let _ = tx.rollback().await;
-            return Err(persistence_error(err));
+            return Err(StoreError::LeaseLost(id.clone()));
         }
 
         tx.commit().await.map_err(persistence_error)
@@ -1404,8 +1439,10 @@ mod tests {
         assert!(update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
         assert!(update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $8"));
         assert!(
-            update_sql(SqlDialect::Sqlite, None).ends_with("WHERE id = ? AND tenant_id IS NULL")
+            update_sql(SqlDialect::Sqlite, None)
+                .contains("WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')")
         );
+        assert!(update_sql(SqlDialect::Sqlite, None).ends_with("AND tenant_id IS NULL"));
 
         let filter = RunFilter::new()
             .status(RunStatus::Failed)
@@ -1467,16 +1504,21 @@ mod tests {
         assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id IS NULL"));
         assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id ="));
         assert!(!claim_update_sql(SqlDialect::Postgres).contains("tenant_id"));
-        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$4"));
+        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$3"));
         assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
         assert!(
-            claim_lease_update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5")
+            claim_lease_update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4")
         );
+        assert!(claim_lease_update_sql(SqlDialect::Sqlite, None).contains(
+            "leased_until <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+        ));
         assert!(
-            claim_lease_update_sql(SqlDialect::Sqlite, None)
-                .ends_with("leased_until <= ?) AND tenant_id IS NULL")
+            renew_lease_sql(SqlDialect::Postgres, None)
+                .contains("leased_until > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT")
         );
+        assert!(renew_lease_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4"));
         assert!(update_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
+        assert!(update_sql(SqlDialect::Sqlite, Some("acme")).ends_with("tenant_id = ?"));
         assert!(update_sql(SqlDialect::Postgres, None).contains("leased_until = NULL"));
     }
 
@@ -2002,6 +2044,90 @@ mod tests {
                 .expect_err("corrupt timestamp must fail");
             assert!(matches!(err, StoreError::Backend(_)), "{column}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_lease_operations_use_the_database_clock() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("db-clock");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        let lease = Duration::from_secs(60);
+        // A wildly skewed caller clock must not decide the lease deadline.
+        let claimed = store
+            .claim_run(&id, lease, DateTime::<Utc>::MAX_UTC)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let leased_until = claimed.leased_until.expect("leased");
+        assert!(
+            (Utc::now() - leased_until).num_seconds().abs() < 120,
+            "leased_until must come from the database clock: {leased_until}"
+        );
+        let token = claimed.lease_token.expect("token");
+
+        // The caller saying the lease expired does not free it early.
+        assert!(
+            store
+                .claim_run(&id, lease, DateTime::<Utc>::MAX_UTC)
+                .await
+                .expect("claim")
+                .is_none(),
+            "database clock still holds the lease"
+        );
+
+        // Renewal succeeds against the database clock even with a skewed caller.
+        assert!(
+            store
+                .renew_lease(&id, &token, lease, DateTime::<Utc>::MAX_UTC)
+                .await
+                .expect("renew")
+        );
+
+        // Expire the lease in the database: renew and commit must both fence.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire");
+        assert!(
+            !store
+                .renew_lease(&id, &token, lease, Utc::now())
+                .await
+                .expect("renew expired")
+        );
+        let err = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token),
+                    updated_at: Utc::now(),
+                },
+            )
+            .await
+            .expect_err("expired lease must not commit");
+        assert_eq!(err, StoreError::LeaseLost(id));
     }
 
     #[tokio::test]
