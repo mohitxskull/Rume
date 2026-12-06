@@ -114,10 +114,14 @@ impl<R: OutboxRepository> OutboxRelay<R> {
     }
 
     /// Creates a new outbox relay that publishes claimed outbox messages to `broker`.
-    pub fn with_broker(
-        repository: Arc<R>,
-        broker: Arc<dyn crate::broker::BrokerPublisher>,
-    ) -> Self {
+    ///
+    /// Requires a [`DurableBroker`](crate::broker::DurableBroker): the relay marks a
+    /// row published once the broker accepts it, so an at-most-once broker such as
+    /// core NATS is not enough.
+    pub fn with_broker<B>(repository: Arc<R>, broker: Arc<B>) -> Self
+    where
+        B: crate::broker::DurableBroker + 'static,
+    {
         Self::new(repository, broker_dispatcher(broker))
     }
 

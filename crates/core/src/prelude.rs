@@ -10,7 +10,7 @@ pub use crate::app::{
     TaskHandler, TaskInfo, TaskRegistry,
 };
 #[cfg(feature = "nats")]
-pub use crate::broker::NatsBroker;
+pub use crate::broker::CoreNatsBroker;
 #[cfg(feature = "rabbitmq")]
 pub use crate::broker::RabbitMqBroker;
 pub use crate::broker::{InMemoryBroker, MessageBroker};

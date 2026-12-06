@@ -589,10 +589,7 @@ async fn milestone_d_distributed_events_saga_and_broker_e2e() {
     .expect("outbox message");
     backend.save(msg).await.expect("save outbox");
 
-    let relay = OutboxRelay::with_broker(
-        Arc::clone(&backend),
-        Arc::clone(&broker) as Arc<dyn rume::broker::BrokerPublisher>,
-    );
+    let relay = OutboxRelay::with_broker(Arc::clone(&backend), Arc::clone(&broker));
     let poll = relay
         .poll_and_dispatch(10)
         .await

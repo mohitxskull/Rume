@@ -1,4 +1,5 @@
-//! External message broker abstractions (`InMemoryBroker`, `NatsBroker`, `RabbitMqBroker`).
+//! External message broker abstractions (`InMemoryBroker`, `CoreNatsBroker`,
+//! `JetStreamBroker`, `RabbitMqBroker`).
 
 pub mod memory;
 #[cfg(feature = "nats")]
@@ -15,7 +16,7 @@ use thiserror::Error;
 
 pub use memory::InMemoryBroker;
 #[cfg(feature = "nats")]
-pub use nats::NatsBroker;
+pub use nats::{CoreNatsBroker, JetStreamBroker};
 #[cfg(feature = "rabbitmq")]
 pub use rabbitmq::RabbitMqBroker;
 
@@ -83,3 +84,15 @@ pub trait MessageBroker: BrokerPublisher {
         topic: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn BrokerConsumer>, BrokerError>>;
 }
+
+/// Marker for brokers with durable delivery guarantees.
+///
+/// [`OutboxRelay`](crate::outbox::OutboxRelay) requires this because an at-most-once
+/// broker (such as core NATS) cannot promise a published outbox row reached a
+/// subscriber. Implemented by [`InMemoryBroker`], `JetStreamBroker` and
+/// `RabbitMqBroker`.
+pub trait DurableBroker: MessageBroker {}
+
+impl DurableBroker for InMemoryBroker {}
+#[cfg(feature = "rabbitmq")]
+impl DurableBroker for RabbitMqBroker {}

@@ -41,12 +41,14 @@ fn unique_name(prefix: &str) -> String {
 #[cfg(feature = "nats")]
 mod nats {
     use super::*;
-    use rume::broker::{BrokerPublisher, MessageBroker, NatsBroker};
+    use rume::broker::{BrokerPublisher, CoreNatsBroker, MessageBroker};
 
     #[tokio::test]
     async fn nats_publish_subscribe_round_trip_with_and_without_headers() {
         let url = common::containers::nats_base_url().await;
-        let broker = NatsBroker::connect(&url).await.expect("connect to nats");
+        let broker = CoreNatsBroker::connect(&url)
+            .await
+            .expect("connect to nats");
         let subject = unique_name("rume.test.nats");
 
         let mut consumer = broker.subscribe(&subject).await.expect("subscribe");
@@ -101,6 +103,40 @@ mod nats {
             without_headers.headers.is_empty(),
             "no headers were published, so none should arrive"
         );
+    }
+
+    #[tokio::test]
+    async fn jetstream_delivers_message_published_with_zero_subscribers() {
+        use std::time::Duration;
+
+        use rume::broker::{BrokerPublisher, JetStreamBroker, MessageBroker};
+
+        let url = common::containers::nats_base_url().await;
+        // A fresh stream per test so a durable consumer never replays old data.
+        let stream = format!("rume{}", uuid::Uuid::new_v4().simple());
+        let broker = JetStreamBroker::connect(&url, stream)
+            .await
+            .expect("connect to jetstream");
+        let topic = unique_name("rume.test.jetstream");
+
+        broker
+            .publish(BrokerMessage {
+                topic: topic.clone(),
+                payload: b"persisted-before-subscribe".to_vec(),
+                headers: BTreeMap::new(),
+            })
+            .await
+            .expect("publish with no subscribers");
+
+        let mut consumer = broker.subscribe(&topic).await.expect("subscribe");
+        let message = tokio::time::timeout(Duration::from_secs(10), consumer.next_message())
+            .await
+            .expect("jetstream delivery timed out")
+            .expect("next message")
+            .expect("message");
+        assert_eq!(message.payload, b"persisted-before-subscribe");
+        assert_eq!(message.topic, topic);
+        consumer.ack().await.expect("ack");
     }
 }
 
