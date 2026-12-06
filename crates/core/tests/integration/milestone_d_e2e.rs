@@ -328,12 +328,29 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         label: "finally",
     });
 
-    completed
-        .dispatch_callbacks(&batch_store, &registry)
-        .await
-        .expect("dispatch callbacks");
-    let recorded = callback_events.lock().expect("lock").clone();
-    assert_eq!(recorded, vec!["then".to_string(), "finally".to_string()]);
+    // Why: the batch completion transaction already enqueued `then` and `finally`,
+    // so run them from the queue instead of dispatching again (which is now a no-op).
+    for _ in 0..2 {
+        let callback = queue
+            .dequeue_for("worker-1")
+            .await
+            .expect("dequeue callback")
+            .expect("callback enqueued with the batch completion");
+        registry
+            .dispatch(&callback)
+            .await
+            .expect("run callback handler");
+        queue
+            .ack(
+                &callback.id,
+                callback.lease_token.as_deref().unwrap_or_default(),
+            )
+            .await
+            .expect("ack callback");
+    }
+    let mut recorded = callback_events.lock().expect("lock").clone();
+    recorded.sort();
+    assert_eq!(recorded, vec!["finally".to_string(), "then".to_string()]);
 
     // 3. CronScheduler leader election (only leader executes)
     let elector = Arc::new(InMemoryLeaderElector::default());

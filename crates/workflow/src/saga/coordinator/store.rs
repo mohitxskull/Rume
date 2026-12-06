@@ -81,6 +81,12 @@ pub struct SagaRecord {
     /// Monotonically increasing optimistic concurrency version for CAS updates.
     #[serde(default)]
     pub version: u64,
+    /// Tenant that owns this saga execution, if any.
+    ///
+    /// Legacy rows (and unscoped deployments) keep `None`; tenant-scoped callers only see
+    /// records whose value matches their tenant.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 /// Storage contract for persisting saga execution records and state transitions.
@@ -131,8 +137,38 @@ pub trait SagaStore: Send + Sync + 'static {
     /// Loads a saga execution record by its unique ID.
     fn load_record(&self, saga_id: &str) -> BoxFuture<'_, Result<Option<SagaRecord>, SagaError>>;
 
+    /// Loads a saga record only when it belongs to `tenant_id`.
+    ///
+    /// The default filters after loading; stores with a tenant column override this to
+    /// scope the query itself.
+    fn load_record_scoped<'a>(
+        &'a self,
+        tenant_id: Option<&'a str>,
+        saga_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SagaRecord>, SagaError>> {
+        Box::pin(async move {
+            let record = self.load_record(saga_id).await?;
+            Ok(record.filter(|record| record.tenant_id.as_deref() == tenant_id))
+        })
+    }
+
     /// Lists all incomplete (non-terminal) saga executions for recovery.
     fn list_incomplete(&self) -> BoxFuture<'_, Result<Vec<SagaRecord>, SagaError>>;
+
+    /// Lists incomplete saga executions owned by `tenant_id`.
+    fn list_incomplete_scoped<'a>(
+        &'a self,
+        tenant_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<SagaRecord>, SagaError>> {
+        Box::pin(async move {
+            Ok(self
+                .list_incomplete()
+                .await?
+                .into_iter()
+                .filter(|record| record.tenant_id.as_deref() == tenant_id)
+                .collect())
+        })
+    }
 
     /// Acquires an exclusive execution claim for `saga_id`, held across forward step
     /// and compensation callbacks so two concurrent workers cannot interleave between
@@ -262,6 +298,14 @@ impl SagaStore for InMemorySagaStore {
         let max_retained = self.max_retained_terminal;
         Box::pin(async move {
             let mut map = records.write().await;
+            if let Some(existing) = map.get(&record.saga_id)
+                && existing.tenant_id != record.tenant_id
+            {
+                return Err(SagaError::Storage {
+                    saga_id: Some(record.saga_id.clone()),
+                    message: "saga belongs to a different tenant".into(),
+                });
+            }
             let current_version = map.get(&record.saga_id).map(|r| r.version).unwrap_or(0);
             if current_version != expected_version {
                 return Err(SagaError::Storage {
@@ -271,26 +315,39 @@ impl SagaStore for InMemorySagaStore {
                     ),
                 });
             }
-            if let Some(token) = claim_token.as_deref() {
+            {
                 let mut claims = active_claims.lock().map_err(|_| SagaError::Storage {
                     saga_id: Some(record.saga_id.clone()),
                     message: "saga claim lock poisoned".into(),
                 })?;
-                if expected_version > 0 {
-                    if claims.get(&record.saga_id).map(String::as_str) != Some(token) {
-                        return Err(SagaError::Storage {
-                            saga_id: Some(record.saga_id.clone()),
-                            message: "saga execution claim mismatch".into(),
-                        });
+                match claim_token.as_deref() {
+                    Some(token) if expected_version > 0 => {
+                        if claims.get(&record.saga_id).map(String::as_str) != Some(token) {
+                            return Err(SagaError::Storage {
+                                saga_id: Some(record.saga_id.clone()),
+                                message: "saga execution claim mismatch".into(),
+                            });
+                        }
                     }
-                } else {
-                    if claims.contains_key(&record.saga_id) {
-                        return Err(SagaError::Storage {
-                            saga_id: Some(record.saga_id.clone()),
-                            message: "saga execution already claimed by another worker".into(),
-                        });
+                    Some(token) => {
+                        if claims.contains_key(&record.saga_id) {
+                            return Err(SagaError::Storage {
+                                saga_id: Some(record.saga_id.clone()),
+                                message: "saga execution already claimed by another worker".into(),
+                            });
+                        }
+                        claims.insert(record.saga_id.clone(), token.to_string());
                     }
-                    claims.insert(record.saga_id.clone(), token.to_string());
+                    // Why: a claim-less save must never overwrite a saga that another
+                    // worker currently owns; only an unclaimed record may be written.
+                    None => {
+                        if claims.contains_key(&record.saga_id) {
+                            return Err(SagaError::Storage {
+                                saga_id: Some(record.saga_id.clone()),
+                                message: "saga execution claimed by another worker".into(),
+                            });
+                        }
+                    }
                 }
             }
             let is_terminal = record.status.is_terminal();
@@ -420,28 +477,24 @@ impl Drop for ExecutionClaimGuard {
             let saga_id = self.saga_id.clone();
             let token = self.token.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                // Why: bound the release so a stalled backend cannot keep the spawned
+                // task (and its connection) alive indefinitely.
                 handle.spawn(async move {
-                    let _ = store.release_execution(&saga_id, &token).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        store.release_execution(&saga_id, &token),
+                    )
+                    .await;
                 });
             } else {
-                // Why: async-only `SagaStore` implementations dropped outside a Tokio
-                // runtime have no `Handle::try_current()`; run a bounded release on a
-                // detached helper thread with its own current-thread runtime so the claim
-                // is not permanently leaked.
-                let _ = std::thread::spawn(move || {
-                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        rt.block_on(async move {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                store.release_execution(&saga_id, &token),
-                            )
-                            .await;
-                        });
-                    }
-                });
+                // Why: async-only stores dropped outside a Tokio runtime cannot run
+                // `release_execution`, and spawning an OS thread plus a fresh runtime from
+                // `Drop` is unbounded and can panic during shutdown. The claim carries a
+                // lease TTL, so leave it to expire instead.
+                tracing::warn!(
+                    saga_id = %saga_id,
+                    "dropped saga claim outside a Tokio runtime; relying on claim lease expiry"
+                );
             }
         }
     }

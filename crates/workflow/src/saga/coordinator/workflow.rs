@@ -166,6 +166,7 @@ pub struct Saga<Ctx: Send + Sync + 'static> {
     name: String,
     steps: Vec<Arc<dyn Step<Ctx>>>,
     store: Option<Arc<dyn SagaStore>>,
+    tenant_id: Option<String>,
 }
 
 impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
@@ -186,7 +187,20 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
             name: name.into(),
             steps: Vec::new(),
             store: None,
+            tenant_id: None,
         }
+    }
+
+    /// Scopes this saga's persistence operations to `tenant_id`.
+    ///
+    /// Loads, saves and recovery listings only touch records owned by that tenant.
+    pub fn with_tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
+
+    fn tenant(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
     }
 
     /// Attaches a [`SagaStore`] persistence provider to this saga.
@@ -350,6 +364,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                 compensated_steps: compensated_steps.to_vec(),
                 updated_at: current_timestamp(),
                 version: next_version,
+                tenant_id: self.tenant_id.clone(),
             };
             // Why: CAS (`save_record_cas_with_claim`) protects individual state transitions
             // against both stale versions and stale claim tokens if another worker took over
@@ -418,6 +433,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                 compensated_steps: Vec::new(),
                 updated_at: current_timestamp(),
                 version: 1,
+                tenant_id: self.tenant_id.clone(),
             };
             match store.create_and_claim_record(&record).await {
                 Ok(token) => (1u64, Some(Self::spawn_claim_guard(store, saga_id, token))),
@@ -527,7 +543,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
             }
         };
 
-        let record = match store.load_record(saga_id).await {
+        let record = match store.load_record_scoped(self.tenant(), saga_id).await {
             Ok(Some(record)) => record,
             Ok(None) => {
                 if let Some(c) = claim {
@@ -649,7 +665,10 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
             // claim + authoritative reconciliation.
             let should_create = match &self.store {
                 None => true,
-                Some(store) => match store.load_record(&handle.saga_id).await {
+                Some(store) => match store
+                    .load_record_scoped(self.tenant(), &handle.saga_id)
+                    .await
+                {
                     Ok(None) => true,
                     Ok(Some(_)) => false,
                     Err(err) => {
@@ -685,7 +704,10 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
         // already-`Success` saga, overwrite an existing terminal outcome, or loop on a stale
         // `handle.version` / `completed_steps` after contention (`RC-08`).
         if let Some(store) = &self.store {
-            match store.load_record(&handle.saga_id).await {
+            match store
+                .load_record_scoped(self.tenant(), &handle.saga_id)
+                .await
+            {
                 Ok(Some(record)) => {
                     if record.saga_name != self.name {
                         if let Some(c) = claim {
@@ -1443,7 +1465,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
             }
         };
 
-        let record = match store.load_record(saga_id).await {
+        let record = match store.load_record_scoped(self.tenant(), saga_id).await {
             Ok(Some(record)) => record,
             Ok(None) => {
                 if let Some(c) = claim {
@@ -1556,6 +1578,187 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
         }
         res
     }
+
+    /// Retries compensation for a saga trapped in [`SagaStatus::CompensationFailed`].
+    ///
+    /// Waits `backoff`, transitions the record back to `Compensating` while preserving
+    /// the original forward error, and resumes compensation. Retrying is a no-op report
+    /// when the saga already reached `Success` or `Compensated`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SagaError::Aborted`] if the saga is in any other non-terminal phase, and
+    /// propagates storage failures from the claim or the CAS transition.
+    pub async fn retry_compensation(
+        &self,
+        saga_id: &str,
+        ctx: Ctx,
+        backoff: std::time::Duration,
+    ) -> Result<SagaReport<Ctx>, SagaError> {
+        self.retry_compensation_recoverable(saga_id, ctx, backoff)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Retries compensation for a `CompensationFailed` saga, preserving `Ctx` and phase
+    /// in a [`SagaRecoveryError`] when a storage write fails.
+    pub async fn retry_compensation_recoverable(
+        &self,
+        saga_id: &str,
+        ctx: Ctx,
+        backoff: std::time::Duration,
+    ) -> Result<SagaReport<Ctx>, SagaRecoveryError<Ctx>> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(retry_compensation_error(
+                &self.name,
+                saga_id,
+                ctx,
+                SagaError::Storage {
+                    saga_id: Some(saga_id.to_string()),
+                    message: "cannot retry compensation without a configured SagaStore".into(),
+                },
+            ));
+        };
+
+        if !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+        }
+
+        let claim = match self.acquire_execution_claim(saga_id).await {
+            Ok(claim) => claim,
+            Err(error) => {
+                return Err(retry_compensation_error(&self.name, saga_id, ctx, error));
+            }
+        };
+
+        let mut record = match store.load_record_scoped(self.tenant(), saga_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                if let Some(c) = claim {
+                    c.release().await;
+                }
+                return Err(retry_compensation_error(
+                    &self.name,
+                    saga_id,
+                    ctx,
+                    SagaError::Storage {
+                        saga_id: Some(saga_id.to_string()),
+                        message: format!("saga record '{saga_id}' not found"),
+                    },
+                ));
+            }
+            Err(error) => {
+                if let Some(c) = claim {
+                    c.release().await;
+                }
+                return Err(retry_compensation_error(&self.name, saga_id, ctx, error));
+            }
+        };
+
+        match &record.status {
+            SagaStatus::CompensationFailed { error, .. } => {
+                record.status = SagaStatus::Compensating {
+                    // Why: `resume_compensation_recoverable` walks completed steps in
+                    // reverse, so the current step only labels the phase.
+                    current_step: record.completed_steps.last().cloned().unwrap_or_default(),
+                    error: Some(error.clone()),
+                };
+            }
+            SagaStatus::Success | SagaStatus::Compensated { .. } => {
+                if let Some(c) = claim {
+                    c.release().await;
+                }
+                return Ok(SagaReport {
+                    context: ctx,
+                    status: record.status,
+                    completed_steps: record.completed_steps,
+                    compensated_steps: record.compensated_steps,
+                });
+            }
+            _ => {
+                if let Some(c) = claim {
+                    c.release().await;
+                }
+                return Err(retry_compensation_error(
+                    &self.name,
+                    saga_id,
+                    ctx,
+                    SagaError::Aborted {
+                        saga: self.name.clone(),
+                        reason: format!(
+                            "cannot retry compensation for saga '{saga_id}' in non-failed state"
+                        ),
+                    },
+                ));
+            }
+        }
+
+        let claim_token = claim.as_ref().map(|c| c.token.as_str());
+        let claim_lost = claim.as_ref().map(|c| &c.claim_lost_rx);
+        let mut version = record.version;
+        if let Err(error) = self
+            .persist_state(
+                saga_id,
+                &mut version,
+                claim_token,
+                record.status.clone(),
+                &record.completed_steps,
+                &record.compensated_steps,
+            )
+            .await
+        {
+            if let Some(c) = claim {
+                c.release().await;
+            }
+            return Err(SagaRecoveryError::new(
+                error,
+                SagaRecoveryHandle {
+                    saga_id: saga_id.to_string(),
+                    saga_name: record.saga_name,
+                    context: ctx,
+                    phase: SagaRecoveryPhase::Compensating {
+                        error: None,
+                        compensation_errors: Vec::new(),
+                    },
+                    completed_steps: record.completed_steps,
+                    compensated_steps: record.compensated_steps,
+                    version: record.version,
+                },
+            ));
+        }
+        record.version = version;
+
+        let res = self
+            .resume_compensation_recoverable(saga_id, claim_token, claim_lost, record, ctx)
+            .await;
+        if let Some(c) = claim {
+            c.release().await;
+        }
+        res
+    }
+}
+
+fn retry_compensation_error<Ctx>(
+    saga_name: &str,
+    saga_id: &str,
+    ctx: Ctx,
+    error: SagaError,
+) -> SagaRecoveryError<Ctx> {
+    SagaRecoveryError::new(
+        error,
+        SagaRecoveryHandle {
+            saga_id: saga_id.to_string(),
+            saga_name: saga_name.to_string(),
+            context: ctx,
+            phase: SagaRecoveryPhase::Compensating {
+                error: None,
+                compensation_errors: Vec::new(),
+            },
+            completed_steps: Vec::new(),
+            compensated_steps: Vec::new(),
+            version: 0,
+        },
+    )
 }
 
 fn panic_message<'a>(payload: &'a Box<dyn std::any::Any + Send>, fallback: &'a str) -> &'a str {

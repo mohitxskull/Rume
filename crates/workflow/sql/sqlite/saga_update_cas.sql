@@ -8,4 +8,8 @@ SET saga_name = ?2,
     version = version + 1
 WHERE saga_id = ?1
   AND version = ?8
-  AND (?9 IS NULL OR (claim_token = ?9 AND claim_expires_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)));
+  AND (
+        (?9 IS NOT NULL AND claim_token = ?9 AND claim_expires_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+        OR (?9 IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)))
+      )
+  AND tenant_id IS ?10;

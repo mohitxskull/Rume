@@ -54,6 +54,7 @@ fn pending_record(saga_id: &str) -> SagaRecord {
         compensated_steps: Vec::new(),
         updated_at: 100,
         version: 1,
+        tenant_id: None,
     }
 }
 
@@ -262,6 +263,7 @@ async fn incomplete_saga_recovery_lists_and_loads_authoritative_record() {
         compensated_steps: Vec::new(),
         updated_at: 100,
         version: 1,
+        tenant_id: None,
     };
     store
         .save_record_cas(&rec1, 0)
@@ -302,6 +304,7 @@ async fn incomplete_saga_recovery_lists_and_loads_authoritative_record() {
         compensated_steps: Vec::new(),
         updated_at: 101,
         version: 1,
+        tenant_id: None,
     };
     store2.save_record_cas(&done, 0).await.expect("insert done");
 
@@ -329,6 +332,7 @@ async fn forward_recovery_reconciles_stale_version_zero_handle() {
         },
         completed_steps: vec!["step_1".into()],
         version: 2,
+        tenant_id: None,
         ..v1
     };
     store.save_record_cas(&v2, 1).await.expect("update v2");

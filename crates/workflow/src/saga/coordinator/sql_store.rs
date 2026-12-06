@@ -90,33 +90,7 @@ fn serialize_record(record: &SagaRecord) -> Result<(String, String, String), Sag
     Ok((status_json, completed_json, compensated_json))
 }
 
-fn decode_record(
-    saga_id: String,
-    saga_name: String,
-    status_json: &str,
-    completed_json: &str,
-    compensated_json: &str,
-    updated_at: i64,
-    version: i64,
-) -> Result<SagaRecord, SagaError> {
-    let status: SagaStatus =
-        serde_json::from_str(status_json).map_err(|e| storage_err(Some(&saga_id), e))?;
-    let completed_steps: Vec<String> =
-        serde_json::from_str(completed_json).map_err(|e| storage_err(Some(&saga_id), e))?;
-    let compensated_steps: Vec<String> =
-        serde_json::from_str(compensated_json).map_err(|e| storage_err(Some(&saga_id), e))?;
-    Ok(SagaRecord {
-        saga_id,
-        saga_name,
-        status,
-        completed_steps,
-        compensated_steps,
-        updated_at: updated_at.max(0) as u64,
-        version: version.max(0) as u64,
-    })
-}
-
-fn parse_row(row: &DbRow) -> Result<SagaRecord, SagaError> {
+fn decode_record(row: &DbRow) -> Result<SagaRecord, SagaError> {
     let saga_id: String = row.get("saga_id").map_err(|e| storage_err(None, e))?;
     let saga_name: String = row
         .get("saga_name")
@@ -136,19 +110,37 @@ fn parse_row(row: &DbRow) -> Result<SagaRecord, SagaError> {
     let version: i64 = row
         .get("version")
         .map_err(|e| storage_err(Some(&saga_id), e))?;
-    decode_record(
+    let tenant_id: Option<String> = row
+        .get("tenant_id")
+        .map_err(|e| storage_err(Some(&saga_id), e))?;
+
+    let status: SagaStatus =
+        serde_json::from_str(&status_json).map_err(|e| storage_err(Some(&saga_id), e))?;
+    let completed_steps: Vec<String> =
+        serde_json::from_str(&completed_json).map_err(|e| storage_err(Some(&saga_id), e))?;
+    let compensated_steps: Vec<String> =
+        serde_json::from_str(&compensated_json).map_err(|e| storage_err(Some(&saga_id), e))?;
+    Ok(SagaRecord {
         saga_id,
         saga_name,
-        &status_json,
-        &completed_json,
-        &compensated_json,
-        updated_at,
-        version,
-    )
+        status,
+        completed_steps,
+        compensated_steps,
+        updated_at: updated_at.max(0) as u64,
+        version: version.max(0) as u64,
+        tenant_id,
+    })
+}
+
+fn parse_row(row: &DbRow) -> Result<SagaRecord, SagaError> {
+    decode_record(row)
 }
 
 fn ttl_millis(ttl: Duration) -> i64 {
-    i64::try_from(conservative_lease_deadline(ttl).0).unwrap_or(i64::MAX)
+    // Why: the SQL computes `now_ms + ttl`, so a ttl near `i64::MAX` would overflow BIGINT.
+    i64::try_from(conservative_lease_deadline(ttl).0)
+        .unwrap_or(i64::MAX)
+        .min(i64::MAX / 2)
 }
 
 fn terminal_param(dialect: SqlDialect, is_terminal: bool) -> DbValue {
@@ -165,6 +157,7 @@ fn terminal_param(dialect: SqlDialect, is_terminal: bool) -> DbValue {
 #[derive(Clone, Copy)]
 struct SagaSql {
     schema: &'static str,
+    tenant_migration: &'static str,
     insert: &'static str,
     update_cas: &'static str,
     load: &'static str,
@@ -179,6 +172,7 @@ impl SagaSql {
         match dialect {
             SqlDialect::Postgres => Self {
                 schema: crate::sql::PG_SAGA_SCHEMA,
+                tenant_migration: crate::sql::PG_SAGA_TENANT_MIGRATION,
                 insert: crate::sql::PG_SAGA_INSERT,
                 update_cas: crate::sql::PG_SAGA_UPDATE_CAS,
                 load: crate::sql::PG_SAGA_LOAD,
@@ -189,6 +183,7 @@ impl SagaSql {
             },
             SqlDialect::MySql => Self {
                 schema: crate::sql::MYSQL_SAGA_SCHEMA,
+                tenant_migration: crate::sql::MYSQL_SAGA_TENANT_MIGRATION,
                 insert: crate::sql::MYSQL_SAGA_INSERT,
                 update_cas: crate::sql::MYSQL_SAGA_UPDATE_CAS,
                 load: crate::sql::MYSQL_SAGA_LOAD,
@@ -199,6 +194,7 @@ impl SagaSql {
             },
             SqlDialect::Sqlite => Self {
                 schema: crate::sql::SQLITE_SAGA_SCHEMA,
+                tenant_migration: crate::sql::SQLITE_SAGA_TENANT_MIGRATION,
                 insert: crate::sql::SQLITE_SAGA_INSERT,
                 update_cas: crate::sql::SQLITE_SAGA_UPDATE_CAS,
                 load: crate::sql::SQLITE_SAGA_LOAD,
@@ -214,13 +210,20 @@ impl SagaSql {
 /// Migration identifier for the saga table.
 pub const SAGA_MIGRATION_ID: &str = "20261204_105_rume_sagas";
 
+/// Migration identifier for the additive saga tenant column.
+pub const SAGA_TENANT_MIGRATION_ID: &str = "20261206_003_rume_sagas_tenant";
+
 /// Returns the saga schema migrations for `dialect`.
 pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
-    vec![Migration::from_sql(
-        SAGA_MIGRATION_ID,
-        "Initialize Rume sagas table",
-        SagaSql::for_dialect(dialect).schema,
-    )]
+    let sql = SagaSql::for_dialect(dialect);
+    vec![
+        Migration::from_sql(SAGA_MIGRATION_ID, "Initialize Rume sagas table", sql.schema),
+        Migration::from_sql(
+            SAGA_TENANT_MIGRATION_ID,
+            "Add tenant_id to Rume sagas table",
+            sql.tenant_migration,
+        ),
+    ]
 }
 
 /// Durable SQL-backed [`SagaStore`] with atomic CAS and lease-fenced execution claims.
@@ -310,6 +313,7 @@ impl SqlSagaStore {
             params.push(DbValue::from(values.claim_token));
         }
         params.push(DbValue::from(ttl_millis(self.claim_ttl)));
+        params.push(DbValue::from(values.record.tenant_id.as_deref()));
         params
     }
 
@@ -326,6 +330,7 @@ impl SqlSagaStore {
                 DbValue::from(values.updated_at),
                 DbValue::from(values.expected_version),
                 DbValue::from(values.claim_token),
+                DbValue::from(values.record.tenant_id.as_deref()),
             ],
             SqlDialect::MySql => vec![
                 DbValue::from(values.record.saga_name.as_str()),
@@ -338,6 +343,7 @@ impl SqlSagaStore {
                 DbValue::from(values.expected_version),
                 DbValue::from(values.claim_token),
                 DbValue::from(values.claim_token),
+                DbValue::from(values.record.tenant_id.as_deref()),
             ],
         }
     }
@@ -576,6 +582,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 100,
             version: 1,
+            tenant_id: None,
         };
         store
             .save_record_cas(&rec1, 0)
@@ -616,6 +623,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 101,
             version: 1,
+            tenant_id: None,
         };
         store2.save_record_cas(&done, 0).await.expect("insert done");
         let incomplete = store2.list_incomplete().await.expect("list_incomplete");
@@ -634,6 +642,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 200,
             version: 1,
+            tenant_id: None,
         };
         store.save_record_cas(&rec, 0).await.expect("insert");
 
@@ -723,6 +732,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 300,
             version: 1,
+            tenant_id: None,
         };
         store.save_record_cas(&rec1, 0).await.expect("insert");
 
@@ -793,6 +803,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 400,
             version: 1,
+            tenant_id: None,
         };
         let token = store
             .create_and_claim_record(&rec)
@@ -838,6 +849,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 500,
             version: 1,
+            tenant_id: None,
         };
         store.save_record_cas(&persisted, 0).await.unwrap();
         let mut persisted_v2 = persisted.clone();
@@ -919,6 +931,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 500,
             version: 1,
+            tenant_id: None,
         };
         store.save_record_cas(&v1, 0).await.unwrap();
         let v2 = SagaRecord {
@@ -927,6 +940,7 @@ mod tests {
             },
             completed_steps: vec!["step_1".into()],
             version: 2,
+            tenant_id: None,
             ..v1
         };
         store.save_record_cas(&v2, 1).await.unwrap();
@@ -1007,6 +1021,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 400,
             version: 1,
+            tenant_id: None,
         };
         store.save_record_cas(&rec1, 0).await.expect("insert");
 
@@ -1038,6 +1053,81 @@ mod tests {
                 .await
                 .is_err(),
             "expired worker must not be able to commit a CAS update even when no second worker overwrote claim_token"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_saga_store_round_trips_tenant_and_fences_claimless_saves() {
+        let (_pool, store) = sqlite_store().await;
+        let rec = SagaRecord {
+            saga_id: "s-tenant".into(),
+            saga_name: "order_flow".into(),
+            status: SagaStatus::Pending,
+            completed_steps: vec![],
+            compensated_steps: vec![],
+            updated_at: 100,
+            version: 1,
+            tenant_id: Some("acme".into()),
+        };
+        let token = store
+            .create_and_claim_record(&rec)
+            .await
+            .expect("create and claim");
+
+        let loaded = store
+            .load_record_scoped(Some("acme"), "s-tenant")
+            .await
+            .unwrap()
+            .expect("tenant sees its record");
+        assert_eq!(loaded.tenant_id.as_deref(), Some("acme"));
+        assert!(
+            store
+                .load_record_scoped(Some("globex"), "s-tenant")
+                .await
+                .unwrap()
+                .is_none(),
+            "another tenant must not load the record"
+        );
+
+        let mut update = rec.clone();
+        update.version = 2;
+        update.status = SagaStatus::Running {
+            current_step: "reserve".into(),
+        };
+        assert!(
+            store.save_record_cas(&update, 1).await.is_err(),
+            "claim-less save must not overwrite an active claim"
+        );
+        store
+            .save_record_cas_with_claim(&update, 1, Some(&token))
+            .await
+            .expect("fenced save");
+        store
+            .release_execution("s-tenant", &token)
+            .await
+            .expect("release claim");
+
+        let mut after = update.clone();
+        after.version = 3;
+        store
+            .save_record_cas(&after, 2)
+            .await
+            .expect("claim-less save after release");
+
+        assert_eq!(
+            store
+                .list_incomplete_scoped(Some("acme"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_incomplete_scoped(Some("globex"))
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

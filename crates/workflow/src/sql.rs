@@ -1468,6 +1468,11 @@ pub(crate) const MYSQL_SAGA_RELEASE_CLAIM: &str =
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const SQLITE_SAGA_SCHEMA: &str = include_str!("../sql/sqlite/saga_schema.sql");
 
+/// Additive `tenant_id` column and index migration for `rume_sagas` in sqlite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/sqlite/saga_tenant_migration.sql");
+
 /// Insert a new saga record in SQLite.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const SQLITE_SAGA_INSERT: &str = include_str!("../sql/sqlite/saga_insert.sql");
@@ -1503,6 +1508,11 @@ pub(crate) const SQLITE_SAGA_RELEASE_CLAIM: &str =
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const PG_SAGA_SCHEMA: &str = include_str!("../sql/postgres/saga_schema.sql");
 
+/// Additive `tenant_id` column and index migration for `rume_sagas` in postgres.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/postgres/saga_tenant_migration.sql");
+
 /// Insert a new saga record in PostgreSQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const PG_SAGA_INSERT: &str = include_str!("../sql/postgres/saga_insert.sql");
@@ -1537,6 +1547,11 @@ pub(crate) const PG_SAGA_RELEASE_CLAIM: &str =
 /// Schema DDL for `rume_sagas` in MySQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const MYSQL_SAGA_SCHEMA: &str = include_str!("../sql/mysql/saga_schema.sql");
+
+/// Additive `tenant_id` column and index migration for `rume_sagas` in mysql.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/mysql/saga_tenant_migration.sql");
 
 /// Insert a new saga record in MySQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]

@@ -8,4 +8,8 @@ SET saga_name = $2,
     version = version + 1
 WHERE saga_id = $1
   AND version = $8
-  AND ($9::TEXT IS NULL OR (claim_token = $9 AND claim_expires_at > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT));
+  AND (
+        ($9::TEXT IS NOT NULL AND claim_token = $9 AND claim_expires_at > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
+        OR ($9::TEXT IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
+      )
+  AND tenant_id IS NOT DISTINCT FROM $10::TEXT;
