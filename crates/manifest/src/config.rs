@@ -69,60 +69,24 @@ impl ConfigEntry {
     }
 }
 
-/// Component words that mark a configuration key as sensitive.
-const SECRET_WORDS: &[&str] = &[
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "credential",
-    "credentials",
-    "private_key",
-    "api_key",
-    "apikey",
-    "access_key",
-    "secret_key",
-    "session_key",
-    "encryption_key",
-    "signing_key",
-    "database_url",
-    "redis_url",
-    "broker_url",
-    "dsn",
-];
-
 /// Returns `true` when a configuration key names a sensitive value.
 ///
-/// The match is on lowercased key segments separated by `.`, `_`, or `-`, so
-/// `STRIPE_API_KEY` and `auth.session_key` are sensitive while `TOKENIZER_MODEL`
-/// is not (the segment is `tokenizer`, not `token`).
-pub fn is_secret_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase();
-    let segments: Vec<&str> = normalized
-        .split(['.', '_', '-'])
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    // Check every contiguous segment window so `STRIPE_API_KEY` matches the
-    // `api_key` entry while `TOKENIZER_MODEL` does not match `token`.
-    for start in 0..segments.len() {
-        let mut joined = String::new();
-        for segment in &segments[start..] {
-            if !joined.is_empty() {
-                joined.push('_');
-            }
-            joined.push_str(segment);
-            if SECRET_WORDS.contains(&joined.as_str()) {
-                return true;
-            }
-        }
-    }
-    false
-}
+/// Delegates to the single segment-aware heuristic in
+/// [`rume_foundation::env::secrets::is_secret_key`] so the manifest, the CLI,
+/// observability, and AI snapshots can never disagree about what is a secret.
+pub use rume_foundation::env::secrets::is_secret_key;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_detects_nats_url_rabbitmq_url_mysql_url_app_key_as_secret() {
+        for key in ["NATS_URL", "RABBITMQ_URL", "MYSQL_URL", "APP_KEY"] {
+            assert!(is_secret_key(key), "{key} must be secret");
+        }
+        assert!(!is_secret_key("SESSION_TTL"));
+    }
 
     #[test]
     fn detects_secret_keys_without_false_positives_on_tokenizer() {

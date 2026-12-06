@@ -468,7 +468,7 @@ mod tests {
         );
         assert!(line.contains("tool=run_task"));
         assert!(line.contains("outcome=success"));
-        assert!(line.contains("[redacted]"));
+        assert!(line.contains("[REDACTED]"));
         assert!(line.contains("deploy"));
         assert!(!line.contains("sk_live_secret"));
     }

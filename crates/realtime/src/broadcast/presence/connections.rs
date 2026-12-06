@@ -63,16 +63,54 @@ impl PresenceMembership {
     }
 }
 
+/// Composite identity of one presence-owning transport connection.
+///
+/// Why: a bare client socket ID is global and guessable, so a disconnect in one
+/// tenant (or by a different user) could evict another connection's presence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConnectionKey {
+    /// Tenant the connection is authenticated in.
+    pub tenant_id: String,
+    /// Authenticated subject owning the connection.
+    pub subject: String,
+    /// Server-issued socket ID bound to the connection.
+    pub socket_id: String,
+}
+
+impl ConnectionKey {
+    /// Creates a connection key.
+    pub fn new(
+        tenant_id: impl Into<String>,
+        subject: impl Into<String>,
+        socket_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            subject: subject.into(),
+            socket_id: socket_id.into(),
+        }
+    }
+
+    /// Derives the key for a registered membership.
+    pub fn for_membership(membership: &PresenceMembership, socket_id: &str) -> Self {
+        Self::new(
+            membership.tenant_id.clone(),
+            membership.member_id.clone(),
+            socket_id,
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 struct PresenceConnectionsState {
     /// Number of connections holding each membership.
     counts: HashMap<PresenceMembership, usize>,
-    /// Reverse map: socket ID -> membership -> registrations owned by that socket.
-    by_socket: HashMap<String, HashMap<PresenceMembership, usize>>,
-    /// When each socket last registered, used to expire never-attached handshakes.
-    last_seen: HashMap<String, MonotonicInstant>,
-    /// Sockets that actually opened a WebSocket/SSE connection.
-    attached: std::collections::HashSet<String>,
+    /// Reverse map: connection key -> membership -> registrations owned.
+    by_socket: HashMap<ConnectionKey, HashMap<PresenceMembership, usize>>,
+    /// When each connection last registered, used to expire handshakes.
+    last_seen: HashMap<ConnectionKey, MonotonicInstant>,
+    /// Connections that actually opened a WebSocket/SSE connection.
+    attached: std::collections::HashSet<ConnectionKey>,
 }
 
 /// How long an authorized-but-never-connected socket is tracked.
@@ -88,11 +126,11 @@ const MAX_TRACKED_SOCKETS: usize = 10_000;
 
 impl PresenceConnectionsState {
     /// Removes `socket_id`'s registrations, returning memberships that dropped to zero.
-    fn release(&mut self, socket_id: &str) -> Vec<PresenceMembership> {
+    fn release(&mut self, key: &ConnectionKey) -> Vec<PresenceMembership> {
         let mut released = Vec::new();
-        self.attached.remove(socket_id);
-        self.last_seen.remove(socket_id);
-        let Some(owned) = self.by_socket.remove(socket_id) else {
+        self.attached.remove(key);
+        self.last_seen.remove(key);
+        let Some(owned) = self.by_socket.remove(key) else {
             return released;
         };
         for (membership, registrations) in owned {
@@ -111,17 +149,17 @@ impl PresenceConnectionsState {
     /// Expires unattached handshakes past the TTL and enforces the socket cap.
     fn reap(&mut self, now: MonotonicInstant) -> Vec<PresenceMembership> {
         let mut released = Vec::new();
-        let stale: Vec<String> = self
+        let stale: Vec<ConnectionKey> = self
             .last_seen
             .iter()
-            .filter(|(socket, seen)| {
-                !self.attached.contains(*socket)
+            .filter(|(key, seen)| {
+                !self.attached.contains(*key)
                     && now.saturating_duration_since(**seen) > ORPHAN_HANDSHAKE_TTL
             })
-            .map(|(socket, _)| socket.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for socket in stale {
-            released.extend(self.release(&socket));
+        for key in stale {
+            released.extend(self.release(&key));
         }
         // Why: only unattached handshakes are evictable. Attached sockets are
         // live WebSocket/SSE connections; evicting one would drop its presence
@@ -132,9 +170,9 @@ impl PresenceConnectionsState {
             let Some(oldest) = self
                 .last_seen
                 .iter()
-                .filter(|(socket, _)| !self.attached.contains(*socket))
+                .filter(|(key, _)| !self.attached.contains(*key))
                 .min_by_key(|(_, seen)| **seen)
-                .map(|(socket, _)| socket.clone())
+                .map(|(key, _)| key.clone())
             else {
                 break;
             };
@@ -191,15 +229,16 @@ impl PresenceConnections {
     /// `ORPHAN_HANDSHAKE_TTL`, and the registry is capped at
     /// `MAX_TRACKED_SOCKETS`.
     pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
+        let key = ConnectionKey::for_membership(&membership, socket_id);
         let now = monotonic_now();
         let mut released = Vec::new();
         let mut state = self.state.lock();
         released.extend(state.reap(now));
-        state.last_seen.insert(socket_id.to_string(), now);
+        state.last_seen.insert(key.clone(), now);
         *state.counts.entry(membership.clone()).or_insert(0) += 1;
         *state
             .by_socket
-            .entry(socket_id.to_string())
+            .entry(key)
             .or_default()
             .entry(membership)
             .or_insert(0) += 1;
@@ -213,12 +252,10 @@ impl PresenceConnections {
     /// The transport attaches when the connection opens, while the membership is
     /// registered later by `/broadcasting/auth`, so this must record the socket
     /// even before it has any registrations.
-    pub fn attach(&self, socket_id: &str) {
+    pub fn attach(&self, key: ConnectionKey) {
         let mut state = self.state.lock();
-        state.attached.insert(socket_id.to_string());
-        state
-            .last_seen
-            .insert(socket_id.to_string(), monotonic_now());
+        state.attached.insert(key.clone());
+        state.last_seen.insert(key, monotonic_now());
     }
 
     fn enqueue_leaves(&self, released: Vec<PresenceMembership>) {
@@ -236,10 +273,10 @@ impl PresenceConnections {
     /// Memberships whose connection count drops to zero are removed from the
     /// registry and enqueued for [`PresenceStore::leave`]. The returned vector
     /// contains exactly those released memberships.
-    pub fn release_socket(&self, socket_id: &str) -> Vec<PresenceMembership> {
+    pub fn release_socket(&self, key: &ConnectionKey) -> Vec<PresenceMembership> {
         let released = {
             let mut state = self.state.lock();
-            state.release(socket_id)
+            state.release(key)
         };
         self.enqueue_leaves(released.clone());
         released
@@ -274,22 +311,19 @@ impl PresenceConnections {
 #[derive(Debug)]
 pub struct PresenceReleaseGuard {
     connections: Arc<PresenceConnections>,
-    socket_id: String,
+    key: ConnectionKey,
 }
 
 impl PresenceReleaseGuard {
-    /// Creates a guard for `socket_id`.
-    pub fn new(connections: Arc<PresenceConnections>, socket_id: impl Into<String>) -> Self {
-        Self {
-            connections,
-            socket_id: socket_id.into(),
-        }
+    /// Creates a guard for one connection key.
+    pub fn new(connections: Arc<PresenceConnections>, key: ConnectionKey) -> Self {
+        Self { connections, key }
     }
 }
 
 impl Drop for PresenceReleaseGuard {
     fn drop(&mut self) {
-        self.connections.release_socket(&self.socket_id);
+        self.connections.release_socket(&self.key);
     }
 }
 
@@ -448,6 +482,10 @@ mod tests {
         PresenceMembership::new(tenant, channel, member)
     }
 
+    fn key(socket: &str) -> ConnectionKey {
+        ConnectionKey::new("tenant-a", "user-1", socket)
+    }
+
     #[test]
     fn two_sockets_share_a_membership_until_the_last_release() {
         let (connections, _receiver) = PresenceConnections::new(8);
@@ -458,13 +496,13 @@ mod tests {
         assert_eq!(connections.connection_count(&membership), 2);
 
         assert!(
-            connections.release_socket("socket-a").is_empty(),
+            connections.release_socket(&key("socket-a")).is_empty(),
             "one tab closing must keep the member"
         );
         assert_eq!(connections.connection_count(&membership), 1);
 
         assert_eq!(
-            connections.release_socket("socket-b"),
+            connections.release_socket(&key("socket-b")),
             vec![membership.clone()],
             "the last tab closing must release the member"
         );
@@ -487,7 +525,7 @@ mod tests {
         assert_eq!(connections.connection_count(&membership), 0);
 
         connections.register("live", membership.clone());
-        connections.attach("live");
+        connections.attach(key("live"));
         assert!(connections.state.lock().reap(later).is_empty());
         assert_eq!(connections.connection_count(&membership), 1);
     }
@@ -500,7 +538,7 @@ mod tests {
 
         // Real transport flow: the WS/SSE connection attaches when it opens,
         // and `/broadcasting/auth` registers the membership afterwards.
-        connections.attach("live");
+        connections.attach(key("live"));
         connections.register("live", membership.clone());
 
         assert!(
@@ -515,21 +553,21 @@ mod tests {
         let (connections, _receiver) = PresenceConnections::new(8);
         let now = monotonic_now();
         let mut state = connections.state.lock();
-        state.attached.insert("live".to_string());
-        state.last_seen.insert("live".to_string(), now);
-        state.by_socket.insert("live".to_string(), HashMap::new());
+        state.attached.insert(key("live"));
+        state.last_seen.insert(key("live"), now);
+        state.by_socket.insert(key("live"), HashMap::new());
         // The attached socket is the oldest; unattached handshakes are newer.
         for i in 0..MAX_TRACKED_SOCKETS - 1 {
             let socket = format!("flood-{i}");
             state
                 .last_seen
-                .insert(socket.clone(), now + Duration::from_millis(i as u64 + 1));
-            state.by_socket.insert(socket, HashMap::new());
+                .insert(key(&socket), now + Duration::from_millis(i as u64 + 1));
+            state.by_socket.insert(key(&socket), HashMap::new());
         }
 
         let _ = state.reap(now + Duration::from_secs(1));
         assert!(
-            state.attached.contains("live") && state.by_socket.contains_key("live"),
+            state.attached.contains(&key("live")) && state.by_socket.contains_key(&key("live")),
             "a handshake flood must not evict an attached connection"
         );
         assert!(state.by_socket.len() < MAX_TRACKED_SOCKETS);
@@ -628,7 +666,7 @@ mod tests {
             membership("tenant-a", "presence-teams.7", "user-1"),
         );
         // Queue a leave so shutdown has stalled work to drain.
-        connections.release_socket("socket-a");
+        connections.release_socket(&key("socket-a"));
         let handle = cleanup.start().await.expect("cleanup starts");
 
         let started = tokio::time::Instant::now();
@@ -652,7 +690,7 @@ mod tests {
         connections.register("socket-b", tenant_b.clone());
         connections.register("socket-c", other_channel.clone());
 
-        assert_eq!(connections.release_socket("socket-a"), vec![tenant_a]);
+        assert_eq!(connections.release_socket(&key("socket-a")), vec![tenant_a]);
         assert_eq!(
             connections.connection_count(&tenant_b),
             1,
@@ -674,9 +712,12 @@ mod tests {
         connections.register("socket-a", membership.clone());
         connections.register("socket-b", membership.clone());
 
-        assert!(connections.release_socket("socket-a").is_empty());
+        assert!(connections.release_socket(&key("socket-a")).is_empty());
         assert_eq!(connections.connection_count(&membership), 1);
-        assert_eq!(connections.release_socket("socket-b"), vec![membership]);
+        assert_eq!(
+            connections.release_socket(&key("socket-b")),
+            vec![membership]
+        );
     }
 
     #[test]
@@ -686,7 +727,7 @@ mod tests {
         connections.register("socket-a", membership.clone());
 
         {
-            let _guard = PresenceReleaseGuard::new(Arc::clone(&connections), "socket-a");
+            let _guard = PresenceReleaseGuard::new(Arc::clone(&connections), key("socket-a"));
         }
 
         assert_eq!(connections.connection_count(&membership), 0);
@@ -712,7 +753,10 @@ mod tests {
 
         let (connections, receiver) = PresenceConnections::new(8);
         connections.register("socket-a", membership.clone());
-        assert_eq!(connections.release_socket("socket-a"), vec![membership]);
+        assert_eq!(
+            connections.release_socket(&key("socket-a")),
+            vec![membership]
+        );
 
         // Why: the release is queued before the service starts, so on the
         // current-thread test runtime the shutdown branch is guaranteed to run
@@ -803,7 +847,7 @@ mod tests {
         let service = PresenceCleanupService::new(receiver, presence.clone());
         let handle = service.start().await.expect("start cleanup");
 
-        assert!(connections.release_socket("socket-a").is_empty());
+        assert!(connections.release_socket(&key("socket-a")).is_empty());
         tokio::task::yield_now().await;
         assert_eq!(
             presence
@@ -815,7 +859,10 @@ mod tests {
             "the member must stay while another tab is connected"
         );
 
-        assert_eq!(connections.release_socket("socket-b"), vec![membership]);
+        assert_eq!(
+            connections.release_socket(&key("socket-b")),
+            vec![membership]
+        );
         tokio::time::timeout(Duration::from_secs(1), left_rx)
             .await
             .expect("leave signal timeout")
@@ -832,20 +879,48 @@ mod tests {
         );
         connections.register(
             "socket-a",
-            membership("tenant-a", "presence-teams.7", "user-2"),
+            membership("tenant-a", "presence-teams.8", "user-1"),
         );
 
         // HashMap iteration order is not stable, so the released list is only
         // asserted as a set.
-        let mut released = connections.release_socket("socket-a");
+        let mut released = connections.release_socket(&key("socket-a"));
         released.sort();
         assert_eq!(
             released,
             vec![
                 membership("tenant-a", "presence-teams.7", "user-1"),
-                membership("tenant-a", "presence-teams.7", "user-2"),
+                membership("tenant-a", "presence-teams.8", "user-1"),
             ]
         );
+    }
+
+    #[test]
+    fn cross_tenant_disconnect_cannot_evict_victim_presence() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let victim = membership("tenant-b", "presence-teams.7", "victim");
+        connections.register("shared-socket", victim.clone());
+
+        let attacker = ConnectionKey::new("tenant-a", "victim", "shared-socket");
+        assert!(
+            connections.release_socket(&attacker).is_empty(),
+            "another tenant must not release the victim's presence"
+        );
+        assert_eq!(connections.connection_count(&victim), 1);
+    }
+
+    #[test]
+    fn cross_user_same_tenant_disconnect_cannot_evict_victim_presence() {
+        let (connections, _receiver) = PresenceConnections::new(8);
+        let victim = membership("tenant-a", "presence-teams.7", "victim");
+        connections.register("shared-socket", victim.clone());
+
+        let attacker = ConnectionKey::new("tenant-a", "attacker", "shared-socket");
+        assert!(
+            connections.release_socket(&attacker).is_empty(),
+            "another subject must not release the victim's presence"
+        );
+        assert_eq!(connections.connection_count(&victim), 1);
     }
 
     #[test]

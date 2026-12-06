@@ -46,7 +46,7 @@ fn typed_env_with_invalid_secret_field_does_not_disclose_secret() {
         "secret was exposed in env validation error"
     );
     assert!(
-        msg.contains("[redacted]"),
+        msg.contains("[REDACTED]"),
         "error message should indicate redaction"
     );
 }
@@ -66,7 +66,7 @@ fn typed_env_with_invalid_credential_url_does_not_disclose_password() {
         "database password was exposed in env error"
     );
     assert!(
-        msg.contains("[redacted]"),
+        msg.contains("[REDACTED]"),
         "error message should indicate redacted URL password"
     );
 }
@@ -92,7 +92,7 @@ fn typed_config_with_invalid_secret_field_does_not_disclose_secret() {
         "secret token was exposed in config validation error"
     );
     assert!(
-        msg.contains("[redacted]"),
+        msg.contains("[REDACTED]"),
         "error message should indicate redaction"
     );
 }
@@ -115,7 +115,7 @@ fn typed_config_with_credential_url_does_not_disclose_password() {
         "mysql password was exposed in config error"
     );
     assert!(
-        msg.contains("[redacted]"),
+        msg.contains("[REDACTED]"),
         "error message should indicate redacted password"
     );
 }
@@ -133,7 +133,7 @@ fn non_secret_error_retains_diagnostic_clarity() {
         "non-secret error should retain input diagnostic"
     );
     assert!(
-        !msg.contains("[redacted]"),
+        !msg.contains("[REDACTED]"),
         "non-secret error should not be redacted"
     );
 }

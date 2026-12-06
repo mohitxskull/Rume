@@ -5792,6 +5792,7 @@ dependencies = [
  "redis",
  "rume",
  "rume-ai",
+ "secrecy",
  "serde",
  "serde_json",
  "sqlparser",
@@ -6012,6 +6013,7 @@ dependencies = [
 name = "rume-manifest"
 version = "0.1.0"
 dependencies = [
+ "rume-foundation",
  "serde",
  "serde_json",
  "thiserror",

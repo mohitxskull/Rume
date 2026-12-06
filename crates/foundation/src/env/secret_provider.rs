@@ -180,7 +180,7 @@ struct CachedEntry {
 impl fmt::Debug for CachedEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CachedEntry")
-            .field("value", &"[redacted]")
+            .field("value", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .finish()
     }

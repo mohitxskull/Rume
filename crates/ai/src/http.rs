@@ -73,7 +73,7 @@ impl McpToken {
 
 impl fmt::Debug for McpToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("McpToken([redacted])")
+        f.write_str("McpToken([REDACTED])")
     }
 }
 
@@ -246,26 +246,31 @@ async fn authenticate(
 ///
 /// A loopback-bound server must only see loopback `Host` values, and any
 /// `Origin` must be same-origin with the `Host` that reached us.
-fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
+/// Returns `true` when `Host`/`Origin` headers indicate a cross-origin or
+/// non-loopback browser request (DNS rebinding).
+///
+/// Shared by every loopback-bound local server (MCP HTTP transport and the CLI
+/// dev dashboard) so the guard has one implementation.
+pub fn cross_origin_rejected(headers: &HeaderMap, allow_remote: bool) -> bool {
     let host = match headers.get(header::HOST) {
         Some(value) => match value.to_str() {
             Ok(value) => Some(value),
             // Why: a non-UTF-8 Host is attacker-controlled and cannot be
             // compared safely; skipping the check would fail open.
-            Err(_) => return Some(StatusCode::FORBIDDEN.into_response()),
+            Err(_) => return true,
         },
         None => None,
     };
     let host_authority = host.and_then(parse_authority);
     if host.is_some() && host_authority.is_none() {
-        return Some(StatusCode::FORBIDDEN.into_response());
+        return true;
     }
-    if !state.allow_remote {
+    if !allow_remote {
         let Some(host_authority) = host_authority.as_ref() else {
-            return Some(StatusCode::FORBIDDEN.into_response());
+            return true;
         };
         if !is_loopback_authority(host_authority) {
-            return Some(StatusCode::FORBIDDEN.into_response());
+            return true;
         }
     }
     if let Some(host_authority) = host_authority.as_ref() {
@@ -273,19 +278,24 @@ fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Respons
         if let Some(origin) = origins.next() {
             if origins.next().is_some() {
                 // Why: multiple Origin values are ambiguous; never pick one.
-                return Some(StatusCode::FORBIDDEN.into_response());
+                return true;
             }
             let Ok(origin) = origin.to_str() else {
-                return Some(StatusCode::FORBIDDEN.into_response());
+                return true;
             };
-            if !origin_matches_authority(origin, host_authority, !state.allow_remote) {
-                return Some(StatusCode::FORBIDDEN.into_response());
+            if !origin_matches_authority(origin, host_authority, !allow_remote) {
+                return true;
             }
         }
     } else if headers.contains_key(header::ORIGIN) {
-        return Some(StatusCode::FORBIDDEN.into_response());
+        return true;
     }
-    None
+    false
+}
+
+fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
+    cross_origin_rejected(headers, state.allow_remote)
+        .then(|| StatusCode::FORBIDDEN.into_response())
 }
 
 /// Parses a `Host`/`Origin` authority, rejecting userinfo and malformed values.
@@ -562,7 +572,7 @@ mod tests {
     fn mcp_token_debug_never_exposes_the_secret() {
         let secret = "super-secret-bearer";
         let token = McpToken::new(secret).expect("valid token");
-        assert_eq!(format!("{token:?}"), "McpToken([redacted])");
+        assert_eq!(format!("{token:?}"), "McpToken([REDACTED])");
 
         let config = HttpTransportConfig::new(
             "127.0.0.1:9401".parse().expect("address"),

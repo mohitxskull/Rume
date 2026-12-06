@@ -1117,8 +1117,8 @@ mod tests {
             "error leaked second secret element"
         );
         assert!(
-            msg.contains("[redacted]"),
-            "error should contain [redacted]"
+            msg.contains("[REDACTED]"),
+            "error should contain [REDACTED]"
         );
 
         // Non-secret diagnostic text must be preserved.

@@ -20,33 +20,42 @@ fn toml_value_as_string(value: &toml::Value) -> Option<String> {
 /// ensuring multi-line RSA and PEM private keys, certificates, secret-keyed arrays,
 /// and credential URLs inside arrays are redacted in both human-readable and JSON modes.
 pub fn redact_toml_value(value: &mut toml::Value) {
+    redact_toml_at(value, "");
+}
+
+fn redact_toml_at(value: &mut toml::Value, path: &str) {
     match value {
         toml::Value::Table(table) => {
             for (key, val) in table.iter_mut() {
-                let key_is_secret = rume::env::is_secret_key(key);
+                let full_key = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                let key_is_secret = rume::env::is_secret_key(&full_key);
                 let scalar_redacted = toml_value_as_string(val)
-                    .map(|v| redact_value(key, &v) == "[redacted]")
+                    .map(|v| redact_value(&full_key, &v) == "[REDACTED]")
                     .unwrap_or(false);
                 if scalar_redacted {
-                    *val = toml::Value::String("[redacted]".to_string());
+                    *val = toml::Value::String("[REDACTED]".to_string());
                 } else if key_is_secret {
                     // Why: a secret-named key holding an array (e.g. `api_keys = ["sk_live_..."]`)
                     // or table must redact every nested scalar element rather than bypassing
                     // redaction because `toml_value_as_string` returns `None` for containers.
                     redact_all_scalars(val);
                 } else {
-                    redact_toml_value(val);
+                    redact_toml_at(val, &full_key);
                 }
             }
         }
         toml::Value::Array(items) => {
             for item in items.iter_mut() {
                 if let Some(s) = toml_value_as_string(item)
-                    && redact_value("", &s) == "[redacted]"
+                    && redact_value(path, &s) == "[REDACTED]"
                 {
-                    *item = toml::Value::String("[redacted]".to_string());
+                    *item = toml::Value::String("[REDACTED]".to_string());
                 } else {
-                    redact_toml_value(item);
+                    redact_toml_at(item, path);
                 }
             }
         }
@@ -67,7 +76,7 @@ fn redact_all_scalars(value: &mut toml::Value) {
             }
         }
         _ => {
-            *value = toml::Value::String("[redacted]".to_string());
+            *value = toml::Value::String("[REDACTED]".to_string());
         }
     }
 }
@@ -137,8 +146,8 @@ MIIEogIBAAKCAQEA0+abc...
         let formatted = toml::to_string_pretty(&val).unwrap();
         assert!(!formatted.contains("BEGIN RSA PRIVATE KEY"));
         assert!(!formatted.contains("secretpass"));
-        assert!(formatted.contains("private_key = \"[redacted]\""));
-        assert!(formatted.contains("database_url = \"[redacted]\""));
+        assert!(formatted.contains("private_key = \"[REDACTED]\""));
+        assert!(formatted.contains("database_url = \"[REDACTED]\""));
         assert!(formatted.contains("safe_setting = \"hello world\""));
     }
 }

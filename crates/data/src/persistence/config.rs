@@ -128,7 +128,7 @@ mod tests {
     fn database_config_debug_redacts_url_credentials() {
         let cfg = DatabaseConfig::new("postgres://admin:super_secret_pw@db.internal:5432/app");
         let dbg = format!("{cfg:?}");
-        assert!(dbg.contains("[redacted]"));
+        assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super_secret_pw"));
     }
 }

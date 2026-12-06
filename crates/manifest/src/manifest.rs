@@ -222,6 +222,17 @@ impl Manifest {
         }
 
         ensure_unique(self.config.iter().map(|e| e.key.as_str()), "config key")?;
+        for entry in &self.config {
+            if entry.secret && entry.default.is_some() {
+                return Err(ManifestError::Invalid {
+                    field: "config[].default",
+                    reason: format!(
+                        "secret config entry '{}' must not carry a default value",
+                        entry.key
+                    ),
+                });
+            }
+        }
         ensure_unique(self.tasks.iter().map(|e| e.name.as_str()), "task")?;
         ensure_unique(self.jobs.iter().map(|e| e.name.as_str()), "job")?;
         ensure_unique(self.events.iter().map(|e| e.r#type.as_str()), "event")?;
@@ -522,6 +533,24 @@ mod tests {
             .capability("graphql")
             .build()
             .expect("valid")
+    }
+
+    #[test]
+    fn manifest_validate_rejects_secret_entry_with_default_value() {
+        let result = ManifestBuilder::new(ProjectInfo::new("test-app"))
+            .config(
+                ConfigEntry::new("database.password")
+                    .secret()
+                    .with_default("hunter2"),
+            )
+            .build();
+        assert!(matches!(
+            result,
+            Err(ManifestError::Invalid {
+                field: "config[].default",
+                ..
+            })
+        ));
     }
 
     #[test]

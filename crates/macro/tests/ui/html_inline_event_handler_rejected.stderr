@@ -1,0 +1,5 @@
+error: inline event handler attribute `onclick` is not allowed in html!
+ --> tests/ui/html_inline_event_handler_rejected.rs:5:29
+  |
+5 |     let _ = html! { <button onclick=(handler)>"click"</button> };
+  |                             ^^^^^^^

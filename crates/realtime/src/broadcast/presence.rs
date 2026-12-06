@@ -37,7 +37,7 @@ mod connections;
 mod sql;
 
 pub use connections::{
-    DEFAULT_PRESENCE_LEAVE_CAPACITY, PresenceCleanupService, PresenceConnections,
+    ConnectionKey, DEFAULT_PRESENCE_LEAVE_CAPACITY, PresenceCleanupService, PresenceConnections,
     PresenceMembership, PresenceReleaseGuard,
 };
 pub use sql::{RUME_PRESENCE_MIGRATION_ID, SqlPresenceStore, migrations, presence_migration};

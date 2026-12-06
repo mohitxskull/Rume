@@ -1,5 +1,6 @@
 //! Navigation primitives: breadcrumbs and skip links.
 
+use rume_views::html::is_safe_href;
 use rume_views::{Html, html};
 
 use crate::IntoContent;
@@ -80,40 +81,6 @@ impl Breadcrumb {
             </nav>
         }
     }
-}
-
-/// Whether `href` is a relative path/anchor or an allowlisted absolute scheme.
-///
-/// Control characters and whitespace are ignored when deciding, matching how
-/// browsers normalize URLs before executing them.
-fn is_safe_href(href: &str) -> bool {
-    let normalized: String = href
-        .chars()
-        .filter(|ch| !ch.is_ascii_control() && !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if normalized.is_empty() {
-        return false;
-    }
-    if normalized.starts_with("http://")
-        || normalized.starts_with("https://")
-        || normalized.starts_with("mailto:")
-    {
-        return true;
-    }
-    // Relative URLs and fragments; `//host` is protocol-relative (not relative).
-    // Browsers treat `\` like `/` in http(s) URLs, so `/\host` and `\\host` are
-    // protocol-relative open redirects too.
-    if normalized.starts_with("//") || normalized.starts_with("/\\") || normalized.starts_with('\\')
-    {
-        return false;
-    }
-    normalized.starts_with('/')
-        || normalized.starts_with("./")
-        || normalized.starts_with("../")
-        || normalized.starts_with('#')
-        || normalized.starts_with('?')
-        || !normalized.contains(':')
 }
 
 /// A skip link that jumps keyboard users to the main content.

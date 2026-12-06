@@ -4,51 +4,102 @@
 //! redacting sensitive values for display, so secrets never leak into CLI
 //! output, logs, or error responses.
 
+/// Placeholder substituted for every redacted value.
+pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Segments that always denote a credential.
+const SENSITIVE_SEGMENTS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearer",
+    "jwt",
+    "pem",
+    "passphrase",
+    "pass",
+    "pwd",
+    "cred",
+    "key",
+];
+
+/// Segments that make a `*_URL` key credential-bearing.
+const URL_SCHEME_SEGMENTS: &[&str] = &[
+    "database",
+    "db",
+    "mysql",
+    "postgres",
+    "postgresql",
+    "redis",
+    "nats",
+    "rabbitmq",
+    "amqp",
+    "mongo",
+    "mongodb",
+    "sql",
+];
+
+/// Splits a key into lowercase segments on `_`, `-`, `.`, and camelCase.
+fn key_segments(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut previous: Option<char> = None;
+    for ch in key.chars() {
+        if matches!(ch, '_' | '-' | '.' | ' ' | '/') {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            previous = None;
+            continue;
+        }
+        if ch.is_uppercase()
+            && previous.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+            && !current.is_empty()
+        {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        previous = Some(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 /// Heuristic: is this key likely to hold a secret?
 ///
-/// Covers common secret suffixes/prefixes (`SECRET`, `PASSWORD`, `TOKEN`,
-/// `_KEY`, `_PASS`, `_PWD`, `_CRED`, `_PRIVATE_KEY`, `STRIPE_*`, etc.).
-///
-/// Why: The original heuristic only matched `SECRET`/`PASSWORD`/`TOKEN`/`_KEY`,
-/// so keys like `APP_PASS`, `STRIPE_SECRET_KEY`, or `DB_PWD` would print
-/// plaintext. We err on the side of redacting too much rather than too little.
-///
-/// Revisit if: the heuristic proves too broad or too narrow for real-world
-/// key names.
+/// Segment-aware: `SESSION_TTL` is not secret, while `SESSION_ID`,
+/// `SESSION_SECRET`, `client_secret`, `db_password`, `stripe_api_key`, `JWT_*`,
+/// `*_PEM`, and credential-bearing `*_URL` keys are.
 pub fn is_secret_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-
-    // Broad substring matches (covers keys with the word anywhere).
-    if upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-        || upper.contains("TOKEN")
-        || upper.contains("APIKEY")
-        || upper.contains("AUTHORIZATION")
-        || upper.contains("BEARER")
-        || upper.contains("SESSION_ID")
-        || upper.contains("SESSION")
-        || upper.contains("_PASS")
-        || upper.contains("_PWD")
-        || upper.contains("_CRED")
-        || upper.contains("_KEY")
+    let segments = key_segments(key);
+    if segments.is_empty() {
+        return false;
+    }
+    if segments
+        .iter()
+        .any(|s| SENSITIVE_SEGMENTS.contains(&s.as_str()))
     {
         return true;
     }
-
-    // Exact matches for standalone names.
-    upper == "KEY"
-        || upper == "SECRET"
-        || upper == "PASSWORD"
-        || upper == "PASS"
-        || upper == "PWD"
-        || upper == "TOKEN"
-        || upper == "APIKEY"
-        || upper == "AUTHORIZATION"
-        || upper == "BEARER"
-        || upper == "SESSION"
-        || upper == "SESSION_ID"
-        || upper.starts_with("STRIPE_")
-        || upper.starts_with("PRIVATE_KEY")
+    let has = |needle: &str| segments.iter().any(|s| s == needle);
+    if has("session") && (has("id") || has("cookie") || has("secret") || has("key")) {
+        return true;
+    }
+    if has("url")
+        && segments
+            .iter()
+            .any(|s| URL_SCHEME_SEGMENTS.contains(&s.as_str()))
+    {
+        return true;
+    }
+    // A bare `STRIPE_*` credential (e.g. `STRIPE_SK`) is still a secret.
+    has("stripe") && segments.len() > 1
 }
 
 /// Heuristic: does this value look like a URL (or list of URLs) containing credentials?
@@ -80,7 +131,7 @@ pub fn value_looks_sensitive(value: &str) -> bool {
 /// does not match the secret heuristics.
 pub fn redact_value(key: &str, value: &str) -> String {
     if is_secret_key(key) || value_looks_sensitive(value) {
-        "[redacted]".to_string()
+        REDACTED_PLACEHOLDER.to_string()
     } else {
         value.to_string()
     }
@@ -115,11 +166,11 @@ pub fn redact_credential_urls_in_text(text: &str) -> String {
                 if let Some(colon_pos) = user_info.find(':') {
                     let user = &user_info[..colon_pos];
                     out.push_str(user);
-                    out.push_str(":[redacted]");
+                    out.push_str(":[REDACTED]");
                 } else {
                     // Why: single-segment userinfo without `:` (e.g. `https://ghp_secret@github.com`)
                     // is commonly a bearer/API token and must be redacted as well (`RC-22`).
-                    out.push_str("[redacted]");
+                    out.push_str(REDACTED_PLACEHOLDER);
                 }
                 out.push_str(host_and_rest);
                 rest = &rest[end_authority..];
@@ -217,12 +268,12 @@ fn redact_secret_field_lines(text: &str) -> String {
                 let closing = find_closing_quote(out.as_bytes(), quote_content_start);
                 match closing {
                     Some(end) => {
-                        out.replace_range(quote_content_start..end, "[redacted]");
-                        cursor = quote_content_start + "[redacted]".len() + 1;
+                        out.replace_range(quote_content_start..end, REDACTED_PLACEHOLDER);
+                        cursor = quote_content_start + REDACTED_PLACEHOLDER.len() + 1;
                     }
                     None => {
                         // Unclosed quote on a secret field line: redact through end of text.
-                        out.replace_range(quote_content_start..out.len(), "[redacted]");
+                        out.replace_range(quote_content_start..out.len(), REDACTED_PLACEHOLDER);
                         return out;
                     }
                 }
@@ -255,8 +306,10 @@ pub fn redact_diagnostic_text(text: &str, known_secrets: &[&str]) -> String {
 
     // 1. Redact all explicitly known secret values
     for secret in known_secrets {
-        if !secret.trim().is_empty() {
-            result = result.replace(*secret, "[redacted]");
+        // Why: short values (a TTL of `1`, a port) would corrupt unrelated
+        // tokens (`u16` -> `u[REDACTED]6`) without protecting anything.
+        if secret.trim().len() >= 4 {
+            result = result.replace(*secret, REDACTED_PLACEHOLDER);
         }
     }
 
@@ -274,10 +327,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_ttl_is_not_classified_as_secret() {
+        assert!(!is_secret_key("SESSION_TTL"));
+        assert!(!is_secret_key("TOKENIZER_MODEL"));
+        assert!(is_secret_key("SESSION_ID"));
+        assert!(is_secret_key("SESSION_SECRET"));
+        assert!(is_secret_key("SESSION_COOKIE_SECRET"));
+    }
+
+    #[test]
+    fn classifies_credential_keys_and_their_segments() {
+        for key in [
+            "client_secret",
+            "db_password",
+            "auth_token",
+            "stripe_api_key",
+            "APP_KEY",
+            "DATABASE_URL",
+            "MYSQL_URL",
+            "REDIS_URL",
+            "NATS_URL",
+            "RABBITMQ_URL",
+            "JWT_SIGNING",
+            "TLS_PEM",
+            "VAULT_PASSPHRASE",
+            "APP_PASS",
+            "DB_PWD",
+            "APP_CRED",
+            "AUTHORIZATION",
+            "BEARER",
+        ] {
+            assert!(is_secret_key(key), "{key} must be secret");
+        }
+        assert!(!is_secret_key("BASE_URL"));
+        assert!(!is_secret_key("HOST"));
+    }
+
+    #[test]
+    fn diagnostic_redaction_preserves_u16() {
+        let text = "failed to parse u16 from TTL=1";
+        assert_eq!(
+            redact_diagnostic_text(text, &["1"]),
+            "failed to parse u16 from TTL=1"
+        );
+        assert!(
+            redact_diagnostic_text("token=super-secret", &["super-secret"])
+                .contains(REDACTED_PLACEHOLDER)
+        );
+    }
+
+    #[test]
     fn redacts_secret_keys() {
-        assert_eq!(redact_value("APP_KEY", "secret"), "[redacted]");
-        assert_eq!(redact_value("PASSWORD", "x"), "[redacted]");
-        assert_eq!(redact_value("API_TOKEN", "x"), "[redacted]");
+        assert_eq!(redact_value("APP_KEY", "secret"), REDACTED_PLACEHOLDER);
+        assert_eq!(redact_value("PASSWORD", "x"), REDACTED_PLACEHOLDER);
+        assert_eq!(redact_value("API_TOKEN", "x"), REDACTED_PLACEHOLDER);
         assert_eq!(redact_value("HOST", "localhost"), "localhost");
     }
 
@@ -285,11 +388,12 @@ mod tests {
     fn redacts_credential_urls() {
         assert_eq!(
             redact_value("DATABASE_URL", "postgres://user:pass@host/db"),
-            "[redacted]"
+            REDACTED_PLACEHOLDER
         );
+        // Credential-bearing URL keys are always redacted, even without userinfo.
         assert_eq!(
             redact_value("DATABASE_URL", "postgres://host/db"),
-            "postgres://host/db"
+            REDACTED_PLACEHOLDER
         );
     }
 
@@ -306,15 +410,18 @@ mod tests {
     fn redact_value_redacts_secret_keys() {
         // S-m1: broadened detection must catch keys the old heuristic missed.
         // These must be redacted, not printed as plaintext.
-        assert_eq!(redact_value("APP_PASS", "s3cret"), "[redacted]");
-        assert_eq!(redact_value("DB_PWD", "s3cret"), "[redacted]");
+        assert_eq!(redact_value("APP_PASS", "s3cret"), REDACTED_PLACEHOLDER);
+        assert_eq!(redact_value("DB_PWD", "s3cret"), REDACTED_PLACEHOLDER);
         assert_eq!(
             redact_value("STRIPE_SECRET_KEY", "sk_live_xxx"),
-            "[redacted]"
+            REDACTED_PLACEHOLDER
         );
-        assert_eq!(redact_value("APP_CRED", "s3cret"), "[redacted]");
-        assert_eq!(redact_value("MY_SECRET_VALUE", "s3cret"), "[redacted]");
-        assert_eq!(redact_value("ACCESS_TOKEN", "tok123"), "[redacted]");
+        assert_eq!(redact_value("APP_CRED", "s3cret"), REDACTED_PLACEHOLDER);
+        assert_eq!(
+            redact_value("MY_SECRET_VALUE", "s3cret"),
+            REDACTED_PLACEHOLDER
+        );
+        assert_eq!(redact_value("ACCESS_TOKEN", "tok123"), REDACTED_PLACEHOLDER);
         // Non-secret keys must not be redacted.
         assert_eq!(redact_value("HOST", "localhost"), "localhost");
         assert_eq!(redact_value("PORT", "3000"), "3000");
@@ -326,15 +433,15 @@ mod tests {
         // secret key.
         assert_eq!(
             redact_value("DATABASE_URL", "postgres://admin:password@localhost/db"),
-            "[redacted]"
+            REDACTED_PLACEHOLDER
         );
         assert_eq!(
-            redact_value("DATABASE_URL", "postgres://localhost/db"),
+            redact_value("ENDPOINT", "postgres://localhost/db"),
             "postgres://localhost/db"
         );
         assert_eq!(
             redact_value("NOT_A_SECRET_KEY", "postgres://admin:password@localhost/db"),
-            "[redacted]"
+            REDACTED_PLACEHOLDER
         );
     }
 
@@ -342,7 +449,7 @@ mod tests {
     fn redact_diagnostic_text_redacts_known_secrets() {
         let msg = "failed to parse: token 'super_secret_xyz' is invalid";
         let redacted = redact_diagnostic_text(msg, &["super_secret_xyz"]);
-        assert_eq!(redacted, "failed to parse: token '[redacted]' is invalid");
+        assert_eq!(redacted, "failed to parse: token '[REDACTED]' is invalid");
     }
 
     #[test]
@@ -351,7 +458,7 @@ mod tests {
         let redacted = redact_diagnostic_text(msg, &[]);
         assert_eq!(
             redacted,
-            "error: cannot connect to postgres://admin:[redacted]@localhost:5432/mydb"
+            "error: cannot connect to postgres://admin:[REDACTED]@localhost:5432/mydb"
         );
     }
 
@@ -361,7 +468,7 @@ mod tests {
         let redacted = redact_diagnostic_text(msg, &[]);
         assert_eq!(
             redacted,
-            "api_key: invalid type: string \"[redacted]\", expected u32"
+            "api_key: invalid type: string \"[REDACTED]\", expected u32"
         );
     }
 
@@ -378,7 +485,7 @@ mod tests {
         let redacted = redact_diagnostic_text(msg, &[]);
         assert_eq!(
             redacted,
-            "api_key: invalid type: string \"[redacted]\", expected u32"
+            "api_key: invalid type: string \"[REDACTED]\", expected u32"
         );
         assert!(!redacted.contains("leaked_tail"));
     }
@@ -391,7 +498,7 @@ mod tests {
         assert!(!redacted.contains("MIIEvQIBADAN"));
         assert!(!redacted.contains("END PRIVATE KEY"));
         assert!(
-            redacted.contains("private_key: invalid type: string \"[redacted]\", expected u32")
+            redacted.contains("private_key: invalid type: string \"[REDACTED]\", expected u32")
         );
         assert!(redacted.contains("port: invalid type: string \"abc\", expected u16"));
     }
@@ -400,11 +507,11 @@ mod tests {
     fn redact_credential_urls_redacts_bare_userinfo_without_colon() {
         let url = "https://ghp_secret_token_123@github.com/org/repo.git";
         assert!(value_looks_sensitive(url));
-        assert_eq!(redact_value("REPO_URL", url), "[redacted]");
+        assert_eq!(redact_value("REPO_URL", url), REDACTED_PLACEHOLDER);
         let redacted = redact_credential_urls_in_text(&format!("clone failed: {url}"));
         assert_eq!(
             redacted,
-            "clone failed: https://[redacted]@github.com/org/repo.git"
+            "clone failed: https://[REDACTED]@github.com/org/repo.git"
         );
         assert!(!redacted.contains("ghp_secret_token_123"));
     }
@@ -413,10 +520,10 @@ mod tests {
     fn value_looks_sensitive_detects_credentials_in_non_first_url() {
         let multi = "https://public.example.com,https://u:secret@priv.example.com";
         assert!(value_looks_sensitive(multi));
-        assert_eq!(redact_value("ENDPOINTS", multi), "[redacted]");
+        assert_eq!(redact_value("ENDPOINTS", multi), REDACTED_PLACEHOLDER);
         assert_eq!(
             redact_credential_urls_in_text(multi),
-            "https://public.example.com,https://u:[redacted]@priv.example.com"
+            "https://public.example.com,https://u:[REDACTED]@priv.example.com"
         );
     }
 

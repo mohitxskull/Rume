@@ -237,7 +237,18 @@ fn parse_children(input: ParseStream, tag: &str, tag_span: Span) -> syn::Result<
             return Ok(children);
         }
 
-        children.push(parse_node(input)?);
+        let node = parse_node(input)?;
+        if matches!(tag.to_ascii_lowercase().as_str(), "script" | "style")
+            && matches!(node, Node::Interpolation(_))
+        {
+            return Err(syn::Error::new(
+                tag_span,
+                format!(
+                    "dynamic interpolation inside <{tag}> is not allowed; use an external asset or a JSON data attribute"
+                ),
+            ));
+        }
+        children.push(node);
     }
 }
 
@@ -378,6 +389,15 @@ fn validate_tag_name(name: &str, span: Span) -> syn::Result<()> {
 }
 
 fn validate_attribute_name(name: &str, span: Span) -> syn::Result<()> {
+    // Why: inline event handlers execute attacker-controlled JavaScript when
+    // any interpolated value reaches them; Rume views must use external assets
+    // or declarative attributes instead.
+    if name.len() > 2 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on") {
+        return Err(syn::Error::new(
+            span,
+            format!("inline event handler attribute `{name}` is not allowed in html!"),
+        ));
+    }
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
@@ -462,12 +482,19 @@ fn expand_attribute(attr: &Attribute, out: &Ident, body: &mut TokenStream2) {
                 });
             }
             Some(AttributeValue::Expression(expr)) => {
-                let prefix = format!(" {name}=\"");
-                body.extend(quote! {
-                    #out.raw(#prefix);
-                    #out.attr(&(#expr));
-                    #out.raw("\"");
-                });
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "href" | "action" | "src" | "formaction"
+                ) {
+                    body.extend(quote! { #out.url_attr(#name, &(#expr)); });
+                } else {
+                    let prefix = format!(" {name}=\"");
+                    body.extend(quote! {
+                        #out.raw(#prefix);
+                        #out.attr(&(#expr));
+                        #out.raw("\"");
+                    });
+                }
             }
         },
         AttributeKind::Conditional {

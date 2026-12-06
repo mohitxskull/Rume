@@ -18,6 +18,7 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -34,7 +35,7 @@ pub struct DashboardConfig {
     /// Address of the running application's HTTP server.
     pub app_addr: SocketAddr,
     /// Bearer token accepted by the app's dev endpoints.
-    pub token: String,
+    pub token: SecretString,
     /// Child process log ring.
     pub logs: LogBuffer,
 }
@@ -80,6 +81,7 @@ pub async fn start(bind: SocketAddr, config: DashboardConfig) -> Result<Dashboar
         .route("/", get(index))
         .route("/api/logs", get(logs))
         .fallback(proxy)
+        .layer(axum::middleware::from_fn(cross_origin_guard))
         .with_state(config);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -98,8 +100,60 @@ pub async fn start(bind: SocketAddr, config: DashboardConfig) -> Result<Dashboar
     })
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn cross_origin_guard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if rume_ai::cross_origin_rejected(request.headers(), false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )],
+        Html(INDEX_HTML),
+    )
+}
+
+/// Percent-decodes a path, returning `None` on malformed escapes or non-UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = input.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validates the proxied `/api/...` path after percent-decoding.
+fn safe_api_rest(path: &str) -> Option<String> {
+    let rest = if path == "/api" {
+        ""
+    } else {
+        path.strip_prefix("/api/")?
+    };
+    let decoded = percent_decode(rest)?;
+    if decoded.contains("..")
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(decoded)
 }
 
 async fn logs(State(config): State<DashboardConfig>) -> impl IntoResponse {
@@ -121,21 +175,26 @@ async fn proxy(State(config): State<DashboardConfig>, request: axum::extract::Re
     }
 
     let path = request.uri().path();
-    let Some(rest) = path.strip_prefix("/api") else {
+    if !(path == "/api" || path.starts_with("/api/")) {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    if rest.contains("..") {
-        return StatusCode::BAD_REQUEST.into_response();
     }
+    let Some(rest) = safe_api_rest(path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let rest = rest.as_str();
 
     let query = request
         .uri()
         .query()
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
-    let target = format!("/_rume/dev{rest}{query}");
+    let target = if rest.is_empty() {
+        format!("/_rume/dev{query}")
+    } else {
+        format!("/_rume/dev/{rest}{query}")
+    };
 
-    match proxy_get(config.app_addr, &config.token, &target).await {
+    match proxy_get(config.app_addr, config.token.expose_secret(), &target).await {
         Ok((status, content_type, body)) => {
             let mut response = Response::new(axum::body::Body::from(body));
             *response.status_mut() = status;
@@ -308,7 +367,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("addr"),
             DashboardConfig {
                 app_addr: "127.0.0.1:1".parse().expect("addr"),
-                token: "dev-token".to_string(),
+                token: "dev-token".to_string().into(),
                 logs,
             },
         )
@@ -368,7 +427,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("addr"),
             DashboardConfig {
                 app_addr: upstream_addr,
-                token: "dev-token".to_string(),
+                token: "dev-token".to_string().into(),
                 logs: LogBuffer::new(8),
             },
         )
@@ -386,13 +445,66 @@ mod tests {
         dashboard.shutdown().await;
     }
 
+    async fn raw_request(addr: SocketAddr, request: &str) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.expect("read");
+        parse_http_response(&bytes).expect("response").0.as_u16()
+    }
+
+    #[tokio::test]
+    async fn rejects_dns_rebinding_hosts_duplicate_origins_and_encoded_traversal() {
+        let config = DashboardConfig {
+            app_addr: "127.0.0.1:1".parse().expect("addr"),
+            token: "super-secret-token".to_string().into(),
+            logs: LogBuffer::new(8),
+        };
+        assert!(
+            !format!("{config:?}").contains("super-secret-token"),
+            "Debug must never expose the bearer token"
+        );
+
+        let dashboard = start("127.0.0.1:0".parse().expect("addr"), config)
+            .await
+            .expect("dashboard starts");
+        let addr = dashboard.addr;
+
+        // DNS rebinding: a browser-visible non-loopback Host.
+        let evil_host = "GET /api/logs HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n";
+        assert_eq!(raw_request(addr, evil_host).await, 403);
+
+        // Cross-origin browser request.
+        let cross_origin = format!(
+            "GET /api/logs HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://evil.com\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_request(addr, &cross_origin).await, 403);
+
+        // Duplicate Origin values are ambiguous.
+        let duplicate_origin = format!(
+            "GET /api/logs HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nOrigin: http://evil.com\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_request(addr, &duplicate_origin).await, 403);
+
+        // Percent-encoded traversal.
+        let encoded =
+            format!("GET /api/%2e%2e/secret HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        assert_eq!(raw_request(addr, &encoded).await, 400);
+
+        // `/apifoo` must not become `/_rume/devfoo`.
+        let (status, _) = raw_get(addr, "/apifoo").await;
+        assert_eq!(status, 404);
+
+        dashboard.shutdown().await;
+    }
+
     #[tokio::test]
     async fn proxy_rejects_traversal_and_non_get() {
         let dashboard = start(
             "127.0.0.1:0".parse().expect("addr"),
             DashboardConfig {
                 app_addr: "127.0.0.1:1".parse().expect("addr"),
-                token: "dev-token".to_string(),
+                token: "dev-token".to_string().into(),
                 logs: LogBuffer::new(8),
             },
         )
@@ -404,7 +516,13 @@ mod tests {
 
         let mut stream = TcpStream::connect(dashboard.addr).await.expect("connect");
         stream
-            .write_all(b"POST /api/info HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                format!(
+                    "POST /api/info HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    dashboard.addr
+                )
+                .as_bytes(),
+            )
             .await
             .expect("write");
         let mut bytes = Vec::new();

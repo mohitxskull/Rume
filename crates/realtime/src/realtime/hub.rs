@@ -136,8 +136,9 @@ pub struct RealtimeEvent {
     ///
     /// This is delivery routing metadata only: it is never used for
     /// authorization. WebSocket and SSE connections compare it with their own
-    /// socket ID and skip matching events.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// socket ID and skip matching events. Never serialized to clients: the
+    /// exclusion target is server-side routing state, not wire data.
+    #[serde(default, skip_serializing)]
     pub socket_id: Option<String>,
 }
 
@@ -731,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn outbound_ws_event_json_omits_socket_id() {
+        let event = RealtimeEvent::new("e", serde_json::json!({ "x": 1 })).except_socket("tab-a");
+        let value = serde_json::to_value(&event).expect("serialize");
+        assert!(
+            value.get("socket_id").is_none(),
+            "socket_id must never be serialized to clients"
+        );
+    }
+
+    #[test]
+    fn sender_exclusion_still_skips_originating_socket() {
+        let event = RealtimeEvent::new("e", serde_json::json!({})).except_socket("tab-a");
+        assert!(event.is_excluded_for("tab-a"));
+        assert!(!event.is_excluded_for("tab-b"));
+    }
+
+    #[test]
     fn realtime_event_routing_metadata_is_additive_on_the_wire() {
         let plain = RealtimeEvent::new("e", serde_json::json!({ "x": 1 }));
         let value = serde_json::to_value(&plain).expect("serialize");
@@ -741,9 +759,20 @@ mod tests {
 
         let excluded = plain.except_socket("tab-a");
         let value = serde_json::to_value(&excluded).expect("serialize");
-        assert_eq!(value["socket_id"], "tab-a");
-        let decoded: RealtimeEvent = serde_json::from_value(value).expect("deserialize");
-        assert_eq!(decoded, excluded);
+        assert!(
+            value.get("socket_id").is_none(),
+            "socket_id is server-side routing state and must never reach the wire"
+        );
+        assert!(excluded.is_excluded_for("tab-a"));
+
+        // Internal pub/sub envelopes may still carry the field on deserialize.
+        let internal = serde_json::json!({
+            "event": "e",
+            "data": { "x": 1 },
+            "socket_id": "tab-a"
+        });
+        let decoded: RealtimeEvent = serde_json::from_value(internal).expect("deserialize");
+        assert_eq!(decoded.socket_id.as_deref(), Some("tab-a"));
     }
 
     #[tokio::test]

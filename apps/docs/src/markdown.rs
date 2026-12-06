@@ -528,15 +528,9 @@ fn safe_url(raw: &str) -> Option<String> {
     if url.is_empty() {
         return None;
     }
-    let lower = url.to_ascii_lowercase();
-    let allowed = lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || url.starts_with('#')
-        || url.starts_with('/')
-        || url.starts_with("./")
-        || url.starts_with("../");
-    allowed.then(|| url.to_string())
+    // Why: one audited URL policy for docs, views, and html!; the old local
+    // allowlist accepted protocol-relative `//evil.com` as a path.
+    rume_foundation::util::html::is_safe_href(url).then(|| url.to_string())
 }
 
 fn push_escaped(out: &mut String, chars: &[char]) {
@@ -547,6 +541,17 @@ fn push_escaped(out: &mut String, chars: &[char]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_reject_protocol_relative_and_executable_schemes() {
+        let html = render_markdown(
+            "[a](//evil.com) [b](javascript:alert(1)) [c](/\\evil.com) [d](https://ok.example)\n",
+        );
+        assert!(!html.contains("href=\"//evil.com\""), "{html}");
+        assert!(!html.contains("href=\"javascript:"), "{html}");
+        assert!(!html.contains("href=\"/\\evil.com\""), "{html}");
+        assert!(html.contains("href=\"https://ok.example\""), "{html}");
+    }
 
     #[test]
     fn renders_headings_paragraphs_lists_and_code() {

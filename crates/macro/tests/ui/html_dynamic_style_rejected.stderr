@@ -1,0 +1,5 @@
+error: dynamic interpolation inside <style> is not allowed; use an external asset or a JSON data attribute
+ --> tests/ui/html_dynamic_style_rejected.rs:5:22
+  |
+5 |     let _ = html! { <style>{ css }</style> };
+  |                      ^^^^^

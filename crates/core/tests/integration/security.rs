@@ -161,7 +161,7 @@ async fn test_csrf_protection_lifecycle() {
     let res = test_app.request(get_req).await;
     assert_eq!(res.status(), StatusCode::OK);
 
-    // 2. Mutating POST without tokens fails with 403 CSRF_TOKEN_MISSING
+    // 2. Mutating POST without any identity or anonymous binding fails closed
     let post_req = Request::builder()
         .method(Method::POST)
         .uri("/data")
@@ -170,13 +170,26 @@ async fn test_csrf_protection_lifecycle() {
     let res = test_app.request(post_req).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    assert_eq!(body["code"], "CSRF_BINDING_MISSING");
+
+    // 3. Mutating POST with a browser binding but no tokens -> CSRF_TOKEN_MISSING
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("/data")
+        .header("cookie", "__rume_csrf_anon=browser")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = test_app.request(post_req).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
     assert_eq!(body["code"], "CSRF_TOKEN_MISSING");
 
-    // 3. Mutating POST with token in header but missing in cookie
+    // 4. Mutating POST with token in header but missing in cookie
     let post_req = Request::builder()
         .method(Method::POST)
         .uri("/data")
         .header("x-csrf-token", "token-12345")
+        .header("cookie", "__rume_csrf_anon=browser")
         .body(axum::body::Body::empty())
         .unwrap();
     let res = test_app.request(post_req).await;
@@ -184,12 +197,15 @@ async fn test_csrf_protection_lifecycle() {
     let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
     assert_eq!(body["code"], "CSRF_TOKEN_MISSING");
 
-    // 4. Mutating POST with mismatching tokens fails with 403 CSRF_TOKEN_MISMATCH
+    // 5. Mutating POST with mismatching tokens fails with 403 CSRF_TOKEN_MISMATCH
     let post_req = Request::builder()
         .method(Method::POST)
         .uri("/data")
         .header("x-csrf-token", "token-correct")
-        .header("cookie", "csrf_token=token-incorrect")
+        .header(
+            "cookie",
+            "__rume_csrf_anon=browser; csrf_token=token-incorrect",
+        )
         .body(axum::body::Body::empty())
         .unwrap();
     let res = test_app.request(post_req).await;
@@ -197,19 +213,22 @@ async fn test_csrf_protection_lifecycle() {
     let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
     assert_eq!(body["code"], "CSRF_TOKEN_MISMATCH");
 
-    // 5. Mutating POST with matching tokens succeeds
+    // 6. Mutating POST with matching tokens succeeds
     let post_req = Request::builder()
         .method(Method::POST)
         .uri("/data")
         .header("x-csrf-token", "secret-token-xyz")
-        .header("cookie", "theme=dark; csrf_token=secret-token-xyz; lang=en")
+        .header(
+            "cookie",
+            "__rume_csrf_anon=browser; theme=dark; csrf_token=secret-token-xyz; lang=en",
+        )
         .body(axum::body::Body::empty())
         .unwrap();
     let res = test_app.request(post_req).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(TestApp::body_text(res).await, "updated");
 
-    // 6. Exempt path succeeds on POST without any CSRF tokens
+    // 7. Exempt path succeeds on POST without any CSRF tokens
     let webhook_req = Request::builder()
         .method(Method::POST)
         .uri("/api/webhook")
@@ -243,16 +262,34 @@ async fn test_csrf_signed_tokens_and_cookie_tossing_protection() {
         .unwrap();
     let res = test_app.request(get_req).await;
     assert_eq!(res.status(), StatusCode::OK);
-    let set_cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap();
-    assert!(set_cookie.contains("csrf_token="));
-    assert!(set_cookie.contains("SameSite=Strict"));
+    let set_cookies: Vec<&str> = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    let csrf_cookie = set_cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("csrf_token="))
+        .expect("csrf cookie injected");
+    let anon_cookie = set_cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("__rume_csrf_anon="))
+        .expect("anonymous binding injected");
+    assert!(csrf_cookie.contains("SameSite=Strict"));
 
-    // Extract the signed token from the cookie
-    let token = set_cookie
+    // Extract the signed token and anonymous browser binding.
+    let token = csrf_cookie
         .split(';')
         .next()
         .unwrap()
         .strip_prefix("csrf_token=")
+        .unwrap();
+    let anon = anon_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__rume_csrf_anon=")
         .unwrap();
 
     // 2. Submitting with valid signed token in both header and cookie succeeds
@@ -260,7 +297,10 @@ async fn test_csrf_signed_tokens_and_cookie_tossing_protection() {
         .method(Method::POST)
         .uri("/submit")
         .header("x-csrf-token", token)
-        .header("cookie", format!("csrf_token={token}"))
+        .header(
+            "cookie",
+            format!("__rume_csrf_anon={anon}; csrf_token={token}"),
+        )
         .body(axum::body::Body::empty())
         .unwrap();
     let res = test_app.request(post_req).await;
@@ -272,7 +312,10 @@ async fn test_csrf_signed_tokens_and_cookie_tossing_protection() {
         .method(Method::POST)
         .uri("/submit")
         .header("x-csrf-token", "attacker_injected_nonce")
-        .header("cookie", "csrf_token=attacker_injected_nonce")
+        .header(
+            "cookie",
+            format!("__rume_csrf_anon={anon}; csrf_token=attacker_injected_nonce"),
+        )
         .body(axum::body::Body::empty())
         .unwrap();
     let res = test_app.request(tossed_req).await;
@@ -358,7 +401,7 @@ async fn test_csrf_split_cookie_headers() {
         .with_header("x-csrf-token")
         .with_cookie("csrf_token");
 
-    let token = csrf_config.generate_token();
+    let token = csrf_config.generate_token_for_session("anon:browser");
 
     let app = Router::new()
         .route("/data", post(|| async { "updated" }))
@@ -371,7 +414,7 @@ async fn test_csrf_split_cookie_headers() {
         .method(Method::POST)
         .uri("/data")
         .header("x-csrf-token", &token)
-        .header("cookie", "session=xyz")
+        .header("cookie", "__rume_csrf_anon=browser; session=xyz")
         .header("cookie", format!("csrf_token={token}"))
         .body(axum::body::Body::empty())
         .unwrap();

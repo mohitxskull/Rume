@@ -7,6 +7,8 @@ use rume_security::auth::{AuthUser, Session, SignedTokenClaims, TokenSigner};
 use rume_security::tenant::Tenant;
 use std::collections::BTreeMap;
 
+use crate::broadcast::channel::Channel;
+use crate::broadcast::registry::{BroadcastAuthContext, ChannelAuthorization, ChannelRegistry};
 use crate::realtime::hub::{RealtimeError, RealtimeHub};
 
 const REALTIME_TICKET_PURPOSE: &str = "realtime";
@@ -33,6 +35,8 @@ pub struct RealtimeTicket {
     pub tenant_id: String,
     /// Optional room restriction.
     pub room: Option<String>,
+    /// Optional server-issued socket bound to the ticket.
+    pub socket_id: Option<String>,
     /// Expiration timestamp (UNIX epoch seconds).
     pub expires_at: u64,
 }
@@ -59,6 +63,22 @@ impl RealtimeTicketSigner {
         room: Option<String>,
         ttl_secs: u64,
     ) -> Result<String, RealtimeError> {
+        self.issue_with_socket_id(subject, tenant_id, room, None, ttl_secs)
+    }
+
+    /// Issues a signed ticket that also binds a server-issued socket ID.
+    ///
+    /// Why: presence ownership must never be claimable by a raw client query
+    /// parameter. Only a value the server generated at `/broadcasting/auth` and
+    /// signed into this ticket may attach/release presence memberships.
+    pub fn issue_with_socket_id(
+        &self,
+        subject: impl Into<String>,
+        tenant_id: impl Into<String>,
+        room: Option<String>,
+        socket_id: Option<String>,
+        ttl_secs: u64,
+    ) -> Result<String, RealtimeError> {
         let tenant_id = tenant_id.into();
         RealtimeHub::validate_segment("tenant_id", &tenant_id)?;
         let now = now_epoch_secs();
@@ -67,6 +87,10 @@ impl RealtimeTicketSigner {
         if let Some(r) = room {
             RealtimeHub::validate_segment("room", &r)?;
             metadata.insert("room".to_string(), r);
+        }
+        if let Some(socket_id) = socket_id {
+            validate_socket_id(&socket_id)?;
+            metadata.insert("socket_id".to_string(), socket_id);
         }
 
         let claims = SignedTokenClaims {
@@ -95,10 +119,12 @@ impl RealtimeTicketSigner {
             .cloned()
             .ok_or_else(|| RealtimeError::Unauthorized("ticket missing tenant_id".to_string()))?;
         let room = claims.metadata.get("room").cloned();
+        let socket_id = claims.metadata.get("socket_id").cloned();
         Ok(RealtimeTicket {
             subject: claims.subject,
             tenant_id,
             room,
+            socket_id,
             expires_at: claims.expires_at,
         })
     }
@@ -113,6 +139,8 @@ pub struct RealtimeAuth {
     pub tenant_id: String,
     /// Optional room restriction from a scoped ticket.
     pub room: Option<String>,
+    /// Server-issued socket ID bound into a signed ticket, if any.
+    pub socket_id: Option<String>,
 }
 
 impl RealtimeAuth {
@@ -126,6 +154,50 @@ impl RealtimeAuth {
             )));
         }
         Ok(())
+    }
+}
+
+/// Returns `true` for channels that require explicit subscription authorization.
+pub fn is_protected_room(room: &str) -> bool {
+    room.starts_with("private-") || room.starts_with("presence-")
+}
+
+/// Single choke-point authorizing a WebSocket/SSE room subscription.
+///
+/// Public rooms keep the existing tenant + optional ticket-room checks. For
+/// `private-*` and `presence-*` rooms an unscoped identity is denied unless a
+/// mounted [`ChannelRegistry`] approves it or the ticket itself is scoped to this
+/// exact room. Fail closed: a missing registry is a denial, never a bypass.
+pub async fn authorize_room_connection(
+    auth: &RealtimeAuth,
+    room: &str,
+    registry: Option<&ChannelRegistry<BroadcastAuthContext>>,
+) -> Result<(), RealtimeError> {
+    auth.authorize_room(room)?;
+    if !is_protected_room(room) {
+        return Ok(());
+    }
+    if auth.room.as_deref() == Some(room) {
+        return Ok(());
+    }
+    let Some(registry) = registry else {
+        return Err(RealtimeError::Forbidden(format!(
+            "room {room:?} requires a scoped ticket or channel registry approval"
+        )));
+    };
+    let channel = Channel::parse_wire_name(room)
+        .map_err(|_| RealtimeError::Forbidden(format!("invalid protected room {room:?}")))?;
+    match registry
+        .authorize(&channel, BroadcastAuthContext::from(auth.clone()))
+        .await
+    {
+        Ok(ChannelAuthorization::Denied) => Err(RealtimeError::Forbidden(format!(
+            "channel registry denied access to {room:?}"
+        ))),
+        Ok(_) => Ok(()),
+        Err(_) => Err(RealtimeError::Forbidden(format!(
+            "channel registry could not authorize {room:?}"
+        ))),
     }
 }
 
@@ -252,6 +324,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 subject: ticket.subject,
                 tenant_id: ticket.tenant_id,
                 room: ticket.room,
+                socket_id: ticket.socket_id,
             });
         }
 
@@ -264,6 +337,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 subject: user.id.clone(),
                 tenant_id,
                 room: None,
+                socket_id: None,
             });
         }
 
@@ -279,6 +353,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
                 subject: session.user_id.clone(),
                 tenant_id,
                 room: None,
+                socket_id: None,
             });
         }
 

@@ -410,7 +410,7 @@ async fn config_resource_never_exposes_secret_values() {
         .expect("text");
     assert!(!text.contains("hunter2"));
     assert!(!text.contains("sk_live_secret"));
-    assert!(text.contains("[redacted]"));
+    assert!(text.contains("[REDACTED]"));
     assert!(text.contains("demo"));
     assert!(text.contains("database.url"));
 }

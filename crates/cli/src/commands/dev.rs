@@ -163,7 +163,7 @@ pub async fn run(
             ui_addr,
             DashboardConfig {
                 app_addr,
-                token: dev_token.clone(),
+                token: dev_token.clone().into(),
                 logs: log_buffer.clone(),
             },
         )

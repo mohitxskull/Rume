@@ -1333,6 +1333,113 @@ mod xmldsig_and_async_replay_tests {
     }
 
     #[test]
+    fn rejects_relative_file_reference_uri_before_verification() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_rel_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+
+        for target in ["Cargo.toml", "definitely-not-a-real-file.txt"] {
+            let tampered = signed_xml
+                .replace("URI=\"#_a_rel_1\"", &format!("URI=\"{target}\""))
+                .replace("ID=\"_a_rel_1\"", &format!("ID=\"{target}\""));
+
+            let parse_err = SamlParser::parse_signed(&tampered, &verifier)
+                .expect_err("relative Reference URI must be rejected before verification");
+            let direct_err = verifier
+                .verify_assertion_signature(&tampered, target, &tampered)
+                .expect_err("direct verifier must reject relative Reference URI");
+
+            for err in [parse_err, direct_err] {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("same-document") || msg.contains("NCName"),
+                    "unexpected error for {target}: {msg}"
+                );
+                assert!(!msg.contains("No such file"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_xslt_transform_before_verification() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_xslt_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        let tampered = signed_xml.replace(
+            "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+            "http://www.w3.org/TR/1999/REC-xslt-19991116",
+        );
+
+        let err = verifier
+            .verify_assertion_signature(&tampered, "_a_xslt_1", &tampered)
+            .expect_err("XSLT transform must be rejected");
+        assert!(err.to_string().contains("Transform"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_signature_elements() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_many_sigs",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        let extra = "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"/>".repeat(4);
+        let tampered =
+            signed_xml.replacen("</saml:Assertion>", &format!("{extra}</saml:Assertion>"), 1);
+
+        let err = verifier
+            .verify_assertion_signature(&tampered, "_a_many_sigs", &tampered)
+            .expect_err("more than MAX_SIGNATURES must be rejected");
+        assert!(err.to_string().contains("too many <ds:Signature>"), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_ncname_assertion_id() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_ncname_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+
+        for invalid in ["../etc/passwd", "a/b"] {
+            let tampered = signed_xml
+                .replace("URI=\"#_a_ncname_1\"", &format!("URI=\"#{invalid}\""))
+                .replace("ID=\"_a_ncname_1\"", &format!("ID=\"{invalid}\""));
+            let err = verifier
+                .verify_assertion_signature(&tampered, invalid, &tampered)
+                .expect_err("non-NCName Assertion ID must be rejected");
+            assert!(
+                err.to_string().contains("NCName") || err.to_string().contains("same-document"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn xmldsig_verifier_accepts_valid_rsa_sha256_enveloped_assertion() {
         let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
         let signed_xml = build_signed_saml_response(

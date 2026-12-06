@@ -12,6 +12,22 @@ use super::verify::{SamlError, SamlSignatureVerifier};
 
 const SAML2_ASSERTION_NS: &str = saml_rs::constants::namespace::ASSERTION;
 
+/// Why: a bounded XML NCName is the only shape a SAML ID / same-document
+/// reference fragment may take. Anything else (a path, a URL, whitespace) is
+/// either a signature-wrapping attempt or a bergshamra relative-URI file read.
+const MAX_SIGNATURES: usize = 4;
+const MAX_REFERENCES_PER_SIGNATURE: usize = 4;
+
+pub(super) fn is_valid_xml_ncname(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 256 {
+        return false;
+    }
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_rest = |b: u8| is_start(b) || b.is_ascii_digit() || b == b'.' || b == b'-';
+    is_start(bytes[0]) && bytes[1..].iter().all(|&b| is_rest(b))
+}
+
 /// Cryptographic XML-DSig verifier backed by `bergshamra` (`rustcrypto`) and pinned X.509 certs.
 #[derive(Debug, Clone)]
 pub struct XmlDsigSamlVerifier {
@@ -74,6 +90,11 @@ impl SamlSignatureVerifier for XmlDsigSamlVerifier {
                 "assertion ID must not be empty".into(),
             ));
         }
+        if !is_valid_xml_ncname(assertion_id) {
+            return Err(SamlError::SignatureWrappingDetected(format!(
+                "Assertion ID '{assertion_id}' is not a valid XML NCName"
+            )));
+        }
 
         reject_doctype(raw_xml)?;
 
@@ -81,6 +102,13 @@ impl SamlSignatureVerifier for XmlDsigSamlVerifier {
             .map_err(|e| SamlError::Malformed(format!("invalid XML document: {e}")))?;
 
         reject_duplicate_ids(&doc)?;
+
+        // Why: all structural checks run *before* `DsigContext`/`verify_all_document_with_source`.
+        // In bergshamra, a relative `Reference URI` triggers `std::fs::read` against the
+        // working directory and an attacker-chosen XSLT transform executes pre-auth, so a
+        // signature must never reach the cryptographic verifier until its references and
+        // transforms are proven same-document and allow-listed.
+        validate_signature_structure(&doc)?;
 
         let mut keys_manager = KeysManager::new();
         for der in &self.trusted_der_certs {
@@ -202,6 +230,72 @@ fn is_target_assertion(doc: &Document<'_>, node: NodeId, assertion_id: &str) -> 
     el.name.local_name.as_ref() == "Assertion"
         && el.name.namespace_uri.as_deref() == Some(SAML2_ASSERTION_NS)
         && el.get_attribute("ID") == Some(assertion_id)
+}
+
+fn validate_signature_structure(doc: &Document<'_>) -> Result<(), SamlError> {
+    let signatures: Vec<NodeId> = doc
+        .descendants(doc.root())
+        .into_iter()
+        .filter(|&node| {
+            doc.element(node).is_some_and(|el| {
+                el.name.namespace_uri.as_deref() == Some(ns::DSIG)
+                    && el.name.local_name.as_ref() == "Signature"
+            })
+        })
+        .collect();
+
+    if signatures.is_empty() {
+        return Err(SamlError::InvalidSignature(
+            "no <ds:Signature> element found".into(),
+        ));
+    }
+    if signatures.len() > MAX_SIGNATURES {
+        return Err(SamlError::SignatureWrappingDetected(format!(
+            "too many <ds:Signature> elements: {} > {MAX_SIGNATURES}",
+            signatures.len()
+        )));
+    }
+
+    for sig in signatures {
+        validate_signature_algorithms(doc, sig).map_err(SamlError::InvalidSignature)?;
+
+        let signed_info = find_dsig_child(doc, sig, "SignedInfo").ok_or_else(|| {
+            SamlError::InvalidSignature("missing <ds:SignedInfo> in <ds:Signature>".into())
+        })?;
+        let mut references = 0usize;
+        for child in doc.children(signed_info) {
+            let Some(el) = doc.element(child) else {
+                continue;
+            };
+            if el.name.namespace_uri.as_deref() != Some(ns::DSIG)
+                || el.name.local_name.as_ref() != "Reference"
+            {
+                continue;
+            }
+            references += 1;
+            if references > MAX_REFERENCES_PER_SIGNATURE {
+                return Err(SamlError::SignatureWrappingDetected(format!(
+                    "too many <ds:Reference> elements in one signature: > {MAX_REFERENCES_PER_SIGNATURE}"
+                )));
+            }
+            let uri = el.get_attribute("URI").ok_or_else(|| {
+                SamlError::InvalidSignature(
+                    "<ds:Reference> without URI is not a same-document reference".into(),
+                )
+            })?;
+            let Some(fragment) = uri.strip_prefix('#') else {
+                return Err(SamlError::InvalidSignature(format!(
+                    "<ds:Reference URI='{uri}'> is not a same-document fragment reference"
+                )));
+            };
+            if !is_valid_xml_ncname(fragment) {
+                return Err(SamlError::SignatureWrappingDetected(format!(
+                    "<ds:Reference URI='{uri}'> does not name a valid XML NCName"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_signature_algorithms(doc: &Document<'_>, sig_node: NodeId) -> Result<(), String> {

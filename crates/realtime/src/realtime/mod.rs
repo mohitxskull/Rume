@@ -28,6 +28,7 @@ mod tests {
 
     use super::*;
     use crate::broadcast::presence::{PresenceConnections, PresenceMembership};
+    use crate::broadcast::registry::{BroadcastAuthContext, ChannelAuthorization, ChannelRegistry};
 
     const TEST_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 
@@ -49,6 +50,14 @@ mod tests {
             Some(connections) => router.layer(Extension(connections)),
             None => router,
         }
+    }
+
+    fn build_test_router_with_registry(
+        hub: RealtimeHub,
+        signer: RealtimeTicketSigner,
+        registry: ChannelRegistry<BroadcastAuthContext>,
+    ) -> Router {
+        build_test_router(hub, signer).layer(Extension(Arc::new(registry)))
     }
 
     async fn spawn_test_server(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -363,7 +372,9 @@ mod tests {
     async fn ws_disconnect_releases_presence_connections() {
         let hub = RealtimeHub::new(RealtimeConfig::default());
         let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
-        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let ticket = signer
+            .issue_with_socket_id("user-1", "acme", None, Some("tab-ws".into()), 60)
+            .expect("ticket");
         let (connections, mut receiver) = PresenceConnections::new(8);
         let membership = PresenceMembership::new("acme", "presence-teams.7", "user-1");
         connections.register("tab-ws", membership.clone());
@@ -387,6 +398,137 @@ mod tests {
             .expect("ws disconnect release");
         assert_eq!(released, membership);
         assert_eq!(connections.connection_count(&membership), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_private_room_without_channel_registry_or_scoped_ticket() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let status =
+            match TestWsClient::connect(addr, &format!("/ws/private-orders.42?ticket={ticket}"))
+                .await
+            {
+                Err(status) => status,
+                Ok(_) => panic!("unscoped ticket must not join a private room"),
+            };
+        assert_eq!(status, 403);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_presence_room_with_unscoped_ticket() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let status =
+            match TestWsClient::connect(addr, &format!("/ws/presence-teams.7?ticket={ticket}"))
+                .await
+            {
+                Err(status) => status,
+                Ok(_) => panic!("unscoped ticket must not join a presence room"),
+            };
+        assert_eq!(status, 403);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_private_and_presence_rooms_without_authorization() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+        let client = reqwest::Client::new();
+
+        for room in ["private-orders.42", "presence-teams.7"] {
+            let response = client
+                .get(format!("http://{addr}/sse/{room}?ticket={ticket}"))
+                .send()
+                .await
+                .expect("sse request");
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "SSE must reject unprotected {room}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_and_sse_allow_private_room_with_matching_scoped_ticket_or_registry_approval() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let scoped = signer
+            .issue("user-1", "acme", Some("private-orders.42".into()), 60)
+            .expect("scoped ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer.clone())).await;
+        let client = reqwest::Client::new();
+
+        let ws = TestWsClient::connect(addr, &format!("/ws/private-orders.42?ticket={scoped}"))
+            .await
+            .expect("scoped ticket joins its room");
+        drop(ws);
+        let sse = client
+            .get(format!(
+                "http://{addr}/sse/private-orders.42?ticket={scoped}"
+            ))
+            .send()
+            .await
+            .expect("sse request");
+        assert_eq!(sse.status(), reqwest::StatusCode::OK);
+        server.abort();
+
+        // Registry approval also authorizes an otherwise unscoped identity.
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let unscoped = signer.issue("user-1", "acme", None, 60).expect("ticket");
+        let registry = ChannelRegistry::new()
+            .private(
+                "orders.{order}",
+                |params, _ctx: BroadcastAuthContext| async move {
+                    if params.get("order") == Some("42") {
+                        ChannelAuthorization::Allowed
+                    } else {
+                        ChannelAuthorization::Denied
+                    }
+                },
+            )
+            .expect("private pattern");
+        let (addr, server) =
+            spawn_test_server(build_test_router_with_registry(hub, signer, registry)).await;
+        let ws = TestWsClient::connect(addr, &format!("/ws/private-orders.42?ticket={unscoped}"))
+            .await
+            .expect("registry approval joins the room");
+        drop(ws);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_scoped_ticket_for_different_room() {
+        let hub = RealtimeHub::new(RealtimeConfig::default());
+        let signer = RealtimeTicketSigner::new(TEST_SECRET).expect("signer");
+        let ticket = signer
+            .issue("user-1", "acme", Some("private-orders.42".into()), 60)
+            .expect("ticket");
+        let (addr, server) = spawn_test_server(build_test_router(hub, signer)).await;
+
+        let status =
+            match TestWsClient::connect(addr, &format!("/ws/private-orders.99?ticket={ticket}"))
+                .await
+            {
+                Err(status) => status,
+                Ok(_) => panic!("a room-scoped ticket must not join another room"),
+            };
+        assert_eq!(status, 403);
 
         server.abort();
     }

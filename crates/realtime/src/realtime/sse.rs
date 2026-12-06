@@ -9,8 +9,9 @@ use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use futures_util::stream::Stream;
 
-use crate::broadcast::presence::{PresenceConnections, PresenceReleaseGuard};
-use crate::realtime::auth::{RealtimeAuth, SocketId};
+use crate::broadcast::presence::{ConnectionKey, PresenceConnections, PresenceReleaseGuard};
+use crate::broadcast::registry::{BroadcastAuthContext, ChannelRegistry};
+use crate::realtime::auth::{RealtimeAuth, SocketId, authorize_room_connection};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv};
 
 /// Axum handler streaming tenant-scoped room events over Server-Sent Events.
@@ -22,18 +23,31 @@ pub async fn sse_handler(
     auth: RealtimeAuth,
     socket_id: SocketId,
     presence: Option<Extension<Arc<PresenceConnections>>>,
+    registry: Option<Extension<Arc<ChannelRegistry<BroadcastAuthContext>>>>,
     Path(room): Path<String>,
     Extension(hub): Extension<RealtimeHub>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, RealtimeError> {
-    auth.authorize_room(&room)?;
+    authorize_room_connection(
+        &auth,
+        &room,
+        registry
+            .as_ref()
+            .map(|Extension(registry)| registry.as_ref()),
+    )
+    .await?;
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     let guard = hub.track_connection();
     let keepalive_interval = hub.config().heartbeat_interval();
-    let tenant_id = auth.tenant_id;
     let socket_id = socket_id.into_socket_id();
-    let presence_guard = presence.map(|Extension(connections)| {
-        connections.attach(&socket_id);
-        PresenceReleaseGuard::new(connections, socket_id.clone())
+    let presence_key = auth
+        .socket_id
+        .as_deref()
+        .map(|socket_id| ConnectionKey::new(&auth.tenant_id, &auth.subject, socket_id));
+    let tenant_id = auth.tenant_id;
+    let presence_guard = presence.and_then(|Extension(connections)| {
+        let key = presence_key?;
+        connections.attach(key.clone());
+        Some(PresenceReleaseGuard::new(connections, key))
     });
 
     let stream = futures_util::stream::unfold(

@@ -1046,6 +1046,9 @@ fn layout(
     let description = description.unwrap_or("Documentation for the Rume Rust web framework.");
     let versions = version_selector(site, current_version, slug);
     let body = ViewHtml::raw(body);
+    // Why: html! rejects dynamic interpolation inside <style>; the theme is a
+    // compile-time asset, so wrap it as a trusted fragment instead.
+    let styles = ViewHtml::raw(format!("<style>{CSS}</style>"));
 
     let document = html! {
         <html lang="en">
@@ -1054,7 +1057,7 @@ fn layout(
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>{ &title }</title>
                 <meta name="description" content=(description)>
-                <style>{ ViewHtml::raw(CSS) }</style>
+                { styles }
             </head>
             <body>
                 <a class="skip" href="#main">"Skip to content"</a>

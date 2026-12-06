@@ -13,7 +13,7 @@ use crate::broadcast::presence::{
     PresenceConnections, PresenceError, PresenceMembership, PresenceStore,
 };
 use crate::broadcast::registry::{ChannelAuthorization, ChannelRegistry, Member};
-use crate::realtime::auth::{RealtimeAuth, SocketId};
+use crate::realtime::auth::{RealtimeAuth, RealtimeTicketSigner};
 
 /// Default path of the broadcasting authorization endpoint.
 pub const DEFAULT_BROADCASTING_AUTH_PATH: &str = "/broadcasting/auth";
@@ -33,14 +33,23 @@ pub struct BroadcastAuthResponse {
     /// Presence member, returned only for authorized presence subscriptions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member: Option<Member>,
+    /// Server-issued socket ID bound into `ticket`, when a signer is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_id: Option<String>,
+    /// Short-lived, room-scoped realtime ticket for the WebSocket/SSE upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
 }
+
+/// Lifetime of a room-scoped ticket minted by the authorization endpoint.
+const BROADCAST_TICKET_TTL_SECS: u64 = 300;
 
 /// Authorizes a channel subscription and returns the presence member when applicable.
 ///
 /// When a [`PresenceStore`] is attached as an axum `Extension`, an authorized
 /// presence member is joined before the response is returned. When an
 /// `Arc<PresenceConnections>` extension is also present and the request carries
-/// a validated [`SocketId`], the socket is recorded as owning that membership so
+/// a validated `SocketId`, the socket is recorded as owning that membership so
 /// the WebSocket/SSE transport can leave presence on disconnect. Requests
 /// without a socket ID are not tracked and rely on heartbeat expiry. Guests are
 /// rejected by [`RealtimeAuth`] with `401 Unauthorized`. Invalid channel names
@@ -50,7 +59,7 @@ pub async fn broadcasting_auth_handler<Ctx>(
     Extension(registry): Extension<ChannelRegistry<Ctx>>,
     presence: Option<Extension<Arc<dyn PresenceStore>>>,
     presence_connections: Option<Extension<Arc<PresenceConnections>>>,
-    socket_id: SocketId,
+    signer: Option<Extension<RealtimeTicketSigner>>,
     auth: RealtimeAuth,
     Json(request): Json<BroadcastAuthRequest>,
 ) -> Result<Json<BroadcastAuthResponse>, BroadcastError>
@@ -60,6 +69,12 @@ where
     let channel = Channel::parse_wire_name(&request.channel_name)?;
     let tenant_id = auth.tenant_id.clone();
     let subject = auth.subject.clone();
+    // Why: the socket ID is generated here, never accepted from the client, so
+    // presence ownership cannot be claimed by guessing another tab's ID.
+    let signer = signer.map(|Extension(signer)| signer);
+    let server_socket_id = signer
+        .is_some()
+        .then(|| rume_foundation::id::uuid_v4().to_string());
     let authorization = registry.authorize(&channel, Ctx::from(auth)).await?;
 
     let member = match (channel.kind(), authorization) {
@@ -81,7 +96,7 @@ where
                     .map_err(|err| presence_auth_error(err, &channel))?;
             }
             if let (Some(Extension(connections)), Some(socket_id)) =
-                (presence_connections, socket_id.as_deref())
+                (presence_connections, server_socket_id.as_deref())
             {
                 connections.register(
                     socket_id,
@@ -103,9 +118,27 @@ where
         (_, _) => None,
     };
 
+    let wire_name = channel.wire_name();
+    let ticket = match (signer, server_socket_id.as_deref()) {
+        (Some(signer), Some(socket_id)) => Some(
+            signer
+                .issue_with_socket_id(
+                    subject,
+                    tenant_id,
+                    Some(wire_name.clone()),
+                    Some(socket_id.to_string()),
+                    BROADCAST_TICKET_TTL_SECS,
+                )
+                .map_err(|_| BroadcastError::Denied)?,
+        ),
+        _ => None,
+    };
+
     Ok(Json(BroadcastAuthResponse {
-        channel_name: channel.wire_name(),
+        channel_name: wire_name,
         member,
+        socket_id: server_socket_id,
+        ticket,
     }))
 }
 
@@ -228,11 +261,17 @@ mod tests {
         router_with_user().layer(Extension(store))
     }
 
+    fn test_signer() -> RealtimeTicketSigner {
+        RealtimeTicketSigner::new(b"0123456789abcdef0123456789abcdef").expect("signer")
+    }
+
     fn router_with_presence_and_connections(
         store: Arc<dyn PresenceStore>,
         connections: Arc<PresenceConnections>,
     ) -> Router {
-        router_with_presence(store).layer(Extension(connections))
+        router_with_presence(store)
+            .layer(Extension(connections))
+            .layer(Extension(test_signer()))
     }
 
     async fn post_json(router: Router, uri: &str, body: &str) -> Response {
@@ -325,6 +364,17 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let server_socket = body["socket_id"].as_str().expect("server socket id");
+        assert_ne!(
+            server_socket, "tab-a",
+            "client-supplied socket ids must never own presence"
+        );
+        let ticket = test_signer()
+            .verify(body["ticket"].as_str().expect("ticket"))
+            .expect("verify ticket");
+        assert_eq!(ticket.socket_id.as_deref(), Some(server_socket));
+        assert_eq!(ticket.room.as_deref(), Some("presence-teams.7"));
         assert_eq!(
             connections.connection_count(&PresenceMembership::new(
                 "tenant-a",
@@ -336,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_socket_id_does_not_track_presence() {
+    async fn missing_client_socket_id_still_gets_a_server_issued_socket() {
         let store = Arc::new(InMemoryPresenceStore::default());
         let (connections, _receiver) = PresenceConnections::new(8);
         let response = post_json(
@@ -346,10 +396,19 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(
+            body["socket_id"].is_string(),
+            "the server always issues the socket id"
+        );
+        assert!(
+            body["ticket"].is_string(),
+            "the socket id is bound into a signed ticket"
+        );
         assert_eq!(
             connections.tracked_memberships(),
-            0,
-            "without a socket id there is no connection to release; heartbeat expiry is the fallback"
+            1,
+            "the server-issued socket owns the presence membership"
         );
         assert_eq!(
             store

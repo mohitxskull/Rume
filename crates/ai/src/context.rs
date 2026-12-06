@@ -255,9 +255,10 @@ mod tests {
     #[test]
     fn context_never_renders_config_values() {
         let manifest = ManifestBuilder::new(ProjectInfo::new("demo"))
+            // Why: a secret entry may not carry a default (manifest validation),
+            // and context rendering must never print config values anyway.
             .config(
                 ConfigEntry::new("database.url")
-                    .secret()
                     .with_default("postgres://user:hunter2@localhost/db"),
             )
             .config(ConfigEntry::new("app.name").with_default("demo"))

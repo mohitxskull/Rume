@@ -8,8 +8,9 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Path, WebSocketUpgrade};
 use axum::response::Response;
 
-use crate::broadcast::presence::{PresenceConnections, PresenceReleaseGuard};
-use crate::realtime::auth::{RealtimeAuth, SocketId};
+use crate::broadcast::presence::{ConnectionKey, PresenceConnections, PresenceReleaseGuard};
+use crate::broadcast::registry::{BroadcastAuthContext, ChannelRegistry};
+use crate::realtime::auth::{RealtimeAuth, SocketId, authorize_room_connection};
 use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv, RealtimeSubscription};
 
 /// Axum handler upgrading a request to a tenant-scoped WebSocket room stream.
@@ -17,18 +18,35 @@ use crate::realtime::hub::{RealtimeError, RealtimeHub, RealtimeRecv, RealtimeSub
 /// When an `Arc<PresenceConnections>` extension is installed, the socket's
 /// presence memberships are released when the WebSocket ends. A request without
 /// a socket ID is not tracked and relies on presence heartbeat expiry.
+// Why: an axum handler's parameters are extractors, not a callable API; grouping
+// them into a struct would hide which extractors run in which order.
+#[allow(clippy::too_many_arguments)]
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth: RealtimeAuth,
     socket_id: SocketId,
     presence: Option<Extension<Arc<PresenceConnections>>>,
+    registry: Option<Extension<Arc<ChannelRegistry<BroadcastAuthContext>>>>,
     Path(room): Path<String>,
     Extension(hub): Extension<RealtimeHub>,
 ) -> Result<Response, RealtimeError> {
-    auth.authorize_room(&room)?;
+    authorize_room_connection(
+        &auth,
+        &room,
+        registry
+            .as_ref()
+            .map(|Extension(registry)| registry.as_ref()),
+    )
+    .await?;
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     let max_size = hub.config().max_message_size();
     let presence = presence.map(|Extension(connections)| connections);
+    // Why: only a server-issued, signed socket ID may own presence. The raw
+    // query/header socket ID below stays delivery-exclusion metadata.
+    let presence_key = auth
+        .socket_id
+        .as_deref()
+        .map(|socket_id| ConnectionKey::new(&auth.tenant_id, &auth.subject, socket_id));
 
     Ok(ws.max_message_size(max_size).on_upgrade(move |socket| {
         handle_ws_socket(
@@ -39,6 +57,7 @@ pub async fn ws_handler(
             room,
             socket_id.into_socket_id(),
             presence,
+            presence_key,
         )
     }))
 }
@@ -56,6 +75,7 @@ async fn send_with_timeout(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_socket(
     mut socket: WebSocket,
     hub: RealtimeHub,
@@ -64,14 +84,16 @@ async fn handle_ws_socket(
     room: String,
     socket_id: String,
     presence: Option<Arc<PresenceConnections>>,
+    presence_key: Option<ConnectionKey>,
 ) {
     let _conn_guard = hub.track_connection();
     // Why: release on drop, not at the end of the loop. An aborted or panicked
     // WS task would otherwise leak an attached socket that `reap()` exempts
     // from both TTL and capacity eviction forever.
-    let _presence_guard = presence.as_ref().map(|connections| {
-        connections.attach(&socket_id);
-        PresenceReleaseGuard::new(Arc::clone(connections), socket_id.clone())
+    let _presence_guard = presence.as_ref().and_then(|connections| {
+        let key = presence_key?;
+        connections.attach(key.clone());
+        Some(PresenceReleaseGuard::new(Arc::clone(connections), key))
     });
     let hb_interval = hub.config().heartbeat_interval();
     let hb_timeout = hub.config().heartbeat_timeout();

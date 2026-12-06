@@ -93,7 +93,7 @@ pub fn run(key: &str, json: bool) {
 /// secret-looking key is still redacted and flagged.
 fn describe_entry(key: &str, entry: Option<Option<&str>>) -> Result<(String, bool), String> {
     match entry {
-        Some(None) => Ok(("[redacted]".to_string(), true)),
+        Some(None) => Ok(("[REDACTED]".to_string(), true)),
         Some(Some(value)) => Ok((redact_value(key, value), is_secret_key(key))),
         None => Err(format!("environment variable '{key}' is not defined")),
     }
@@ -107,7 +107,7 @@ mod tests {
     fn secret_entries_never_expose_plaintext() {
         assert_eq!(
             describe_entry("DB_PASSWORD", Some(None)),
-            Ok(("[redacted]".to_string(), true))
+            Ok(("[REDACTED]".to_string(), true))
         );
     }
 

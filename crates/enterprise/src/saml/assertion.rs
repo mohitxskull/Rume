@@ -1,4 +1,5 @@
 use super::verify::{SamlError, SamlSignatureVerifier};
+use super::xmldsig::is_valid_xml_ncname;
 use chrono::{DateTime, Utc};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -418,8 +419,23 @@ impl SamlParser {
                         if in_signed_info {
                             for (k, v) in &parsed_attrs {
                                 if k == "URI" {
-                                    let ref_id = v.strip_prefix('#').unwrap_or(v);
-                                    signature_references.push(ref_id.to_string());
+                                    // Why: only a same-document `#NCName` fragment is a valid
+                                    // signed reference. A bare relative path makes bergshamra
+                                    // read files from the process working directory pre-auth.
+                                    match v.strip_prefix('#') {
+                                        Some(ref_id) if is_valid_xml_ncname(ref_id) => {
+                                            signature_references.push(ref_id.to_string());
+                                        }
+                                        _ if signed_mode => {
+                                            return Err(SamlError::SignatureWrappingDetected(
+                                                format!(
+                                                    "ds:Reference URI '{v}' is not a same-document NCName fragment"
+                                                ),
+                                            ));
+                                        }
+                                        _ => signature_references
+                                            .push(v.strip_prefix('#').unwrap_or(v).to_string()),
+                                    }
                                 }
                             }
                         }
@@ -795,6 +811,11 @@ impl SamlParser {
                     "signed Assertion is missing a non-empty ID attribute".into(),
                 ));
             };
+            if !is_valid_xml_ncname(bound_assertion_id) {
+                return Err(SamlError::SignatureWrappingDetected(format!(
+                    "signed Assertion ID '{bound_assertion_id}' is not a valid XML NCName"
+                )));
+            }
             if signature_references.is_empty() {
                 return Err(SamlError::SignatureWrappingDetected(
                     "signed SAML payload is missing ds:Signature/ds:SignedInfo/ds:Reference".into(),

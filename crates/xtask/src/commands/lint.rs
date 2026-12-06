@@ -33,10 +33,7 @@ const DYNAMIC_SQL_ALLOW: &[&str] = &[
 ];
 
 /// Duplicate helper consolidated in PR 2.
-const IS_SECRET_KEY_ALLOW: &[&str] = &[
-    // TODO(T-020-07): keep only the foundation definition.
-    "crates/manifest/src/config.rs",
-];
+const IS_SECRET_KEY_ALLOW: &[&str] = &[];
 
 /// Run every stateless invariant check, reporting all failures at once.
 ///

@@ -53,7 +53,9 @@ mod tools;
 
 pub use context::{context_json, render_context};
 pub use error::McpError;
-pub use http::{HttpTransportConfig, MAX_HTTP_REQUEST_BYTES, McpToken, SSE_KEEP_ALIVE};
+pub use http::{
+    HttpTransportConfig, MAX_HTTP_REQUEST_BYTES, McpToken, SSE_KEEP_ALIVE, cross_origin_rejected,
+};
 pub use prompt::{MAX_AUTO_DOCS, rank_docs, render_prompt};
 pub use prompts::{PromptArgument, PromptDef};
 pub use protocol::{

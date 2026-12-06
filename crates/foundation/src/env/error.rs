@@ -123,10 +123,10 @@ fn redact_figment_kind(
         | Kind::Unsupported(actual)
         | Kind::UnsupportedKey(actual, _) => {
             if is_secret_field {
-                *actual = Actual::Other("[redacted]".to_string());
+                *actual = Actual::Other("[REDACTED]".to_string());
             } else if let Actual::Str(text) = actual {
                 if contains_known_secret(text) {
-                    *actual = Actual::Other("[redacted]".to_string());
+                    *actual = Actual::Other("[REDACTED]".to_string());
                 } else if crate::env::secrets::value_looks_sensitive(text) {
                     *text = crate::env::secrets::redact_credential_urls_in_text(text);
                 }
@@ -137,24 +137,24 @@ fn redact_figment_kind(
                 || contains_known_secret(variant)
                 || crate::env::secrets::value_looks_sensitive(variant)
             {
-                *variant = "[redacted]".to_string();
+                *variant = "[REDACTED]".to_string();
             }
         }
         Kind::Message(msg) => {
             if is_secret_field {
-                *msg = "[redacted]".to_string();
+                *msg = "[REDACTED]".to_string();
             } else {
                 *msg = crate::env::secrets::redact_diagnostic_text(msg, known_secrets);
             }
         }
         Kind::ISizeOutOfRange(val) => {
             if is_secret_field || contains_known_secret(&val.to_string()) {
-                *kind = Kind::Message("[redacted]".to_string());
+                *kind = Kind::Message("[REDACTED]".to_string());
             }
         }
         Kind::USizeOutOfRange(val) => {
             if is_secret_field || contains_known_secret(&val.to_string()) {
-                *kind = Kind::Message("[redacted]".to_string());
+                *kind = Kind::Message("[REDACTED]".to_string());
             }
         }
         Kind::InvalidLength(..)
@@ -174,12 +174,12 @@ mod tests {
         isize_err.path = vec!["api_secret".to_string()];
         let rendered = redact_figment_error(isize_err, &[], &std::collections::BTreeSet::new());
         assert!(!rendered.contains("987654"));
-        assert!(rendered.contains("[redacted]"));
+        assert!(rendered.contains("[REDACTED]"));
 
         let mut usize_err = figment::Error::from(figment::error::Kind::USizeOutOfRange(123_456));
         usize_err.path = vec!["auth_token".to_string()];
         let rendered = redact_figment_error(usize_err, &[], &std::collections::BTreeSet::new());
         assert!(!rendered.contains("123456"));
-        assert!(rendered.contains("[redacted]"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }
