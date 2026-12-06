@@ -476,17 +476,23 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
     let error = row
         .get::<Option<String>>("error")
         .map_err(persistence_error)?;
-    let wake_at = row
+    let wake_at = match row
         .get::<Option<i64>>("wake_at")
         .map_err(persistence_error)?
-        .and_then(DateTime::from_timestamp_millis);
+    {
+        Some(ms) => Some(from_millis(ms)?),
+        None => None,
+    };
     let lease_token = row
         .get::<Option<String>>("lease_token")
         .map_err(persistence_error)?;
-    let leased_until = row
+    let leased_until = match row
         .get::<Option<i64>>("leased_until")
         .map_err(persistence_error)?
-        .and_then(DateTime::from_timestamp_millis);
+    {
+        Some(ms) => Some(from_millis(ms)?),
+        None => None,
+    };
     let created_at = from_millis(row.get::<i64>("created_at").map_err(persistence_error)?)?;
     let updated_at = from_millis(row.get::<i64>("updated_at").map_err(persistence_error)?)?;
 
@@ -1958,6 +1964,44 @@ mod tests {
             .append_entry_scoped(&id, None, &token, Entry::completed_step("c", vec![3]))
             .await
             .expect_err("expired lease must be rejected");
+    }
+
+    #[tokio::test]
+    async fn sqlite_corrupt_timestamps_fail_closed_instead_of_reading_as_unleased() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("corrupt-ts");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        for column in ["wake_at", "leased_until"] {
+            store
+                .backend
+                .execute_params(
+                    &format!(
+                        "UPDATE rume_workflow_runs SET wake_at = NULL, leased_until = NULL, {column} = ? WHERE id = ?"
+                    ),
+                    &[DbValue::from(i64::MAX), DbValue::from(id.as_str())],
+                )
+                .await
+                .expect("corrupt timestamp");
+            let err = store
+                .load(&id)
+                .await
+                .expect_err("corrupt timestamp must fail");
+            assert!(matches!(err, StoreError::Backend(_)), "{column}: {err:?}");
+        }
     }
 
     #[tokio::test]
