@@ -28,6 +28,9 @@ pub const WORKFLOW_LEASE_MIGRATION_ID: &str = "20261204_001_rume_workflow_run_le
 /// Migration ID for run tenant ownership.
 pub const WORKFLOW_TENANT_MIGRATION_ID: &str = "20261205_001_rume_workflow_run_tenants";
 
+/// Migration ID for the normalized workflow journal.
+pub const WORKFLOW_ENTRIES_MIGRATION_ID: &str = "20261206_001_rume_workflow_entries";
+
 const WORKFLOW_MIGRATION_DOWN: &str =
     include_str!("../sql/common/workflow_runs_migration_down.sql");
 const PG_WORKFLOW_SCHEMA: &str = include_str!("../sql/postgres/workflow_runs_schema.sql");
@@ -42,6 +45,33 @@ const SQLITE_WORKFLOW_LEASE_SCHEMA: &str =
 const PG_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/postgres/workflow_runs_lease_down.sql");
 const MYSQL_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/mysql/workflow_runs_lease_down.sql");
 const SQLITE_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/sqlite/workflow_runs_lease_down.sql");
+const PG_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/postgres/workflow_entries_schema.sql");
+const MYSQL_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/mysql/workflow_entries_schema.sql");
+const SQLITE_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/sqlite/workflow_entries_schema.sql");
+const PG_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/postgres/workflow_entries_down.sql");
+const MYSQL_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/mysql/workflow_entries_down.sql");
+const SQLITE_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/sqlite/workflow_entries_down.sql");
+const PG_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/postgres/workflow_runs_fence_lease.sql");
+const PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/postgres/workflow_runs_fence_lease_tenant.sql");
+const MYSQL_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/mysql/workflow_runs_fence_lease.sql");
+const MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/mysql/workflow_runs_fence_lease_tenant.sql");
+const SQLITE_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/sqlite/workflow_runs_fence_lease.sql");
+const SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/sqlite/workflow_runs_fence_lease_tenant.sql");
+const PG_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/postgres/workflow_entries_append.sql");
+const MYSQL_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/mysql/workflow_entries_append.sql");
+const SQLITE_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/sqlite/workflow_entries_append.sql");
 const PG_WORKFLOW_TENANT_SCHEMA: &str =
     include_str!("../sql/postgres/workflow_runs_tenant_schema.sql");
 const MYSQL_WORKFLOW_TENANT_SCHEMA: &str =
@@ -94,12 +124,34 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
             "Add tenant ownership to Rume workflow runs",
             tenant_schema_sql(dialect),
         ),
+        Migration::from_sql(
+            WORKFLOW_ENTRIES_MIGRATION_ID,
+            "Add the normalized Rume workflow journal",
+            entries_schema_sql(dialect),
+        )
+        .with_down(entries_down_sql(dialect)),
     ]
 }
 
 /// Migration registry for the workflow tables, selected by dialect.
 pub fn migrator(dialect: SqlDialect) -> Migrator {
     Migrator::new().add_migrations(migrations(dialect))
+}
+
+fn entries_schema_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_SCHEMA,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_SCHEMA,
+    }
+}
+
+fn entries_down_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_DOWN,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_DOWN,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_DOWN,
+    }
 }
 
 fn schema_sql(dialect: SqlDialect) -> &'static str {
@@ -354,6 +406,43 @@ fn claim_update_sql(dialect: SqlDialect) -> String {
     )
 }
 
+fn fence_lease_sql(dialect: SqlDialect, tenant: bool) -> &'static str {
+    match (dialect, tenant) {
+        (SqlDialect::Postgres, false) => PG_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::Postgres, true) => PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+        (SqlDialect::MySql, false) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::MySql, true) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+        (SqlDialect::Sqlite, false) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::Sqlite, true) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    }
+}
+
+fn entries_append_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_APPEND,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_APPEND,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_APPEND,
+    }
+}
+
+fn entry_columns(
+    entry: &Entry,
+) -> Result<(&'static str, String, &'static str, String, Option<String>), StoreError> {
+    let (status, error) = match entry {
+        Entry::Step { status, error, .. } => (
+            match status {
+                crate::entry::StepStatus::Completed => "completed",
+                crate::entry::StepStatus::Failed => "failed",
+            },
+            error.clone(),
+        ),
+        _ => ("recorded", None),
+    };
+    let payload = serde_json::to_string(entry)
+        .map_err(|err| StoreError::Backend(format!("serialize workflow entry: {err}")))?;
+    Ok((entry.kind(), entry.key(), status, payload, error))
+}
+
 fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
@@ -574,6 +663,93 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         let id = id.clone();
         let tenant = tenant.to_string();
         Box::pin(async move { self.cancel_scoped(&id, Some(&tenant), reason).await })
+    }
+
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.map(str::to_string);
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let dialect = self.backend.dialect();
+            let tx = self
+                .backend
+                .begin_immediate_transaction()
+                .await
+                .map_err(persistence_error)?;
+
+            let fence_params = match &tenant {
+                Some(tenant) => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(lease_token.as_str()),
+                    DbValue::from(tenant.as_str()),
+                ],
+                None => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(lease_token.as_str()),
+                ],
+            };
+            // Why reorder for MySQL/SQLite: their fence SQL scopes tenant before token.
+            let fence_params = if matches!(dialect, SqlDialect::Postgres) || tenant.is_none() {
+                fence_params
+            } else {
+                vec![
+                    fence_params[0].clone(),
+                    fence_params[2].clone(),
+                    fence_params[1].clone(),
+                ]
+            };
+            match tx
+                .fetch_optional(fence_lease_sql(dialect, tenant.is_some()), &fence_params)
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::LeaseLost(id));
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            }
+
+            let (kind, key, status, payload, error) = entry_columns(&entry)?;
+            let error = error.map_or(DbValue::Null, DbValue::from);
+            let params = match dialect {
+                SqlDialect::Postgres => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(kind),
+                    DbValue::from(key),
+                    DbValue::from(status),
+                    DbValue::from(payload),
+                    error,
+                ],
+                SqlDialect::MySql | SqlDialect::Sqlite => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(kind),
+                    DbValue::from(key),
+                    DbValue::from(status),
+                    DbValue::from(payload),
+                    error,
+                    DbValue::from(id.as_str()),
+                ],
+            };
+            if let Err(err) = tx
+                .execute_params(entries_append_sql(dialect), &params)
+                .await
+            {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+
+            tx.commit().await.map_err(persistence_error)
+        })
     }
 
     fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
@@ -1186,10 +1362,11 @@ mod tests {
         assert!(lease_schema_sql(SqlDialect::Sqlite).contains("leased_until INTEGER"));
         assert!(lease_down_sql(SqlDialect::Sqlite).contains("DROP COLUMN"));
 
-        // The tenant column is an append-only third migration for every dialect.
+        // Tenant ownership and the normalized journal are append-only
+        // migrations for every dialect.
         for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
             let registered = migrations(dialect);
-            assert_eq!(registered.len(), 3);
+            assert_eq!(registered.len(), 4);
             assert_eq!(registered[2].id, WORKFLOW_TENANT_MIGRATION_ID);
             assert!(
                 registered[2]
@@ -1198,6 +1375,15 @@ mod tests {
                     .unwrap_or_default()
                     .contains("tenant_id")
             );
+            assert_eq!(registered[3].id, WORKFLOW_ENTRIES_MIGRATION_ID);
+            assert!(
+                registered[3]
+                    .up_sql
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("rume_workflow_entries")
+            );
+            assert!(registered[3].down_sql.is_some());
         }
         assert!(
             tenant_schema_sql(SqlDialect::Postgres)
@@ -1704,6 +1890,74 @@ mod tests {
                 "{expected} must be reclaimed: {after_ids:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_append_entry_is_fenced_by_lease_token_and_expiry() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("append-run");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), Utc::now())
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("lease token");
+
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("a", vec![1]))
+            .await
+            .expect("append under lease");
+        store
+            .append_entry_scoped(
+                &id,
+                None,
+                "wrong-token",
+                Entry::completed_step("b", vec![2]),
+            )
+            .await
+            .expect_err("wrong lease token must be rejected");
+
+        let rows = store
+            .backend
+            .fetch_all(
+                "SELECT seq, kind, entry_key FROM rume_workflow_entries WHERE run_id = ? ORDER BY seq",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("read entries");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<i64>("seq").unwrap(), 1);
+        assert_eq!(rows[0].get::<String>("kind").unwrap(), "step");
+        assert_eq!(rows[0].get::<String>("entry_key").unwrap(), "step:a");
+
+        // An expired lease can never append, even with the right token.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ?",
+                &[DbValue::from(1_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("c", vec![3]))
+            .await
+            .expect_err("expired lease must be rejected");
     }
 
     #[tokio::test]

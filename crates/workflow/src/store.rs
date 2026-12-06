@@ -275,6 +275,20 @@ pub trait Store: Send + Sync + 'static {
     /// success.
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>>;
 
+    /// Appends one journal entry while fencing on the advance lease.
+    ///
+    /// The append is rejected with [`StoreError::LeaseLost`] unless
+    /// `lease_token` still owns the run, the lease has not expired by the
+    /// backend's clock, and the run is non-terminal. `tenant` scopes the run
+    /// exactly like the other `*_scoped` operations.
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
     /// Lists runs matching `filter`, newest first.
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
 
@@ -831,6 +845,38 @@ impl Store for InMemoryStore {
         let id = id.clone();
         let tenant = tenant.to_string();
         Box::pin(async move { self.commit_scoped(&id, Some(&tenant), commit) })
+    }
+
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.map(str::to_string);
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let now = rume_foundation::time::now();
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let stored = runs
+                .get_mut(&id)
+                .filter(|stored| stored.visible_to(tenant.as_deref()))
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            let run = &mut stored.record;
+            if run.status.is_terminal()
+                || run.lease_token.as_deref() != Some(&lease_token)
+                || run.leased_until.is_none_or(|until| until <= now)
+            {
+                return Err(StoreError::LeaseLost(id));
+            }
+            run.entries.push(entry);
+            Ok(())
+        })
     }
 
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
@@ -1700,6 +1746,16 @@ mod tests {
         }
 
         fn commit(&self, _id: &RunId, _commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn append_entry_scoped(
+            &self,
+            _id: &RunId,
+            _tenant: Option<&str>,
+            _lease_token: &str,
+            _entry: Entry,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
             Box::pin(async { Ok(()) })
         }
 
