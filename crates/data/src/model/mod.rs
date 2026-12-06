@@ -53,7 +53,7 @@ pub use write::{ModelCreate, ModelUpdate};
 pub use crate::persistence::builder::BuiltQuery;
 pub use crate::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, FromDbValue, FromRow, PersistenceError,
-    SqlDialect,
+    QueryExecutor, SqlDialect,
 };
 pub use rume_foundation::error::AppError;
 

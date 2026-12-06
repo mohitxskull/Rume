@@ -6189,6 +6189,7 @@ dependencies = [
  "rume-foundation",
  "rume-messaging",
  "rume-observability",
+ "sea-query",
  "serde",
  "serde_json",
  "thiserror",

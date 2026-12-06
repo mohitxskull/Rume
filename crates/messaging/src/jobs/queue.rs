@@ -63,6 +63,22 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
         self.enqueue_delayed_with_trace(job, Duration::ZERO, trace_context)
     }
 
+    /// Enqueues a typed job inside an existing database transaction.
+    ///
+    /// The insert commits or rolls back with the caller's transaction. Backends
+    /// without SQL transaction support return [`JobError::Unsupported`].
+    fn enqueue_tx<'a, J: Job, T: rume_data::persistence::DatabaseTransaction + ?Sized>(
+        &'a self,
+        tx: &'a mut T,
+        job: J,
+    ) -> BoxFuture<'a, Result<String, JobError>>
+    where
+        Self: Sized,
+    {
+        let _ = (tx, job);
+        Box::pin(async { Err(JobError::Unsupported("enqueue_tx".into())) })
+    }
+
     /// Enqueues a pre-serialized [`RawJob`] with an initial execution delay.
     ///
     /// Used by [`crate::jobs::batch::BatchBuilder`] and callback dispatchers where the

@@ -597,14 +597,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             #(#create_setters)*
 
             /// Executes the insert and returns the stored row.
-            pub async fn execute<B>(
+            pub async fn execute<E: #crate_path::QueryExecutor>(
                 self,
-                backend: &B,
+                executor: E,
             ) -> ::core::result::Result<#struct_ident, #crate_path::PersistenceError>
-            where
-                B: #crate_path::DatabaseBackend + ?Sized,
             {
-                self.inner.execute(backend).await
+                self.inner.execute(executor).await
             }
         }
 
@@ -656,14 +654,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             #(#update_setters)*
 
             /// Executes the update and returns the reloaded row.
-            pub async fn execute<B>(
+            pub async fn execute<E: #crate_path::QueryExecutor>(
                 self,
-                backend: &B,
+                executor: E,
             ) -> ::core::result::Result<#struct_ident, #crate_path::PersistenceError>
-            where
-                B: #crate_path::DatabaseBackend + ?Sized,
             {
-                self.inner.execute(backend).await
+                self.inner.execute(executor).await
             }
         }
 
@@ -700,18 +696,17 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
             ///
             /// Unset `#[default]` and `Option` columns are omitted so the
             /// database default or `NULL` applies.
-            pub async fn create<B>(
+            pub async fn create<E: #crate_path::QueryExecutor>(
                 self,
-                backend: &B,
+                executor: E,
             ) -> ::core::result::Result<#struct_ident, #crate_path::PersistenceError>
             where
-                B: #crate_path::DatabaseBackend + ?Sized,
                 #(#field_tys: ::core::default::Default,)*
             {
                 let mut builder = #struct_ident::create();
                 #(#factory_create_stmts)*
                 #(#factory_rel_create)*
-                builder.execute(backend).await
+                builder.execute(executor).await
             }
         }
 

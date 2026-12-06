@@ -620,6 +620,38 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         Box::pin(async move { self.create_scoped(run, None).await })
     }
 
+    fn create_in_tx<'a>(
+        &'a self,
+        tx: &'a mut dyn DatabaseTransaction,
+        run: NewRun,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let created_ms = run.created_at.timestamp_millis();
+            let dialect = tx.dialect();
+            let params = vec![
+                DbValue::Text(run.id.as_str().to_string()),
+                DbValue::Text(run.name),
+                DbValue::Bytes(run.input),
+                DbValue::Text(RunStatus::Pending.as_str().to_string()),
+                DbValue::Text("[]".to_string()),
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Int(created_ms),
+                DbValue::Int(created_ms),
+            ];
+            // Why: a run created inside a caller transaction uses the
+            // single-tenant insert; tenant-scoped transactional starts are not
+            // part of this contract.
+            tx.execute_params(insert_sql(dialect), &params)
+                .await
+                .map_err(persistence_error)?;
+            Ok(())
+        })
+    }
+
     fn create_for_tenant(
         &self,
         run: NewRun,

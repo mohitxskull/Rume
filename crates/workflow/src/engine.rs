@@ -178,6 +178,30 @@ impl<S: Store> Engine<S> {
         Ok(id)
     }
 
+    /// Persists a new run inside an existing database transaction.
+    ///
+    /// The run commits or rolls back with the caller's transaction, so a
+    /// workflow can be started atomically with other writes.
+    pub async fn start_tx<W: Workflow, T: rume_data::persistence::DatabaseTransaction>(
+        &self,
+        tx: &mut T,
+        workflow: &W,
+    ) -> Result<RunId, Error> {
+        let id = RunId::generate();
+        let input = serde_json::to_vec(workflow)?;
+        let run = NewRun {
+            id: id.clone(),
+            name: W::NAME.to_string(),
+            input,
+            created_at: rume_foundation::time::now(),
+        };
+        self.store
+            .create_in_tx(tx, run)
+            .await
+            .map_err(store_error)?;
+        Ok(id)
+    }
+
     /// Executes one advance of run `id` as workflow type `W`.
     ///
     /// Replays the workflow from the top, returns recorded step results, runs

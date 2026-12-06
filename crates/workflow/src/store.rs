@@ -239,6 +239,24 @@ pub trait Store: Send + Sync + 'static {
     /// Creates a run.
     fn create(&self, run: NewRun) -> BoxFuture<'_, Result<(), StoreError>>;
 
+    /// Creates a run inside an existing database transaction.
+    ///
+    /// Used by [`Engine::start_tx`](crate::Engine::start_tx) so a workflow run
+    /// commits or rolls back with the caller's other writes. Stores without
+    /// SQL transaction support fail with a backend error.
+    fn create_in_tx<'a>(
+        &'a self,
+        tx: &'a mut dyn rume_data::persistence::DatabaseTransaction,
+        run: NewRun,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        let _ = (tx, run);
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "store does not support external transactions".to_string(),
+            ))
+        })
+    }
+
     /// Loads a run by ID.
     fn load(&self, id: &RunId) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>>;
 

@@ -205,6 +205,67 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
         }
     }
 
+    fn enqueue_tx<'a, J: Job, T: DatabaseTransaction + ?Sized>(
+        &'a self,
+        tx: &'a mut T,
+        job: J,
+    ) -> BoxFuture<'a, Result<String, JobError>> {
+        let id = rume_foundation::id::uuid_v4().to_string();
+        let trace = job
+            .trace_context()
+            .or_else(|| rume_observability::TraceContext::current().map(|tc| tc.to_string()));
+        let raw = match RawJob::from_job(job, trace) {
+            Ok(raw) => raw,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
+        let dialect = tx.dialect();
+        let sql = JobSql::for_dialect(dialect);
+
+        Box::pin(async move {
+            let max_attempts = i32::try_from(raw.retry_policy.max_attempts).unwrap_or(i32::MAX);
+            let initial_backoff_ms =
+                i64::try_from(raw.retry_policy.initial_backoff_ms).unwrap_or(i64::MAX);
+            let max_backoff_ms = i64::try_from(raw.retry_policy.max_backoff_ms).unwrap_or(i64::MAX);
+            let timeout_ms = raw
+                .timeout
+                .map(|t| i64::try_from(t.as_millis()).unwrap_or(i64::MAX));
+            let params = insert_params(
+                dialect,
+                &id,
+                &raw,
+                0,
+                max_attempts,
+                initial_backoff_ms,
+                max_backoff_ms,
+                timeout_ms,
+            );
+
+            match dialect {
+                SqlDialect::Postgres | SqlDialect::Sqlite => {
+                    let row = tx
+                        .fetch_optional(sql.insert, &params)
+                        .await
+                        .map_err(fatal)?;
+                    match row {
+                        Some(row) => Ok(row.get_by_index::<String>(0).unwrap_or(id)),
+                        None => Err(fatal("job insert returned no row")),
+                    }
+                }
+                SqlDialect::MySql => {
+                    let affected = tx
+                        .execute_params(sql.insert, &params)
+                        .await
+                        .map_err(fatal)?;
+                    if affected > 0 {
+                        Ok(id)
+                    } else {
+                        Err(fatal("job insert affected no rows"))
+                    }
+                }
+            }
+        })
+    }
+
     fn enqueue_raw(&self, job: RawJob, delay: Duration) -> BoxFuture<'_, Result<String, JobError>> {
         let id = rume_foundation::id::uuid_v4().to_string();
         let backend = self.backend();

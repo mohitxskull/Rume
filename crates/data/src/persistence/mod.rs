@@ -24,8 +24,8 @@ pub mod sqlite;
 pub mod tenancy;
 
 pub use backend::{
-    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, validate_sql_identifier,
-    validate_tenant_id,
+    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, QueryExecutor,
+    validate_sql_identifier, validate_tenant_id,
 };
 pub use builder::{
     BuiltQuery, DynamicDelete, DynamicInsert, DynamicSelect, DynamicUpdate, SqlDialect,
