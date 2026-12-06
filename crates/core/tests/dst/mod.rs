@@ -2,7 +2,9 @@
 
 pub mod fault_injector;
 pub mod scenarios_cache;
+pub mod scenarios_jobs;
 pub mod scenarios_saga;
+pub mod scenarios_workflow;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -93,4 +95,17 @@ fn dst_cache_tag_invalidation_and_eviction() {
 #[test]
 fn dst_saga_crash_and_compensation() {
     run_seeded("dst_saga_crash_and_compensation", scenarios_saga::run);
+}
+
+#[test]
+fn dst_jobs_split_brain_and_reap() {
+    run_seeded("dst_jobs_split_brain_and_reap", scenarios_jobs::run);
+}
+
+#[test]
+fn dst_workflow_crash_clock_skew_and_recovery() {
+    run_seeded(
+        "dst_workflow_crash_clock_skew_and_recovery",
+        scenarios_workflow::run,
+    );
 }
