@@ -113,6 +113,7 @@ mod tests {
             &'a self,
             role: &'a str,
             candidate_id: &'a str,
+            _term: u64,
             ttl: Duration,
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
@@ -140,6 +141,7 @@ mod tests {
             &'a self,
             role: &'a str,
             candidate_id: &'a str,
+            _term: u64,
         ) -> CoordinationFuture<'a, bool> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
@@ -373,6 +375,7 @@ mod tests {
                 &'a self,
                 _role: &'a str,
                 _candidate_id: &'a str,
+                _term: u64,
                 _ttl: Duration,
             ) -> CoordinationFuture<'a, Option<LeaderLease>> {
                 Box::pin(async move {
@@ -393,6 +396,7 @@ mod tests {
                 &'a self,
                 _role: &'a str,
                 _candidate_id: &'a str,
+                _term: u64,
             ) -> CoordinationFuture<'a, bool> {
                 Box::pin(async move { Ok(true) })
             }
@@ -570,6 +574,7 @@ mod tests {
                 &'a self,
                 role: &'a str,
                 candidate_id: &'a str,
+                _term: u64,
                 ttl: Duration,
             ) -> CoordinationFuture<'a, Option<LeaderLease>> {
                 Box::pin(async move {
@@ -595,6 +600,7 @@ mod tests {
                 &'a self,
                 _role: &'a str,
                 _candidate_id: &'a str,
+                _term: u64,
             ) -> CoordinationFuture<'a, bool> {
                 Box::pin(async move { Ok(true) })
             }

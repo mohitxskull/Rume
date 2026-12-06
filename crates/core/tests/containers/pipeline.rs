@@ -977,7 +977,12 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
 
     // Crashed Node A wakes up and attempts renewal -> must be rejected
     let stale_renew = recovered_leader_elector
-        .renew(role, "node-alpha", Duration::from_millis(1500))
+        .renew(
+            role,
+            "node-alpha",
+            lease_a.term,
+            Duration::from_millis(1500),
+        )
         .await
         .expect("renew attempt");
     assert!(

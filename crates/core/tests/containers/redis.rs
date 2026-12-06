@@ -442,7 +442,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 4. Elector A renews
     let renewed = elector_a
-        .renew("scheduler", "worker-1", Duration::from_secs(5))
+        .renew("scheduler", "worker-1", leader.term, Duration::from_secs(5))
         .await
         .expect("renew")
         .expect("renewed lease");
@@ -450,7 +450,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 5. Elector A resigns
     let resigned = elector_a
-        .resign("scheduler", "worker-1")
+        .resign("scheduler", "worker-1", leader.term)
         .await
         .expect("resign");
     assert!(resigned);
@@ -464,6 +464,21 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     assert_eq!(lease_b_new.candidate_id, "worker-2");
     assert_eq!(lease_b_new.term, 2);
+
+    // 6b. A delayed renew/resign from worker-1's old term must be rejected.
+    assert!(
+        elector_a
+            .renew("scheduler", "worker-1", 1, Duration::from_secs(5))
+            .await
+            .expect("stale renew")
+            .is_none()
+    );
+    assert!(
+        !elector_a
+            .resign("scheduler", "worker-1", 1)
+            .await
+            .expect("stale resign")
+    );
 
     // 7. Leadership auto-fails over on crash (TTL expiry), not just on resign
     let expiring = elector_a

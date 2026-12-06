@@ -447,7 +447,7 @@ async fn test_process_crash_distributed_leader_takeover() {
 
     // 7. Verify stale-owner behavior: a resurrection of Process A cannot renew leadership
     let stale_renewal = test_elector
-        .renew(role, "leader-node-a", Duration::from_millis(600))
+        .renew(role, "leader-node-a", term_a, Duration::from_millis(600))
         .await
         .expect("renewal query succeeds");
     assert!(

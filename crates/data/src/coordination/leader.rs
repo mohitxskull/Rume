@@ -75,12 +75,18 @@ pub trait LeaderElector: Debug + Send + Sync + 'static {
         &'a self,
         role: &'a str,
         candidate_id: &'a str,
+        term: u64,
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>>;
 
     /// Returns the current active leader for `role`, or `None` if no valid lease exists.
     fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>>;
 
-    /// Voluntarily resigns leadership.
-    fn resign<'a>(&'a self, role: &'a str, candidate_id: &'a str) -> CoordinationFuture<'a, bool>;
+    /// Voluntarily resigns leadership held for `term`.
+    fn resign<'a>(
+        &'a self,
+        role: &'a str,
+        candidate_id: &'a str,
+        term: u64,
+    ) -> CoordinationFuture<'a, bool>;
 }

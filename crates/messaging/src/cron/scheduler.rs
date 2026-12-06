@@ -300,6 +300,7 @@ async fn run_election_loop(
     // Why: the local lease deadline is a time reading, so it uses the injectable
     // monotonic clock. The waits themselves stay on `tokio::time`.
     let mut leader_deadline: Option<MonotonicInstant> = None;
+    let mut leader_term: u64 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -327,16 +328,18 @@ async fn run_election_loop(
                     }
                     continue;
                 }
-                res = tokio::time::timeout(remaining, elector.renew(&role, &candidate_id, lease_ttl)) => res,
+                res = tokio::time::timeout(remaining, elector.renew(&role, &candidate_id, leader_term, lease_ttl)) => res,
             };
             match renew_res {
-                Ok(Ok(Some(_))) => {
+                Ok(Ok(Some(lease))) => {
+                    leader_term = lease.term;
                     let next_deadline = call_start + lease_ttl;
                     leader_deadline = Some(next_deadline);
                     let _ = leader_tx.send(leader_deadline);
                 }
                 Ok(Ok(None)) => {
                     warn!(role = %role, candidate_id = %candidate_id, "lost cron leadership lease");
+                    leader_term = 0;
                     leader_deadline = None;
                     let _ = leader_tx.send(None);
                 }
@@ -364,7 +367,8 @@ async fn run_election_loop(
                 res = tokio::time::timeout(lease_ttl, elector.try_acquire(&role, &candidate_id, lease_ttl)) => res,
             };
             match acquire_res {
-                Ok(Ok(Some(_))) => {
+                Ok(Ok(Some(lease))) => {
+                    leader_term = lease.term;
                     debug!(role = %role, candidate_id = %candidate_id, "acquired cron leadership");
                     let next_deadline = call_start + lease_ttl;
                     leader_deadline = Some(next_deadline);
@@ -393,7 +397,7 @@ async fn run_election_loop(
     let _ = leader_tx.send(None);
     if leader_deadline.is_some()
         && let Ok(Err(err)) =
-            tokio::time::timeout(lease_ttl, elector.resign(&role, &candidate_id)).await
+            tokio::time::timeout(lease_ttl, elector.resign(&role, &candidate_id, leader_term)).await
     {
         warn!(role = %role, candidate_id = %candidate_id, error = %err, "failed to resign cron leadership on shutdown");
     }
@@ -695,6 +699,7 @@ mod tests {
             &'a self,
             role: &'a str,
             candidate_id: &'a str,
+            _term: u64,
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
             let lease = LeaderLease {
@@ -710,6 +715,7 @@ mod tests {
             &'a self,
             _role: &'a str,
             _candidate_id: &'a str,
+            _term: u64,
         ) -> BoxFuture<'a, Result<bool, CoordinationError>> {
             if !self.handler_done.load(Ordering::SeqCst) {
                 self.resigned_before_handler_done
@@ -752,6 +758,7 @@ mod tests {
             &'a self,
             role: &'a str,
             candidate_id: &'a str,
+            _term: u64,
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
             let started = self.handler_started.load(Ordering::SeqCst);
@@ -774,6 +781,7 @@ mod tests {
             &'a self,
             _role: &'a str,
             _candidate_id: &'a str,
+            _term: u64,
         ) -> BoxFuture<'a, Result<bool, CoordinationError>> {
             Box::pin(async { Ok(true) })
         }

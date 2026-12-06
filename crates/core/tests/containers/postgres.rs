@@ -615,6 +615,12 @@ async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
         .expect("release call failed");
     assert!(released, "lock release should report true");
 
+    // Even if the sequence is rewound, the retained row's token floor wins.
+    pool.backend()
+        .execute("ALTER SEQUENCE rume_lock_fencing_seq RESTART WITH 1")
+        .await
+        .expect("rewind fencing sequence");
+
     // Now Worker 2 acquires lock -> receives strictly higher monotonic fencing token
     let guard2 = lock_svc
         .acquire("billing-reconciliation", Duration::from_secs(3))
@@ -720,7 +726,12 @@ async fn test_postgres_leader_election_failover_and_resignation() {
 
     // Alpha renews leadership
     let renewed = elector
-        .renew("cluster-coordinator", "node-alpha", Duration::from_secs(3))
+        .renew(
+            "cluster-coordinator",
+            "node-alpha",
+            lease_a.term,
+            Duration::from_secs(3),
+        )
         .await
         .expect("renew failed")
         .expect("renew should succeed");
@@ -728,10 +739,30 @@ async fn test_postgres_leader_election_failover_and_resignation() {
 
     // Alpha voluntarily resigns
     let resigned = elector
-        .resign("cluster-coordinator", "node-alpha")
+        .resign("cluster-coordinator", "node-alpha", lease_a.term)
         .await
         .expect("resign failed");
     assert!(resigned, "resignation should succeed");
+
+    // A delayed renew/resign from alpha's old term must not touch beta's term.
+    assert!(
+        elector
+            .renew(
+                "cluster-coordinator",
+                "node-alpha",
+                lease_a.term,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("stale renew")
+            .is_none()
+    );
+    assert!(
+        !elector
+            .resign("cluster-coordinator", "node-alpha", lease_a.term)
+            .await
+            .expect("stale resign")
+    );
 
     // Beta immediately acquires leadership with strictly higher term
     let lease_b = elector
