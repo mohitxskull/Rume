@@ -193,6 +193,97 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
 }
 
 #[tokio::test]
+async fn test_zombie_worker_stale_ack_is_fenced() {
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+
+    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("schema initialized");
+
+    let job_id = queue
+        .enqueue(CrashTestJob {
+            job_id: "zombie_ack".into(),
+            value: 1,
+        })
+        .await
+        .expect("enqueue job");
+
+    let bin = crash_harness_binary();
+    let marker = marker_file("zombie");
+    let marker_arg = marker.path().to_string_lossy().to_string();
+
+    // Worker A claims the job, then blocks until the parent reclaims it.
+    let mut zombie = ChildGuard::new(
+        Command::new(&bin)
+            .arg("worker")
+            .arg("zombie-ack-stale-token")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--lease-ms")
+            .arg("400")
+            .arg("--worker-id")
+            .arg("zombie-worker-a")
+            .arg("--marker-path")
+            .arg(&marker_arg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn zombie worker"),
+    );
+    let stdout = zombie.stdout.take().expect("capture zombie stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for zombie claim")
+        .expect("read zombie claim");
+    assert!(
+        line.starts_with("ZOMBIE_CLAIMED:"),
+        "expected ZOMBIE_CLAIMED, got: {line}"
+    );
+
+    // Expire the lease and let worker B reclaim + ack the job.
+    sqlx::query("UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = $1")
+        .bind(&job_id)
+        .execute(&pool)
+        .await
+        .expect("expire zombie lease");
+    let output = Command::new(&bin)
+        .arg("worker")
+        .arg("recover-worker")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--worker-id")
+        .arg("worker-process-b")
+        .output()
+        .await
+        .expect("run recovery worker");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("JOB_ACKED:{job_id}")),
+        "worker B must reclaim and ack: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Release the zombie: its renew/ack must now be fenced by the stale token.
+    std::fs::write(marker.path(), b"go").expect("write marker");
+    for expected in ["ZOMBIE_RENEW:rejected", "ZOMBIE_ACK:rejected"] {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+            .expect("read zombie verdict");
+        assert_eq!(line.trim(), expected, "zombie verdict mismatch");
+    }
+    zombie.kill_and_wait().await;
+}
+
+#[tokio::test]
 async fn test_process_crash_after_side_effect_before_ack() {
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
@@ -801,6 +892,173 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         serde_json::from_slice(output.as_deref().expect("completed run has output"))
             .expect("workflow output is JSON");
     assert_eq!(output, "charged:reserved-42");
+}
+
+#[tokio::test]
+async fn test_process_crash_mid_step_without_artificial_sleep() {
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let bin = crash_harness_binary();
+    let marker = marker_file("workflow-no-sleep");
+    let marker_arg = marker.path().to_string_lossy().to_string();
+
+    // One advance runs reserve and starts charge immediately (no sleep), then
+    // the child is SIGKILLed while charge holds.
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("workflow")
+            .arg("start-no-sleep")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--marker-path")
+            .arg(&marker_arg)
+            .env("RUME_CRASH_STEP_HOLD_MS", "300000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn no-sleep workflow"),
+    );
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for charge")
+        .expect("read charge line");
+    assert!(
+        line.starts_with("WORKFLOW_STEP_STARTED:charge:reserved-42"),
+        "charge must start with the reserve value, got: {line}"
+    );
+    child.kill_and_wait().await;
+
+    // The completed first step is durable even though the crash happened in the
+    // very next step of the same advance.
+    assert_eq!(
+        marker_count(marker.path(), "workflow-forward:reserve"),
+        1,
+        "reserve must be journaled exactly once"
+    );
+
+    let run_id: String =
+        sqlx::query_scalar("SELECT id FROM rume_workflow_runs WHERE name = 'crash.subprocess'")
+            .fetch_one(&pool)
+            .await
+            .expect("run id");
+    let (status, entries): (String, String) =
+        sqlx::query_as("SELECT status, entries FROM rume_workflow_runs WHERE id = $1")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query workflow run");
+    assert_eq!(status, "running", "crash mid-step must not commit");
+    assert!(entries.contains("reserve"), "{entries}");
+    assert!(!entries.contains("charge"), "{entries}");
+    // The journal must contain reserve exactly once (no per-step + commit duplication).
+    assert_eq!(
+        entries.matches("\"reserve\"").count(),
+        1,
+        "reserve entry duplicated in the journal: {entries}"
+    );
+
+    sqlx::query("UPDATE rume_workflow_runs SET leased_until = 0 WHERE id = $1")
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("expire workflow lease");
+
+    let output = Command::new(&bin)
+        .arg("workflow")
+        .arg("advance")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--run-id")
+        .arg(&run_id)
+        .env("RUME_CRASH_STEP_HOLD_MS", "0")
+        .output()
+        .await
+        .expect("run workflow recovery advance");
+    assert!(
+        output.status.success(),
+        "recovery must succeed: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("WORKFLOW_COMPLETED:charged:reserved-42"),
+        "recovery must complete: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        marker_count(marker.path(), "workflow-forward:reserve"),
+        1,
+        "reserve must never re-run during recovery"
+    );
+}
+
+#[tokio::test]
+async fn test_redis_distributed_lock_crash_recovery() {
+    use rume::coordination::{DistributedLock, RedisDistributedLock};
+
+    let redis_url = common::containers::redis_base_url().await;
+    let backend = rume::cache::redis::RedisCacheBackend::new(&redis_url).expect("connect redis");
+    let prefix = format!("test:crash:lock:{}:", uuid::Uuid::new_v4().simple());
+    let resource = "crash-lock";
+
+    let bin = crash_harness_binary();
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("leader")
+            .arg("lock-acquire-and-hold")
+            .arg("--redis-url")
+            .arg(&redis_url)
+            .arg("--prefix")
+            .arg(&prefix)
+            .arg("--resource")
+            .arg(resource)
+            .arg("--ttl-ms")
+            .arg("600")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn lock holder"),
+    );
+    let stdout = child.stdout.take().expect("capture lock holder stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for lock")
+        .expect("read lock line");
+    assert!(
+        line.starts_with("LOCK_ACQUIRED:"),
+        "expected LOCK_ACQUIRED, got: {line}"
+    );
+
+    child.kill_and_wait().await;
+
+    // Wait for the TTL to expire, then the surviving node must take the lock.
+    let lock = RedisDistributedLock::from_backend(&backend)
+        .try_with_prefix(prefix)
+        .expect("valid lock prefix");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut acquired = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(guard) = lock
+            .acquire(resource, Duration::from_secs(5))
+            .await
+            .expect("acquire")
+        {
+            acquired = Some(guard);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let guard = acquired.expect("lock must be recoverable after the holder crashes");
+    assert!(lock.release(guard).await.expect("release"));
 }
 
 #[tokio::test]

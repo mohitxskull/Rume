@@ -110,6 +110,45 @@ async fn handle_worker(
                 std::process::exit(2);
             }
         }
+        "zombie-ack-stale-token" => {
+            let worker_id =
+                get_arg(args, "--worker-id").unwrap_or_else(|| "zombie-worker-a".into());
+            let marker_path =
+                get_arg(args, "--marker-path").expect("--marker-path required for zombie ack");
+            let job = queue.dequeue_for(&worker_id).await?;
+            let Some(job) = job else {
+                eprintln!("No pending job for the zombie worker to claim");
+                std::process::exit(2);
+            };
+            let token = job
+                .lease_token
+                .clone()
+                .expect("claimed job must have lease token");
+            println!("ZOMBIE_CLAIMED:{}:{}", job.id, token);
+            std::io::stdout().flush()?;
+
+            // The parent reclaims the expired job and only then drops the marker,
+            // so the stale ack/renew below is deterministic (no sleeps).
+            wait_for_marker(&marker_path).await;
+
+            let renew = queue
+                .renew_lease(&job.id, &token, Duration::from_millis(lease_ms))
+                .await;
+            let ack = queue.ack(&job.id, &token).await;
+            println!(
+                "ZOMBIE_RENEW:{}",
+                if renew.is_err() {
+                    "rejected"
+                } else {
+                    "accepted"
+                }
+            );
+            println!(
+                "ZOMBIE_ACK:{}",
+                if ack.is_err() { "rejected" } else { "accepted" }
+            );
+            std::io::stdout().flush()?;
+        }
         "recover-worker" => {
             let worker_id =
                 get_arg(args, "--worker-id").unwrap_or_else(|| "worker-process-b".into());
@@ -234,7 +273,7 @@ async fn handle_leader(
     let ttl = Duration::from_millis(ttl_ms);
 
     let elector = rume::coordination::RedisLeaderElector::new(backend.pool().clone())
-        .try_with_prefix(prefix)?;
+        .try_with_prefix(prefix.clone())?;
 
     match action {
         "acquire-and-hold" => {
@@ -249,6 +288,40 @@ async fn handle_leader(
                 None => {
                     eprintln!("Failed to acquire leader lease: lock held");
                     std::process::exit(2);
+                }
+            }
+        }
+        "lock-acquire-and-hold" => {
+            use rume::coordination::{DistributedLock, RedisDistributedLock};
+
+            let resource = get_arg(args, "--resource").unwrap_or_else(|| "crash-lock".into());
+            let lock = RedisDistributedLock::from_backend(&backend).try_with_prefix(prefix)?;
+            match lock.acquire(&resource, ttl).await? {
+                Some(guard) => {
+                    println!("LOCK_ACQUIRED:{}:{}", guard.lease_id, guard.fencing_token);
+                    std::io::stdout().flush()?;
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                }
+                None => {
+                    eprintln!("Failed to acquire distributed lock: held elsewhere");
+                    std::process::exit(2);
+                }
+            }
+        }
+        "lock-takeover" => {
+            use rume::coordination::{DistributedLock, RedisDistributedLock};
+
+            let resource = get_arg(args, "--resource").unwrap_or_else(|| "crash-lock".into());
+            let lock = RedisDistributedLock::from_backend(&backend).try_with_prefix(prefix)?;
+            match lock.acquire(&resource, ttl).await? {
+                Some(guard) => {
+                    println!("LOCK_TAKEOVER:{}:{}", guard.lease_id, guard.fencing_token);
+                    std::io::stdout().flush()?;
+                    let _ = lock.release(guard).await;
+                }
+                None => {
+                    eprintln!("Takeover failed; distributed lock still held");
+                    std::process::exit(3);
                 }
             }
         }
@@ -282,6 +355,10 @@ async fn handle_leader(
 #[derive(Debug, Serialize, Deserialize)]
 struct CrashWorkflow {
     marker_path: String,
+    /// Skips the recorded zero-duration sleep between the two steps, so both
+    /// run in one advance and the crash lands mid-step-2.
+    #[serde(default)]
+    no_sleep: bool,
 }
 
 impl Workflow for CrashWorkflow {
@@ -299,7 +376,11 @@ impl Workflow for CrashWorkflow {
 
         // Why: a recorded, already-elapsed sleep lets the first advance commit the
         // `reserve` entry as a suspended run before the crash-prone step starts.
-        run.sleep(Duration::ZERO).await?;
+        // The no-sleep variant proves the step entry is durable even when the
+        // crash happens in the very next step of the same advance.
+        if !self.no_sleep {
+            run.sleep(Duration::ZERO).await?;
+        }
 
         let marker_path = self.marker_path;
         run.step("charge", async move {
@@ -365,9 +446,13 @@ async fn handle_workflow(
     let engine = Engine::new(store);
 
     match action {
-        "start" => {
+        "start" | "start-no-sleep" => {
             let marker_path = get_arg(args, "--marker-path").expect("--marker-path required");
-            let id = engine.start(&CrashWorkflow { marker_path }).await?;
+            let workflow = CrashWorkflow {
+                marker_path,
+                no_sleep: action == "start-no-sleep",
+            };
+            let id = engine.start(&workflow).await?;
             match engine.advance::<CrashWorkflow>(&id).await? {
                 Advance::Suspended { .. } => println!("WORKFLOW_SUSPENDED:{id}"),
                 Advance::Completed(output) => println!("WORKFLOW_COMPLETED:{output}"),
@@ -444,6 +529,16 @@ async fn handle_saga(
         }
     }
     Ok(())
+}
+
+/// Blocks until the parent creates `path`.
+///
+/// Used to sequence a stale worker's ack attempt strictly after another worker
+/// reclaimed the job, without wall-clock sleeps.
+async fn wait_for_marker(path: &str) {
+    while !std::path::Path::new(path).exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Appends one marker line to the side-effect log used to detect step re-execution.
