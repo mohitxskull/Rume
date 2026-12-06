@@ -16,8 +16,6 @@ const APP_ERROR_INTERNAL_ALLOW: &[&str] = &[];
 
 /// Dynamically composed SQL that moves to `sea-query` in PR 5.
 const DYNAMIC_SQL_ALLOW: &[&str] = &[
-    // TODO(T-040-08): render these statements through `sea-query`.
-    "crates/workflow/src/sql.rs",
     // Dialect-specific presence statements composed from placeholders; fold
     // into the same `sea-query` sweep (T-040-08).
     "crates/realtime/src/broadcast/presence/sql.rs",

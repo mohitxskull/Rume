@@ -12,6 +12,10 @@ use rume_data::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, Migration, Migrator, PersistenceError,
     SqlDialect,
 };
+use sea_query::{
+    Alias, Cond, Expr, ExprTrait, LockType, MysqlQueryBuilder, Order, PostgresQueryBuilder, Query,
+    SelectStatement, SqliteQueryBuilder,
+};
 
 use crate::entry::Entry;
 use crate::store::{
@@ -215,9 +219,32 @@ fn insert_tenant_sql(dialect: SqlDialect) -> &'static str {
 /// `next_index` is the 1-based placeholder index the predicate would use; only
 /// PostgreSQL numbers placeholders, so MySQL/SQLite ignore it.
 fn tenant_clause(dialect: SqlDialect, next_index: usize, tenant: Option<&str>) -> String {
+    let condition = tenant_condition(dialect, next_index, tenant);
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust("1")).cond_where(condition);
+    let rendered = render_select(&stmt, dialect);
+    rendered
+        .split_once(" WHERE ")
+        .map(|(_, predicate)| predicate.to_string())
+        .unwrap_or_default()
+}
+
+/// Tenant predicate as a `sea-query` condition.
+fn tenant_condition(dialect: SqlDialect, next_index: usize, tenant: Option<&str>) -> Cond {
     match tenant {
-        Some(_) => format!("AND tenant_id = {}", dialect.placeholder(next_index)),
-        None => "AND tenant_id IS NULL".to_string(),
+        Some(_) => Cond::all().add(Expr::cust(format!(
+            "tenant_id = {}",
+            dialect.placeholder(next_index)
+        ))),
+        None => Cond::all().add(Expr::cust("tenant_id IS NULL")),
+    }
+}
+
+fn render_select(stmt: &SelectStatement, dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Postgres => stmt.to_string(PostgresQueryBuilder),
+        SqlDialect::MySql => stmt.to_string(MysqlQueryBuilder),
+        SqlDialect::Sqlite => stmt.to_string(SqliteQueryBuilder),
     }
 }
 
@@ -229,6 +256,11 @@ fn with_tenant_clause(
     tenant: Option<&str>,
 ) -> String {
     let clause = tenant_clause(dialect, next_index, tenant);
+    let clause = if clause.is_empty() {
+        clause
+    } else {
+        format!("AND {clause}")
+    };
     match sql.find(" FOR UPDATE") {
         Some(pos) => format!("{} {} {}", &sql[..pos], clause, &sql[pos..]),
         None => format!("{sql} {clause}"),
@@ -236,21 +268,24 @@ fn with_tenant_clause(
 }
 
 fn select_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
-        dialect.placeholder(1)
-    );
-    sql.push(' ');
-    sql.push_str(&tenant_clause(dialect, 2, tenant));
-    sql
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant));
+    render_select(&stmt, dialect)
 }
 
 fn select_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let mut sql = select_sql(dialect, tenant);
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant));
     if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
-        sql.push_str(" FOR UPDATE");
+        stmt.lock(LockType::Update);
     }
-    sql
+    render_select(&stmt, dialect)
 }
 
 fn select_commit_state_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -324,15 +359,18 @@ fn list_sql_scoped(
         None => clauses.push("tenant_id IS NULL".to_string()),
     }
 
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE {}",
-        clauses.join(" AND ")
-    );
-    sql.push_str(" ORDER BY created_at DESC, id DESC");
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust(clauses.join(" AND ")))
+        .order_by_expr(Expr::cust("created_at"), Order::Desc)
+        .order_by_expr(Expr::cust("id"), Order::Desc);
+    let mut sql = render_select(&stmt, dialect);
 
     if let Some(limit) = filter.limit {
         params.push(DbValue::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
-        sql.push_str(&format!(" LIMIT {}", dialect.placeholder(params.len())));
+        sql.push_str(" LIMIT ");
+        sql.push_str(&dialect.placeholder(params.len()));
     }
 
     (sql, params)
@@ -363,13 +401,16 @@ fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
 }
 
 fn overdue_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {}",
-        dialect.placeholder(1)
-    );
-    let mut sql = with_tenant_clause(dialect, &base, 2, tenant);
-    sql.push_str(" ORDER BY wake_at ASC, id ASC");
-    sql
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("status = 'sleeping'"))
+        .and_where(Expr::cust("wake_at IS NOT NULL"))
+        .and_where(Expr::cust(format!("wake_at <= {}", dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant))
+        .order_by_expr(Expr::cust("wake_at"), Order::Asc)
+        .order_by_expr(Expr::cust("id"), Order::Asc);
+    render_select(&stmt, dialect)
 }
 
 /// Database-server wall clock in epoch milliseconds.
@@ -391,19 +432,27 @@ fn db_now_expr(dialect: SqlDialect) -> &'static str {
 // without touching the advance lease columns.
 fn claim_select_sql(dialect: SqlDialect) -> String {
     let db_now = db_now_expr(dialect);
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs \
-         WHERE status NOT IN ('completed', 'failed', 'cancelled') \
+    let predicate = format!(
+        "status NOT IN ('completed', 'failed', 'cancelled') \
          AND ( \
            (wake_at IS NOT NULL AND wake_at <= {db_now}) \
            OR (wake_at IS NULL AND leased_until IS NOT NULL AND leased_until <= {db_now}) \
            OR (status = 'pending' AND wake_at IS NULL \
                AND (leased_until IS NULL OR leased_until <= {db_now}) \
                AND updated_at <= {db_now} - {CLAIM_PENDING_GRACE_MS}) \
-         ) \
-         ORDER BY COALESCE(wake_at, updated_at) ASC, id ASC LIMIT {}",
-        dialect.placeholder(1)
+         )"
     );
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust(predicate))
+        .order_by_expr(Expr::cust("COALESCE(wake_at, updated_at)"), Order::Asc)
+        .order_by_expr(Expr::cust("id"), Order::Asc);
+    let mut sql = render_select(&stmt, dialect);
+    sql.push_str(" LIMIT ");
+    sql.push_str(&dialect.placeholder(1));
+    // Why: `LIMIT` must precede the row lock, so the lock is appended after
+    // rendering rather than set on the `sea-query` statement.
     if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
         sql.push_str(" FOR UPDATE SKIP LOCKED");
     }
@@ -412,11 +461,21 @@ fn claim_select_sql(dialect: SqlDialect) -> String {
 
 fn claim_update_sql(dialect: SqlDialect) -> String {
     let db_now = db_now_expr(dialect);
-    format!(
-        "UPDATE rume_workflow_runs SET wake_at = {db_now} + {} WHERE id = {} AND (wake_at IS NULL OR wake_at <= {db_now})",
-        dialect.placeholder(1),
-        dialect.placeholder(2)
-    )
+    let mut stmt = Query::update();
+    stmt.table(Alias::new("rume_workflow_runs"))
+        .value(
+            Alias::new("wake_at"),
+            Expr::cust(format!("{db_now} + {}", dialect.placeholder(1))),
+        )
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(2))))
+        .cond_where(Expr::cust(format!(
+            "wake_at IS NULL OR wake_at <= {db_now}"
+        )));
+    match dialect {
+        SqlDialect::Postgres => stmt.to_string(PostgresQueryBuilder),
+        SqlDialect::MySql => stmt.to_string(MysqlQueryBuilder),
+        SqlDialect::Sqlite => stmt.to_string(SqliteQueryBuilder),
+    }
 }
 
 fn fence_lease_sql(dialect: SqlDialect, tenant: bool) -> &'static str {
