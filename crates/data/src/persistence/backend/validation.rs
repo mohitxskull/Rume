@@ -774,13 +774,22 @@ pub mod fuzz_support {
     };
 
     /// Fuzz entry point for PostgreSQL, SQLite, and MySQL managed transaction validators.
-    pub fn fuzz_validate_sql_validators(statement: &str) {
-        let _ =
-            validate_managed_transaction_sql(statement, &sqlparser::dialect::PostgreSqlDialect {});
-        let _ = validate_managed_transaction_sql(statement, &sqlparser::dialect::SQLiteDialect {});
-        let _ = validate_managed_mysql_transaction_sql(statement);
+    ///
+    /// Returns `(managed_transaction_ok, sqlite_placeholders_ok)` so the fuzz target can
+    /// assert semantic properties instead of discarding every result.
+    pub fn fuzz_validate_sql_validators(statement: &str, expected_params: usize) -> (bool, bool) {
+        let pg =
+            validate_managed_transaction_sql(statement, &sqlparser::dialect::PostgreSqlDialect {})
+                .is_ok();
+        let sqlite =
+            validate_managed_transaction_sql(statement, &sqlparser::dialect::SQLiteDialect {})
+                .is_ok();
+        let mysql = validate_managed_mysql_transaction_sql(statement).is_ok();
         let _ = mysql_sql_causes_implicit_commit(statement);
-        let _ = crate::persistence::sqlite::validate_sqlite_placeholders(statement, 0);
+        let placeholders =
+            crate::persistence::sqlite::validate_sqlite_placeholders(statement, expected_params)
+                .is_ok();
+        (pg && sqlite && mysql, placeholders)
     }
 }
 

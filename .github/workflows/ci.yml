@@ -299,9 +299,23 @@ jobs:
           # Tier 1 crates: the surviving-mutation concerns from the audit were
           # concentrated in security and data.
           - package: rume-security
-            features: sqlite
+            features: sqlite,http-client
           - package: rume-data
             features: sqlite,model
+          # Tier 2 crates: the remaining stateful/parsing surface where a
+          # surviving mutant silently changes a security or durability path.
+          - package: rume-enterprise
+            features: enterprise,scim
+          - package: rume-http
+            features: model
+          - package: rume-messaging
+            features: sqlite
+          - package: rume-workflow
+            features: sqlite
+          - package: rume-foundation
+            features: ""
+          - package: rume-observability
+            features: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -310,12 +324,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,nextest@0.9.152
       - name: Mutate ${{ matrix.package }}
         # --in-place avoids copying the workspace for every mutant; the CI tree
-        # is disposable. The feature set keeps this run to the SQLite backend
-        # (plus the typed model layer for rume-data).
-        run: cargo mutants -p ${{ matrix.package }} --features ${{ matrix.features }} --in-place
+        # is disposable. nextest runs each mutant's tests in-process-parallel
+        # and honours the workspace nextest profile.
+        run: |
+          FEATURES_ARGS=()
+          if [ -n "${{ matrix.features }}" ]; then
+            FEATURES_ARGS=(--features "${{ matrix.features }}")
+          fi
+          cargo mutants -p ${{ matrix.package }} "${FEATURES_ARGS[@]}" \
+            --test-tool=nextest --in-place
       - name: Upload mutants report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -324,6 +344,71 @@ jobs:
           path: mutants.out/
           if-no-files-found: warn
           retention-days: 30
+
+  mutants-in-diff:
+    name: mutants (in diff, advisory)
+    # Advisory PR gate: only mutated lines touched by the diff, capped in time.
+    # Never part of ci-gate, so a slow or flaky run cannot block a merge.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-mutants@27.1.0,nextest@0.9.152
+      - name: Mutate only the changed Rust lines
+        run: |
+          git diff --no-color "origin/${{ github.base_ref }}...HEAD" -- '*.rs' > pr.diff
+          if [ -s pr.diff ]; then
+            cargo mutants --in-diff pr.diff --test-tool=nextest --timeout 120 || true
+          else
+            echo "No Rust source changes in this PR."
+          fi
+      - name: Upload mutants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mutants-in-diff
+          path: mutants.out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  coverage:
+    name: coverage (llvm-cov)
+    # Advisory coverage report: no threshold gate, just visibility on PRs/main.
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.3,nextest@0.9.152
+      - name: Generate coverage
+        run: |
+          cargo llvm-cov nextest --workspace --lib --all-features \
+            --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: warn
+          retention-days: 14
 
   feature-powerset:
     name: feature powerset (cargo-hack)

@@ -677,6 +677,24 @@ struct ListObjectsV2Page {
     next_continuation_token: Option<String>,
 }
 
+/// Fuzzing-only entry points for the S3 response parsers.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_support {
+    /// Parses a `ListObjectsV2` page, returning `(item_count, is_truncated)`.
+    ///
+    /// Never panics; a successful parse is bounded by the XML document size.
+    pub fn fuzz_parse_list_objects_v2(xml: &str) -> Option<(usize, bool)> {
+        super::parse_list_objects_v2_page(xml).ok().map(|page| {
+            assert!(
+                page.items.len() <= xml.len() + 1,
+                "key count must be bounded"
+            );
+            (page.items.len(), page.is_truncated)
+        })
+    }
+}
+
 fn parse_list_objects_v2_page(xml: &str) -> Result<ListObjectsV2Page, ObjectStoreError> {
     use quick_xml::Reader;
     use quick_xml::events::Event;

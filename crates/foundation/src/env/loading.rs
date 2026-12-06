@@ -566,6 +566,20 @@ pub(crate) fn parse_dotenv(
     Ok(entries)
 }
 
+/// Fuzzing-only entry point for the `.env` parser.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_parse_dotenv(content: &str) -> Option<usize> {
+    parse_dotenv(content, Path::new("<fuzz>"))
+        .ok()
+        .map(|entries| {
+            for (key, _, _) in &entries {
+                assert!(!key.is_empty() && !key.chars().any(char::is_whitespace));
+            }
+            entries.len()
+        })
+}
+
 fn parse_dotenv_value(
     raw_val: &str,
     path: &Path,

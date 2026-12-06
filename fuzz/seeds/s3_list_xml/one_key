@@ -1,0 +1,1 @@
+<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key><Size>3</Size><ETag>"x"</ETag></Contents></ListBucketResult>

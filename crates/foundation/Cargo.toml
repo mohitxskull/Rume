@@ -26,6 +26,8 @@ schemars = { version = "1.2.3", optional = true, features = ["derive"] }
 
 [features]
 schemars = ["dep:schemars"]
+# Internal entry points for the `fuzz/` targets; never enabled in production.
+fuzzing = []
 
 [dev-dependencies]
 proptest.workspace = true

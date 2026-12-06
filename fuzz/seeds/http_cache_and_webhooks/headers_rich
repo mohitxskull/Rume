@@ -1,0 +1,4 @@
+max-age=30
+cache-control: public, max-age=30
+vary: accept-encoding
+etag: "abc"
