@@ -25,10 +25,8 @@ pub fn run(key: &str, json: bool) {
     // Look up the entry without exposing secret plaintext, so raw secret values
     // never flow into CLI stdout/JSON output.
     let entry = resolved.entry(key);
-    let (display_value, is_secret) = match describe_entry(
-        key,
-        entry.map(|entry| (entry.expose_value(), entry.is_secret())),
-    ) {
+    let (display_value, is_secret) = match describe_entry(key, entry.map(|entry| entry.as_plain()))
+    {
         Ok(described) => described,
         Err(message) => {
             if json {
@@ -90,12 +88,13 @@ pub fn run(key: &str, json: bool) {
 
 /// Maps a resolved entry to its safe display value and secret flag.
 ///
-/// Secret entries never expose their plaintext, and a plain value stored under
-/// a secret-looking key is still redacted and flagged.
-fn describe_entry(key: &str, entry: Option<(&str, bool)>) -> Result<(String, bool), String> {
+/// The caller only ever passes [`EnvEntry::as_plain`], so a secret's plaintext
+/// cannot reach this command in the first place. A plain value stored under a
+/// secret-looking key is still redacted and flagged.
+fn describe_entry(key: &str, entry: Option<Option<&str>>) -> Result<(String, bool), String> {
     match entry {
-        Some((_value, true)) => Ok(("[redacted]".to_string(), true)),
-        Some((value, false)) => Ok((redact_value(key, value), is_secret_key(key))),
+        Some(None) => Ok(("[redacted]".to_string(), true)),
+        Some(Some(value)) => Ok((redact_value(key, value), is_secret_key(key))),
         None => Err(format!("environment variable '{key}' is not defined")),
     }
 }
@@ -107,14 +106,14 @@ mod tests {
     #[test]
     fn secret_entries_never_expose_plaintext() {
         assert_eq!(
-            describe_entry("DB_PASSWORD", Some(("hunter2", true))),
+            describe_entry("DB_PASSWORD", Some(None)),
             Ok(("[redacted]".to_string(), true))
         );
     }
 
     #[test]
     fn plain_values_under_secret_keys_are_still_redacted_and_flagged() {
-        let (value, secret) = describe_entry("API_TOKEN", Some(("abc123", false))).unwrap();
+        let (value, secret) = describe_entry("API_TOKEN", Some(Some("abc123"))).unwrap();
         assert_ne!(value, "abc123");
         assert!(secret);
     }
@@ -122,7 +121,7 @@ mod tests {
     #[test]
     fn ordinary_values_pass_through_unflagged() {
         assert_eq!(
-            describe_entry("HOST", Some(("localhost", false))),
+            describe_entry("HOST", Some(Some("localhost"))),
             Ok(("localhost".to_string(), false))
         );
     }

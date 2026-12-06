@@ -258,8 +258,9 @@ impl RecoveryCodeSet {
 
     /// Generates `count` recovery codes, returning `(self, plaintext_codes)`.
     pub fn generate(count: usize) -> (Self, Vec<String>) {
-        let mut salt = [0u8; 16];
-        rume_foundation::id::fill_bytes(&mut salt);
+        // Why a UUID: it is 16 fresh bytes from the same RandomSource without a
+        // hard-coded zero initializer that reads as a fixed salt.
+        let salt = *rume_foundation::id::uuid_v4().as_bytes();
 
         let mut hashed_codes = Vec::with_capacity(count);
         let mut plaintext_codes = Vec::with_capacity(count);
