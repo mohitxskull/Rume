@@ -2,7 +2,8 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::sync_compat::{AtomicU8, Ordering};
 
 /// Runtime environment, normalized from `RUME_ENV`/`NODE_ENV`.
 ///
@@ -259,15 +260,17 @@ impl Availability {
             return;
         }
 
-        // Monotonic transition guard: once in a drain or terminal state (RefusingTraffic or Broken),
-        // reject transitions back to Live or Ready to prevent in-flight workers or handlers from bypassing drain.
+        // Monotonic transition guard: once in a drain or terminal state
+        // (RefusingTraffic or Broken), reject every transition to a lower
+        // state. This covers Live/Ready directly *and* a detour through
+        // Unknown, which would otherwise re-open the path back to Ready and
+        // let an in-flight worker bypass drain. `force_set` remains the
+        // explicit reset for tests and fixtures.
         let mut curr = self.inner.load(Ordering::SeqCst);
         loop {
-            if (curr == AvailabilityState::RefusingTraffic as u8
-                || curr == AvailabilityState::Broken as u8)
-                && (new_val == AvailabilityState::Live as u8
-                    || new_val == AvailabilityState::Ready as u8)
-            {
+            let terminal = curr == AvailabilityState::RefusingTraffic as u8
+                || curr == AvailabilityState::Broken as u8;
+            if terminal && new_val < curr {
                 break;
             }
             match self.inner.compare_exchange_weak(

@@ -24,6 +24,12 @@ uuid = { version = "1.29.3", features = ["v4"] }
 rand.workspace = true
 schemars = { version = "1.2.3", optional = true, features = ["derive"] }
 
+# Why: exhaustive concurrency model checking for the lock-free state handles.
+# Active only under `--cfg rume_loom` (a distinct cfg because tokio reserves
+# `loom` and would drop its `net` module under a global `--cfg loom`).
+[target.'cfg(rume_loom)'.dependencies]
+loom = "0.7"
+
 [features]
 schemars = ["dep:schemars"]
 # Internal entry points for the `fuzz/` targets; never enabled in production.

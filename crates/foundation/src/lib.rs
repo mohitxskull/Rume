@@ -13,6 +13,7 @@ pub mod runtime;
 pub mod sql;
 pub mod ssrf;
 pub mod state;
+mod sync_compat;
 pub mod telemetry;
 pub mod time;
 pub mod util;

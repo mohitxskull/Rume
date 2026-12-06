@@ -43,6 +43,9 @@ license = "MIT"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `rume_loom` enables the loom-backed atomics in `rume-foundation` without the
+# global `--cfg loom` that would make tokio drop its `net` module.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rume_loom)'] }
 
 [workspace.dependencies]
 rume-foundation = { path = "crates/foundation", version = "=0.1.0" }
