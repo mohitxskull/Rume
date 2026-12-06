@@ -200,8 +200,10 @@ fn detect_dialect(env: EnvLookup<'_>) -> Option<rume_foundation::SqlDialect> {
 fn config_entries(paths: &ProjectPaths, env: EnvLookup<'_>) -> Vec<ConfigEntry> {
     let mut entries = Vec::new();
 
+    // Why: `source_map` expects the project root and appends `config/` itself;
+    // passing the config directory produced a doubled `config/config/` path.
     if paths.config.is_dir()
-        && let Ok(map) = rume_foundation::config::source_map(&paths.config)
+        && let Ok(map) = rume_foundation::config::source_map(&paths.root)
     {
         for (key, file) in map.sources {
             entries.push(
@@ -278,6 +280,42 @@ mod tests {
         assert_eq!(
             display_relative(Path::new("/tmp/project/config/app.toml"), base),
             "config/app.toml"
+        );
+    }
+
+    #[test]
+    fn inspect_config_entries_reads_root_config_app_toml() {
+        struct TempProject(std::path::PathBuf);
+        impl Drop for TempProject {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "rume-inspect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let project = TempProject(root.clone());
+        std::fs::create_dir_all(root.join("config")).expect("config dir");
+        std::fs::write(
+            root.join("config").join("app.toml"),
+            "[app]\nname = \"inspect-root\"\n",
+        )
+        .expect("app.toml");
+
+        let paths = ProjectPaths::from_root(&project.0);
+        let env = |_: &str| None;
+        let entries = config_entries(&paths, &env);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.key.starts_with("app") && entry.source.starts_with("file:")),
+            "root config/app.toml must be discovered: {entries:?}"
         );
     }
 
