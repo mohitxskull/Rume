@@ -285,7 +285,7 @@ impl GrpcCallContext {
 pub struct GrpcCallOptions {
     /// Marks the RPC as safe to retry (idempotent).
     pub idempotent: bool,
-    /// Per-call timeout override; defaults to [`GrpcTransportConfig::timeout`].
+    /// Per-call timeout override; defaults to `GrpcTransportConfig::timeout`.
     pub timeout: Option<Duration>,
 }
 

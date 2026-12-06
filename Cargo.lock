@@ -5723,7 +5723,6 @@ dependencies = [
  "signature 3.0.0",
  "sqlx",
  "tempfile",
- "testcontainers-modules",
  "tokio",
  "tokio-rustls",
  "tonic",
@@ -8774,6 +8773,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

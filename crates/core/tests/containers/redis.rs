@@ -26,23 +26,16 @@ use rume::resilience::{RateLimitConfig, RedisRateLimiter, ResilienceError};
 use rume::tenant::{RedisTenantQuotaStore, TenantScopedCache};
 use serde::{Deserialize, Serialize};
 
-use testcontainers_modules::redis::Redis;
-
 use crate::common;
 
-/// Helper to start a Redis alpine container and construct a connected backend.
-async fn setup_redis_backend() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    RedisCacheBackend,
-) {
-    let node = common::containers::shared_redis().await;
-    let backend = common::containers::create_isolated_redis_backend().await;
-    (node, backend)
+/// Connects a Redis backend with a unique keyspace prefix.
+async fn setup_redis_backend() -> RedisCacheBackend {
+    common::containers::create_isolated_redis_backend().await
 }
 
 #[tokio::test]
 async fn test_redis_pool_lifecycle_and_ping() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Verify connectivity via PING command
     backend.ping().await.expect("ping failed");
@@ -50,7 +43,7 @@ async fn test_redis_pool_lifecycle_and_ping() {
 
 #[tokio::test]
 async fn test_redis_cache_get_set_and_delete() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // 1. Set key
     backend
@@ -89,7 +82,7 @@ async fn test_redis_cache_get_set_and_delete() {
 
 #[tokio::test]
 async fn test_redis_cache_ttl_expiration() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Set with short 150ms TTL
     backend
@@ -125,7 +118,7 @@ async fn test_redis_cache_ttl_expiration() {
 
 #[tokio::test]
 async fn test_redis_cache_tag_invalidation() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Associate posts with author and category tags
     backend
@@ -185,7 +178,7 @@ struct UserProfile {
 
 #[tokio::test]
 async fn test_redis_cache_typed_wrapper_cache_aside() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let cache = Cache::new(backend, rume::cache::CacheConfig::default());
 
     let fetch_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -239,7 +232,7 @@ async fn test_redis_cache_typed_wrapper_cache_aside() {
 
 #[tokio::test]
 async fn test_redis_cluster_wide_tenant_quota_coordination() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     // Two independent app server instances sharing the same distributed Redis quota store
@@ -308,7 +301,7 @@ async fn test_redis_cluster_wide_tenant_quota_coordination() {
 
 #[tokio::test]
 async fn test_redis_sliding_window_rate_limiter() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let config = RateLimitConfig {
@@ -368,7 +361,7 @@ async fn test_redis_sliding_window_rate_limiter() {
 
 #[tokio::test]
 async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let node_a = RedisDistributedLock::new(pool.clone());
@@ -414,7 +407,7 @@ async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
 
 #[tokio::test]
 async fn test_redis_leader_election_failover_and_terms() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let elector_a = RedisLeaderElector::new(pool.clone());
@@ -498,7 +491,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
 #[tokio::test]
 async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let registry = RedisHeartbeatRegistry::new(pool).with_namespace(
@@ -540,7 +533,7 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
 
 #[tokio::test]
 async fn test_redis_idempotency_store() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let store = RedisIdempotencyStore::new(pool);
@@ -586,7 +579,7 @@ async fn test_redis_idempotency_store() {
 
 #[tokio::test]
 async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
     let store = RedisIdempotencyStore::new(pool);
     let key = "fencing-test-key-42";
@@ -656,7 +649,7 @@ async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
 
 #[tokio::test]
 async fn test_redis_session_store_save_load_ttl_and_destroy() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let server_1 = RedisSessionStore::new(pool.clone());
@@ -844,7 +837,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
 #[tokio::test]
 async fn test_redis_cache_clear_does_not_wipe_sessions() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     // Session store on the same Redis logical database
@@ -883,7 +876,7 @@ async fn test_redis_cache_clear_does_not_wipe_sessions() {
 
 #[tokio::test]
 async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Write A with 1-hour TTL
     backend
@@ -949,7 +942,7 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
 
 #[tokio::test]
 async fn test_redis_tag_invalidation_preserves_overwritten_values() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     backend
         .set_with_tags("key", b"old".to_vec(), &["old_tag"], None)
@@ -984,8 +977,6 @@ async fn test_redis_tag_invalidation_preserves_overwritten_values() {
 #[tokio::test]
 async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
     use rume::enterprise::{AsyncSamlReplayCache, RedisSamlReplayCache};
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let cache = RedisSamlReplayCache::new(rume::redis::RedisPool::new(pool.clone()))
         .with_max_clock_skew_secs(30);
@@ -1023,8 +1014,6 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     use rume_foundation::time::{TestClock, scope};
     use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool))
         .try_with_prefix(format!(
@@ -1137,8 +1126,6 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
 async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
     use rume_realtime::broadcast::{Member, PresenceStore, RedisPresenceStore};
     use serde_json::json;
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let prefix = format!("rume:test:presence:{}:", uuid::Uuid::new_v4().simple());
     let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool.clone()))
@@ -1183,7 +1170,7 @@ async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
 
 #[tokio::test]
 async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() {
-    let (_container, redis) = setup_redis_backend().await;
+    let redis = setup_redis_backend().await;
     let memory = rume::cache::InMemoryCacheBackend::new();
     let keys = ["a", "b", "c", "d", "e"];
     let tags = ["x", "y"];

@@ -188,8 +188,8 @@ impl PresenceConnections {
     /// value; callers must not pass client data that bypassed that validation.
     ///
     /// Registrations for sockets that never call [`Self::attach`] expire after
-    /// [`ORPHAN_HANDSHAKE_TTL`], and the registry is capped at
-    /// [`MAX_TRACKED_SOCKETS`].
+    /// `ORPHAN_HANDSHAKE_TTL`, and the registry is capped at
+    /// `MAX_TRACKED_SOCKETS`.
     pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
         let now = monotonic_now();
         let mut released = Vec::new();

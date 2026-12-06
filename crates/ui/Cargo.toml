@@ -10,3 +10,6 @@ description = "Accessible, unstyled HTML components for Rume views."
 # Typed, escaped markup primitives. Live transport stays optional for a lean
 # component-only build.
 rume-views = { path = "../views", version = "=0.1.0", default-features = false }
+
+[lints]
+workspace = true

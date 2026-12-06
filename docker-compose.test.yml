@@ -1,0 +1,76 @@
+# Backing services for the `rume` container tests (local runs and any CI job
+# that needs the exact same stack). Start with:
+#
+#   docker compose -f docker-compose.test.yml up -d
+#
+# then export the matching URLs:
+#
+#   TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/workbench
+#   TEST_MYSQL_URL=mysql://root@localhost:3306/workbench
+#   TEST_REDIS_URL=redis://localhost:6379
+#   TEST_NATS_URL=nats://localhost:4222
+#   TEST_RABBITMQ_URL=amqp://guest:guest@localhost:5672
+#
+# Stop and remove everything (including volumes) with:
+#
+#   docker compose -f docker-compose.test.yml down -v
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: workbench
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d workbench"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+      MYSQL_DATABASE: workbench
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  nats:
+    image: nats:2.10-alpine
+    # JetStream enabled, matching the CI service as closely as possible.
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "4222:4222"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    ports:
+      - "5672:5672"
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

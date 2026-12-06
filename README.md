@@ -128,4 +128,4 @@ See [BENCHMARKS.md](BENCHMARKS.md) for measured Criterion hot-path numbers (`raw
 
 ## License
 
-MIT OR Apache-2.0
+MIT

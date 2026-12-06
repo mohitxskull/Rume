@@ -1,6 +1,6 @@
 //! Axum extractor that binds a route parameter to a database row.
 //!
-//! [`ModelPath<M, B>`] reads the single path parameter as [`Model::Key`],
+//! [`ModelPath<M, B>`] reads the single path parameter as `Model::Key`,
 //! resolves an `Arc<B>` backend from the request state, loads the row, and
 //! rejects with `404 Not Found` when it does not exist.
 //!

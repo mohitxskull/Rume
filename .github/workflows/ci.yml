@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,9 +49,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       # Clippy MUST check all targets across all features (postgres, mysql, sqlite, redis)
       # to ensure no feature-gated code or platform integrations introduce warnings or unsafe code.
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo run -p xtask -- features
-      - run: cargo check --manifest-path fuzz/Cargo.toml
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo run --locked -p xtask -- features
+      - run: cargo run --locked -p xtask -- lint
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml
+      - run: cargo check --locked --manifest-path benchmarks/load/Cargo.toml
 
   doc:
     name: doc & doctests
@@ -66,9 +68,11 @@ jobs:
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Run workspace doc-tests
-        run: cargo test --workspace --doc --all-features
-      - name: Build rume documentation
-        run: cargo doc -p rume --no-deps --all-features
+        run: cargo test --locked --workspace --doc --all-features
+      - name: Build workspace documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps --all-features
 
   audit:
     name: security audit & cargo-deny
@@ -77,8 +81,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.0
       - run: cargo audit
+      # Sub-workspaces have their own lockfiles and are not covered by the
+      # workspace audit above.
+      - run: cargo audit --file fuzz/Cargo.lock
+      - run: cargo audit --file benchmarks/load/Cargo.lock
       - run: cargo deny check
 
   msrv:
@@ -93,7 +101,7 @@ jobs:
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Check workspace against declared MSRV
-        run: cargo check --workspace --all-features
+        run: cargo check --locked --workspace --all-features --all-targets
 
   test:
     name: test (${{ matrix.name }})
@@ -112,6 +120,7 @@ jobs:
           - args: "-p rume"
             name: "rume (all features: postgres, mysql, sqlite, redis)"
             features: "--all-features"
+            needs_protoc: true
           - args: "-p rume"
             name: "rume (sqlite isolated)"
             features: "--no-default-features --features sqlite,testing"
@@ -136,6 +145,7 @@ jobs:
           - args: "-p workbench-simple-api"
             name: "workbench-simple-api"
             features: ""
+            needs_protoc: true
           - args: "-p workbench-modular-monolith"
             name: "workbench-modular-monolith"
             features: ""
@@ -150,19 +160,31 @@ jobs:
           - args: "--workspace --exclude rume --exclude rume-cli --exclude rume-macros --exclude rume-crash --exclude xtask --exclude workbench --exclude workbench-simple-api --exclude workbench-modular-monolith"
             name: "workspace crates (all features, all targets)"
             features: "--all-features"
+            needs_protoc: true
           - args: "-p rume-crash -p xtask"
             name: "rume-crash & xtask"
             features: ""
-          # The container-backed suites run serially in their own profile:
-          # nextest executes each test in a separate process, so the shared
-          # `OnceCell` containers are re-created per test and must not compete
-          # for Docker/host resources. All backends are covered here, so the
-          # feature-isolated entries above can skip the containers target.
-          - args: "-p rume"
-            name: "rume containers (serialized, all backends)"
-            features: "--all-features"
-            targets: "--test containers"
-            profile: "containers"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ matrix.toolchain || 'stable' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: nextest@0.9.152
+      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+      - if: matrix.needs_protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Run ${{ matrix.name }}
+        # `cargo test` treats a target with no tests as success; nextest defaults
+        # to failing in that case, so keep the old behavior but surface a warning.
+        run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --all-targets --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
+
+  containers:
+    name: rume containers (all backends)
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy]
     services:
       postgres:
         image: postgres:16-alpine
@@ -198,53 +220,53 @@ jobs:
           --health-retries 25
         ports:
           - 3306:3306
+      # Why no `-js` here: GitHub service containers cannot override the image
+      # command, and no test needs JetStream until JetStreamBroker lands (PR 5).
+      # docker-compose.test.yml runs NATS with `-js -m 8222` for that future.
+      nats:
+        image: nats:2.10-alpine
+        ports:
+          - 4222:4222
+      rabbitmq:
+        image: rabbitmq:3.13-alpine
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+        ports:
+          - 5672:5672
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: ${{ matrix.toolchain || 'stable' }}
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: nextest
-      # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
+          tool: nextest@0.9.152
+      # --all-features compiles rume-grpc, which generates code with tonic-prost-build.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Run ${{ matrix.name }}
-        # `cargo test` treats a target with no tests as success; nextest defaults
-        # to failing in that case, so keep the old behavior but surface a warning.
-        run: cargo nextest run ${{ matrix.args }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }} --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
+      # The crash-recovery tests exec this binary; building it once here avoids
+      # a nested `cargo build` inside every nextest process.
+      - name: Build crash harness binary
+        run: cargo build --locked -p rume-crash --bin rume-crash
+      - name: Run container suites
+        # nextest runs each test in its own process, so the `containers` profile
+        # balances concurrency (test-threads = 4) and serializes MySQL migrations.
+        run: cargo nextest run --locked -p rume --test containers --all-features --profile containers --no-tests=warn
         env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/workbench
-          REDIS_URL: redis://localhost:6379
-          MYSQL_URL: mysql://root@localhost:3306/workbench
+          TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/workbench
+          TEST_MYSQL_URL: mysql://root@localhost:3306/workbench
+          TEST_REDIS_URL: redis://localhost:6379
+          TEST_NATS_URL: nats://localhost:4222
+          TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672
+          CARGO_BIN_EXE_rume-crash: ${{ github.workspace }}/target/debug/rume-crash
 
   compose-qualification:
     name: compose qualification (Phase 7.2)
     runs-on: ubuntu-latest
     needs: [test]
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: workbench
-        options: >-
-          --health-cmd "pg_isready -U postgres -d workbench"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 25
-        ports:
-          - 5432:5432
-      redis:
-        image: redis:7-alpine
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 25
-        ports:
-          - 6379:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -256,12 +278,9 @@ jobs:
       - name: Verify Docker Compose version
         run: docker compose version
       - name: Build release workbench binary
-        run: cargo build --release -p workbench --bin workbench
+        run: cargo build --locked --release -p workbench --bin workbench
       - name: Run Docker Compose multi-instance system test
-        run: cargo test -p workbench --test compose_system_test -- --nocapture
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/workbench
-          REDIS_URL: redis://localhost:6379
+        run: cargo test --locked -p workbench --test compose_system_test -- --nocapture
       - name: Tear down Docker Compose stack
         if: always()
         run: docker compose -f workbench/multi-instance/docker-compose.yml down --volumes --remove-orphans || true
@@ -291,7 +310,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants@27.1.0
       - name: Mutate ${{ matrix.package }}
         # --in-place avoids copying the workspace for every mutant; the CI tree
         # is disposable. The feature set keeps this run to the SQLite backend
@@ -324,7 +343,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-hack
+          tool: cargo-hack@0.6.47
       - name: Check every feature pair of the rume facade
         # Scope: `-p rume` only. The facade re-exports every workspace crate, so
         # checking the leaf crates separately would repeat the same compilations
@@ -332,8 +351,8 @@ jobs:
         # `test` matrix already compiles tests/benches across backends, and
         # multiplying targets by every feature pair would blow the time budget.
         #
-        # --no-default-features: otherwise `default = ["sqlite"]` is baked into
-        # every combination and the empty set is never checked.
+        # --no-default-features is NOT passed: --feature-powerset already
+        # includes a run with just that flag and a run with the default features.
         #
         # Excluded features are container/network backends (postgres, mysql,
         # redis, nats, rabbitmq, s3) and heavy optional integrations (grpc,
@@ -345,14 +364,24 @@ jobs:
         # dns-srv, tls, static-embed, mailer, schemars, views, ui) are exactly
         # where cross-feature coupling tends to hide.
         run: >
-          cargo hack check -p rume
-          --feature-powerset --depth 2 --no-default-features
+          cargo hack check --locked -p rume
+          --feature-powerset --depth 2
           --exclude-features postgres,mysql,redis,nats,rabbitmq,s3,grpc,graphql,workflow,enterprise,saml,scim,acme
+
+  workflow-lint:
+    name: workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: actionlint@1.7.12
+      - run: actionlint
 
   ci-gate:
     name: ci-gate
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, doc, audit, msrv, test, compose-qualification]
+    needs: [fmt, clippy, doc, audit, msrv, test, containers, compose-qualification, workflow-lint]
     if: always()
     steps:
       - name: Verify all CI jobs succeeded
@@ -364,7 +393,9 @@ jobs:
             "${{ needs.audit.result }}" \
             "${{ needs.msrv.result }}" \
             "${{ needs.test.result }}" \
-            "${{ needs.compose-qualification.result }}"; do
+            "${{ needs.containers.result }}" \
+            "${{ needs.compose-qualification.result }}" \
+            "${{ needs.workflow-lint.result }}"; do
             if [ "$result" != "success" ]; then
               echo "CI gate failed: job result was '$result'"
               exit 1

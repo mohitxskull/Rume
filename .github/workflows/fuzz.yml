@@ -33,6 +33,7 @@ jobs:
     name: fuzz (${{ matrix.target }})
     needs: discover-targets
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +45,7 @@ jobs:
           toolchain: nightly
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       - name: Run cargo-fuzz smoke pass
         env:
           DURATION_SECS: ${{ inputs.duration_secs || '30' }}

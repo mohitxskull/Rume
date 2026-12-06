@@ -25,3 +25,6 @@ uuid = { version = "1.29.3", features = ["v4"] }
 
 [features]
 otel = ["dep:opentelemetry-otlp"]
+
+[lints]
+workspace = true

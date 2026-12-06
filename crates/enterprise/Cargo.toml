@@ -40,3 +40,6 @@ scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
 redis = ["dep:rume-data", "rume-data/redis", "dep:redis"]
 enterprise = ["saml"]
+
+[lints]
+workspace = true

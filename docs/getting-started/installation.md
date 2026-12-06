@@ -21,24 +21,34 @@ releases.
 
 ## Add Rume to a project
 
-```bash
-cargo add rume
+> [!WARNING]
+> The `rume` crate on [crates.io](https://crates.io/crates/rume) is an
+> **unrelated GPL-3.0-or-later** project (`NQMVD/rume`, a LuaJIT binding). Do not
+> add it from the registry until Rume publishes `v0.1.0` under its own name.
+> Depend on this repository by git or path instead.
+
+```toml
+[dependencies]
+rume = { git = "https://github.com/mohitxskull/Rume" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+From a local checkout, point at the facade crate:
+
+```toml
+[dependencies]
+rume = { path = "../rume/crates/core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 `rume` is the facade crate that re-exports the framework. The default feature
 is `sqlite`.
 
-```toml
-[dependencies]
-rume = "0.1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
-
 Enable features explicitly when you do not want the default:
 
 ```toml
 [dependencies]
-rume = { version = "0.1", default-features = false, features = ["postgres"] }
+rume = { git = "https://github.com/mohitxskull/Rume", default-features = false, features = ["postgres"] }
 ```
 
 Common features: `sqlite`, `postgres`, `mysql`, `redis`, `otel`, `testing`,

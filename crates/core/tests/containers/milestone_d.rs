@@ -146,7 +146,7 @@ mod redis_tests {
 
     #[tokio::test]
     async fn redis_pubsub_and_redis_saga_store_live() {
-        let url = common::containers::shared_redis_url().await;
+        let url = common::containers::redis_base_url().await;
         let pubsub = RedisPubSub::from_url(&url).expect("redis pubsub");
         let topic = format!("milestone_d_redis_{}", uuid::Uuid::new_v4().simple());
         let mut sub = pubsub.subscribe(&topic).await.expect("redis subscribe");

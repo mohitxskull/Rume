@@ -23,20 +23,48 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.0,cargo-semver-checks@0.52.0
       - name: Security audit and dependency policy check
         run: |
           cargo audit
           cargo deny check
       - name: Verify crate packaging
+        # Why dynamic: a hardcoded list silently omitted six publishable crates.
+        # Every publishable package is packaged; leaf packages are additionally
+        # verified by a full build.
         run: |
-          cargo package -p rume-macros --allow-dirty
-          for pkg in rume-foundation rume-observability rume-data rume-messaging rume-security rume-http rume-enterprise rume-app rume-grpc rume-graphql rume-testing rume rume-cli; do
-            cargo package --list -p "$pkg" --allow-dirty > /dev/null
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > metadata.json
+          mapfile -t publishable < <(jq -r '.packages[] | select(.publish != []) | .name' metadata.json)
+          mapfile -t leaves < <(jq -r '
+            [.packages[] | select(.publish != []) | .name] as $members
+            | .packages[]
+            | select(.publish != [])
+            | select(([.dependencies[].name]
+                | map(select(. as $dep | $members | index($dep)))) | length == 0)
+            | .name' metadata.json)
+          echo "Publishable: ${publishable[*]}"
+          echo "Leaves: ${leaves[*]}"
+          for pkg in "${publishable[@]}"; do
+            cargo package --locked --no-verify -p "$pkg"
           done
-          cargo test -p rume --lib --features testing
-          cargo test -p rume-cli
-          cargo test -p rume-macros
+          for pkg in "${leaves[@]}"; do
+            cargo package --locked -p "$pkg"
+          done
+          rm -f metadata.json
+      - name: Run facade integration tests
+        run: cargo test --locked -p rume --test integration --all-features
+      - name: Run CLI tests
+        run: cargo test --locked -p rume-cli
+      - name: cargo-semver-checks (advisory until v0.1.0 is published)
+        continue-on-error: true
+        run: cargo semver-checks --all-features
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          # trybuild snapshots are compiler-version specific.
+          toolchain: "1.99.1"
+      - name: Run macro UI tests on the pinned toolchain
+        run: cargo test -p rume-macros --all-targets
 
   build-cli:
     name: build rume-cli (${{ matrix.target }})
@@ -48,8 +76,12 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -57,15 +89,28 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build release binary
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-auditable@0.7.8,cargo-cyclonedx@0.5.10
+      - name: Build auditable release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release -p rume-cli --bin rume --target "${TARGET}"
-      - name: Package binary and checksum
+        run: cargo auditable build --release --locked -p rume-cli --bin rume --target "${TARGET}"
+      - name: Generate CycloneDX SBOM
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >
+          cargo cyclonedx --format json
+          --manifest-path crates/cli/Cargo.toml
+          --target "${TARGET}" --all-features
+          --override-filename rume-cli.cdx
+      - name: Package binary and checksum (Unix)
+        if: runner.os != 'Windows'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           ARCHIVE="rume-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar -C "target/${TARGET}/release" -czf "dist/${ARCHIVE}" rume
@@ -74,6 +119,25 @@ jobs:
           else
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           fi
+      - name: Package binary and checksum (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $archive = "rume-$env:RELEASE_TAG-$env:TARGET.zip"
+          Compress-Archive -Path "target/$env:TARGET/release/rume.exe" -DestinationPath "dist/$archive"
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "dist/$archive.sha256"
+      - name: Collect SBOM (Unix)
+        if: runner.os != 'Windows'
+        run: cp crates/cli/rume-cli.cdx.json dist/ 2>/dev/null || true
+      - name: Collect SBOM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item crates/cli/rume-cli.cdx.json dist/ -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rume-cli-${{ matrix.target }}
@@ -85,12 +149,18 @@ jobs:
     needs: [build-cli]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/*
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           generate_release_notes: true

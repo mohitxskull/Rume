@@ -1,0 +1,6 @@
+[toolchain]
+# Workspace development toolchain. The MSRV stays 1.96 (`Cargo.toml`
+# `rust-version`); CI jobs that need another compiler set `RUSTUP_TOOLCHAIN`
+# explicitly, which takes precedence over this file.
+channel = "1.96.1"
+components = ["rustfmt", "clippy"]

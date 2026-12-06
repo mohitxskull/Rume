@@ -1,6 +1,6 @@
 //! SQLite-backed durable background job queue.
 //!
-//! [`SqliteJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
+//! [`SqliteJobQueue`] is an alias over the shared [`SqlJobQueue`]
 //! implementation.
 
 use rume_data::sql::SqlitePool;

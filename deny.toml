@@ -3,7 +3,7 @@
 
 [advisories]
 unmaintained = "workspace"
-yanked = "warn"
+yanked = "deny"
 ignore = [
   # RUSTSEC-2026-0459: libsqlite3-sys < 0.39.0 (CVE-2026-119375, local crafted -wal file exposure).
   # Blocked upstream: sqlx-sqlite 0.9.1 constrains libsqlite3-sys to < 0.38 (resolved version is 0.30.1).

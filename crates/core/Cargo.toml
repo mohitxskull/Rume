@@ -120,7 +120,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tempfile = "3.27.0"
 chrono.workspace = true
-testcontainers-modules = { workspace = true }
 insta = { version = "1.49.0", features = ["json"] }
 rstest = "0.29.0"
 wiremock = "0.6.5"
@@ -155,3 +154,6 @@ required-features = ["testing"]
 name = "hot_path"
 path = "benches/hot_path.rs"
 harness = false
+
+[lints]
+workspace = true

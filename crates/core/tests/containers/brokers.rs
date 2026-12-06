@@ -45,7 +45,7 @@ mod nats {
 
     #[tokio::test]
     async fn nats_publish_subscribe_round_trip_with_and_without_headers() {
-        let url = common::containers::shared_nats_url().await;
+        let url = common::containers::nats_base_url().await;
         let broker = NatsBroker::connect(&url).await.expect("connect to nats");
         let subject = unique_name("rume.test.nats");
 
@@ -113,7 +113,7 @@ mod rabbitmq {
 
     #[tokio::test]
     async fn rabbitmq_publish_subscribe_ack_round_trip() {
-        let uri = common::containers::shared_rabbitmq_url().await;
+        let uri = common::containers::rabbitmq_base_url().await;
         let broker = RabbitMqBroker::connect(&uri)
             .await
             .expect("connect to rabbitmq");
@@ -152,7 +152,7 @@ mod rabbitmq {
 
     #[tokio::test]
     async fn rabbitmq_reconnects_after_connection_drop_and_still_confirms_publishes() {
-        let uri = common::containers::shared_rabbitmq_url().await;
+        let uri = common::containers::rabbitmq_base_url().await;
         let broker = RabbitMqBroker::connect(&uri)
             .await
             .expect("connect to rabbitmq");

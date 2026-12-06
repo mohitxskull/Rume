@@ -31,3 +31,6 @@ redis = ["dep:redis", "rume-data/redis"]
 sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres"]
 mysql = ["rume-data/mysql"]
+
+[lints]
+workspace = true

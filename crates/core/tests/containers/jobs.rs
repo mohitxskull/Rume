@@ -9,28 +9,22 @@ use rume::jobs::{
     PostgresJobQueue, RetryPolicy,
 };
 use serde::{Deserialize, Serialize};
-use testcontainers_modules::postgres::Postgres;
 use tokio::time::sleep;
 
 use crate::common;
 
-async fn start_postgres_queue() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-    Arc<PostgresJobQueue>,
-) {
-    let node = common::containers::shared_postgres().await;
+async fn start_postgres_queue() -> Arc<PostgresJobQueue> {
     let (_db_name, config) = common::containers::create_isolated_postgres_db().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .connect(&config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(
+    Arc::new(
         PostgresJobQueue::connect_and_migrate(pool)
             .await
             .expect("schema"),
-    );
-    (node, queue)
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +69,7 @@ impl JobHandler<SendEmailJob> for SendEmailHandler {
 
 #[tokio::test]
 async fn job_success_and_retry_backoff() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
 
     let attempts = Arc::new(AtomicU32::new(0));
@@ -141,7 +135,7 @@ impl JobHandler<FatalFailingJob> for FatalHandler {
 
 #[tokio::test]
 async fn fatal_failure_moves_immediately_to_dlq() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
     let notify = Arc::new(tokio::sync::Notify::new());
     registry.register(FatalHandler {
@@ -205,7 +199,7 @@ impl JobHandler<AlwaysFailingJob> for AlwaysFailHandler {
 
 #[tokio::test]
 async fn max_retries_exhausted_moves_to_dlq() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
 
     let attempts = Arc::new(AtomicU32::new(0));
@@ -269,7 +263,7 @@ impl JobHandler<SlowJob> for SlowJobHandler {
 
 #[tokio::test]
 async fn worker_graceful_drain_waits_for_in_flight_jobs() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
 
     let started = Arc::new(tokio::sync::Notify::new());
@@ -322,7 +316,7 @@ impl JobHandler<PanickingJob> for PanickingJobHandler {
 
 #[tokio::test]
 async fn worker_panic_does_not_leak_in_flight_count() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
     let started = Arc::new(tokio::sync::Notify::new());
     registry.register(PanickingJobHandler {
@@ -383,7 +377,7 @@ impl JobHandler<TimeoutJob> for TimeoutJobHandler {
 
 #[tokio::test]
 async fn job_timeout_is_enforced() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
     registry.register(TimeoutJobHandler);
 
@@ -406,7 +400,7 @@ async fn job_timeout_is_enforced() {
 
 #[tokio::test]
 async fn worker_concurrency_is_bounded() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
     let mut registry = JobRegistry::new();
 
     let concurrent_running = Arc::new(AtomicU32::new(0));
@@ -482,7 +476,7 @@ impl Job for MultiTenantDeduplicationJob {
 
 #[tokio::test]
 async fn cross_tenant_job_idempotency_isolation() {
-    let (_node, queue) = start_postgres_queue().await;
+    let queue = start_postgres_queue().await;
 
     let job_a = MultiTenantDeduplicationJob {
         tenant: "tenant-a".into(),

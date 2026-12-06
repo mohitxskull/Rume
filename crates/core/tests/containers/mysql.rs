@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use testcontainers_modules::mysql::Mysql;
-
 use rume::outbox::{OutboxMessage, OutboxRepository, OutboxStatus, TransactionalOutbox};
 use rume::persistence::{
     DatabaseBackend, DatabaseConfig, DatabasePool, DatabaseTransaction, Migration, Migrator,
@@ -12,19 +10,14 @@ use rume::persistence::{
 
 use crate::common;
 
-// Why: Tests in this module share one MySQL server container (`shared_mysql()`), and
+// Why: Tests in this module share one MySQL server (`TEST_MYSQL_URL`), and
 // `GET_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'), 60)` is server-global across databases; serializing tests
 // that acquire or inspect `rume_migrations_lock` prevents parallel test runs from racing on
-// `IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))` (revisit if tests use per-test containers or
-// schema-scoped lock names).
+// `IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))`. The nextest
+// `mysql-migrations` test group adds the same guarantee across processes.
 static MYSQL_MIGRATION_TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn start_mysql_node() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Mysql>,
-    MysqlBackend,
-    DatabaseConfig,
-) {
-    let node = common::containers::shared_mysql().await;
+async fn start_mysql_node() -> (MysqlBackend, DatabaseConfig) {
     let (_db_name, mut config) = common::containers::create_isolated_mysql_db().await;
     config.max_connections = 5;
     let backend = MysqlBackend::new(&config).expect("create mysql backend");
@@ -35,13 +28,13 @@ async fn start_mysql_node() -> (
         .await
         .expect("init outbox schema");
 
-    (node, backend, config)
+    (backend, config)
 }
 
 #[tokio::test]
 async fn test_mysql_unified_database_conformance_suite() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
     let pool = DatabasePool::new(backend, config.with_max_connections(16));
     rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::MySql)
         .await
@@ -52,7 +45,7 @@ async fn test_mysql_unified_database_conformance_suite() {
 #[tokio::test]
 async fn test_mysql_pool_lifecycle_and_ping() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     backend.ping().await.expect("ping successful");
 
@@ -64,7 +57,7 @@ async fn test_mysql_pool_lifecycle_and_ping() {
 #[tokio::test]
 async fn test_mysql_execute_and_query_scalar() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute(
@@ -97,7 +90,7 @@ async fn test_mysql_execute_and_query_scalar() {
 #[tokio::test]
 async fn test_mysql_transaction_commit_and_rollback() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE accounts (id VARCHAR(32) PRIMARY KEY, balance INT NOT NULL)")
@@ -156,7 +149,7 @@ async fn test_mysql_transaction_commit_and_rollback() {
 #[tokio::test]
 async fn test_mysql_transaction_drop_auto_rollback() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE audit_log (msg VARCHAR(255) NOT NULL)")
@@ -185,7 +178,7 @@ async fn test_mysql_transaction_drop_auto_rollback() {
 #[tokio::test]
 async fn test_mysql_transactional_outbox_atomicity() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE orders (id VARCHAR(64) PRIMARY KEY, status VARCHAR(32) NOT NULL)")
@@ -232,7 +225,7 @@ async fn test_mysql_transactional_outbox_atomicity() {
 #[tokio::test]
 async fn test_mysql_outbox_claims_skip_locked_and_lease() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     let backend = Arc::new(backend);
 
@@ -285,7 +278,7 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
 #[tokio::test]
 async fn test_mysql_outbox_expired_claim_recovery() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     let msg = OutboxMessage::new(
         "msg_timeout".to_string(),
@@ -326,7 +319,7 @@ async fn test_mysql_outbox_expired_claim_recovery() {
 #[tokio::test]
 async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     backend
         .init_outbox_table()
         .await
@@ -365,7 +358,7 @@ async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims
 #[tokio::test]
 async fn test_mysql_parameterized_transaction_and_native_escape_hatch() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE test_mysql_params (id VARCHAR(64) PRIMARY KEY, title VARCHAR(255) NOT NULL, amount BIGINT, note TEXT);")
@@ -440,7 +433,7 @@ async fn test_mysql_parameterized_transaction_and_native_escape_hatch() {
 #[tokio::test]
 async fn test_mysql_migration_lock_ordering_and_durability() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     let migrator = Migrator::new().add_migration(
         Migration::from_sql(
@@ -548,7 +541,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
 #[tokio::test]
 async fn mysql_per_migration_records_prior_migration_when_later_migration_fails() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     let migrator = Migrator::new()
         .add_migration(
@@ -624,7 +617,7 @@ async fn test_mysql_transaction_raw_no_param_and_error_classification() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     use rume::persistence::PersistenceError;
 
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     // 1. Implicit-commit DDL must be rejected inside a managed MySQL transaction (#20),
     // while non-transactional DDL on the backend and raw no-param DML inside the transaction succeed.
@@ -731,7 +724,7 @@ async fn test_mysql_job_queue_enqueue_dequeue_ack_defer_and_retry() {
     use rume::jobs::{JobQueue, MysqlJobQueue};
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
     backend
         .execute(MysqlJobQueue::SCHEMA)
         .await
@@ -797,7 +790,7 @@ async fn test_mysql_null_bind_into_non_text_columns() {
     use rume::persistence::DbValue;
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     backend
         .execute(
             "CREATE TABLE IF NOT EXISTS null_bind_test (
@@ -847,7 +840,7 @@ async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
     use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     let store = SqlWorkflowStore::from_migrated(Arc::new(backend))
         .await
         .expect("workflow schema");
@@ -928,7 +921,7 @@ async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
 #[tokio::test]
 async fn test_mysql_security_sql_stores_conformance() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     crate::common::security_stores::run_security_store_conformance(Arc::new(backend)).await;
 }
 
@@ -941,7 +934,7 @@ async fn test_mysql_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_i
     };
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     let store = SqlWebhookDeliveryStore::from_migrated(Arc::new(backend.clone()))
         .await
         .expect("webhook schema");
@@ -1119,7 +1112,7 @@ async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolatio
     use serde_json::json;
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     Migrator::new()
         .add_migration(presence_migration(rume::persistence::SqlDialect::MySql))
         .run_pending_backend(&backend)

@@ -28,3 +28,6 @@ testing = ["dep:reqwest"]
 sqlite = ["rume-data/sqlite", "rume-messaging/sqlite"]
 postgres = ["rume-data/postgres", "rume-messaging/postgres"]
 mysql = ["rume-data/mysql", "rume-messaging/mysql"]
+
+[lints]
+workspace = true

@@ -37,3 +37,6 @@ default = ["live"]
 # Bridge live fragments to `rume-realtime`'s RealtimeHub. Disable with
 # `default-features = false` for a lean, transport-agnostic build.
 live = ["dep:rume-realtime"]
+
+[lints]
+workspace = true

@@ -6,38 +6,27 @@ use std::time::Duration;
 use rume::jobs::{
     HeartbeatRegistry, JobQueue, PostgresJobQueue, RedisHeartbeatRegistry, RedisIdempotencyStore,
 };
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::redis::Redis;
 use tokio::time::sleep;
 
 use crate::common;
 
-async fn start_redis_pool() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    rume::redis::RedisPool,
-) {
-    let node = common::containers::shared_redis().await;
+async fn start_redis_pool() -> rume::redis::RedisPool {
     let pool = common::containers::create_isolated_redis_pool().await;
-    (node, rume::redis::RedisPool::new(pool))
+    rume::redis::RedisPool::new(pool)
 }
 
-async fn start_postgres_queue() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-    Arc<PostgresJobQueue>,
-) {
-    let node = common::containers::shared_postgres().await;
+async fn start_postgres_queue() -> Arc<PostgresJobQueue> {
     let (_db_name, config) = common::containers::create_isolated_postgres_db().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .connect(&config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(
+    Arc::new(
         PostgresJobQueue::connect_and_migrate(pool)
             .await
             .expect("schema"),
-    );
-    (node, queue)
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -77,8 +66,8 @@ impl rume::jobs::JobHandler<IdempotentPaymentJob> for PaymentHandler {
 
 #[tokio::test]
 async fn test_worker_idempotency_deduplication() {
-    let (_pg_node, queue) = start_postgres_queue().await;
-    let (_redis_node, redis_pool) = start_redis_pool().await;
+    let queue = start_postgres_queue().await;
+    let redis_pool = start_redis_pool().await;
     let idempotency_store = Arc::new(RedisIdempotencyStore::new(redis_pool));
 
     let mut registry = rume::jobs::JobRegistry::new();
@@ -135,8 +124,8 @@ async fn test_worker_idempotency_deduplication() {
 
 #[tokio::test]
 async fn test_worker_heartbeat_and_abandoned_job_recovery() {
-    let (_pg_node, queue) = start_postgres_queue().await;
-    let (_redis_node, redis_pool) = start_redis_pool().await;
+    let queue = start_postgres_queue().await;
+    let redis_pool = start_redis_pool().await;
     let heartbeats: Arc<dyn HeartbeatRegistry> = Arc::new(
         RedisHeartbeatRegistry::new(redis_pool).with_namespace(
             rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))

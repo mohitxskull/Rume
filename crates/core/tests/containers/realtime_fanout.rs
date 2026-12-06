@@ -33,7 +33,7 @@ where
 
 #[tokio::test]
 async fn realtime_hub_fans_out_across_two_nodes_sharing_redis() {
-    let url = common::containers::shared_redis_url().await;
+    let url = common::containers::redis_base_url().await;
     // Why unique: the shared Redis instance is reused by every container test, and room
     // topics are global (`realtime:{tenant}:{room}`), so a fixed tenant would cross-talk.
     let tenant = format!("fanout-{}", uuid::Uuid::new_v4().simple());
@@ -91,7 +91,7 @@ impl Event for FanoutProbe {
 
 #[tokio::test]
 async fn distributed_event_bus_fans_out_across_two_nodes_sharing_redis() {
-    let url = common::containers::shared_redis_url().await;
+    let url = common::containers::redis_base_url().await;
 
     let node_a = DistributedEventBus::new(
         EventBus::new(),
@@ -141,7 +141,6 @@ async fn distributed_event_bus_fans_out_across_two_nodes_sharing_redis() {
 
 #[tokio::test]
 async fn presence_registered_on_one_node_is_visible_from_another() {
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     // Both nodes must use the same namespace to represent one cluster.
     let prefix = format!(

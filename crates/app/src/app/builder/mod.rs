@@ -210,7 +210,7 @@ where
 
 /// Process-level configuration read from environment variables and argv.
 ///
-/// Parsed once at the run boundary so [`RumeBuilder::new`] never reads ambient
+/// Parsed once at the run boundary so `RumeBuilder::new` never reads ambient
 /// process state. Explicit builder setters always win over these values.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOverrides {

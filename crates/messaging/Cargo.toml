@@ -49,3 +49,6 @@ redis = ["rume-data/redis", "dep:redis"]
 nats = ["dep:async-nats"]
 rabbitmq = ["dep:lapin"]
 mailer = ["dep:lettre", "dep:minijinja"]
+
+[lints]
+workspace = true

@@ -88,7 +88,7 @@ pub fn run(key: &str, json: bool) {
 
 /// Maps a resolved entry to its safe display value and secret flag.
 ///
-/// The caller only ever passes [`EnvEntry::as_plain`], so a secret's plaintext
+/// The caller only ever passes `EnvEntry::as_plain`, so a secret's plaintext
 /// cannot reach this command in the first place. A plain value stored under a
 /// secret-looking key is still redacted and flagged.
 fn describe_entry(key: &str, entry: Option<Option<&str>>) -> Result<(String, bool), String> {

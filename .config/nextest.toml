@@ -17,10 +17,20 @@ retries = 0
 
 [profile.containers]
 # Real Postgres/MySQL/Redis (plus NATS/RabbitMQ) containers back these suites.
-# One test at a time keeps Docker and host memory bounded.
-test-threads = 1
+# Four test processes balance Docker/host memory against wall time; the shared
+# servers are reused within each process.
+test-threads = 4
 fail-fast = false
-slow-timeout = { period = "120s" }
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Cross-process locking for MySQL DDL/migration tests: MySQL metadata locks
+# make concurrent CREATE/ALTER/DROP flaky, so these run one at a time.
+[test-groups.mysql-migrations]
+max-threads = 1
+
+[[profile.containers.overrides]]
+filter = 'test(/mysql.*migration/)'
+test-group = 'mysql-migrations'
 
 [profile.workbench]
 # The Compose stack is qualified by its dedicated job, which builds the

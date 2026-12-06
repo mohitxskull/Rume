@@ -70,82 +70,27 @@ impl Job for CrashTestJob {
 }
 
 fn crash_harness_binary() -> std::path::PathBuf {
-    use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::path::PathBuf;
 
-    static BUILT_BIN: OnceLock<PathBuf> = OnceLock::new();
-
-    // Why: `rume-crash` was extracted out of `crates/core` into its own `publish = false`
-    // workspace crate (`crates/crash`), so Cargo does not set
-    // `CARGO_BIN_EXE_rume-crash` when running `rume` container tests.
-    // `OnceLock` compiles the harness once per test binary invocation into the active
-    // `target/<profile>` directory so parallel tests do not race on builds.
-    if let Ok(bin) = std::env::var("CARGO_BIN_EXE_rume-crash") {
-        return PathBuf::from(bin);
-    }
-
-    BUILT_BIN
-        .get_or_init(|| {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let mut cmd = Command::new(cargo);
-            cmd.current_dir(&workspace_root).args([
-                "build",
-                "-p",
-                "rume-crash",
-                "--bin",
-                "rume-crash",
-                "--message-format=json-render-diagnostics",
-            ]);
-            if !cfg!(debug_assertions) {
-                cmd.arg("--release");
-            }
-
-            let output = cmd.output().expect("invoke cargo build for rume-crash");
-            assert!(
-                output.status.success(),
-                "cargo build -p rume-crash failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-
-            // Why: parsing Cargo's JSON artifact stream returns the exact executable path
-            // produced by the nested build, even when the outer test invocation used a
-            // custom `--target-dir` that the nested `cargo build` does not inherit.
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let bin_path = stdout
-                .lines()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|msg| {
-                    msg.get("reason").and_then(|v| v.as_str()) == Some("compiler-artifact")
-                })
-                .filter(|msg| {
-                    msg.get("target")
-                        .and_then(|t| t.get("name"))
-                        .and_then(|n| n.as_str())
-                        == Some("rume-crash")
-                })
-                .filter_map(|msg| {
-                    msg.get("executable")
-                        .and_then(|e| e.as_str())
-                        .map(PathBuf::from)
-                })
-                .next_back()
-                .expect("cargo build did not report a rume-crash executable artifact");
-
-            assert!(
-                bin_path.is_file(),
-                "expected rume-crash binary at {}",
-                bin_path.display()
-            );
-            bin_path
-        })
-        .clone()
+    // The CI containers job (and local `cargo nextest run --profile containers`)
+    // prebuilds the harness and exports this path; a nested `cargo build` inside
+    // every nextest process was the old, slow path.
+    let bin = std::env::var_os("CARGO_BIN_EXE_rume-crash").unwrap_or_else(|| {
+        panic!(
+            "missing CARGO_BIN_EXE_rume-crash: run `cargo build -p rume-crash --bin rume-crash` first"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(
+        bin.is_file(),
+        "CARGO_BIN_EXE_rume-crash points at a missing file: {}",
+        bin.display()
+    );
+    bin
 }
 
 #[tokio::test]
 async fn test_process_crash_during_worker_execution_and_recovery() {
-    let _pg = common::containers::shared_postgres().await;
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -244,7 +189,6 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
 
 #[tokio::test]
 async fn test_process_crash_after_business_tx_and_outbox_recovery() {
-    let _pg = common::containers::shared_postgres().await;
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -367,9 +311,7 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
 async fn test_process_crash_distributed_leader_takeover() {
     use rume::cache::redis::RedisCacheBackend;
     use rume::coordination::{LeaderElector, RedisLeaderElector};
-
-    let _redis = common::containers::shared_redis().await;
-    let redis_url = common::containers::shared_redis_url().await;
+    let redis_url = common::containers::redis_base_url().await;
 
     let bin = crash_harness_binary();
     let prefix = format!("test:crash:leader:{}:", uuid::Uuid::new_v4().simple());
@@ -516,8 +458,7 @@ async fn test_process_crash_distributed_leader_takeover() {
 
 #[tokio::test]
 async fn test_raw_redis_ttl_lock_recovery() {
-    let _redis = common::containers::shared_redis().await;
-    let redis_url = common::containers::shared_redis_url().await;
+    let redis_url = common::containers::redis_base_url().await;
     let client = redis::Client::open(redis_url).expect("redis client");
     let mut conn = client
         .get_multiplexed_async_connection()
@@ -587,7 +528,6 @@ fn marker_path(label: &str) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
-    let _pg = common::containers::shared_postgres().await;
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -736,7 +676,6 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
 
 #[tokio::test]
 async fn test_process_crash_mid_saga_step_and_resume_recovery() {
-    let _pg = common::containers::shared_postgres().await;
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -857,7 +796,6 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
 
 #[tokio::test]
 async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
-    let _pg = common::containers::shared_postgres().await;
     let (_db, config) = common::containers::create_isolated_postgres_db().await;
 
     let pool = sqlx::postgres::PgPoolOptions::new()

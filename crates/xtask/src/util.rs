@@ -96,8 +96,26 @@ fn is_tool_available_in_path(name: &str, path_var: &std::ffi::OsStr) -> bool {
 ///
 /// Returns an error if the process fails to launch or exits with a non-zero status code.
 pub fn run(program: &str, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_env(program, args, &[])
+}
+
+/// Execute an external command with extra environment variables and verify success.
+///
+/// # Errors
+///
+/// Returns an error if the process fails to launch or exits with a non-zero status code.
+pub fn run_with_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("\x1b[36m> {} {}\x1b[0m", program, args.join(" "));
-    let status = Command::new(program).args(args).status()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let status = command.status()?;
     if !status.success() {
         return Err(format!(
             "Command '{program} {}' failed with status: {status}",
