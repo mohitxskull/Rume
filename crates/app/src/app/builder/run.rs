@@ -302,7 +302,7 @@ where
             #[cfg(feature = "tls")]
             {
                 if let Some(tls_config) = tls {
-                    println!("listening on https://{addr}");
+                    tracing::info!("listening on https://{addr}");
                     rume_http::tls::serve_tls_listener(
                         listener,
                         router.with_state(serve_ctx.clone()),
@@ -312,7 +312,7 @@ where
                     )
                     .await
                 } else {
-                    println!("listening on http://{addr}");
+                    tracing::info!("listening on http://{addr}");
                     serve_plain_http(
                         listener,
                         router.with_state(serve_ctx.clone()),
@@ -324,7 +324,7 @@ where
             }
             #[cfg(not(feature = "tls"))]
             {
-                println!("listening on http://{addr}");
+                tracing::info!("listening on http://{addr}");
                 serve_plain_http(
                     listener,
                     router.with_state(serve_ctx.clone()),

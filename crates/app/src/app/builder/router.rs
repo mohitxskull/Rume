@@ -302,15 +302,28 @@ where
     pub fn openapi(mut self, path: &str, info: rume_http::openapi::OpenApiInfo) -> Self {
         self.surface.openapi_info = Some(info.clone());
         let registry = Arc::clone(&self.route_registry);
+        // Why: every route is registered before the server binds, so the spec is
+        // immutable once served; serialize it once and hand out cheap `Bytes`
+        // clones instead of rebuilding the whole document per request.
+        let cached = Arc::new(std::sync::OnceLock::<axum::body::Bytes>::new());
         self.get(path, move || {
             let reg = Arc::clone(&registry);
             let inf = info.clone();
+            let cached = Arc::clone(&cached);
             async move {
-                let spec = reg
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_openapi(inf);
-                axum::Json(spec.to_json_value())
+                let body = cached.get_or_init(|| {
+                    let spec = reg
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .to_openapi(inf);
+                    let json = serde_json::to_string(&spec.to_json_value())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    axum::body::Bytes::from(json)
+                });
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body.clone(),
+                )
             }
         })
     }

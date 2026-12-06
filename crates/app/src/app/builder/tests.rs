@@ -1864,7 +1864,7 @@ async fn task_mode_runs_selected_task_with_startup_and_shutdown() {
 }
 
 #[tokio::test]
-async fn task_mode_unknown_task_returns_not_found_after_shutdown() {
+async fn task_mode_unknown_task_returns_not_found_before_startup() {
     struct ShutdownTrackerModule {
         events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -1913,8 +1913,49 @@ async fn task_mode_unknown_task_returns_not_found_after_shutdown() {
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(
         *events.lock().unwrap(),
-        vec!["on_start".to_string(), "on_shutdown".to_string()]
+        Vec::<String>::new(),
+        "an unknown task must be rejected before any module starts"
     );
+}
+
+#[tokio::test]
+async fn openapi_endpoint_serves_cached_json() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let app = RumeBuilder::new(test_ctx())
+        .get("/ping", || async { "pong" })
+        .openapi(
+            "/openapi.json",
+            rume_http::openapi::OpenApiInfo::new("Test API", "1.0.0"),
+        )
+        .build_router(test_ctx())
+        .expect("router")
+        .with_state(test_ctx());
+
+    let mut bodies = Vec::new();
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        bodies.push(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        );
+    }
+    assert_eq!(bodies[0], bodies[1], "the spec must be served identically");
+    let value: serde_json::Value = serde_json::from_slice(&bodies[0]).expect("valid json");
+    assert!(value.get("openapi").is_some(), "not an OpenAPI document");
 }
 
 #[tokio::test]
