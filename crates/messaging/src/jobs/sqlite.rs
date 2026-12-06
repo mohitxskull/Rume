@@ -294,12 +294,70 @@ mod tests {
         let reclaimed = queue.dequeue_for("worker-2").await.unwrap().unwrap();
         assert_eq!(reclaimed.attempt, 1);
 
+        // A live lease protects the job even when the worker is presumed dead.
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-2".to_string()])
+            .await
+            .expect("reclaim_abandoned_jobs");
+        assert_eq!(reaped, 0);
+
+        use rume_data::persistence::{DatabaseBackend, DbValue};
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(reclaimed.id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+
         let reaped = queue
             .reclaim_abandoned_jobs(&["worker-2".to_string()])
             .await
             .expect("reclaim_abandoned_jobs");
         assert_eq!(reaped, 1);
         assert_eq!(queue.pending_count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn reap_dead_worker_does_not_steal_job_with_active_lease() {
+        use rume_data::persistence::{DatabaseBackend, DbValue};
+
+        let queue = setup_sqlite_queue().await;
+        let id = queue
+            .enqueue(SampleJob {
+                msg: "leased".into(),
+            })
+            .await
+            .expect("enqueue");
+        let claimed = queue
+            .dequeue_for("worker-1")
+            .await
+            .expect("dequeue")
+            .expect("claimed");
+        assert_eq!(claimed.id, id);
+
+        // The worker is presumed dead, but its job lease is still live: do not
+        // steal the job from a healthy worker on a heartbeat blip.
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-1".to_string()])
+            .await
+            .expect("reap active lease");
+        assert_eq!(reaped, 0);
+
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-1".to_string()])
+            .await
+            .expect("reap expired lease");
+        assert_eq!(reaped, 1);
     }
 
     #[tokio::test]

@@ -15,4 +15,5 @@ SET status = CASE
     lease_expires_at = NULL,
     lease_token = NULL
 WHERE status = 'in_flight'
-  AND assigned_worker = ?1;
+  AND assigned_worker = ?1
+  AND (lease_expires_at IS NULL OR lease_expires_at <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER));
