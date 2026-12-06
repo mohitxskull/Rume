@@ -77,9 +77,7 @@ pub use crate::tls::AcmeConfig;
 #[cfg(feature = "tls")]
 pub use crate::tls::TlsConfig;
 pub use crate::upload::ValidatedMultipart;
-pub use crate::validation::{
-    Valid, Validated, ValidatedForm, ValidatedJson, ValidatedPath, ValidatedQuery,
-};
+pub use crate::validation::{ValidatedForm, ValidatedJson, ValidatedPath, ValidatedQuery};
 pub use crate::webhooks::{
     VerifyWebhookSignatureLayer, WebhookDispatcher, WebhookEndpoint, WebhookSignatureConfig,
 };

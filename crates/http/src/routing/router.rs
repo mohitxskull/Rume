@@ -19,10 +19,24 @@ use crate::routing::spec::RouteSpec;
 
 /// A canonical application router that carries both the Axum HTTP routing tree
 /// and the inspectable [`RouteRegistry`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Router<S = ()> {
     inner: axum::Router<S>,
     registry: Arc<RwLock<RouteRegistry>>,
+}
+
+impl<S: Clone> Clone for Router<S> {
+    /// Clones the registry contents rather than aliasing the shared lock.
+    ///
+    /// Why: a clone that shared the `Arc<RwLock<_>>` would let routes mounted on
+    /// the copy leak into the original (and vice versa), making
+    /// `build_router(ctx)`-style composition order-dependent.
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            registry: Arc::new(RwLock::new(self.registry.read().clone())),
+        }
+    }
 }
 
 impl<S> Default for Router<S>
@@ -245,13 +259,12 @@ where
         H: Handler<T, S>,
         T: 'static,
     {
-        let method = spec.method().clone();
-        let path = spec.path().to_string();
-        let name = spec.name().map(String::from);
         let params = spec.param_names();
-        let matchers = spec.params().to_vec();
         let request_schema = spec.request_schema().cloned();
         let validation_layer = spec.validation_layer();
+        // Why: `build` validates that every declared matcher names a real path
+        // parameter; mounting without it silently accepts typos.
+        let (path, method, matchers, name) = spec.build();
 
         let method_router = match method {
             Method::GET => axum::routing::get(handler),

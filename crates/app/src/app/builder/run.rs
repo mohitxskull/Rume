@@ -468,37 +468,14 @@ where
     F: Future<Output = ()> + Send + 'static,
     D: Fn() -> Duration,
 {
-    let (signal_fired_tx, signal_fired_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve_fut = std::future::IntoFuture::into_future(
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            graceful_signal.await;
-            let _ = signal_fired_tx.send(());
-        }),
-    );
-    tokio::pin!(serve_fut);
-
-    tokio::select! {
-        res = &mut serve_fut => res,
-        _ = signal_fired_rx => {
-            // Why: Bound plain-HTTP post-signal connection drain by what is left of
-            // the signal-time shutdown budget (matching `serve_tls_listener`) so
-            // stalled/keep-alive clients cannot hang graceful shutdown indefinitely
-            // and prevent `run_shutdown()` hooks from running.
-            let remaining = drain_timeout();
-            match tokio::time::timeout(remaining, serve_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tracing::warn!(
-                        timeout_ms = remaining.as_millis() as u64,
-                        "plain-HTTP graceful shutdown drain timed out; force-closing remaining connections"
-                    );
-                    Ok(())
-                }
-            }
-        }
-    }
+    // Why: `axum::serve` has no connection cap or header timeout; the shared
+    // acceptor applies the same slowloris/flood limits as the TLS path.
+    rume_http::transport::serve_plain_listener(
+        listener,
+        app,
+        rume_http::transport::PlainServeConfig::default(),
+        graceful_signal,
+        drain_timeout,
+    )
+    .await
 }

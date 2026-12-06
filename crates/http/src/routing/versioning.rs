@@ -110,7 +110,7 @@ impl<S> FromRequestParts<S> for ApiVersionExtractor
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, &'static str);
+    type Rejection = rume_foundation::AppError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         if let Some(ext) = parts.extensions.get::<ApiVersion>() {
@@ -118,7 +118,9 @@ where
         }
         match parse_version_from_headers(&parts.headers) {
             Ok(Some(ver)) => Ok(Self(ver)),
-            Ok(None) | Err(()) => Err((StatusCode::BAD_REQUEST, "invalid or missing API version")),
+            Ok(None) | Err(()) => Err(rume_foundation::AppError::bad_request(
+                "invalid or missing API version",
+            )),
         }
     }
 }
@@ -127,7 +129,7 @@ impl<S> axum::extract::OptionalFromRequestParts<S> for ApiVersionExtractor
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, &'static str);
+    type Rejection = rume_foundation::AppError;
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -139,50 +141,63 @@ where
         match parse_version_from_headers(&parts.headers) {
             Ok(Some(ver)) => Ok(Some(Self(ver))),
             Ok(None) => Ok(None),
-            Err(()) => Err((StatusCode::BAD_REQUEST, "invalid API version")),
+            Err(()) => Err(rume_foundation::AppError::bad_request(
+                "invalid API version",
+            )),
         }
     }
 }
 
 fn parse_version_from_headers(headers: &HeaderMap) -> Result<Option<ApiVersion>, ()> {
     let mut x_api_versions = headers.get_all(&X_API_VERSION).iter();
-    if let Some(raw) = x_api_versions.next() {
+    let x_api_version = if let Some(raw) = x_api_versions.next() {
         if x_api_versions.next().is_some() {
             return Err(());
         }
         let s = raw.to_str().map_err(|err| {
             tracing::debug!(error = %err, "X-API-Version header is not valid ASCII");
         })?;
-        return ApiVersion::from_str(s).map(Some);
-    }
+        Some(ApiVersion::from_str(s)?)
+    } else {
+        None
+    };
 
     let mut accept_headers = headers.get_all(header::ACCEPT).iter();
+    let mut from_accept: Option<ApiVersion> = None;
     if let Some(first_accept) = accept_headers.next() {
-        let mut found: Option<ApiVersion> = None;
         for accept in std::iter::once(first_accept).chain(accept_headers) {
             let accept_str = accept.to_str().map_err(|err| {
                 tracing::debug!(error = %err, "Accept header is not valid ASCII");
             })?;
             for media_range in accept_str.split(',').map(str::trim) {
-                let media_type = media_range.split(';').next().unwrap_or("").trim();
+                // Why: media types are case-insensitive (RFC 9110 §8.3.1).
+                let media_type = media_range
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 if let Some(rest) = media_type.strip_prefix("application/vnd.rume.") {
                     let ver_str = rest.split('+').next().unwrap_or("");
                     let parsed = ApiVersion::from_str(ver_str)?;
-                    if let Some(ref prev) = found
+                    if let Some(ref prev) = from_accept
                         && prev != &parsed
                     {
                         return Err(());
                     }
-                    found = Some(parsed);
+                    from_accept = Some(parsed);
                 }
             }
         }
-        if let Some(ver) = found {
-            return Ok(Some(ver));
-        }
     }
 
-    Ok(None)
+    match (x_api_version, from_accept) {
+        // Why: two different versions in one request are ambiguous; reject
+        // instead of silently preferring one header.
+        (Some(header_version), Some(accept_version)) if header_version != accept_version => Err(()),
+        (Some(version), _) | (None, Some(version)) => Ok(Some(version)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Tower layer validating `X-API-Version` or `Accept: application/vnd.rume.<ver>+json`
@@ -267,15 +282,19 @@ where
         Box::pin(async move {
             match parse_version_from_headers(req.headers()) {
                 Err(()) => {
-                    return Ok(
-                        (StatusCode::BAD_REQUEST, "malformed API version header").into_response()
-                    );
+                    return Ok(rume_foundation::AppError::bad_request(
+                        "malformed or conflicting API version header",
+                    )
+                    .into_response());
                 }
                 Ok(Some(ver)) => {
                     if !supported.contains(&ver) {
-                        return Ok(
-                            (StatusCode::NOT_ACCEPTABLE, "unsupported API version").into_response()
-                        );
+                        return Ok(rume_foundation::AppError::Public {
+                            status: StatusCode::NOT_ACCEPTABLE,
+                            code: "UNSUPPORTED_API_VERSION",
+                            message: format!("unsupported API version '{}'", ver.as_str()),
+                        }
+                        .into_response());
                     }
                     req.extensions_mut().insert(ver);
                 }
@@ -283,9 +302,10 @@ where
                     if let Some(default_ver) = default_version {
                         req.extensions_mut().insert(default_ver);
                     } else if strict {
-                        return Ok(
-                            (StatusCode::BAD_REQUEST, "missing API version header").into_response()
-                        );
+                        return Ok(rume_foundation::AppError::bad_request(
+                            "missing API version header",
+                        )
+                        .into_response());
                     }
                 }
             }
@@ -310,15 +330,9 @@ impl DeprecationLayer {
         Self::default()
     }
 
-    /// Sets `Deprecation: @<unix_secs>` per RFC 8594 §2.1.
+    /// Sets `Deprecation: @<unix_secs>` per RFC 9745 §2.
     pub fn deprecation_timestamp(mut self, unix_secs: i64) -> Self {
         self.deprecation = Some(format!("@{unix_secs}"));
-        self
-    }
-
-    /// Sets `Deprecation: true`.
-    pub fn deprecated(mut self) -> Self {
-        self.deprecation = Some("true".to_string());
         self
     }
 

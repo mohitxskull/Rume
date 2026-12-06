@@ -158,7 +158,6 @@ where
     use axum::body::Body;
     use axum::http::{Method, StatusCode};
     use axum::response::IntoResponse;
-    use sha2::{Digest, Sha256};
 
     let spa_fallback = config.spa_fallback;
     let cache_control = config
@@ -176,10 +175,19 @@ where
         let cache_control = cache_control.clone();
         async move {
             if *req.method() != Method::GET && *req.method() != Method::HEAD {
-                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                let mut res = StatusCode::METHOD_NOT_ALLOWED.into_response();
+                res.headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                return res;
             }
 
-            let trimmed = req.uri().path().trim_start_matches('/');
+            // Why: decode percent-escapes before lookup so `%20`-style names
+            // resolve, and reject anything that could escape the asset root.
+            let decoded = match percent_decode_path(req.uri().path()) {
+                Some(decoded) => decoded,
+                None => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let trimmed = decoded.trim_start_matches('/');
             let (resolved_path, asset) = if !trimmed.is_empty() {
                 if let Some(file) = A::get(trimmed) {
                     (trimmed.to_string(), file)
@@ -204,16 +212,27 @@ where
                 return StatusCode::NOT_FOUND.into_response();
             };
 
-            let digest = Sha256::digest(asset.data.as_ref());
-            let etag = format!("\"{}\"", hex::encode(digest));
+            // Why: the hash is precomputed at embed time; hashing the body on
+            // every request duplicated work the asset metadata already did.
+            let etag = format!("\"{}\"", hex::encode(asset.metadata.sha256_hash()));
 
-            if let Some(inm) = req.headers().get(header::IF_NONE_MATCH)
-                && let Ok(inm_str) = inm.to_str()
-                && inm_str
+            // Why: `If-None-Match` may arrive as several headers, each a
+            // comma-separated list; inspect all of them, not just the first.
+            let mut none_match = false;
+            for inm in req.headers().get_all(header::IF_NONE_MATCH) {
+                let Ok(inm_str) = inm.to_str() else {
+                    continue;
+                };
+                if inm_str
                     .split(',')
                     .map(str::trim)
                     .any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag)
-            {
+                {
+                    none_match = true;
+                    break;
+                }
+            }
+            if none_match {
                 let mut res = StatusCode::NOT_MODIFIED.into_response();
                 if let Ok(val) = HeaderValue::from_str(&etag) {
                     res.headers_mut().insert(header::ETAG, val);
@@ -225,6 +244,7 @@ where
             }
 
             let mime = mime_type_for_path(&resolved_path);
+            let content_length = asset.data.len();
             let body = if *req.method() == Method::HEAD {
                 Body::empty()
             } else {
@@ -235,6 +255,11 @@ where
             *res.status_mut() = StatusCode::OK;
             res.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            // Why: HEAD must carry the same Content-Length as GET (RFC 9110
+            // §9.3.2) even though its body is empty.
+            if let Ok(val) = HeaderValue::from_str(&content_length.to_string()) {
+                res.headers_mut().insert(header::CONTENT_LENGTH, val);
+            }
             if let Ok(val) = HeaderValue::from_str(&etag) {
                 res.headers_mut().insert(header::ETAG, val);
             }
@@ -244,6 +269,43 @@ where
             res
         }
     })
+}
+
+/// Percent-decodes a URI path, returning `None` on malformed escapes or any
+/// decoded `..` segment (path traversal).
+#[cfg(feature = "static-embed")]
+fn percent_decode_path(path: &str) -> Option<String> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded
+        .split(['/', '\\'])
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return None;
+    }
+    Some(decoded)
 }
 
 #[cfg(feature = "static-embed")]
@@ -412,11 +474,49 @@ mod tests {
             .to_string();
         assert!(etag.starts_with('"') && etag.ends_with('"'));
 
+        let head = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/mod.rs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(
+            head.headers().get(header::CONTENT_LENGTH).is_some(),
+            "HEAD must carry Content-Length"
+        );
+        assert!(
+            to_bytes(head.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let rejected = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mod.rs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(rejected.headers().get(header::ALLOW).unwrap(), "GET, HEAD");
+
+        // A comma-separated list in a single header is inspected as a whole.
         let not_modified = router
             .oneshot(
                 Request::builder()
                     .uri("/mod.rs")
-                    .header(header::IF_NONE_MATCH, etag)
+                    .header(header::IF_NONE_MATCH, format!("\"other\", W/{etag}"))
                     .body(Body::empty())
                     .unwrap(),
             )

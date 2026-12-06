@@ -7,6 +7,7 @@ license.workspace = true
 description = "HTTP routing, OpenAPI generation, request validation, and resilience middleware for Rume."
 
 [dependencies]
+zeroize.workspace = true
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data.workspace = true

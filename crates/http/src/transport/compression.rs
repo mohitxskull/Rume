@@ -10,7 +10,7 @@ use tower_http::compression::predicate::{And, NotForContentType, Predicate, Size
 /// (header + framing overhead) and wastes CPU without reducing TCP packet count;
 /// matches common reverse-proxy thresholds while remaining configurable down to
 /// `0` bytes for tests or small-payload endpoints.
-pub const DEFAULT_COMPRESSION_MIN_SIZE_BYTES: u16 = 1024;
+pub const DEFAULT_COMPRESSION_MIN_SIZE_BYTES: usize = 1024;
 
 /// Compression predicate that skips responses carrying `Set-Cookie` or
 /// `Cache-Control: no-store` / `private` as a default-on BREACH defense over TLS (`RC-41`).
@@ -36,6 +36,10 @@ impl Predicate for SkipSensitiveHeaders {
                 if d == "no-store" || d == "private" || d.starts_with("private=") {
                     return false;
                 }
+                // Why: `no-transform` explicitly forbids changing the body.
+                if d == "no-transform" {
+                    return false;
+                }
             }
         }
         for val in response.headers().get_all(header::VARY) {
@@ -44,7 +48,12 @@ impl Predicate for SkipSensitiveHeaders {
             };
             for field in s.split(',') {
                 let f = field.trim();
-                if f.eq_ignore_ascii_case("cookie") || f.eq_ignore_ascii_case("authorization") {
+                if f.eq_ignore_ascii_case("cookie")
+                    || f.eq_ignore_ascii_case("authorization")
+                    // Why: `Vary: *` means the response varies on everything
+                    // (often request-specific data); compressing it is unsafe.
+                    || f == "*"
+                {
                     return false;
                 }
             }
@@ -74,7 +83,7 @@ pub struct CompressionConfig {
     /// Enable zstd response compression (default: `true`).
     pub zstd: bool,
     /// Minimum response body size in bytes eligible for compression (default: `1024`).
-    pub min_size_bytes: u16,
+    pub min_size_bytes: usize,
 }
 
 impl Default for CompressionConfig {
@@ -113,14 +122,14 @@ impl CompressionConfig {
     }
 
     /// Sets the minimum response body size in bytes eligible for compression.
-    pub fn with_min_size_bytes(mut self, min_size_bytes: u16) -> Self {
+    pub fn with_min_size_bytes(mut self, min_size_bytes: usize) -> Self {
         self.min_size_bytes = min_size_bytes;
         self
     }
 
     /// Builds a configured [`CompressionLayer`].
     pub fn build_layer(&self) -> CompressionLayer {
-        let predicate = SizeAbove::new(u64::from(self.min_size_bytes))
+        let predicate = SizeAbove::new(self.min_size_bytes as u64)
             .and(NotForContentType::GRPC)
             .and(NotForContentType::IMAGES)
             .and(NotForContentType::SSE)
@@ -286,6 +295,8 @@ mod tests {
         let p1 = payload.clone();
         let p2 = payload.clone();
         let p3 = payload.clone();
+        let p4 = payload.clone();
+        let p5 = payload.clone();
         let app = Router::new()
             .route(
                 "/cookie",
@@ -299,9 +310,23 @@ mod tests {
                 "/no-store",
                 get(move || async move { ([(header::CACHE_CONTROL, "no-store")], p3) }),
             )
+            .route(
+                "/no-transform",
+                get(move || async move { ([(header::CACHE_CONTROL, "no-transform")], p4) }),
+            )
+            .route(
+                "/vary-all",
+                get(move || async move { ([(header::VARY, "*")], p5) }),
+            )
             .layer(layer);
 
-        for uri in ["/cookie", "/private", "/no-store"] {
+        for uri in [
+            "/cookie",
+            "/private",
+            "/no-store",
+            "/no-transform",
+            "/vary-all",
+        ] {
             let response = app
                 .clone()
                 .oneshot(
