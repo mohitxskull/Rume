@@ -9,6 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use rume_data::coordination::LeaderElector;
+use rume_data::coordination::heartbeat::run_cancellable;
 use rume_foundation::time::{Clock, MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::watch;
@@ -499,15 +500,35 @@ async fn run_job_loop(
                         (job.handler)(scheduled_at)
                     }));
                     match fut_res {
-                        Ok(fut) => match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                error!(job = %job.spec.name, error = %err, "cron job handler failed");
+                        Ok(fut) => {
+                            let guarded = std::panic::AssertUnwindSafe(fut).catch_unwind();
+                            let (lost_tx, lost_rx) = watch::channel(false);
+                            let mut leader_watch = leader_rx.clone();
+                            let monitor = async move {
+                                while is_leader_valid(&leader_watch) {
+                                    if leader_watch.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = lost_tx.send(true);
+                            };
+                            tokio::pin!(monitor);
+                            match tokio::select! {
+                                res = run_cancellable(guarded, Some(&lost_rx)) => res,
+                                _ = &mut monitor => None,
+                            } {
+                                Some(Ok(Ok(()))) => {}
+                                Some(Ok(Err(err))) => {
+                                    error!(job = %job.spec.name, error = %err, "cron job handler failed");
+                                }
+                                Some(Err(_)) => {
+                                    error!(job = %job.spec.name, "cron job handler panicked during execution");
+                                }
+                                None => {
+                                    warn!(job = %job.spec.name, "cron job handler cancelled after leadership loss");
+                                }
                             }
-                            Err(_) => {
-                                error!(job = %job.spec.name, "cron job handler panicked during execution");
-                            }
-                        },
+                        }
                         Err(_) => {
                             error!(job = %job.spec.name, "cron job handler panicked during invocation");
                         }
@@ -704,6 +725,107 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
             Box::pin(async { Ok(None) })
         }
+    }
+
+    #[derive(Debug)]
+    struct LosingElector {
+        handler_started: Arc<AtomicBool>,
+    }
+
+    impl LeaderElector for LosingElector {
+        fn try_acquire<'a>(
+            &'a self,
+            role: &'a str,
+            candidate_id: &'a str,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            let lease = LeaderLease {
+                role: role.to_string(),
+                candidate_id: candidate_id.to_string(),
+                term: 1,
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
+            };
+            Box::pin(async move { Ok(Some(lease)) })
+        }
+
+        fn renew<'a>(
+            &'a self,
+            role: &'a str,
+            candidate_id: &'a str,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            let started = self.handler_started.load(Ordering::SeqCst);
+            let lease = LeaderLease {
+                role: role.to_string(),
+                candidate_id: candidate_id.to_string(),
+                term: 1,
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
+            };
+            Box::pin(async move {
+                if started {
+                    Err(CoordinationError::Backend("leadership lost".into()))
+                } else {
+                    Ok(Some(lease))
+                }
+            })
+        }
+
+        fn resign<'a>(
+            &'a self,
+            _role: &'a str,
+            _candidate_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, CoordinationError>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn get_leader<'a>(
+            &'a self,
+            _role: &'a str,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_raw_handler_aborted_on_leadership_loss() {
+        struct DropNotify(Arc<Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let handler_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(Notify::new());
+        let mut scheduler = CronScheduler::new(
+            Arc::new(LosingElector {
+                handler_started: Arc::clone(&handler_started),
+            }),
+            "cron-cancel-test",
+            "node-1",
+            Duration::from_millis(300),
+        );
+        let started = Arc::clone(&handler_started);
+        let dropped_handler = Arc::clone(&dropped);
+        scheduler
+            .register(
+                CronJobSpec::new("pending-job", "* * * * * *").unwrap(),
+                move || {
+                    let started = Arc::clone(&started);
+                    let dropped = Arc::clone(&dropped_handler);
+                    async move {
+                        started.store(true, Ordering::SeqCst);
+                        let _guard = DropNotify(dropped);
+                        std::future::pending::<Result<(), CronError>>().await
+                    }
+                },
+            )
+            .unwrap();
+
+        let _handle = scheduler.start();
+        tokio::time::timeout(Duration::from_secs(30), dropped.notified())
+            .await
+            .expect("a non-cooperative cron handler must be dropped when leadership is lost");
     }
 
     #[tokio::test]

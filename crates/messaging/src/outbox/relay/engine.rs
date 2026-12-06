@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use rume_data::coordination::heartbeat::run_cancellable;
 use tokio::time::sleep;
 
 use crate::outbox::error::OutboxError;
@@ -172,12 +173,17 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         // `finalized_flags` above).
         let batch_cursor = Arc::new(tokio::sync::Mutex::new(0usize));
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        // Why: the cooperative `AtomicBool` only helps dispatchers that poll it; this
+        // watch channel lets `run_cancellable` drop a non-cooperative in-flight future
+        // as soon as any lease in the batch is lost.
+        let (lease_lost_tx, lease_lost_rx) = tokio::sync::watch::channel(false);
 
         let hb_repo = Arc::clone(&self.repository);
         let hb_leases = Arc::clone(&batch_leases);
         let hb_lost = Arc::clone(&lease_lost_flags);
         let hb_finalized = Arc::clone(&finalized_flags);
         let hb_cursor = Arc::clone(&batch_cursor);
+        let hb_lost_tx = lease_lost_tx.clone();
         let renew_timeout = hb_interval.max(Duration::from_secs(1));
         let heartbeat_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(hb_interval);
@@ -215,6 +221,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                                                 "Failed to renew outbox lease heartbeat; lease ownership lost during batch dispatch"
                                             );
                                             hb_lost[idx].store(true, Ordering::SeqCst);
+                                            hb_lost_tx.send_replace(true);
                                         }
                                     }
                                     Err(_) => {
@@ -225,6 +232,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                                                 "Timed out renewing outbox lease heartbeat; lease ownership lost during batch dispatch"
                                             );
                                             hb_lost[idx].store(true, Ordering::SeqCst);
+                                            hb_lost_tx.send_replace(true);
                                         }
                                     }
                                 }
@@ -287,6 +295,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                         "Failed to renew outbox message lease before dispatch; lease expired or token mismatch"
                     );
                     lease_lost.store(true, Ordering::SeqCst);
+                    lease_lost_tx.send_replace(true);
                     finalized_flags[idx].store(true, Ordering::Release);
                     *batch_cursor.lock().await = idx + 1;
                     result.failed_transitions += 1;
@@ -299,6 +308,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                         "Timed out renewing outbox message lease before dispatch"
                     );
                     lease_lost.store(true, Ordering::SeqCst);
+                    lease_lost_tx.send_replace(true);
                     finalized_flags[idx].store(true, Ordering::Release);
                     *batch_cursor.lock().await = idx + 1;
                     result.failed_transitions += 1;
@@ -330,21 +340,28 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                 Ok(fut) => {
                     let scoped_fut = tc.scope_future(span, fut);
                     let guarded = std::panic::AssertUnwindSafe(scoped_fut).catch_unwind();
+                    let cancellable = run_cancellable(guarded, Some(&lease_lost_rx));
                     match self.config.dispatch_timeout {
-                        Some(limit) => match tokio::time::timeout(limit, guarded).await {
-                            Ok(Ok(res)) => res,
-                            Ok(Err(_)) => {
+                        Some(limit) => match tokio::time::timeout(limit, cancellable).await {
+                            Ok(Some(Ok(res))) => res,
+                            Ok(Some(Err(_))) => {
                                 Err(OutboxError::Dispatch("outbox dispatcher panicked".into()))
                             }
+                            Ok(None) => Err(OutboxError::Dispatch(
+                                "outbox dispatcher cancelled after lease loss".into(),
+                            )),
                             Err(_) => Err(OutboxError::Dispatch(format!(
                                 "outbox dispatcher timed out after {limit:?}"
                             ))),
                         },
-                        None => match guarded.await {
-                            Ok(res) => res,
-                            Err(_) => {
+                        None => match cancellable.await {
+                            Some(Ok(res)) => res,
+                            Some(Err(_)) => {
                                 Err(OutboxError::Dispatch("outbox dispatcher panicked".into()))
                             }
+                            None => Err(OutboxError::Dispatch(
+                                "outbox dispatcher cancelled after lease loss".into(),
+                            )),
                         },
                     }
                 }
@@ -845,5 +862,109 @@ mod tests {
         assert_eq!(outcome, DrainOutcome::Drained);
         assert!(outcome.is_drained());
         assert!(outcome.into_error().is_none());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn outbox_relay_aborts_non_cooperative_future_on_lease_loss() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct LeaseRepo {
+            renew_calls: AtomicUsize,
+        }
+
+        impl OutboxRepository for LeaseRepo {
+            fn recover_expired_claims(
+                &self,
+                _max_lease_age_secs: u64,
+            ) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn save(&self, _msg: OutboxMessage) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn fetch_pending(
+                &self,
+                _limit: usize,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn claim_pending_with_lease(
+                &self,
+                _limit: usize,
+                _lease_duration_secs: u64,
+            ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
+                Box::pin(async {
+                    let mut msg = OutboxMessage::new("m1", "order.created", b"{}".to_vec());
+                    msg.lease_token = Some("token-1".to_owned());
+                    Ok(vec![msg])
+                })
+            }
+            fn renew_outbox_lease(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+                _extension_secs: u64,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                let call = self.renew_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        Ok(())
+                    } else {
+                        Err(OutboxError::Repository("lease gone".into()))
+                    }
+                })
+            }
+            fn mark_published(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn mark_failed_with_max_retries(
+                &self,
+                _id: &str,
+                _lease_token: &str,
+                _error: String,
+                _max_retries: u32,
+            ) -> BoxFuture<'_, Result<(), OutboxError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pending_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn published_count(&self) -> BoxFuture<'_, Result<usize, OutboxError>> {
+                Box::pin(async { Ok(0) })
+            }
+        }
+
+        struct DropNotify(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let dispatcher_dropped = Arc::clone(&dropped);
+        let relay = OutboxRelay::new_cancellable(
+            Arc::new(LeaseRepo {
+                renew_calls: AtomicUsize::new(0),
+            }),
+            move |_msg, _cancel| {
+                let dropped = Arc::clone(&dispatcher_dropped);
+                async move {
+                    let _guard = DropNotify(dropped);
+                    std::future::pending::<Result<(), OutboxError>>().await
+                }
+            },
+        )
+        .with_config(OutboxRelayConfig {
+            dispatch_timeout: None,
+            ..OutboxRelayConfig::default()
+        });
+
+        let (poll, ()) = tokio::join!(relay.poll_and_dispatch(1), dropped.notified());
+        poll.expect("lease loss is a dispatch failure, not a repository error");
     }
 }

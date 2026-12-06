@@ -1,6 +1,7 @@
 //! Distributed coordination primitives: leases, fencing locks, and leader election.
 
 pub mod error;
+pub mod heartbeat;
 pub mod leader;
 pub mod lock;
 #[cfg(feature = "postgres")]
@@ -11,6 +12,7 @@ pub mod redis;
 #[cfg(feature = "redis")]
 pub use self::redis::{RedisDistributedLock, RedisLeaderElector};
 pub use error::CoordinationError;
+pub use heartbeat::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
 pub use leader::{LeaderElector, LeaderLease};
 pub use lock::{CoordinationFuture, DistributedLock, LockGuard};
 #[cfg(feature = "postgres")]

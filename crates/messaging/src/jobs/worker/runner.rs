@@ -16,6 +16,8 @@ use crate::jobs::reliability::{
 };
 
 use super::WorkerHandle;
+use rume_data::coordination::heartbeat::run_cancellable;
+
 use super::heartbeat::{LeaseHeartbeatParams, release_idempotency_token, spawn_lease_heartbeat};
 use super::registry::{InFlightGuard, JobRegistry};
 
@@ -963,10 +965,18 @@ impl<Q: JobQueue> JobWorker<Q> {
         let dispatch_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             registry.dispatch_with_cancellation(&job, Some(Arc::clone(&hb.job_cancelled)))
         })) {
-            Ok(fut) => match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-                Ok(res) => res,
-                Err(_) => Err(JobError::Fatal("handler panicked".into())),
-            },
+            Ok(fut) => {
+                let guarded = std::panic::AssertUnwindSafe(fut).catch_unwind();
+                match run_cancellable(guarded, Some(&hb.lease_lost_rx)).await {
+                    Some(Ok(res)) => res,
+                    Some(Err(_)) => Err(JobError::Fatal("handler panicked".into())),
+                    // Why: cancellation only happens on lease loss; report success so the
+                    // existing lease-lost finalization dead-letters before releasing the
+                    // idempotency reservation (a release-first order would let a peer
+                    // re-execute a handler that may have already succeeded).
+                    None => Ok(()),
+                }
+            }
             Err(_) => Err(JobError::Fatal("handler panicked".into())),
         };
 
