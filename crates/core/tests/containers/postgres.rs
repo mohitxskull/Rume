@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rume::coordination::{
@@ -1588,6 +1588,8 @@ impl Job for LongRunningWorkerJob {
 
 struct LongRunningWorkerHandler {
     completed: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
     done: Arc<tokio::sync::Notify>,
 }
 
@@ -1598,9 +1600,11 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
         _job: LongRunningWorkerJob,
     ) -> BoxFuture<'a, Result<(), JobError>> {
         Box::pin(async move {
-            // Intentional slow handler: the test proves the worker drains
-            // genuinely in-flight work, so the delay is the behavior under test.
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            // The test holds the handler open past the original lease and only
+            // releases it after observing a heartbeat renewal, so no wall-clock
+            // delay is needed to exercise the renewal path.
+            self.started.notify_one();
+            self.release.notified().await;
             self.completed.fetch_add(1, Ordering::SeqCst);
             self.done.notify_one();
             Ok(())
@@ -1611,21 +1615,23 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
 #[tokio::test]
 async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid() {
     let (_container, pool) = setup_postgres_pool(4).await;
-    // Configure a 600ms lease (heartbeat fires every ~200ms, giving ample headroom
-    // under CI load while still requiring multiple renewals for a 1200ms handler).
+    // A 3s lease ticks the heartbeat every second. The test never waits for a
+    // wall-clock duration: it forces the lease near expiry and observes renewal.
     let queue = Arc::new(
-        PostgresJobQueue::from_backend(pool.backend())
-            .with_lease_duration(Duration::from_millis(600)),
+        PostgresJobQueue::from_backend(pool.backend()).with_lease_duration(Duration::from_secs(3)),
     );
     migrate_core(pool.backend()).await;
 
     let mut registry = JobRegistry::new();
     let job_completed = Arc::new(AtomicUsize::new(0));
+    let job_started = Arc::new(tokio::sync::Notify::new());
+    let job_release = Arc::new(tokio::sync::Notify::new());
     let job_done = Arc::new(tokio::sync::Notify::new());
 
-    // Handler runs for 1200ms (2x longer than the initial 600ms lease duration).
     registry.register(LongRunningWorkerHandler {
         completed: Arc::clone(&job_completed),
+        started: Arc::clone(&job_started),
+        release: Arc::clone(&job_release),
         done: Arc::clone(&job_done),
     });
 
@@ -1641,9 +1647,43 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
         .await
         .expect("enqueue job");
 
-    // Synchronize deterministically on handler completion + graceful worker drain
-    // instead of a racy wall-clock sleep.
-    tokio::time::timeout(Duration::from_secs(5), job_done.notified())
+    tokio::time::timeout(Duration::from_secs(10), job_started.notified())
+        .await
+        .expect("handler should start");
+
+    // Force the claimed lease close to expiry. Renewal requires
+    // `lease_expires_at > now()`, so keep it in the future, but inside the
+    // heartbeat interval.
+    pool.backend()
+        .execute(
+            "UPDATE rume_jobs SET lease_expires_at = \
+             (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
+             WHERE status = 'in_flight'",
+        )
+        .await
+        .expect("backdate job lease");
+
+    // A heartbeat extends the lease by at least 60s, so crossing a 30s horizon
+    // proves a renewal happened rather than the original claim surviving.
+    assert!(
+        common::containers::wait_until(Duration::from_secs(10), || async {
+            pool.backend()
+                .query_scalar(
+                    "SELECT COUNT(*) FROM rume_jobs WHERE status = 'in_flight' AND \
+                     lease_expires_at > \
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 30000",
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|count| count != "0")
+        })
+        .await,
+        "the heartbeat must renew the lease past the original horizon"
+    );
+
+    job_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), job_done.notified())
         .await
         .expect("long-running job should finish within timeout");
     assert!(
@@ -1686,10 +1726,10 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
     let msg = OutboxMessage::from_event(&event).expect("outbox message");
     backend.save(msg).await.expect("save outbox message");
 
-    // Configure relay with a 2-second lease
+    // Configure relay with a 3-second lease (heartbeat ticks every second)
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 2,
+        lease_duration_secs: 3,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1697,25 +1737,70 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
 
     let dispatched = Arc::new(AtomicUsize::new(0));
     let dispatched_clone = Arc::clone(&dispatched);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_handler = Arc::clone(&started);
+    let release_handler = Arc::clone(&release);
 
-    // Dispatcher sleeps 2400ms (> initial 2s lease duration!)
-    // Why a real sleep: the test proves lease renewal keeps a genuinely
-    // long-running dispatch valid past the lease deadline; the delay is the
-    // scenario under test, and the heartbeat must run against real DB I/O.
+    // The dispatch is held open past the original lease; the test backdates the
+    // lease and observes the heartbeat renewal before releasing it.
     let relay = OutboxRelay::new(Arc::clone(&backend), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
+        let started = Arc::clone(&started_handler);
+        let release = Arc::clone(&release_handler);
         async move {
-            tokio::time::sleep(Duration::from_millis(2400)).await;
+            started.notify_one();
+            release.notified().await;
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     })
     .with_config(config);
 
-    let res = relay
-        .poll_and_dispatch(10)
-        .await
-        .expect("poll_and_dispatch failed");
+    let poll = relay.poll_and_dispatch(10);
+    let driver = async {
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("dispatch should start");
+
+        // Renewal only succeeds while the lease is still in the future, so move
+        // it close to expiry instead of waiting for it.
+        backend
+            .execute(
+                "UPDATE rume_outbox SET lease_expires_at = \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 WHERE status = 'inflight'",
+            )
+            .await
+            .expect("backdate outbox lease");
+        let backdated: i64 = backend
+            .query_scalar("SELECT lease_expires_at FROM rume_outbox WHERE status = 'inflight'")
+            .await
+            .expect("read backdated lease")
+            .expect("inflight row")
+            .parse()
+            .expect("lease is an integer");
+
+        assert!(
+            common::containers::wait_until(Duration::from_secs(10), || async {
+                backend
+                    .query_scalar(
+                        "SELECT lease_expires_at FROM rume_outbox WHERE status = 'inflight'",
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .is_some_and(|lease| lease > backdated)
+            })
+            .await,
+            "the heartbeat must renew the lease past the backdated value"
+        );
+
+        release.notify_one();
+    };
+    let (res, ()) = tokio::join!(poll, driver);
+    let res = res.expect("poll_and_dispatch failed");
 
     // Heartbeat kept lease renewed, so mark_published succeeded
     assert_eq!(res.published, 1);
@@ -1740,32 +1825,54 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
     backend.save(msg1).await.expect("save msg1");
     backend.save(msg2).await.expect("save msg2");
 
-    // 2-second lease for claimed messages
+    // 3-second lease: the heartbeat ticks every second and renews by 3s.
     let config = OutboxRelayConfig {
         batch_size: 2,
-        lease_duration_secs: 2,
+        lease_duration_secs: 3,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
     };
 
     let processed = Arc::new(AtomicUsize::new(0));
-    let processed_clone = Arc::clone(&processed);
+    let msg1_started = Arc::new(tokio::sync::Notify::new());
+    let msg1_release = Arc::new(tokio::sync::Notify::new());
+    let msg2_saw_renewed_lease = Arc::new(AtomicBool::new(false));
+    let backdated_lease = Arc::new(AtomicI64::new(i64::MAX));
 
-    // Msg1 takes 600ms.
-    // Msg2 sits in batch queue during msg1's dispatch, then takes 1600ms.
-    // Total time elapsed since msg2 was claimed is 2200ms (> initial 2s lease).
-    // Pre-dispatch renewal before msg2 starts dispatch refreshes msg2's lease!
-    // Why real sleeps: the delays must outlast the real lease while the
-    // heartbeat runs against the DB; they are the scenario under test.
+    let processed_handler = Arc::clone(&processed);
+    let backend_handler = Arc::clone(&backend);
+    let started_handler = Arc::clone(&msg1_started);
+    let release_handler = Arc::clone(&msg1_release);
+    let renewed_handler = Arc::clone(&msg2_saw_renewed_lease);
+    let backdated_handler = Arc::clone(&backdated_lease);
+
+    // Msg 1 is held open while the test backdates both leases. Msg 2 then sits
+    // in the batch queue past the original lease and must be renewed (heartbeat
+    // or pre-dispatch) before it is allowed to dispatch.
     let relay = OutboxRelay::new(Arc::clone(&backend), move |msg: &OutboxMessage| {
-        let count = Arc::clone(&processed_clone);
+        let count = Arc::clone(&processed_handler);
         let msg_id = msg.id.clone();
+        let backend = Arc::clone(&backend_handler);
+        let started = Arc::clone(&started_handler);
+        let release = Arc::clone(&release_handler);
+        let renewed = Arc::clone(&renewed_handler);
+        let backdated = Arc::clone(&backdated_handler);
         async move {
             if msg_id == "msg-batch-1" {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                started.notify_one();
+                release.notified().await;
             } else {
-                tokio::time::sleep(Duration::from_millis(1600)).await;
+                let lease: i64 = backend
+                    .query_scalar(
+                        "SELECT lease_expires_at FROM rume_outbox WHERE id = 'msg-batch-2'",
+                    )
+                    .await
+                    .expect("read msg2 lease")
+                    .expect("msg2 row")
+                    .parse()
+                    .expect("integer lease");
+                renewed.store(lease > backdated.load(Ordering::SeqCst), Ordering::SeqCst);
             }
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -1773,13 +1880,56 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
     })
     .with_config(config);
 
-    let res = relay
-        .poll_and_dispatch(2)
-        .await
-        .expect("poll_and_dispatch failed");
+    let poll = relay.poll_and_dispatch(2);
+    let driver = async {
+        tokio::time::timeout(Duration::from_secs(10), msg1_started.notified())
+            .await
+            .expect("msg1 dispatch should start");
+
+        backend
+            .execute(
+                "UPDATE rume_outbox SET lease_expires_at = \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 WHERE status = 'inflight'",
+            )
+            .await
+            .expect("backdate batch leases");
+        let backdated: i64 = backend
+            .query_scalar("SELECT MAX(lease_expires_at) FROM rume_outbox WHERE status = 'inflight'")
+            .await
+            .expect("read backdated lease")
+            .expect("inflight rows")
+            .parse()
+            .expect("integer lease");
+        backdated_lease.store(backdated, Ordering::SeqCst);
+
+        assert!(
+            common::containers::wait_until(Duration::from_secs(10), || async {
+                backend
+                    .query_scalar(
+                        "SELECT lease_expires_at FROM rume_outbox WHERE id = 'msg-batch-2'",
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .is_some_and(|lease| lease > backdated_lease.load(Ordering::SeqCst))
+            })
+            .await,
+            "msg2 must be renewed while it waits in the batch"
+        );
+
+        msg1_release.notify_one();
+    };
+    let (res, ()) = tokio::join!(poll, driver);
+    let res = res.expect("poll_and_dispatch failed");
 
     assert_eq!(res.published, 2);
     assert_eq!(res.failed_transitions, 0);
+    assert!(
+        msg2_saw_renewed_lease.load(Ordering::SeqCst),
+        "msg2 must observe a renewed lease before dispatch"
+    );
     assert_eq!(processed.load(Ordering::SeqCst), 2);
     assert_eq!(backend.pending_count().await.unwrap(), 0);
     assert_eq!(backend.published_count().await.unwrap(), 2);
@@ -1804,7 +1954,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 2,
+        lease_duration_secs: 3,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1812,25 +1962,72 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
     let dispatched = Arc::new(AtomicUsize::new(0));
     let dispatched_clone = Arc::clone(&dispatched);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_handler = Arc::clone(&started);
+    let release_handler = Arc::clone(&release);
 
-    // Dispatcher sleeps 2400ms (> initial 2s lease duration!)
-    // Exercises lease renewal through DatabasePool<PostgresBackend> delegation
-    // Why a real sleep: the dispatch must outlast the lease while the heartbeat
-    // renews it against real DB I/O; the delay is the scenario under test.
+    // Exercises lease renewal through DatabasePool<PostgresBackend> delegation:
+    // the dispatch is held open while the test backdates the lease and observes
+    // the heartbeat renewal.
     let relay = OutboxRelay::new(Arc::clone(&pool_arc), move |_msg: &OutboxMessage| {
         let count = Arc::clone(&dispatched_clone);
+        let started = Arc::clone(&started_handler);
+        let release = Arc::clone(&release_handler);
         async move {
-            tokio::time::sleep(Duration::from_millis(2400)).await;
+            started.notify_one();
+            release.notified().await;
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     })
     .with_config(config);
 
-    let res = relay
-        .poll_and_dispatch(10)
-        .await
-        .expect("poll_and_dispatch failed");
+    let poll = relay.poll_and_dispatch(10);
+    let driver = async {
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("dispatch should start");
+
+        pool_arc
+            .backend()
+            .execute(
+                "UPDATE rume_outbox SET lease_expires_at = \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 WHERE status = 'inflight'",
+            )
+            .await
+            .expect("backdate outbox lease");
+        let backdated: i64 = pool_arc
+            .backend()
+            .query_scalar("SELECT lease_expires_at FROM rume_outbox WHERE status = 'inflight'")
+            .await
+            .expect("read backdated lease")
+            .expect("inflight row")
+            .parse()
+            .expect("lease is an integer");
+
+        assert!(
+            common::containers::wait_until(Duration::from_secs(10), || async {
+                pool_arc
+                    .backend()
+                    .query_scalar(
+                        "SELECT lease_expires_at FROM rume_outbox WHERE status = 'inflight'",
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .is_some_and(|lease| lease > backdated)
+            })
+            .await,
+            "the heartbeat must renew the lease past the backdated value"
+        );
+
+        release.notify_one();
+    };
+    let (res, ()) = tokio::join!(poll, driver);
+    let res = res.expect("poll_and_dispatch failed");
 
     assert_eq!(res.published, 1);
     assert_eq!(res.failed_transitions, 0);
