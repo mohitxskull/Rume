@@ -247,6 +247,22 @@ impl EntrySummary {
                 output_bytes: 0,
                 has_error: false,
             },
+            Entry::Now { .. } => Self {
+                key: entry.key(),
+                kind: "now",
+                status: None,
+                wake_at: None,
+                output_bytes: 0,
+                has_error: false,
+            },
+            Entry::Uuid { .. } => Self {
+                key: entry.key(),
+                kind: "uuid",
+                status: None,
+                wake_at: None,
+                output_bytes: 0,
+                has_error: false,
+            },
         }
     }
 }
