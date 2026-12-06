@@ -1,14 +1,16 @@
 //! The replay engine.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::entry::Entry;
 use crate::error::Error;
 use crate::lease::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
-use crate::run::Run;
-use crate::store::{Commit, NewRun, RunId, RunStatus, Store, StoreError};
+use crate::run::{Run, RunJournal};
+use crate::store::{BoxFuture, Commit, NewRun, RunId, RunStatus, Store, StoreError};
 use crate::workflow::Workflow;
 
 /// Default lease held by one advance before another worker may reclaim it.
@@ -209,7 +211,13 @@ impl<S: Store> Engine<S> {
 
         let workflow: W = serde_json::from_slice(&record.input).map_err(Error::from)?;
         let recorded = record.entries.clone();
-        let run = Run::new(id.clone(), now, recorded);
+        let journal = Arc::new(StoreJournal {
+            store: self.store.clone(),
+            id: id.clone(),
+            tenant: tenant.map(str::to_string),
+            lease_token: lease_token.clone(),
+        });
+        let run = Run::new(id.clone(), now, recorded).with_journal(journal);
 
         // Why: hold the advance lease with a heartbeat while the workflow runs;
         // a long step must not be reclaimed by recovery mid-flight. The guard
@@ -224,6 +232,7 @@ impl<S: Store> Engine<S> {
         let lost = lease_guard.lost();
 
         let outcome = run_cancellable(workflow.run(&run), Some(&lost)).await;
+        let flush = run.flush_pending().await;
         let replay_check = run.finish_replay();
         let entries = run.take_new_entries();
         let Some(outcome) = outcome else {
@@ -233,6 +242,7 @@ impl<S: Store> Engine<S> {
             )));
         };
         drop(lease_guard);
+        flush?;
         replay_check?;
 
         match outcome {
@@ -332,6 +342,25 @@ impl<S: Store> Engine<S> {
     {
         let id = self.start(&workflow).await?;
         self.advance::<W>(&id).await
+    }
+}
+
+/// Commits journal entries through the run's advance lease.
+struct StoreJournal<S: Store> {
+    store: S,
+    id: RunId,
+    tenant: Option<String>,
+    lease_token: String,
+}
+
+impl<S: Store> RunJournal for StoreJournal<S> {
+    fn append<'a>(&'a self, entry: Entry) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.store
+                .append_entry_scoped(&self.id, self.tenant.as_deref(), &self.lease_token, entry)
+                .await
+                .map_err(store_error)
+        })
     }
 }
 

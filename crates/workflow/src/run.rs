@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::future::{Future, IntoFuture};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,6 +12,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::entry::{Entry, StepStatus};
 use crate::error::Error;
 use crate::store::{BoxFuture, RunId};
+
+/// Destination for journal entries produced during one advance.
+pub(crate) trait RunJournal: Send + Sync {
+    /// Persists one entry, fenced on the advance lease.
+    fn append<'a>(&'a self, entry: Entry) -> BoxFuture<'a, Result<(), Error>>;
+}
 
 struct DepthGuard<'a>(&'a AtomicUsize);
 
@@ -36,6 +42,10 @@ pub struct Run {
     replayed_steps: Mutex<BTreeSet<String>>,
     /// First replay divergence, reported by [`Self::finish_replay`].
     divergence: Mutex<Option<String>>,
+    /// Per-step commit sink, when the engine supplies one.
+    journal: Option<Arc<dyn RunJournal>>,
+    /// Entries produced by synchronous APIs and not yet committed.
+    pending: Mutex<Vec<Entry>>,
     seen_steps: Mutex<BTreeSet<String>>,
     new_entries: Mutex<Vec<Entry>>,
     step_depth: AtomicUsize,
@@ -74,6 +84,8 @@ impl Run {
             cursor: Mutex::new(0),
             replayed_steps: Mutex::new(BTreeSet::new()),
             divergence: Mutex::new(None),
+            journal: None,
+            pending: Mutex::new(Vec::new()),
             seen_steps: Mutex::new(seen_steps),
             new_entries: Mutex::new(Vec::new()),
             step_depth: AtomicUsize::new(0),
@@ -81,6 +93,38 @@ impl Run {
             suspended: AtomicBool::new(false),
             wake_at: Mutex::new(None),
         }
+    }
+
+    /// Attaches a per-step commit sink.
+    pub(crate) fn with_journal(mut self, journal: Arc<dyn RunJournal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Commits entries queued by synchronous APIs (`now`, `uuid`).
+    pub(crate) async fn flush_pending(&self) -> Result<(), Error> {
+        let pending: Vec<Entry> = {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        if let Some(journal) = &self.journal {
+            for entry in pending {
+                journal.append(entry).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records an entry and commits it immediately when a sink is attached.
+    async fn commit_entry(&self, entry: Entry) -> Result<(), Error> {
+        self.new_entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(entry.clone());
+        if let Some(journal) = &self.journal {
+            journal.append(entry).await?;
+        }
+        Ok(())
     }
 
     /// Run ID.
@@ -211,7 +255,7 @@ impl Run {
     /// already-spawned task.
     pub fn step<'w, T, F>(&'w self, name: impl Into<String>, work: F) -> StepBuilder<'w, T>
     where
-        T: Serialize + DeserializeOwned + 'w,
+        T: Serialize + DeserializeOwned + Send + 'w,
         F: Future<Output = Result<T, Error>> + Send + 'w,
     {
         StepBuilder {
@@ -231,6 +275,7 @@ impl Run {
 
     /// Suspends until `wake_at`.
     pub async fn sleep_until(&self, wake_at: DateTime<Utc>) -> Result<(), Error> {
+        self.flush_pending().await?;
         if self.step_depth.load(Ordering::SeqCst) > 0 {
             return Err(Error::NonDeterministic("sleep inside a step".to_string()));
         }
@@ -256,7 +301,7 @@ impl Run {
                 other.key()
             ))),
             None => {
-                self.push_entry(Entry::sleep(index, wake_at));
+                self.record_completed(Entry::sleep(index, wake_at)).await?;
                 Err(self.suspend(wake_at))
             }
         }
@@ -274,7 +319,19 @@ impl Run {
         self.new_entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .push(entry);
+            .push(entry.clone());
+        if self.journal.is_some() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(entry);
+        }
+    }
+
+    /// Commits one step/sleep entry at the moment it completes.
+    async fn record_completed(&self, entry: Entry) -> Result<(), Error> {
+        self.flush_pending().await?;
+        self.commit_entry(entry).await
     }
 
     fn current_suspension(&self) -> Option<Error> {
@@ -300,9 +357,10 @@ impl Run {
 
     async fn execute_step<T, F>(&self, name: String, work: F) -> Result<T, Error>
     where
-        T: Serialize + DeserializeOwned,
-        F: Future<Output = Result<T, Error>>,
+        T: Serialize + DeserializeOwned + Send,
+        F: Future<Output = Result<T, Error>> + Send,
     {
+        self.flush_pending().await?;
         if let Some(err) = self.current_suspension() {
             return Err(err);
         }
@@ -347,10 +405,14 @@ impl Run {
         match &result {
             Ok(value) => {
                 let output = serde_json::to_vec(value)?;
-                self.push_entry(Entry::completed_step(name, output));
+                self.record_completed(Entry::completed_step(name, output))
+                    .await?;
             }
             Err(err) if err.is_suspended() => return Err(err.clone()),
-            Err(err) => self.push_entry(Entry::failed_step(name, err.to_string())),
+            Err(err) => {
+                self.record_completed(Entry::failed_step(name, err.to_string()))
+                    .await?;
+            }
         }
 
         result
@@ -415,6 +477,80 @@ mod tests {
 
     fn completed(name: &str) -> Entry {
         Entry::completed_step(name, serde_json::to_vec(&1u32).unwrap())
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingJournal {
+        entries: Arc<Mutex<Vec<Entry>>>,
+    }
+
+    impl RecordingJournal {
+        fn kinds(&self) -> Vec<&'static str> {
+            self.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(Entry::kind)
+                .collect()
+        }
+    }
+
+    impl RunJournal for RecordingJournal {
+        fn append<'a>(&'a self, entry: Entry) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async move {
+                self.entries.lock().unwrap().push(entry);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn each_completed_step_and_sleep_is_committed_to_the_journal() {
+        let journal = RecordingJournal::default();
+        let run = Run::new(RunId::from("run-journal"), at(100), Vec::new())
+            .with_journal(Arc::new(journal.clone()));
+
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        run.step("b", async { Ok(2u32) }).await.unwrap();
+        assert!(run.sleep(Duration::from_secs(1)).await.is_err());
+
+        assert_eq!(journal.kinds(), ["step", "step", "sleep"]);
+        let keys: Vec<String> = journal
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Entry::key)
+            .collect();
+        assert_eq!(keys, ["step:a", "step:b", "sleep:1"]);
+    }
+
+    #[tokio::test]
+    async fn now_is_committed_before_the_next_step() {
+        let journal = RecordingJournal::default();
+        let run = Run::new(RunId::from("run-now-journal"), at(100), Vec::new())
+            .with_journal(Arc::new(journal.clone()));
+
+        let _ = run.now();
+        assert!(journal.kinds().is_empty(), "sync API defers until flush");
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        assert_eq!(journal.kinds(), ["now", "step"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_lease_fails_the_step_instead_of_running_more_work() {
+        struct LostLease;
+
+        impl RunJournal for LostLease {
+            fn append<'a>(&'a self, _entry: Entry) -> BoxFuture<'a, Result<(), Error>> {
+                Box::pin(async { Err(Error::Store("lease lost".to_string())) })
+            }
+        }
+
+        let run = Run::new(RunId::from("run-lost"), at(100), Vec::new())
+            .with_journal(Arc::new(LostLease));
+        let err = run.step("a", async { Ok(1u32) }).await.unwrap_err();
+        assert!(matches!(err, Error::Store(_)), "{err:?}");
     }
 
     #[tokio::test]
