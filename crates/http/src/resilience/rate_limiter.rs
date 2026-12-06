@@ -87,13 +87,28 @@ const NUM_SHARDS: usize = 16;
 
 #[derive(Debug, Default)]
 struct RateLimitEntry {
-    timestamps: Vec<MonotonicInstant>,
+    // Why: a `VecDeque` pops expired timestamps from the front in O(1)
+    // instead of shifting every remaining element.
+    timestamps: std::collections::VecDeque<MonotonicInstant>,
+}
+
+/// One hashed bucket of client identities plus its last full sweep.
+#[derive(Debug, Default)]
+struct Shard {
+    clients: BTreeMap<String, RateLimitEntry>,
+    /// When the whole shard was last scanned for expired entries, so a
+    /// saturated shard is swept at most once per window instead of on every
+    /// request (an attacker rotating identities would otherwise force a
+    /// 10k-entry `retain` under the write lock per request).
+    last_cleanup: Option<MonotonicInstant>,
+    /// Number of full sweeps performed; exposed for tests only.
+    sweeps: usize,
 }
 
 #[derive(Debug, Clone)]
 enum RateLimiterBackend {
     InMemory {
-        shards: Arc<[RwLock<BTreeMap<String, RateLimitEntry>>]>,
+        shards: Arc<[RwLock<Shard>]>,
         /// Per-instance randomized hasher state so attackers cannot precompute
         /// hash collisions targeting a single shard (`RC-21`).
         hasher_state: std::collections::hash_map::RandomState,
@@ -117,7 +132,7 @@ impl RateLimiter {
     pub fn new(config: RateLimitConfig) -> Self {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
-            shards.push(RwLock::new(BTreeMap::new()));
+            shards.push(RwLock::new(Shard::default()));
         }
         Self {
             config,
@@ -145,10 +160,10 @@ impl RateLimiter {
     }
 
     fn shard_for<'a>(
-        shards: &'a [RwLock<BTreeMap<String, RateLimitEntry>>],
+        shards: &'a [RwLock<Shard>],
         hasher_state: &std::collections::hash_map::RandomState,
         key: &str,
-    ) -> &'a RwLock<BTreeMap<String, RateLimitEntry>> {
+    ) -> &'a RwLock<Shard> {
         use std::hash::BuildHasher;
         let idx = (hasher_state.hash_one(key) as usize) % shards.len();
         &shards[idx]
@@ -156,11 +171,11 @@ impl RateLimiter {
 
     fn check_in_memory(
         config: &RateLimitConfig,
-        shards: &[RwLock<BTreeMap<String, RateLimitEntry>>],
+        shards: &[RwLock<Shard>],
         hasher_state: &std::collections::hash_map::RandomState,
         key: &str,
     ) -> Result<RateLimitStatus, ResilienceError> {
-        let mut clients = Self::shard_for(shards, hasher_state, key).write();
+        let mut shard = Self::shard_for(shards, hasher_state, key).write();
         let now = monotonic_now();
         // Why: never use `now.checked_sub(config.window).unwrap_or(now)` — when
         // monotonic uptime (or paused Tokio clock) is shorter than `config.window`,
@@ -168,16 +183,24 @@ impl RateLimiter {
         // false for every timestamp, bypassing rate limiting completely.
         let in_window = |&t: &MonotonicInstant| now.saturating_duration_since(t) < config.window;
 
-        let target_key = if clients.contains_key(key) {
+        let target_key = if shard.clients.contains_key(key) {
             // Active known identity: always enforce its recorded history.
             key
         } else {
-            // 1. Prune expired entries inline if shard is at capacity to free up inactive slots.
-            if clients.len() >= config.max_entries_per_shard {
-                clients.retain(|_, entry| {
+            // 1. Prune expired entries inline if shard is at capacity to free up
+            // inactive slots, but at most once per window: repeated full sweeps
+            // under the write lock are the DoS this guards against.
+            if shard.clients.len() >= config.max_entries_per_shard
+                && shard
+                    .last_cleanup
+                    .is_none_or(|last| now.saturating_duration_since(last) >= config.window)
+            {
+                shard.clients.retain(|_, entry| {
                     entry.timestamps.retain(in_window);
                     !entry.timestamps.is_empty()
                 });
+                shard.last_cleanup = Some(now);
+                shard.sweeps += 1;
             }
 
             // 2. SECURITY INVARIANT (DO NOT EVICT ACTIVE ENTRIES):
@@ -191,11 +214,12 @@ impl RateLimiter {
             // is routed to the shared `__overflow__` bucket. Furthermore, while `__overflow__` still holds
             // active timestamps in the current window, new unmapped identities continue sharing `__overflow__`
             // so a client cannot gain a fresh quota mid-window when older entries expire.
-            let overflow_active = clients
+            let overflow_active = shard
+                .clients
                 .get(Self::OVERFLOW_KEY)
                 .is_some_and(|e| e.timestamps.iter().any(in_window));
-            if (clients.len() >= config.max_entries_per_shard || overflow_active)
-                && !clients.contains_key(key)
+            if (shard.clients.len() >= config.max_entries_per_shard || overflow_active)
+                && !shard.clients.contains_key(key)
             {
                 Self::OVERFLOW_KEY
             } else {
@@ -203,12 +227,12 @@ impl RateLimiter {
             }
         };
 
-        let entry = clients.entry(target_key.to_string()).or_default();
+        let entry = shard.clients.entry(target_key.to_string()).or_default();
         // Discard timestamps older than the sliding window
         entry.timestamps.retain(in_window);
 
         if entry.timestamps.len() >= config.max_requests as usize {
-            let oldest = entry.timestamps.first().copied().unwrap_or(now);
+            let oldest = entry.timestamps.front().copied().unwrap_or(now);
             let elapsed = now.saturating_duration_since(oldest);
             let retry_after = config.window.saturating_sub(elapsed).as_secs().max(1);
 
@@ -217,7 +241,7 @@ impl RateLimiter {
             });
         }
 
-        entry.timestamps.push(now);
+        entry.timestamps.push_back(now);
         let remaining = config
             .max_requests
             .saturating_sub(entry.timestamps.len() as u32);
@@ -272,13 +296,14 @@ impl RateLimiter {
                 let now = monotonic_now();
                 let window = self.config.window;
                 for shard in shards.iter() {
-                    let mut clients = shard.write();
-                    clients.retain(|_, entry| {
+                    let mut shard = shard.write();
+                    shard.clients.retain(|_, entry| {
                         entry
                             .timestamps
                             .retain(|&t| now.saturating_duration_since(t) < window);
                         !entry.timestamps.is_empty()
                     });
+                    shard.last_cleanup = Some(now);
                 }
             }
             #[cfg(feature = "redis")]
@@ -291,6 +316,12 @@ impl RateLimiter {
     /// The returned [`EvictionTask`] supervises the loop: dropping it (or calling
     /// [`EvictionTask::shutdown`]) stops the task, so it cannot outlive its owner.
     pub fn spawn_background_eviction(&self, interval: Duration) -> EvictionTask {
+        // Why: `tokio::time::interval` panics on a zero period, and a zero
+        // interval would spin a core; reject it with a clear message.
+        assert!(
+            !interval.is_zero(),
+            "background eviction interval must be greater than zero"
+        );
         let limiter = self.clone();
         let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(async move {
@@ -477,11 +508,24 @@ where
                     let mut response = app_err.into_response();
                     if let (Some(retry_secs), true) =
                         (retry_secs, response.status().is_client_error())
-                        && let Ok(val) = HeaderValue::from_str(&retry_secs.to_string())
                     {
-                        response
-                            .headers_mut()
-                            .insert(axum::http::header::RETRY_AFTER, val);
+                        let headers = response.headers_mut();
+                        if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+                            headers.insert(axum::http::header::RETRY_AFTER, val);
+                        }
+                        // Why: throttled clients need the same budget headers as
+                        // allowed ones, with zero remaining and the reset time.
+                        let limit = limiter.config().max_requests.to_string();
+                        if let Ok(val) = HeaderValue::from_str(&limit) {
+                            headers.insert(HeaderName::from_static("x-ratelimit-limit"), val);
+                        }
+                        headers.insert(
+                            HeaderName::from_static("x-ratelimit-remaining"),
+                            HeaderValue::from_static("0"),
+                        );
+                        if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+                            headers.insert(HeaderName::from_static("x-ratelimit-reset"), val);
+                        }
                     }
                     Ok(response)
                 }
@@ -704,6 +748,51 @@ mod tests {
         // Builder canonicalizes trusted proxies too
         let cfg = RateLimitConfig::default().with_trusted_proxy(proxy_v6_mapped);
         assert_eq!(cfg.trusted_proxies, vec![proxy_v4]);
+    }
+
+    #[test]
+    fn saturated_shard_sweeps_at_most_once_per_window() {
+        use std::hash::BuildHasher;
+
+        let config = RateLimitConfig {
+            max_requests: 10,
+            window: Duration::from_secs(60),
+            max_entries_per_shard: 8,
+            ..RateLimitConfig::default()
+        };
+        let limiter = RateLimiter::new(config.clone());
+        let RateLimiterBackend::InMemory {
+            shards,
+            hasher_state,
+        } = &limiter.backend
+        else {
+            unreachable!("in-memory limiter");
+        };
+
+        // Collect keys that all land in the first shard.
+        let mut keys = Vec::new();
+        let mut candidate = 0u64;
+        while keys.len() < 1_000 {
+            let key = format!("ip:10.0.{}.{}", candidate / 256, candidate % 256);
+            if hasher_state.hash_one(&key) as usize % shards.len() == 0 {
+                keys.push(key);
+            }
+            candidate += 1;
+        }
+
+        // Fill the shard to capacity, then hammer it with unique identities.
+        for key in keys.iter().take(config.max_entries_per_shard) {
+            limiter.check(key).expect("under capacity");
+        }
+        for key in keys.iter().skip(config.max_entries_per_shard) {
+            let _ = limiter.check(key);
+        }
+
+        let sweeps = shards[0].read().sweeps;
+        assert_eq!(
+            sweeps, 1,
+            "a saturated shard must be swept at most once per window, got {sweeps}"
+        );
     }
 
     #[tokio::test]
