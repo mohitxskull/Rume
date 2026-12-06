@@ -79,6 +79,20 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
         Box::pin(async { Err(JobError::Unsupported("enqueue_tx".into())) })
     }
 
+    /// Enqueues a pre-serialized [`RawJob`] inside an existing transaction.
+    fn enqueue_raw_tx<'a, T: rume_data::persistence::DatabaseTransaction + ?Sized>(
+        &'a self,
+        tx: &'a mut T,
+        job: RawJob,
+        delay: Duration,
+    ) -> BoxFuture<'a, Result<String, JobError>>
+    where
+        Self: Sized,
+    {
+        let _ = (tx, job, delay);
+        Box::pin(async { Err(JobError::Unsupported("enqueue_raw_tx".into())) })
+    }
+
     /// Enqueues a pre-serialized [`RawJob`] with an initial execution delay.
     ///
     /// Used by [`crate::jobs::batch::BatchBuilder`] and callback dispatchers where the

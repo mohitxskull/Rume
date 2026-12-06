@@ -10,7 +10,9 @@ use rume_data::persistence::{DbRow, FromDbValue};
 use rume_foundation::sql::SqlDialect;
 
 use crate::jobs::error::JobError;
-use crate::jobs::job::BoxFuture;
+use crate::jobs::job::{BoxFuture, RawJob};
+use crate::jobs::retry::RetryPolicy;
+use crate::jobs::sql::enqueue_raw_in_tx;
 
 use super::store::BatchStore;
 use super::types::{BatchId, BatchStatus, JobBatch};
@@ -228,9 +230,65 @@ impl<B: DatabaseBackend> SqlBatchRepository<B> {
             let _ = tx.rollback().await;
             return Err(JobError::Fatal(format!("batch {id} not found")));
         };
+        let mut batch = parse_batch_row(&row)?;
+        enqueue_terminal_callbacks(&tx, &mut batch, &sql).await?;
         tx.commit().await.map_err(fatal)?;
-        parse_batch_row(&row)
+        Ok(batch)
     }
+}
+
+/// Enqueues terminal callbacks in the same transaction that finished the batch.
+///
+/// Claiming (`then_dispatched`/`finally_dispatched`) happens after the enqueue in
+/// this transaction, so a crash can never leave a dispatched flag set without
+/// the callback job.
+async fn enqueue_terminal_callbacks<T: DatabaseTransaction + ?Sized>(
+    tx: &T,
+    batch: &mut JobBatch,
+    sql: &BatchSql,
+) -> Result<(), JobError> {
+    if batch.pending_jobs > 0 {
+        return Ok(());
+    }
+    let callback = |name: &str, payload: &[u8], idempotency_key: String| RawJob {
+        name: name.to_string(),
+        queue: "default".to_string(),
+        priority: 0,
+        payload: payload.to_vec(),
+        retry_policy: RetryPolicy::default(),
+        timeout: Some(std::time::Duration::from_secs(60)),
+        idempotency_key: Some(idempotency_key),
+        tenant_id: None,
+        trace_context: None,
+    };
+
+    if batch.status == BatchStatus::Completed
+        && !batch.then_dispatched
+        && let (Some(name), Some(payload)) = (&batch.then_job_name, &batch.then_job_payload)
+    {
+        let raw = callback(name, payload, format!("batch:{}:then", batch.id.0));
+        enqueue_raw_in_tx(tx, &raw).await?;
+        tx.execute_params(sql.claim_then, &[DbValue::from(batch.id.0.as_str())])
+            .await
+            .map_err(fatal)?;
+        batch.then_dispatched = true;
+    }
+
+    if matches!(
+        batch.status,
+        BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Cancelled
+    ) && !batch.finally_dispatched
+        && let (Some(name), Some(payload)) = (&batch.finally_job_name, &batch.finally_job_payload)
+    {
+        let raw = callback(name, payload, format!("batch:{}:finally", batch.id.0));
+        enqueue_raw_in_tx(tx, &raw).await?;
+        tx.execute_params(sql.claim_finally, &[DbValue::from(batch.id.0.as_str())])
+            .await
+            .map_err(fatal)?;
+        batch.finally_dispatched = true;
+    }
+
+    Ok(())
 }
 
 impl<B: DatabaseBackend> BatchStore for SqlBatchRepository<B> {
@@ -396,6 +454,34 @@ async fn run_batch_migrations<B: DatabaseBackend>(backend: &B) -> Result<(), Job
 impl<B: DatabaseBackend> BatchStore for SqlBatchStore<B> {
     fn create_batch(&self, batch: JobBatch) -> BoxFuture<'_, Result<JobBatch, JobError>> {
         self.repository.create_batch(batch)
+    }
+
+    fn create_batch_tx<'a>(
+        &'a self,
+        tx: &'a mut dyn DatabaseTransaction,
+        batch: JobBatch,
+    ) -> BoxFuture<'a, Result<JobBatch, JobError>> {
+        Box::pin(async move {
+            let sql = BatchSql::for_dialect(tx.dialect());
+            let total = i32::try_from(batch.total_jobs).unwrap_or(i32::MAX);
+            let pending = i32::try_from(batch.pending_jobs).unwrap_or(i32::MAX);
+            tx.execute_params(
+                sql.insert,
+                &[
+                    DbValue::from(batch.id.0.as_str()),
+                    DbValue::from(batch.name.as_str()),
+                    DbValue::from(total),
+                    DbValue::from(pending),
+                    DbValue::from(batch.then_job_name.as_deref()),
+                    DbValue::from(batch.then_job_payload.as_deref()),
+                    DbValue::from(batch.finally_job_name.as_deref()),
+                    DbValue::from(batch.finally_job_payload.as_deref()),
+                ],
+            )
+            .await
+            .map_err(fatal)?;
+            Ok(batch)
+        })
     }
 
     fn load_batch(&self, id: &BatchId) -> BoxFuture<'_, Result<Option<JobBatch>, JobError>> {

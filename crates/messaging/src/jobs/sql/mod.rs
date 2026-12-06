@@ -16,6 +16,8 @@
 
 mod dialect;
 mod repository;
+
+pub(crate) use repository::enqueue_raw_in_tx;
 mod row;
 
 #[cfg(test)]

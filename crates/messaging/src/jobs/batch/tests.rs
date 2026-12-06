@@ -471,92 +471,12 @@ async fn batch_callbacks_attach_deterministic_idempotency_keys() {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims() {
-    use std::sync::atomic::AtomicBool;
-
-    #[derive(Debug)]
-    struct FailFinallyOnceQueue {
-        fail_finally: AtomicBool,
-        enqueued_names: Mutex<Vec<String>>,
-    }
-
-    impl JobQueue for FailFinallyOnceQueue {
-        fn dequeue_excluding(
-            &self,
-            worker_id: &str,
-            _excluded_queues: &[String],
-        ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
-            self.dequeue_for(worker_id)
-        }
-
-        fn enqueue_delayed_with_trace<J: Job>(
-            &self,
-            job: J,
-            delay: Duration,
-            trace_context: Option<String>,
-        ) -> BoxFuture<'_, Result<String, JobError>> {
-            match RawJob::from_job(job, trace_context) {
-                Ok(raw) => self.enqueue_raw(raw, delay),
-                Err(err) => Box::pin(async move { Err(err) }),
-            }
-        }
-        fn enqueue_raw(
-            &self,
-            job: RawJob,
-            _delay: Duration,
-        ) -> BoxFuture<'_, Result<String, JobError>> {
-            Box::pin(async move {
-                if job.name == FinallyCallback::NAME
-                    && self.fail_finally.swap(false, Ordering::SeqCst)
-                {
-                    return Err(JobError::Fatal("transient finally enqueue error".into()));
-                }
-                let mut guard = self.enqueued_names.lock().unwrap();
-                guard.push(job.name);
-                Ok(format!("job-{}", guard.len()))
-            })
-        }
-        fn dequeue_for(
-            &self,
-            _worker_id: &str,
-        ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
-            Box::pin(async { Ok(None) })
-        }
-        fn ack(&self, _job_id: &str, _token: &str) -> BoxFuture<'_, Result<(), JobError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn nack(
-            &self,
-            _job: QueuedJob,
-            _token: &str,
-            _delay: Duration,
-        ) -> BoxFuture<'_, Result<(), JobError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn dead_letter(
-            &self,
-            _job: QueuedJob,
-            _token: &str,
-            _reason: String,
-        ) -> BoxFuture<'_, Result<(), JobError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn reclaim_abandoned_jobs(
-            &self,
-            _dead_workers: &[String],
-        ) -> BoxFuture<'_, Result<usize, JobError>> {
-            Box::pin(async { Ok(0) })
-        }
-        fn pending_count(&self) -> BoxFuture<'_, Result<usize, JobError>> {
-            Box::pin(async { Ok(0) })
-        }
-        fn dead_letter_count(&self) -> BoxFuture<'_, Result<usize, JobError>> {
-            Box::pin(async { Ok(0) })
-        }
-    }
-
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
+    crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("init jobs schema");
     let store =
         SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
             .await
@@ -595,16 +515,9 @@ async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims()
     assert_eq!(after_dup.completed_jobs, 1);
     assert_eq!(after_dup.status, BatchStatus::Running);
 
-    // Neither callback should fire while batch is still Running.
-    let queue = FailFinallyOnceQueue {
-        fail_finally: AtomicBool::new(true),
-        enqueued_names: Mutex::new(Vec::new()),
-    };
-    after_dup
-        .dispatch_callbacks_to_queue(&store, &queue)
-        .await
-        .expect("running batch dispatches nothing");
-    assert!(queue.enqueued_names.lock().unwrap().is_empty());
+    // Neither callback is enqueued while the batch is still Running.
+    assert!(!after_dup.then_dispatched);
+    assert!(!after_dup.finally_dispatched);
 
     // Second distinct job completes the batch.
     let completed = store
@@ -615,33 +528,81 @@ async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims()
     assert_eq!(completed.completed_jobs, 2);
     assert_eq!(completed.status, BatchStatus::Completed);
 
-    // First callback dispatch: `then` succeeds, `finally` fails -> error returned,
-    // `then_dispatched` stays true, `finally_dispatched` is released to false.
-    let err = completed
-        .dispatch_callbacks_to_queue(&store, &queue)
+    // Both callbacks are enqueued in the same transaction that finished the
+    // batch, and their dispatched flags are already set: a crash can no longer
+    // leave a claimed-but-never-enqueued callback.
+    assert!(completed.then_dispatched);
+    assert!(completed.finally_dispatched);
+    use rume_data::persistence::DatabaseBackend;
+    let rows = store
+        .backend()
+        .fetch_all("SELECT name FROM rume_jobs ORDER BY name", &[])
         .await
-        .expect_err("finally failure must surface");
-    assert!(err.to_string().contains("transient finally enqueue error"));
-    let mid = store.load_batch(&batch.id).await.unwrap().unwrap();
-    assert!(mid.then_dispatched);
-    assert!(!mid.finally_dispatched);
+        .expect("callback jobs");
+    let names: Vec<String> = rows.iter().map(|row| row.get("name").unwrap()).collect();
+    let mut expected = vec![
+        ThenCallback::NAME.to_string(),
+        FinallyCallback::NAME.to_string(),
+    ];
+    expected.sort();
+    assert_eq!(names, expected);
+}
 
-    // Retry dispatches ONLY `finally`, NOT `then` a second time!
-    completed
-        .dispatch_callbacks_to_queue(&store, &queue)
+#[tokio::test]
+async fn sqlite_batch_dispatch_tx_rolls_back_jobs_and_record_together() {
+    use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, SqliteBackend};
+
+    let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
-        .expect("retry succeeds");
-    let final_state = store.load_batch(&batch.id).await.unwrap().unwrap();
-    assert!(final_state.then_dispatched);
-    assert!(final_state.finally_dispatched);
+        .expect("sqlite memory");
+    let queue = crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("init jobs schema");
+    let backend = SqliteBackend::from_pool(pool);
+    let store = SqlBatchStore::from_migrated(backend.clone())
+        .await
+        .expect("init batches schema");
 
-    let enqueued = queue.enqueued_names.lock().unwrap().clone();
-    assert_eq!(
-        enqueued,
-        vec![
-            ThenCallback::NAME.to_string(),
-            FinallyCallback::NAME.to_string()
-        ],
-        "retrying after `finally` failure must not re-run `then`"
+    let mut tx = backend.begin_transaction().await.expect("tx");
+    let rolled_back = BatchBuilder::new("rolled-back")
+        .add_job(WorkItem { id: 1 })
+        .add_job(WorkItem { id: 2 })
+        .then(ThenCallback {
+            label: "done".into(),
+        })
+        .dispatch_tx(&mut tx, &queue, &store)
+        .await
+        .expect("dispatch tx");
+    tx.rollback().await.expect("rollback");
+
+    assert!(
+        store
+            .load_batch(&rolled_back.id)
+            .await
+            .expect("load")
+            .is_none(),
+        "batch record must roll back with the transaction"
     );
+    assert_eq!(queue.pending_count().await.expect("pending"), 0);
+
+    let mut tx = backend.begin_transaction().await.expect("tx");
+    let committed = BatchBuilder::new("committed")
+        .add_job(WorkItem { id: 3 })
+        .then(ThenCallback {
+            label: "done".into(),
+        })
+        .dispatch_tx(&mut tx, &queue, &store)
+        .await
+        .expect("dispatch tx");
+    tx.commit().await.expect("commit");
+
+    assert!(
+        store
+            .load_batch(&committed.id)
+            .await
+            .expect("load")
+            .is_some(),
+        "batch record must commit with the transaction"
+    );
+    assert_eq!(queue.pending_count().await.expect("pending"), 1);
 }
