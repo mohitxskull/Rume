@@ -5,13 +5,8 @@
 //! - a step whose entry is already journaled never re-runs while recovering
 //!   (its side effect executes exactly once);
 //! - retrying under a ±300s skewed clock never loses the journaled step;
-//! - a divergent replay fails closed instead of silently re-executing steps.
-//!
-//! Note: resuming a run *after* a successful step currently fails closed with
-//! `NonDeterministic`, because a changed workflow and a crashed one are
-//! indistinguishable at replay time. The run therefore stays parked for
-//! operator recovery; asserting automatic recovery would require a design
-//! change to the replay contract.
+//! - a run crashed at a step boundary resumes to a terminal state instead of
+//!   being stranded, re-running only the step that never committed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,15 +92,20 @@ pub fn run(seed: u64) {
         })
         .await;
 
-        // Fail closed on divergence: the recorded prefix is never re-executed.
+        // Resume: the journaled first step replays, the uncommitted second step
+        // runs again (at-least-once), and the run reaches a terminal state.
         assert!(
-            matches!(&advance, Err(Error::NonDeterministic(_))),
-            "seed {seed}: expected a fail-closed replay, got {advance:?}"
+            matches!(&advance, Ok(rume::workflow::Advance::Completed(_))),
+            "seed {seed}: run was stranded after the crash: {advance:?}"
         );
         assert_eq!(
             FIRST_STEP_RUNS.load(Ordering::SeqCst),
             1,
             "seed {seed}: replayed step ran again after the crash"
+        );
+        assert_eq!(
+            engine.store().record(&id).expect("record").status,
+            RunStatus::Completed
         );
     });
 }

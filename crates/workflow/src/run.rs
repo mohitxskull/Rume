@@ -117,14 +117,18 @@ impl Run {
 
     /// Records an entry and commits it immediately when a sink is attached.
     async fn commit_entry(&self, entry: Entry) -> Result<(), Error> {
-        self.new_entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(entry.clone());
-        if let Some(journal) = &self.journal {
-            journal.append(entry).await?;
+        match &self.journal {
+            // The journal persisted the entry immediately; committing it again
+            // at the end of the advance would duplicate it in the run history.
+            Some(journal) => journal.append(entry).await,
+            None => {
+                self.new_entries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(entry);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Run ID.
@@ -184,7 +188,11 @@ impl Run {
     /// Records a missing journal tail when replay already started.
     fn replay_has_diverged(&self) -> bool {
         let cursor = *self.cursor.lock().unwrap_or_else(|p| p.into_inner());
-        if cursor == 0 {
+        // A crash at a step boundary looks exactly like a workflow that wants to
+        // continue: once the whole journal is replayed, requesting a new entry is
+        // the normal resume path. A genuinely changed workflow is still caught by
+        // `take_recorded` (order/key mismatch) and `finish_replay` (unconsumed tail).
+        if cursor >= self.recorded.len() {
             return false;
         }
         let mut divergence = self.divergence.lock().unwrap_or_else(|p| p.into_inner());
@@ -316,12 +324,15 @@ impl Run {
     }
 
     fn push_entry(&self, entry: Entry) {
-        self.new_entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push(entry.clone());
         if self.journal.is_some() {
+            // Flushed through the journal before the next step; never also
+            // committed at the end of the advance.
             self.pending
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(entry);
+        } else {
+            self.new_entries
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(entry);
@@ -604,10 +615,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleted_recorded_step_fails_as_non_deterministic() {
-        let run = Run::new(RunId::from("run-delete"), at(100), vec![completed("a")]);
+    async fn new_step_after_recorded_journal_is_a_valid_resume() {
+        // A crash at a step boundary and a workflow that appends a step are
+        // indistinguishable, so the new step runs (at-least-once) instead of
+        // stranding the run.
+        let run = Run::new(RunId::from("run-resume"), at(100), vec![completed("a")]);
         run.step("a", async { Ok(1u32) }).await.unwrap();
-        let err = run.step("b", async { Ok(1u32) }).await.unwrap_err();
+        run.step("b", async { Ok(2u32) }).await.unwrap();
+        run.finish_replay().expect("the whole journal was replayed");
+    }
+
+    #[tokio::test]
+    async fn removed_recorded_step_fails_as_non_deterministic() {
+        // The workflow stopped before consuming the journal tail: a real change.
+        let run = Run::new(
+            RunId::from("run-remove"),
+            at(100),
+            vec![completed("a"), completed("b")],
+        );
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        let err = run.finish_replay().unwrap_err();
         assert!(matches!(err, Error::NonDeterministic(_)), "{err:?}");
     }
 

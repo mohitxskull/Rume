@@ -598,6 +598,37 @@ mod tests {
         assert!(record.lease_token.is_none(), "panic must release the lease");
     }
 
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct SleepThenStep;
+
+    impl Workflow for SleepThenStep {
+        const NAME: &'static str = "sleep-then-step";
+        type Output = u8;
+
+        async fn run(self, run: &Run) -> Result<u8, Error> {
+            run.sleep(std::time::Duration::ZERO).await?;
+            let value: u32 = run.step("after", async { Ok(5u32) }).await?;
+            Ok(value as u8)
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_after_sleep_runs_next_step_without_duplicating_the_journal() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&SleepThenStep).await.expect("start");
+        let first = engine.advance::<SleepThenStep>(&id).await.expect("first");
+        assert!(matches!(first, Advance::Suspended { .. }), "{first:?}");
+        let second = engine.advance::<SleepThenStep>(&id).await;
+        assert!(matches!(second, Ok(Advance::Completed(5))), "{second:?}");
+        // The sleep was journaled once, not once per advance plus commit.
+        let entries = engine.store().record(&id).expect("record").entries;
+        assert_eq!(
+            entries.iter().filter(|e| e.kind() == "sleep").count(),
+            1,
+            "sleep entry must be journaled exactly once: {entries:?}"
+        );
+    }
+
     #[tokio::test]
     async fn swallowed_sleep_does_not_complete_workflow() {
         let engine = Engine::new(InMemoryStore::new());
