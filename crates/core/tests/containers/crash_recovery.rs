@@ -6,9 +6,11 @@
 
 #![cfg(all(feature = "postgres", feature = "redis"))]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 /// RAII guard ensuring a spawned `rume-crash` child process is terminated and reaped
 /// even if a test assertion panics before explicit `kill()` (`RC-40`).
@@ -19,9 +21,9 @@ impl ChildGuard {
         Self(child)
     }
 
-    fn kill_and_wait(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+    async fn kill_and_wait(&mut self) {
+        let _ = self.0.kill().await;
+        let _ = self.0.wait().await;
     }
 }
 
@@ -41,7 +43,8 @@ impl std::ops::DerefMut for ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        // `Drop` cannot await; start the kill and let the runtime reap it.
+        let _ = self.0.start_kill();
     }
 }
 
@@ -136,8 +139,9 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
     let mut line = String::new();
 
     // Wait until Process A claims the job and is actively holding the lease
-    reader_a
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_a.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from child a");
     assert!(
         line.starts_with("CLAIM_ACQUIRED:"),
@@ -145,7 +149,7 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
     );
 
     // 3. Abruptly kill Process A (simulating SIGKILL / crash)
-    child_a.kill_and_wait();
+    child_a.kill_and_wait().await;
 
     // 4. Expire the 400ms lease deterministically by backdating the job row
     // instead of sleeping past it.
@@ -164,6 +168,7 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
         .arg("--worker-id")
         .arg("worker-process-b")
         .output()
+        .await
         .expect("execute process b");
 
     assert!(
@@ -185,6 +190,109 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
         .expect("fetch job status");
 
     assert_eq!(row.0, "completed", "job must be completed after recovery");
+}
+
+#[tokio::test]
+async fn test_process_crash_after_side_effect_before_ack() {
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+
+    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("schema initialized");
+
+    let job_id = queue
+        .enqueue(CrashTestJob {
+            job_id: "side_effect_before_ack".into(),
+            value: 7,
+        })
+        .await
+        .expect("enqueue job");
+
+    let bin = crash_harness_binary();
+
+    // The worker performs the durable side effect and then exits(137) before ack.
+    let output = Command::new(&bin)
+        .arg("worker")
+        .arg("execute-and-crash-before-ack")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--worker-id")
+        .arg("worker-process-a")
+        .output()
+        .await
+        .expect("run crashing worker");
+    assert_eq!(
+        output.status.code(),
+        Some(137),
+        "worker must crash after the side effect: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("SIDE_EFFECT_EXECUTED:{job_id}")),
+        "worker must report the executed side effect"
+    );
+
+    // The side effect is durable even though the ack never happened.
+    let executed: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM crash_test_side_effects WHERE job_id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query side effects");
+    assert_eq!(
+        executed.0, 1,
+        "side effect must survive the crash exactly once"
+    );
+
+    // Expire the crashed worker's lease deterministically.
+    sqlx::query("UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = $1")
+        .bind(&job_id)
+        .execute(&pool)
+        .await
+        .expect("expire crashed worker lease");
+
+    // A recovery worker reclaims and acknowledges the job without redoing the
+    // side effect (the idempotency key is the primary key).
+    let output = Command::new(&bin)
+        .arg("worker")
+        .arg("recover-worker")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--worker-id")
+        .arg("worker-process-b")
+        .output()
+        .await
+        .expect("run recovery worker");
+    assert!(
+        output.status.success(),
+        "recovery worker must succeed: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("JOB_ACKED:{job_id}")),
+        "recovery worker must ack the job"
+    );
+
+    let status: (String,) = sqlx::query_as("SELECT status FROM rume_jobs WHERE id = $1")
+        .bind(&job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch job status");
+    assert_eq!(status.0, "completed");
+
+    let executed: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM crash_test_side_effects WHERE job_id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query side effects after recovery");
+    assert_eq!(executed.0, 1, "recovery must not repeat the side effect");
 }
 
 #[tokio::test]
@@ -222,6 +330,7 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
         .arg("--lease-secs")
         .arg("1")
         .output()
+        .await
         .expect("run process a");
 
     // Exit code 137 verifies the process exited abruptly
@@ -256,8 +365,9 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
     let stdout_a2 = child_a2.stdout.take().expect("capture child a2 stdout");
     let mut reader_a2 = BufReader::new(stdout_a2);
     let mut line = String::new();
-    reader_a2
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_a2.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from child a2");
     assert!(
         line.starts_with("OUTBOX_CLAIMED:"),
@@ -265,7 +375,7 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
     );
 
     // Terminate Process A2 abruptly
-    child_a2.kill_and_wait();
+    child_a2.kill_and_wait().await;
 
     // 3. Expire the 1-second outbox lease deterministically by backdating the
     // in-flight claim instead of sleeping past it.
@@ -283,6 +393,7 @@ async fn test_process_crash_after_business_tx_and_outbox_recovery() {
         .arg("--lease-secs")
         .arg("1")
         .output()
+        .await
         .expect("run process b");
 
     assert!(
@@ -347,8 +458,9 @@ async fn test_process_crash_distributed_leader_takeover() {
     let stdout_a = child_a.stdout.take().expect("capture child a stdout");
     let mut reader_a = BufReader::new(stdout_a);
     let mut line = String::new();
-    reader_a
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_a.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from child a");
     assert!(
         line.starts_with("LEADER_ACQUIRED:leader-node-a:"),
@@ -374,7 +486,7 @@ async fn test_process_crash_distributed_leader_takeover() {
     assert_eq!(initial_leader.term, term_a);
 
     // 2. Kill Process A abruptly via OS SIGKILL
-    child_a.kill_and_wait();
+    child_a.kill_and_wait().await;
 
     // 3. Wait for the 600ms TTL to expire by polling the leader record rather
     // than sleeping a fixed 700ms.
@@ -407,6 +519,7 @@ async fn test_process_crash_distributed_leader_takeover() {
         .arg("--identity")
         .arg("leader-node-b")
         .output()
+        .await
         .expect("run process b");
 
     assert!(
@@ -522,8 +635,23 @@ fn marker_count(path: &std::path::Path, needle: &str) -> usize {
         .count()
 }
 
-fn marker_path(label: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("rume-crash-{label}-{}.log", uuid::Uuid::new_v4()))
+/// RAII marker log: the backing temp directory is deleted when the test ends,
+/// even if an assertion panics mid-way.
+struct MarkerFile {
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl MarkerFile {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+fn marker_file(label: &str) -> MarkerFile {
+    let dir = tempfile::TempDir::new().expect("marker temp dir");
+    let path = dir.path().join(format!("rume-crash-{label}.log"));
+    MarkerFile { path, _dir: dir }
 }
 
 #[tokio::test]
@@ -536,8 +664,8 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         .await
         .expect("connect to pg");
     let bin = crash_harness_binary();
-    let marker = marker_path("workflow");
-    let marker_arg = marker.to_string_lossy().to_string();
+    let marker = marker_file("workflow");
+    let marker_arg = marker.path().to_string_lossy().to_string();
 
     // 1. Process A runs the first advance: `reserve` is recorded and the run
     //    suspends on the zero-duration sleep, committing the step entry.
@@ -549,6 +677,7 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         .arg("--marker-path")
         .arg(&marker_arg)
         .output()
+        .await
         .expect("run workflow start");
     assert!(
         output_a.status.success(),
@@ -562,7 +691,7 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         .unwrap_or_else(|| panic!("expected WORKFLOW_SUSPENDED, got: {stdout_a}"))
         .to_string();
     assert_eq!(
-        marker_count(&marker, "workflow-forward:reserve"),
+        marker_count(marker.path(), "workflow-forward:reserve"),
         1,
         "reserve must execute exactly once in the first advance"
     );
@@ -586,23 +715,24 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
     let stdout_b = child_b.stdout.take().expect("capture child b stdout");
     let mut reader_b = BufReader::new(stdout_b);
     let mut line = String::new();
-    reader_b
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_b.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from workflow child");
     assert!(
         line.starts_with("WORKFLOW_STEP_STARTED:charge:reserved-42"),
         "charge must replay the persisted reserve value, got: {line}"
     );
-    child_b.kill_and_wait();
+    child_b.kill_and_wait().await;
 
     // Crash point proof: reserve was not re-executed, charge did not commit.
     assert_eq!(
-        marker_count(&marker, "workflow-forward:reserve"),
+        marker_count(marker.path(), "workflow-forward:reserve"),
         1,
         "replay must not re-execute the persisted reserve step"
     );
     assert_eq!(
-        marker_count(&marker, "workflow-forward:charge-started:reserved-42"),
+        marker_count(marker.path(), "workflow-forward:charge-started:reserved-42"),
         1,
         "charge must have started exactly once in the crashed child"
     );
@@ -641,6 +771,7 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         .arg(&run_id)
         .env("RUME_CRASH_STEP_HOLD_MS", "0")
         .output()
+        .await
         .expect("run workflow recovery advance");
     assert!(
         output_c.status.success(),
@@ -653,7 +784,7 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         "recovered advance must complete with the replayed state: {stdout_c}"
     );
     assert_eq!(
-        marker_count(&marker, "workflow-forward:reserve"),
+        marker_count(marker.path(), "workflow-forward:reserve"),
         1,
         "reserve must still have executed exactly once across the crash"
     );
@@ -670,8 +801,6 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         serde_json::from_slice(output.as_deref().expect("completed run has output"))
             .expect("workflow output is JSON");
     assert_eq!(output, "charged:reserved-42");
-
-    let _ = std::fs::remove_file(&marker);
 }
 
 #[tokio::test]
@@ -685,8 +814,8 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
         .expect("connect to pg");
     let bin = crash_harness_binary();
     let saga_id = format!("saga-resume-{}", uuid::Uuid::new_v4());
-    let marker = marker_path("saga-resume");
-    let marker_arg = marker.to_string_lossy().to_string();
+    let marker = marker_file("saga-resume");
+    let marker_arg = marker.path().to_string_lossy().to_string();
 
     // 1. Process A executes `reserve`, persists it, then starts `charge` and is
     //    SIGKILLed while the step is in flight.
@@ -709,14 +838,15 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
     let stdout_a = child_a.stdout.take().expect("capture saga child stdout");
     let mut reader_a = BufReader::new(stdout_a);
     let mut line = String::new();
-    reader_a
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_a.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from saga child");
     assert!(
         line.starts_with("SAGA_STEP_STARTED:charge"),
         "saga must reach charge before the crash, got: {line}"
     );
-    child_a.kill_and_wait();
+    child_a.kill_and_wait().await;
 
     // Crash point proof: the completed step and the in-flight step are durable.
     let (status, completed, claim_token): (String, String, Option<String>) = sqlx::query_as(
@@ -735,9 +865,12 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
         claim_token.is_some(),
         "crashed process must still hold the execution claim"
     );
-    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
-    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 1);
-    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 0);
+    assert_eq!(marker_count(marker.path(), "saga-forward:reserve"), 1);
+    assert_eq!(
+        marker_count(marker.path(), "saga-forward:charge-started"),
+        1
+    );
+    assert_eq!(marker_count(marker.path(), "saga-compensate:reserve"), 0);
 
     // 2. Expire the abandoned claim deterministically.
     sqlx::query("UPDATE rume_sagas SET claim_expires_at = 0 WHERE saga_id = $1")
@@ -758,6 +891,7 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
         .arg(&marker_arg)
         .env("RUME_CRASH_STEP_HOLD_MS", "0")
         .output()
+        .await
         .expect("run saga resume");
     assert!(
         output_b.status.success(),
@@ -771,9 +905,12 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
     );
 
     // Invariants: no forward step re-executed, terminal Success, no compensation.
-    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
-    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 2);
-    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 0);
+    assert_eq!(marker_count(marker.path(), "saga-forward:reserve"), 1);
+    assert_eq!(
+        marker_count(marker.path(), "saga-forward:charge-started"),
+        2
+    );
+    assert_eq!(marker_count(marker.path(), "saga-compensate:reserve"), 0);
     let (status, completed, compensated, terminal): (String, String, String, bool) =
         sqlx::query_as(
             "SELECT status_json, completed_steps_json, compensated_steps_json, is_terminal \
@@ -790,8 +927,6 @@ async fn test_process_crash_mid_saga_step_and_resume_recovery() {
         !compensated.contains("reserve"),
         "successful resume must not compensate: {compensated}"
     );
-
-    let _ = std::fs::remove_file(&marker);
 }
 
 #[tokio::test]
@@ -805,8 +940,8 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
         .expect("connect to pg");
     let bin = crash_harness_binary();
     let saga_id = format!("saga-compensate-{}", uuid::Uuid::new_v4());
-    let marker = marker_path("saga-compensate");
-    let marker_arg = marker.to_string_lossy().to_string();
+    let marker = marker_file("saga-compensate");
+    let marker_arg = marker.path().to_string_lossy().to_string();
 
     // 1. Same crash point as the resume test: reserve persisted, charge killed.
     let mut child_a = ChildGuard::new(
@@ -828,14 +963,15 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
     let stdout_a = child_a.stdout.take().expect("capture saga child stdout");
     let mut reader_a = BufReader::new(stdout_a);
     let mut line = String::new();
-    reader_a
-        .read_line(&mut line)
+    tokio::time::timeout(Duration::from_secs(30), reader_a.read_line(&mut line))
+        .await
+        .expect("timed out waiting for child output")
         .expect("read line from saga child");
     assert!(
         line.starts_with("SAGA_STEP_STARTED:charge"),
         "saga must reach charge before the crash, got: {line}"
     );
-    child_a.kill_and_wait();
+    child_a.kill_and_wait().await;
 
     // 2. Expire the abandoned claim.
     sqlx::query("UPDATE rume_sagas SET claim_expires_at = 0 WHERE saga_id = $1")
@@ -857,6 +993,7 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
         .arg(&marker_arg)
         .env("RUME_CRASH_STEP_HOLD_MS", "0")
         .output()
+        .await
         .expect("run saga compensation");
     assert!(
         output_b.status.success(),
@@ -871,9 +1008,12 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
 
     // Invariants: forward reserve ran once, its compensation ran once, and the
     // in-flight charge step was never committed.
-    assert_eq!(marker_count(&marker, "saga-forward:reserve"), 1);
-    assert_eq!(marker_count(&marker, "saga-forward:charge-started"), 1);
-    assert_eq!(marker_count(&marker, "saga-compensate:reserve"), 1);
+    assert_eq!(marker_count(marker.path(), "saga-forward:reserve"), 1);
+    assert_eq!(
+        marker_count(marker.path(), "saga-forward:charge-started"),
+        1
+    );
+    assert_eq!(marker_count(marker.path(), "saga-compensate:reserve"), 1);
     let (status, completed, compensated, terminal): (String, String, String, bool) =
         sqlx::query_as(
             "SELECT status_json, completed_steps_json, compensated_steps_json, is_terminal \
@@ -890,6 +1030,4 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
     );
     assert_eq!(completed, r#"["reserve"]"#);
     assert_eq!(compensated, r#"["reserve"]"#);
-
-    let _ = std::fs::remove_file(&marker);
 }

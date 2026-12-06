@@ -15,6 +15,7 @@ use rume::outbox::{
     OutboxMessage, OutboxRelay, OutboxRelayConfig, OutboxRepository, TransactionalOutbox,
 };
 use rume::persistence::DatabaseTransaction;
+use rume::persistence::DbValue;
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::pool::DatabasePool;
 use rume::persistence::postgres::PostgresBackend;
@@ -74,9 +75,9 @@ async fn handle_worker(
 
     match action {
         "claim-and-hold" => {
-            let _worker_id =
+            let worker_id =
                 get_arg(args, "--worker-id").unwrap_or_else(|| "worker-process-a".into());
-            let job = queue.dequeue().await?;
+            let job = queue.dequeue_for(&worker_id).await?;
             if let Some(j) = job {
                 println!("CLAIM_ACQUIRED:{}", j.id);
                 std::io::stdout().flush()?;
@@ -110,10 +111,10 @@ async fn handle_worker(
             }
         }
         "recover-worker" => {
-            let _worker_id =
+            let worker_id =
                 get_arg(args, "--worker-id").unwrap_or_else(|| "worker-process-b".into());
             // Attempt to claim the expired job
-            let job = queue.dequeue().await?;
+            let job = queue.dequeue_for(&worker_id).await?;
             if let Some(j) = job {
                 let lease_token = j
                     .lease_token
@@ -161,10 +162,10 @@ async fn handle_outbox(
             pool.transaction(|tx| async move {
                 // Business state table
                 tx.execute(CRASH_ORDERS_TABLE).await?;
-                tx.execute(&format!(
-                    "INSERT INTO crash_test_orders (id, amount) VALUES ('{}', 100)",
-                    saved_id
-                ))
+                tx.execute_params(
+                    "INSERT INTO crash_test_orders (id, amount) VALUES ($1, 100)",
+                    &[DbValue::Text(saved_id.clone())],
+                )
                 .await?;
                 // Enlist outbox message in the same atomic transaction
                 let outbox_msg = OutboxMessage::new(msg_id, "OrderCreated", payload.into_bytes());
@@ -479,4 +480,28 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|idx| args.get(idx + 1).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_arg;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn get_arg_reads_the_value_after_the_flag() {
+        let args = args(&["--db-url", "postgres://db", "--lease-ms", "400"]);
+        assert_eq!(get_arg(&args, "--db-url").as_deref(), Some("postgres://db"));
+        assert_eq!(get_arg(&args, "--lease-ms").as_deref(), Some("400"));
+    }
+
+    #[test]
+    fn get_arg_returns_none_for_missing_or_dangling_flags() {
+        let args = args(&["--db-url", "postgres://db", "--lease-ms"]);
+        assert_eq!(get_arg(&args, "--worker-id"), None);
+        // A flag without a following value must not panic or wrap around.
+        assert_eq!(get_arg(&args, "--lease-ms"), None);
+    }
 }
