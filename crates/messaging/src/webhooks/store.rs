@@ -113,6 +113,16 @@ pub trait WebhookDeliveryStore: std::fmt::Debug + Send + Sync + 'static {
         lease_duration: Duration,
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>>;
 
+    /// Extends the lease of an in-flight delivery held by `lease_token`.
+    ///
+    /// Returns `false` when the token no longer owns an in-flight record.
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>>;
+
     /// Conditionally updates a webhook delivery record only if its persisted status is still
     /// [`WebhookDeliveryStatus::InFlight`] AND its persisted lease timestamp (`next_attempt_at`)
     /// still matches `expected_lease`.
@@ -253,6 +263,33 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
                 }
             }
             Ok(claimed)
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>> {
+        let id = id.to_string();
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let mut guard = self
+                .records
+                .write()
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
+            let Some(record) = guard.get_mut(&id) else {
+                return Ok(false);
+            };
+            if record.status != WebhookDeliveryStatus::InFlight
+                || record.lease_token.as_deref() != Some(lease_token.as_str())
+            {
+                return Ok(false);
+            }
+            let lease_delta = chrono::Duration::from_std(lease_duration).unwrap_or_default();
+            record.next_attempt_at = Some(Utc::now() + lease_delta);
+            Ok(true)
         })
     }
 
@@ -412,6 +449,10 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 DbValue::Int(i64::from(record.attempt)),
                 next_attempt_val,
                 last_response_val,
+                match record.lease_token {
+                    Some(token) => DbValue::Text(token),
+                    None => DbValue::Null,
+                },
                 DbValue::Text(format_ts(dialect, record.created_at)),
                 DbValue::Text(format_ts(dialect, record.updated_at)),
             ];
@@ -602,6 +643,47 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 .await
                 .map_err(|e| WebhookError::Store(e.to_string()))?;
             Ok(claimed)
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>> {
+        let id = id.to_string();
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let dialect = self.backend.dialect();
+            let stmt = dialect.select(
+                sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            );
+            let params = match dialect {
+                SqlDialect::MySql => vec![
+                    DbValue::Int(i64::try_from(lease_duration.as_micros()).unwrap_or(i64::MAX)),
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                ],
+                SqlDialect::Sqlite => vec![
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                    DbValue::Float(lease_duration.as_secs_f64()),
+                ],
+                SqlDialect::Postgres => vec![
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                    DbValue::Int(i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX)),
+                ],
+            };
+            let affected = self
+                .backend
+                .execute_params(stmt, &params)
+                .await
+                .map_err(|e| WebhookError::Store(e.to_string()))?;
+            Ok(affected > 0)
         })
     }
 

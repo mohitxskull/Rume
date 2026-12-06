@@ -548,6 +548,18 @@ pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE: &str =
 pub const MYSQL_WEBHOOK_DELIVERIES_CLAIM_FAIL: &str =
     include_str!("../sql/mysql/webhook_deliveries_claim_fail.sql");
 
+/// Extend a webhook delivery lease in PostgreSQL.
+pub const PG_WEBHOOK_DELIVERIES_RENEW_LEASE: &str =
+    include_str!("../sql/postgres/webhook_deliveries_renew_lease.sql");
+
+/// Extend a webhook delivery lease in MySQL.
+pub const MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE: &str =
+    include_str!("../sql/mysql/webhook_deliveries_renew_lease.sql");
+
+/// Extend a webhook delivery lease in SQLite.
+pub const SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE: &str =
+    include_str!("../sql/sqlite/webhook_deliveries_renew_lease.sql");
+
 /// Conditionally finalize an in-flight webhook delivery record in MySQL.
 pub const MYSQL_WEBHOOK_DELIVERIES_COMPLETE: &str =
     include_str!("../sql/mysql/webhook_deliveries_complete.sql");

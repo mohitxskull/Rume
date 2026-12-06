@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
+use rume_data::coordination::heartbeat::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
 use rume_foundation::ssrf::{SsrfSafeDnsResolver, validate_host};
 use serde::{Deserialize, Serialize};
 
@@ -240,6 +241,31 @@ impl WebhookTransport for ReqwestWebhookTransport {
     }
 }
 
+/// Renews a webhook delivery lease while its HTTP attempt is in flight.
+#[derive(Clone)]
+struct WebhookLeaseRenewer {
+    store: Arc<dyn WebhookDeliveryStore>,
+    id: String,
+    token: String,
+    lease: Duration,
+}
+
+impl LeaseRenewer for WebhookLeaseRenewer {
+    type Error = WebhookError;
+
+    fn lease_ttl(&self) -> Duration {
+        self.lease
+    }
+
+    fn renew(&self) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        let store = Arc::clone(&self.store);
+        let id = self.id.clone();
+        let token = self.token.clone();
+        let lease = self.lease;
+        async move { store.renew_lease(&id, &token, lease).await }
+    }
+}
+
 /// Dispatches signed outbound webhooks with exponential backoff and delivery logging.
 #[derive(Debug, Clone)]
 pub struct WebhookDispatcher {
@@ -336,7 +362,7 @@ impl WebhookDispatcher {
                             attempt: 0,
                             next_attempt_at: Some(lease_until),
                             last_response: None,
-                            lease_token: None,
+                            lease_token: Some(rume_foundation::id::uuid_v4().to_string()),
                             created_at: now,
                             updated_at: now,
                         };
@@ -395,15 +421,35 @@ impl WebhookDispatcher {
         // so `complete_delivery` fences updates on BOTH `status == InFlight` AND this worker's
         // exact lease timestamp (`RC-02`).
         let expected_lease = record.next_attempt_at;
+        // Why: a slow endpoint can outlive the claim lease. Keep it renewed while the
+        // HTTP attempt runs so a peer never reclaims and double-delivers the webhook.
+        let lease_guard = record.lease_token.clone().map(|token| {
+            LeaseHeartbeatGuard::spawn(WebhookLeaseRenewer {
+                store: Arc::clone(&self.store),
+                id: record.id.clone(),
+                token,
+                lease: DEFAULT_WEBHOOK_CLAIM_LEASE,
+            })
+        });
+        let lost = lease_guard.as_ref().map(LeaseHeartbeatGuard::lost);
         let now = rume_foundation::time::now();
         let ts = u64::try_from(now.timestamp().max(0)).unwrap_or(0);
         let body = record.payload.as_bytes().to_vec();
         let sig = sign_webhook_payload(&endpoint.secret, ts, &body);
 
-        let send_res = self
-            .transport
-            .send(&endpoint.url, &sig, &record.event_type, &record.id, body)
-            .await;
+        let send_res = run_cancellable(
+            self.transport
+                .send(&endpoint.url, &sig, &record.event_type, &record.id, body),
+            lost.as_ref(),
+        )
+        .await;
+        let Some(send_res) = send_res else {
+            tracing::warn!(
+                delivery_id = %record.id,
+                "Abandoned webhook delivery because its lease was lost"
+            );
+            return Ok(());
+        };
 
         record.attempt = record.attempt.saturating_add(1);
         record.updated_at = rume_foundation::time::now();

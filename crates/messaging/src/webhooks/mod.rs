@@ -1,6 +1,7 @@
 //! Outbound webhook delivery with HMAC signing for Rume.
 
 pub mod dispatcher;
+pub mod retry;
 pub mod signer;
 pub mod store;
 
@@ -8,6 +9,7 @@ pub use dispatcher::{
     ReqwestWebhookTransport, ReqwestWebhookTransportBuilder, WebhookDeliveryJob,
     WebhookDeliveryJobHandler, WebhookDispatcher, WebhookHttpResponse, WebhookTransport,
 };
+pub use retry::{WebhookRetryConfig, WebhookRetryService};
 pub use signer::sign_webhook_payload;
 pub use store::{
     InMemoryWebhookDeliveryStore, SqlWebhookDeliveryStore, WEBHOOK_DELIVERIES_MIGRATION_ID,
