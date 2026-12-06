@@ -11,17 +11,34 @@ use tracing::Instrument;
 use crate::events::error::EventError;
 use crate::events::event::{BoxFuture, ErasedEventListener, Event, EventHandler};
 
+/// Default cap on concurrently running asynchronous event deliveries.
+pub const DEFAULT_MAX_INFLIGHT_ASYNC_EVENTS: usize = 1024;
+
 /// An in-process event bus enabling decoupled inter-module communication.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct EventBus {
     subscribers: Arc<RwLock<BTreeMap<TypeId, Vec<ErasedEventListener>>>>,
+    async_tasks: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
+    async_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Debug for EventBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let count = self.subscribers.read().map(|s| s.len()).unwrap_or(0);
+        let in_flight = self
+            .async_tasks
+            .lock()
+            .map(|tasks| tasks.len())
+            .unwrap_or(0);
         f.debug_struct("EventBus")
             .field("subscribed_event_types", &count)
+            .field("in_flight_async_deliveries", &in_flight)
             .finish()
     }
 }
@@ -29,9 +46,31 @@ impl Debug for EventBus {
 impl EventBus {
     /// Creates a new empty event bus.
     pub fn new() -> Self {
+        Self::with_max_inflight_async(DEFAULT_MAX_INFLIGHT_ASYNC_EVENTS)
+    }
+
+    /// Creates an empty event bus with a custom bound on concurrent async deliveries.
+    pub fn with_max_inflight_async(max_inflight: usize) -> Self {
         Self {
             subscribers: Arc::new(RwLock::new(BTreeMap::new())),
+            async_tasks: Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
+            async_permits: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
         }
+    }
+
+    /// Waits for every in-flight asynchronous delivery to finish.
+    ///
+    /// Call this from shutdown hooks: unlike the old fire-and-forget `tokio::spawn`, pending
+    /// listener work is owned by the bus and can be drained deterministically.
+    pub async fn drain(&self) {
+        let mut tasks = {
+            let mut guard = self
+                .async_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        while tasks.join_next().await.is_some() {}
     }
 
     /// Subscribes a typed [`EventHandler`] to an event type.
@@ -202,15 +241,33 @@ impl EventBus {
                     }
                 }
             };
-            if let Some(tc) = current_tc {
+            let permits = Arc::clone(&self.async_permits);
+            let delivery = async move {
+                // Why: acquire inside the task so `publish_async` stays synchronous while
+                // still bounding memory: excess deliveries wait instead of piling up
+                // unbounded spawned futures.
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .expect("event bus semaphore is never closed");
+                run_listeners.await;
+            };
+            let scoped = if let Some(tc) = current_tc {
                 // Why: pass `tc` directly to `scope_future(span, ...)` so `OpenTelemetryLayer`
-                // parents `event.publish_async` under `tc` across the `tokio::spawn` boundary
+                // parents `event.publish_async` under `tc` across the task boundary
                 // without inventing a phantom intermediate `span_id`, and non-OTel subscribers
                 // still retain `OtelContext::current()` fallback inside spawned listeners.
-                tokio::spawn(tc.scope_future(span, run_listeners));
+                tc.scope_future(span, delivery).boxed()
             } else {
-                tokio::spawn(run_listeners.instrument(span));
-            }
+                delivery.instrument(span).boxed()
+            };
+            let mut tasks = self
+                .async_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Reap finished deliveries so the JoinSet does not grow without bound.
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(scoped);
         }
 
         count

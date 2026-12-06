@@ -11,4 +11,4 @@ SET retry_count = retry_count + 1,
     lease_token = NULL,
     lease_expires_at = NULL
 WHERE status = 'inflight'
-  AND (lease_expires_at <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT OR lease_expires_at IS NULL);
+  AND (lease_expires_at <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT OR lease_expires_at IS NULL);

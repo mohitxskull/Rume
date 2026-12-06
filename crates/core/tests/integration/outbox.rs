@@ -250,7 +250,7 @@ async fn outbox_relay_drain_fails_closed_when_pending_count_errors() {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             Box::pin(async { Ok(vec![]) })
         }
@@ -683,10 +683,10 @@ impl OutboxRepository for FaultyOutboxRepo {
     fn claim_pending_with_lease<'a>(
         &'a self,
         limit: usize,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> rume::outbox::BoxFuture<'a, Result<Vec<OutboxMessage>, OutboxError>> {
         self.inner
-            .claim_pending_with_lease(limit, lease_duration_secs)
+            .claim_pending_with_lease(limit, lease_duration_ms)
     }
 
     fn renew_outbox_lease<'a>(
@@ -736,7 +736,7 @@ impl OutboxRepository for FaultyOutboxRepo {
 
     fn recover_expired_claims<'a>(
         &'a self,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> rume::outbox::BoxFuture<'a, Result<usize, OutboxError>> {
         if self.fail_recovery {
             Box::pin(async move {
@@ -745,7 +745,7 @@ impl OutboxRepository for FaultyOutboxRepo {
                 ))
             })
         } else {
-            self.inner.recover_expired_claims(lease_duration_secs)
+            self.inner.recover_expired_claims(lease_duration_ms)
         }
     }
 
@@ -1038,7 +1038,7 @@ async fn sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid
     // 3-second lease: the heartbeat ticks every second and renews by 3s.
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1067,7 +1067,7 @@ async fn sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid
 
         repo.execute(
             "UPDATE rume_outbox SET lease_expires_at = \
-             CAST(strftime('%s', 'now') AS INTEGER) + 2 WHERE status = 'inflight'",
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 2000 WHERE status = 'inflight'",
         )
         .await
         .expect("backdate outbox lease");
@@ -1189,7 +1189,7 @@ async fn database_pool_sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1218,7 +1218,7 @@ async fn database_pool_sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_
         pool.backend()
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 CAST(strftime('%s', 'now') AS INTEGER) + 2 WHERE status = 'inflight'",
+                 CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 2000 WHERE status = 'inflight'",
             )
             .await
             .expect("backdate outbox lease");
@@ -1279,7 +1279,7 @@ async fn test_outbox_relay_heartbeat_failure_during_active_dispatch_propagates_c
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 1, // 1s lease -> heartbeat interval 333ms
+        lease_duration_ms: 1000, // 1s lease -> heartbeat interval 333ms
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()

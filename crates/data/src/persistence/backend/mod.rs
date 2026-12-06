@@ -190,6 +190,13 @@ macro_rules! params {
     };
 }
 
+/// Isolation level requested for a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionIsolation {
+    /// `READ COMMITTED`: each statement sees only rows committed before it began.
+    ReadCommitted,
+}
+
 /// Generic interface implemented by database drivers and storage backends.
 pub trait DatabaseBackend: Debug + Send + Sync + 'static {
     /// Type of transaction produced by this backend.
@@ -253,6 +260,18 @@ pub trait DatabaseBackend: Debug + Send + Sync + 'static {
 
     /// Begins a new transaction.
     fn begin_transaction(&self) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>>;
+
+    /// Begins a transaction with an explicit isolation level where the dialect supports it.
+    ///
+    /// The default ignores `isolation` and delegates to [`Self::begin_transaction`]; MySQL
+    /// overrides it because its isolation level must be set before the transaction starts.
+    fn begin_transaction_with_isolation(
+        &self,
+        isolation: TransactionIsolation,
+    ) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
+        let _ = isolation;
+        self.begin_transaction()
+    }
 
     /// Begins a write-immediate transaction where the dialect distinguishes
     /// deferred vs immediate locks (e.g. `BEGIN IMMEDIATE` on SQLite).

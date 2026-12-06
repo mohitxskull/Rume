@@ -704,7 +704,7 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     })
     .with_config(OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 2,
+        lease_duration_ms: 2000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1051,7 +1051,7 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     })
     .with_config(OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 2,
+        lease_duration_ms: 2000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()

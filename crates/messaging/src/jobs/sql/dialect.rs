@@ -47,6 +47,7 @@ pub(super) struct JobSql {
     pub(super) list_dead_letters: &'static str,
     pub(super) replay_dead_letter: &'static str,
     pub(super) purge: &'static str,
+    pub(super) purge_indexes: &'static str,
     pub(super) idempotency_check: &'static str,
 }
 
@@ -72,6 +73,7 @@ impl JobSql {
                 list_dead_letters: crate::sql::PG_JOBS_LIST_DEAD_LETTERS,
                 replay_dead_letter: crate::sql::PG_JOBS_REPLAY_DEAD_LETTER,
                 purge: crate::sql::PG_JOBS_PURGE,
+                purge_indexes: crate::sql::PG_JOBS_PURGE_INDEXES,
                 idempotency_check: crate::sql::PG_JOBS_IDEMPOTENCY_CHECK,
             },
             SqlDialect::MySql => Self {
@@ -93,6 +95,7 @@ impl JobSql {
                 list_dead_letters: crate::sql::MYSQL_JOBS_LIST_DEAD_LETTERS,
                 replay_dead_letter: crate::sql::MYSQL_JOBS_REPLAY_DEAD_LETTER,
                 purge: crate::sql::MYSQL_JOBS_PURGE,
+                purge_indexes: crate::sql::MYSQL_JOBS_PURGE_INDEXES,
                 idempotency_check: crate::sql::MYSQL_JOBS_IDEMPOTENCY_CHECK,
             },
             SqlDialect::Sqlite => Self {
@@ -114,6 +117,7 @@ impl JobSql {
                 list_dead_letters: crate::sql::SQLITE_JOBS_LIST_DEAD_LETTERS,
                 replay_dead_letter: crate::sql::SQLITE_JOBS_REPLAY_DEAD_LETTER,
                 purge: crate::sql::SQLITE_JOBS_PURGE,
+                purge_indexes: crate::sql::SQLITE_JOBS_PURGE_INDEXES,
                 idempotency_check: crate::sql::SQLITE_JOBS_IDEMPOTENCY_CHECK,
             },
         }

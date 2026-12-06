@@ -1,4 +1,4 @@
-INSERT IGNORE INTO rume_sagas (
+INSERT INTO rume_sagas (
     saga_id, saga_name, status_json, completed_steps_json, compensated_steps_json,
     is_terminal, updated_at, version, claim_token, claim_expires_at
 ) VALUES (
@@ -7,4 +7,4 @@ INSERT IGNORE INTO rume_sagas (
         THEN FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000) + ?
         ELSE NULL
     END
-);
+) ON DUPLICATE KEY UPDATE saga_id = saga_id;

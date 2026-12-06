@@ -50,6 +50,8 @@ pub const PG_JOBS_REPLAY_DEAD_LETTER: &str =
 
 /// Purge terminal jobs.
 pub const PG_JOBS_PURGE: &str = include_str!("../sql/postgres/jobs_purge.sql");
+/// Additive jobs migration: drops soft-deleted rows and adds purge/in-flight indexes.
+pub const PG_JOBS_PURGE_INDEXES: &str = include_str!("../sql/postgres/jobs_purge_indexes.sql");
 
 /// Claim pending outbox messages.
 pub const MYSQL_OUTBOX_CLAIM: &str = include_str!("../sql/mysql/outbox_claim.sql");
@@ -248,6 +250,8 @@ pub const SQLITE_JOBS_REPLAY_DEAD_LETTER: &str =
 
 /// Purge terminal jobs in SQLite.
 pub const SQLITE_JOBS_PURGE: &str = include_str!("../sql/sqlite/jobs_purge.sql");
+/// Additive jobs migration: drops soft-deleted rows and adds purge/in-flight indexes.
+pub const SQLITE_JOBS_PURGE_INDEXES: &str = include_str!("../sql/sqlite/jobs_purge_indexes.sql");
 
 /// Schema DDL for the durable `rume_jobs` table in MySQL.
 pub const MYSQL_JOBS_SCHEMA: &str = include_str!("../sql/mysql/jobs_schema.sql");
@@ -300,6 +304,8 @@ pub const MYSQL_JOBS_REPLAY_DEAD_LETTER: &str =
 
 /// Purge terminal jobs in MySQL.
 pub const MYSQL_JOBS_PURGE: &str = include_str!("../sql/mysql/jobs_purge.sql");
+/// Additive jobs migration: drops soft-deleted rows and adds purge/in-flight indexes.
+pub const MYSQL_JOBS_PURGE_INDEXES: &str = include_str!("../sql/mysql/jobs_purge_indexes.sql");
 
 /// Schema DDL for `rume_job_batches` in SQLite.
 pub const SQLITE_BATCHES_SCHEMA: &str = include_str!("../sql/sqlite/batches_schema.sql");

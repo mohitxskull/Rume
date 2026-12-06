@@ -11,4 +11,4 @@ SET last_error = CASE
     lease_token = NULL,
     lease_expires_at = NULL
 WHERE status = 'inflight'
-  AND (lease_expires_at <= UNIX_TIMESTAMP() OR lease_expires_at IS NULL);
+  AND (lease_expires_at <= CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED) OR lease_expires_at IS NULL);

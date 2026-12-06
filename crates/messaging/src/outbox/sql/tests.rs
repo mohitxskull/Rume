@@ -461,8 +461,10 @@ mod statement_counting {
 
             assert_eq!(claimed.len(), 1, "{dialect:?}");
             assert!(
-                backend.recorded_int_params().contains(&i64::MAX),
-                "{dialect:?} must clamp the lease to i64::MAX"
+                backend
+                    .recorded_int_params()
+                    .contains(&super::repository::MAX_OUTBOX_LEASE_MS),
+                "{dialect:?} must clamp the lease to MAX_OUTBOX_LEASE_MS"
             );
             assert!(
                 backend

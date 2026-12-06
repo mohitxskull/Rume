@@ -173,7 +173,9 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
     // and stall finalization. A renewal that completes within the lease is not a
     // failure, even when it outlasts one heartbeat tick interval.
     let renewal_timeout = lease_duration.max(Duration::from_millis(50));
-    let renew_extension = lease_duration.max(Duration::from_secs(60));
+    // Why: renew by exactly the configured lease. Inflating short leases to 60s would
+    // extend ownership far past the intended horizon after a worker stalls.
+    let renew_extension = lease_duration;
 
     let heartbeat_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(hb_interval);

@@ -26,8 +26,8 @@ impl Default for OutboxSweeperConfig {
 pub struct OutboxRelayConfig {
     /// Maximum number of messages claimed and dispatched per batch.
     pub batch_size: usize,
-    /// Duration in seconds for which claimed messages are leased to this relay.
-    pub lease_duration_secs: u64,
+    /// Duration in milliseconds for which claimed messages are leased to this relay.
+    pub lease_duration_ms: u64,
     /// Polling interval between relay loop passes.
     pub poll_interval: Duration,
     /// Maximum number of dispatch retries before transitioning a message to failed.
@@ -40,7 +40,7 @@ impl Default for OutboxRelayConfig {
     fn default() -> Self {
         Self {
             batch_size: 50,
-            lease_duration_secs: 30,
+            lease_duration_ms: 30_000,
             poll_interval: Duration::from_millis(500),
             max_retries: 5,
             dispatch_timeout: Some(Duration::from_secs(30)),

@@ -134,23 +134,23 @@ impl<R: OutboxRepository> OutboxRelay<R> {
         // Propagate errors directly to prevent silent lease stalls or misconfigured repositories.
         self.repository
             .recover_expired_claims_with_max_retries(
-                self.config.lease_duration_secs,
+                self.config.lease_duration_ms,
                 self.config.max_retries,
             )
             .await?;
 
         let pending = self
             .repository
-            .claim_pending_with_lease(batch_size, self.config.lease_duration_secs)
+            .claim_pending_with_lease(batch_size, self.config.lease_duration_ms)
             .await?;
         let mut result = RelayPollResult::default();
         if pending.is_empty() {
             return Ok(result);
         }
 
-        let lease_duration_secs = self.config.lease_duration_secs;
-        let renew_extension_secs = lease_duration_secs.max(2);
-        let hb_interval = Duration::from_millis((lease_duration_secs * 1000 / 3).clamp(50, 20_000));
+        let lease_duration_ms = self.config.lease_duration_ms;
+        let renew_extension_ms = lease_duration_ms.max(2_000);
+        let hb_interval = Duration::from_millis((lease_duration_ms / 3).clamp(50, 20_000));
 
         // Why: heartbeat ALL remaining claimed messages in the batch (not just the
         // currently dispatching one) so slow earlier dispatches cannot starve later
@@ -212,7 +212,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
                                 // heartbeat task indefinitely (`RC-12`).
                                 match tokio::time::timeout(
                                     renew_timeout,
-                                    hb_repo.renew_outbox_lease(msg_id, token, renew_extension_secs),
+                                    hb_repo.renew_outbox_lease(msg_id, token, renew_extension_ms),
                                 )
                                 .await
                                 {
@@ -287,7 +287,7 @@ impl<R: OutboxRepository> OutboxRelay<R> {
             match tokio::time::timeout(
                 renew_timeout,
                 self.repository
-                    .renew_outbox_lease(&message.id, token, renew_extension_secs),
+                    .renew_outbox_lease(&message.id, token, renew_extension_ms),
             )
             .await
             {
@@ -771,7 +771,7 @@ mod tests {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
@@ -833,7 +833,7 @@ mod tests {
             fn claim_pending_with_lease(
                 &self,
                 _limit: usize,
-                _lease_duration_secs: u64,
+                _lease_duration_ms: u64,
             ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
                 Box::pin(async { Ok(Vec::new()) })
             }
@@ -895,7 +895,7 @@ mod tests {
             fn claim_pending_with_lease(
                 &self,
                 _limit: usize,
-                _lease_duration_secs: u64,
+                _lease_duration_ms: u64,
             ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
                 Box::pin(async {
                     let mut msg = OutboxMessage::new("m1", "order.created", b"{}".to_vec());
@@ -907,7 +907,7 @@ mod tests {
                 &self,
                 _id: &str,
                 _lease_token: &str,
-                _extension_secs: u64,
+                _extension_ms: u64,
             ) -> BoxFuture<'_, Result<(), OutboxError>> {
                 let call = self.renew_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {

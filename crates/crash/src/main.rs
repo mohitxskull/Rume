@@ -181,7 +181,9 @@ async fn handle_outbox(
             std::process::exit(137);
         }
         "claim-and-hold" => {
-            let batch = pool.claim_pending_with_lease(1, lease_secs).await?;
+            let batch = pool
+                .claim_pending_with_lease(1, lease_secs.saturating_mul(1000))
+                .await?;
             if let Some(msg) = batch.first() {
                 println!("OUTBOX_CLAIMED:{}", msg.id);
                 std::io::stdout().flush()?;
@@ -194,7 +196,7 @@ async fn handle_outbox(
         }
         "relay-recover" => {
             let relay_config = OutboxRelayConfig {
-                lease_duration_secs: lease_secs,
+                lease_duration_ms: lease_secs.saturating_mul(1000),
                 batch_size: 10,
                 poll_interval: Duration::from_millis(50),
                 max_retries: 3,

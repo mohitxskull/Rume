@@ -560,7 +560,7 @@ pub async fn run_competing_outbox_relays_benchmark<B: DatabaseBackend + OutboxRe
         let published_ref = Arc::clone(&published_counter);
 
         let relay_config = OutboxRelayConfig {
-            lease_duration_secs: 10,
+            lease_duration_ms: 10000,
             batch_size,
             poll_interval: Duration::from_millis(5),
             max_retries: 3,

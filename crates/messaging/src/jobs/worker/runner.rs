@@ -1130,16 +1130,17 @@ impl<Q: JobQueue> JobWorker<Q> {
                             );
                             let reconciled = {
                                 let _tick_guard = hb.tick_lock.lock().await;
+                                // Why: retry the same fenced completion instead of
+                                // `try_acquire_with_token`. The complete script is idempotent
+                                // for the owner token (a lost response can be retried safely),
+                                // while acquiring could create a fresh lock when the original
+                                // key already expired, hiding the lost lease.
                                 let res = tokio::time::timeout(
                                     COMPLETE_TIMEOUT,
-                                    store.try_acquire_with_token(
-                                        key,
-                                        &token,
-                                        Duration::from_secs(1),
-                                    ),
+                                    store.complete_with_token(key, &token, None),
                                 )
                                 .await;
-                                if matches!(res, Ok(Ok(IdempotencyStatus::Completed(_)))) {
+                                if matches!(res, Ok(Ok(()))) {
                                     hb.extend_idempotency.store(false, Ordering::SeqCst);
                                     hb.idemp_committed.store(true, Ordering::SeqCst);
                                     true

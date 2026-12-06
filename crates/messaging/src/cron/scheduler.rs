@@ -85,6 +85,19 @@ struct RegisteredCronJob {
     handler: CronHandler,
 }
 
+/// Durable per-job last-run watermark used to survive leader failover.
+///
+/// Without it, a new leader recomputes the schedule from "now" and can silently drop a tick
+/// that became due exactly while leadership moved (notably under
+/// [`MissedTickPolicy::RunOnce`](crate::cron::MissedTickPolicy::RunOnce)).
+pub trait CronWatermarkStore: Debug + Send + Sync + 'static {
+    /// Loads the last successfully executed `scheduled_at` for `job`, if any.
+    fn load(&self, job: &str) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, CronError>>;
+
+    /// Persists the last successfully executed `scheduled_at` for `job`.
+    fn save(&self, job: &str, scheduled_at: DateTime<Utc>) -> BoxFuture<'_, Result<(), CronError>>;
+}
+
 /// Leader-elected cron scheduler ensuring each recurring job runs once per cluster.
 #[derive(Clone)]
 pub struct CronScheduler {
@@ -93,6 +106,7 @@ pub struct CronScheduler {
     candidate_id: String,
     lease_ttl: Duration,
     jobs: Vec<RegisteredCronJob>,
+    watermark_store: Option<Arc<dyn CronWatermarkStore>>,
 }
 
 impl Debug for CronScheduler {
@@ -120,7 +134,14 @@ impl CronScheduler {
             candidate_id: candidate_id.into(),
             lease_ttl,
             jobs: Vec::new(),
+            watermark_store: None,
         }
+    }
+
+    /// Attaches a durable last-run watermark store.
+    pub fn with_watermark_store(mut self, store: Arc<dyn CronWatermarkStore>) -> Self {
+        self.watermark_store = Some(store);
+        self
     }
 
     /// Registers a recurring cron job with an async handler closure.
@@ -236,9 +257,11 @@ impl CronScheduler {
             .await;
         });
 
+        let watermark_store = self.watermark_store;
         for job in self.jobs {
             let mut job_shutdown = job_shutdown_rx.clone();
             let mut job_leader = leader_rx.clone();
+            let job_watermarks = watermark_store.clone();
             let job_guard = status.as_ref().map(|status| {
                 rume_foundation::runtime::RuntimeTaskGuard::new(
                     status.clone(),
@@ -250,7 +273,7 @@ impl CronScheduler {
                 let _guard = job_guard;
                 with_clock(
                     job_clock,
-                    run_job_loop(job, &mut job_leader, &mut job_shutdown),
+                    run_job_loop(job, &mut job_leader, &mut job_shutdown, job_watermarks),
                 )
                 .await;
             });
@@ -407,6 +430,7 @@ async fn run_job_loop(
     job: RegisteredCronJob,
     leader_rx: &mut watch::Receiver<Option<MonotonicInstant>>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    watermark_store: Option<Arc<dyn CronWatermarkStore>>,
 ) {
     let mut next_scheduled = match job.spec.next_tick(rume_foundation::time::now()) {
         Ok(next) => next,
@@ -443,7 +467,21 @@ async fn run_job_loop(
         // so a long-running standby never fires stale missed ticks from before it became
         // leader (which the previous leader already executed).
         if !was_leader {
-            match job.spec.next_tick(rume_foundation::time::now()) {
+            // Why: resume from the durable watermark when one is configured, so a tick that
+            // became due during failover is evaluated (and either run once or skipped by
+            // policy) instead of being silently dropped by recomputing from `now`.
+            let base = match &watermark_store {
+                Some(store) => match store.load(&job.spec.name).await {
+                    Ok(Some(last)) => last,
+                    Ok(None) => rume_foundation::time::now(),
+                    Err(err) => {
+                        warn!(job = %job.spec.name, error = %err, "failed to load cron watermark; resuming from now");
+                        rume_foundation::time::now()
+                    }
+                },
+                None => rume_foundation::time::now(),
+            };
+            match job.spec.next_tick(base) {
                 Ok(next) => next_scheduled = next,
                 Err(err) => {
                     error!(job = %job.spec.name, error = %err, "failed to recompute cron tick on leadership acquisition");
@@ -521,7 +559,14 @@ async fn run_job_loop(
                                 res = run_cancellable(guarded, Some(&lost_rx)) => res,
                                 _ = &mut monitor => None,
                             } {
-                                Some(Ok(Ok(()))) => {}
+                                Some(Ok(Ok(()))) => {
+                                    if let Some(store) = &watermark_store
+                                        && let Err(err) =
+                                            store.save(&job.spec.name, scheduled_at).await
+                                    {
+                                        warn!(job = %job.spec.name, error = %err, "failed to persist cron watermark");
+                                    }
+                                }
                                 Some(Ok(Err(err))) => {
                                     error!(job = %job.spec.name, error = %err, "cron job handler failed");
                                 }

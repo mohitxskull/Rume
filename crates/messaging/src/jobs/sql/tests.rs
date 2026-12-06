@@ -148,12 +148,20 @@ fn jobs_migrations_are_registered_for_every_dialect() {
         let migrations = migrations(dialect);
         assert_eq!(
             migrations.len(),
-            1,
-            "{dialect:?} must register one migration"
+            2,
+            "{dialect:?} must register the schema and index migrations"
         );
         assert_eq!(migrations[0].id, JOBS_MIGRATION_ID, "{dialect:?}");
+        assert_eq!(
+            migrations[1].id,
+            super::JOBS_PURGE_INDEXES_MIGRATION_ID,
+            "{dialect:?}"
+        );
         let up_sql = migrations[0].up_sql.as_deref().expect("up sql");
         assert!(!up_sql.trim().is_empty(), "{dialect:?} schema empty");
+        let index_sql = migrations[1].up_sql.as_deref().expect("index sql");
+        assert!(index_sql.contains("idx_rume_jobs_purge"), "{dialect:?}");
+        assert!(index_sql.contains("idx_rume_jobs_in_flight"), "{dialect:?}");
         schemas.push(up_sql.to_string());
     }
     assert_ne!(schemas[0], schemas[1]);

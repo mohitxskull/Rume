@@ -11,4 +11,4 @@ SET retry_count = retry_count + 1,
     lease_token = NULL,
     lease_expires_at = NULL
 WHERE status = 'inflight'
-  AND (lease_expires_at <= CAST(strftime('%s', 'now') AS INTEGER) OR lease_expires_at IS NULL);
+  AND (lease_expires_at <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) OR lease_expires_at IS NULL);

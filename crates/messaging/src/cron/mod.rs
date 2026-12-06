@@ -3,7 +3,7 @@
 mod scheduler;
 mod spec;
 
-pub use scheduler::{BoxFuture, CronScheduler, CronSchedulerHandle};
+pub use scheduler::{BoxFuture, CronScheduler, CronSchedulerHandle, CronWatermarkStore};
 pub use spec::{CronError, CronJobSpec, MissedTickPolicy, TickDecision};
 
 #[cfg(test)]

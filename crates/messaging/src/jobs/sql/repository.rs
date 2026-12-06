@@ -679,14 +679,26 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
     }
 
     fn purge_completed(&self, retention: Duration) -> BoxFuture<'_, Result<u64, JobError>> {
+        /// Rows deleted per statement; matches the `LIMIT` baked into `jobs_purge.sql`.
+        const PURGE_BATCH_SIZE: u64 = 1000;
+
         let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let backend = self.backend();
         let sql = JobSql::for_dialect(backend.dialect());
         Box::pin(async move {
-            backend
-                .execute_params(sql.purge, &[DbValue::from(retention_ms)])
-                .await
-                .map_err(fatal)
+            // Why: delete in bounded batches instead of marking rows `purged` forever. A
+            // single unbounded DELETE would hold locks for an arbitrarily long time.
+            let mut total = 0u64;
+            loop {
+                let affected = backend
+                    .execute_params(sql.purge, &[DbValue::from(retention_ms)])
+                    .await
+                    .map_err(fatal)?;
+                total = total.saturating_add(affected);
+                if affected < PURGE_BATCH_SIZE {
+                    return Ok(total);
+                }
+            }
         })
     }
 

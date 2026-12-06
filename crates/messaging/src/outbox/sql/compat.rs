@@ -30,11 +30,11 @@ macro_rules! forward_outbox_repository {
             fn claim_pending_with_lease(
                 &self,
                 limit: usize,
-                lease_duration_secs: u64,
+                lease_duration_ms: u64,
             ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
                 let repo = SqlOutboxRepository::new(self.clone());
                 Box::pin(async move {
-                    repo.claim_pending_with_lease(limit, lease_duration_secs)
+                    repo.claim_pending_with_lease(limit, lease_duration_ms)
                         .await
                 })
             }
@@ -43,13 +43,13 @@ macro_rules! forward_outbox_repository {
                 &self,
                 id: &str,
                 lease_token: &str,
-                extension_secs: u64,
+                extension_ms: u64,
             ) -> BoxFuture<'_, Result<(), OutboxError>> {
                 let id = id.to_string();
                 let lease_token = lease_token.to_string();
                 let repo = SqlOutboxRepository::new(self.clone());
                 Box::pin(async move {
-                    repo.renew_outbox_lease(&id, &lease_token, extension_secs)
+                    repo.renew_outbox_lease(&id, &lease_token, extension_ms)
                         .await
                 })
             }

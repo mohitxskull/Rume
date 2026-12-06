@@ -1752,7 +1752,7 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
     // Configure relay with a 3-second lease (heartbeat ticks every second)
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1851,7 +1851,7 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
     // 3-second lease: the heartbeat ticks every second and renews by 3s.
     let config = OutboxRelayConfig {
         batch_size: 2,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1977,7 +1977,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
