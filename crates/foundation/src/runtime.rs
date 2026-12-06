@@ -51,15 +51,73 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Pinned boxed future used by runtime service contracts.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Default budget used to drain already-started services when a later start fails.
 pub const START_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One deadline shared by every phase of application shutdown.
+///
+/// Runtime services, realtime connection drain, and module hooks all draw from
+/// the same budget, including the optional pre-drain delay, so total shutdown
+/// never exceeds the configured total. The deadline uses [`tokio::time::Instant`]
+/// so it shares one clock domain with every `tokio::time::{sleep, timeout}` it
+/// bounds and is deterministic under `tokio::time::pause()`.
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownBudget {
+    deadline: Instant,
+    pre_drain_delay: Duration,
+}
+
+impl ShutdownBudget {
+    /// Creates a budget of `total` starting now.
+    pub fn new(total: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + total,
+            pre_drain_delay: Duration::ZERO,
+        }
+    }
+
+    /// Sets an optional delay applied before any draining starts.
+    pub fn with_pre_drain_delay(mut self, delay: Duration) -> Self {
+        self.pre_drain_delay = delay;
+        self
+    }
+
+    /// Time left before the deadline.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Whether the budget is exhausted.
+    pub fn is_exhausted(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Waits for the configured pre-drain delay, bounded by the remaining budget.
+    pub async fn pre_drain(&self) {
+        let delay = self.pre_drain_delay.min(self.remaining());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Runs `future` with whatever remains of the budget.
+    pub async fn run<F: Future>(&self, future: F) -> Option<F::Output> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::timeout(remaining, future).await.ok()
+    }
+}
 
 /// Observable state of a runtime service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +132,62 @@ pub enum RuntimeStatus {
     Stopped,
     /// The service failed with a diagnostic.
     Failed(String),
+}
+
+/// Bridges a service's background task to its status watch.
+///
+/// A task holds this guard for its whole lifetime. Dropping it publishes
+/// [`RuntimeStatus::Stopped`] when shutdown was requested, or
+/// [`RuntimeStatus::Failed`] when the task ends unexpectedly (including panic
+/// unwinding). Call [`Self::complete`] on a clean, intentional exit.
+#[derive(Debug)]
+pub struct RuntimeTaskGuard {
+    status: watch::Sender<RuntimeStatus>,
+    shutdown: watch::Receiver<bool>,
+    completed: bool,
+}
+
+impl RuntimeTaskGuard {
+    /// Creates a guard publishing into `status` and reading `shutdown`.
+    pub fn new(status: watch::Sender<RuntimeStatus>, shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            status,
+            shutdown,
+            completed: false,
+        }
+    }
+
+    /// Marks the task as cleanly completed and publishes its final status.
+    pub fn complete(mut self) {
+        self.publish();
+        self.completed = true;
+    }
+
+    fn publish(&self) {
+        // Why: a task that already published a terminal status (an explicit
+        // failure message or a clean stop) must not be overwritten by the
+        // generic guard message on drop.
+        let current = self.status.subscribe().borrow().clone();
+        if !matches!(current, RuntimeStatus::Running | RuntimeStatus::Draining) {
+            return;
+        }
+        let status = if *self.shutdown.borrow() {
+            RuntimeStatus::Stopped
+        } else if std::thread::panicking() {
+            RuntimeStatus::Failed("runtime task panicked".to_string())
+        } else {
+            RuntimeStatus::Failed("runtime task exited unexpectedly".to_string())
+        };
+        self.status.send_replace(status);
+    }
+}
+
+impl Drop for RuntimeTaskGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.publish();
+        }
+    }
 }
 
 /// Errors returned while starting a runtime service.
@@ -96,6 +210,7 @@ pub enum RuntimeError {
 pub struct RuntimeHandle {
     service: &'static str,
     shutdown: Box<dyn FnOnce(Duration) -> BoxFuture<'static, bool> + Send>,
+    status: Option<watch::Receiver<RuntimeStatus>>,
 }
 
 impl fmt::Debug for RuntimeHandle {
@@ -118,12 +233,46 @@ impl RuntimeHandle {
         Self {
             service,
             shutdown: Box::new(shutdown),
+            status: None,
         }
+    }
+
+    /// Attaches a status receiver so the supervisor can observe the service's
+    /// exit. Services publish [`RuntimeStatus::Failed`] from a monitor task
+    /// when their long-lived future ends unexpectedly.
+    pub fn with_status(mut self, status: watch::Receiver<RuntimeStatus>) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Creates a handle with a status receiver (the monitored constructor
+    /// production services should use).
+    pub fn monitored<F>(
+        service: &'static str,
+        shutdown: F,
+        status: watch::Receiver<RuntimeStatus>,
+    ) -> Self
+    where
+        F: FnOnce(Duration) -> BoxFuture<'static, bool> + Send + 'static,
+    {
+        Self::new(service, shutdown).with_status(status)
     }
 
     /// Name of the service this handle controls.
     pub fn service(&self) -> &'static str {
         self.service
+    }
+
+    /// Current reported status, or [`RuntimeStatus::Running`] if unwired.
+    pub fn status(&self) -> RuntimeStatus {
+        self.status
+            .as_ref()
+            .map(|status| status.borrow().clone())
+            .unwrap_or(RuntimeStatus::Running)
+    }
+
+    fn status_receiver(&self) -> Option<watch::Receiver<RuntimeStatus>> {
+        self.status.clone()
     }
 
     /// Drains the service within `timeout`, returning whether it drained cleanly.
@@ -276,7 +425,7 @@ impl RuntimeSupervisor {
             match service.start().await {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
-                    let report = RuntimeHandles { handles }
+                    let report = RuntimeHandles::from_handles(handles)
                         .shutdown(START_FAILURE_DRAIN_TIMEOUT)
                         .await;
                     if !report.all_drained() {
@@ -290,7 +439,7 @@ impl RuntimeSupervisor {
             }
         }
 
-        Ok(RuntimeHandles { handles })
+        Ok(RuntimeHandles::from_handles(handles))
     }
 }
 
@@ -298,9 +447,68 @@ impl RuntimeSupervisor {
 #[derive(Debug)]
 pub struct RuntimeHandles {
     handles: Vec<RuntimeHandle>,
+    /// First service that reported a fatal exit, if any.
+    failure_rx: watch::Receiver<Option<&'static str>>,
 }
 
 impl RuntimeHandles {
+    /// Builds handles and starts one monitor per service that supplied a
+    /// status receiver. A [`RuntimeStatus::Failed`] report is published on the
+    /// returned failure watch.
+    fn from_handles(handles: Vec<RuntimeHandle>) -> Self {
+        let (failure_tx, failure_rx) = watch::channel(None);
+        for handle in &handles {
+            let Some(mut status) = handle.status_receiver() else {
+                continue;
+            };
+            let failure_tx = failure_tx.clone();
+            let service = handle.service();
+            tokio::spawn(async move {
+                loop {
+                    let reported_failure = match &*status.borrow() {
+                        RuntimeStatus::Failed(_) => true,
+                        RuntimeStatus::Stopped => break,
+                        _ => false,
+                    };
+                    if reported_failure {
+                        let _ = failure_tx.send(Some(service));
+                        break;
+                    }
+                    if status.changed().await.is_err() {
+                        // Why: a dropped sender without a terminal `Stopped` status
+                        // means the service task vanished (panic/abort); report it
+                        // as a failure instead of treating it as a clean exit.
+                        if !matches!(&*status.borrow(), RuntimeStatus::Stopped) {
+                            let _ = failure_tx.send(Some(service));
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            handles,
+            failure_rx,
+        }
+    }
+
+    /// Watch for the first supervised service that exits fatally.
+    ///
+    /// The value is the service name; `None` means no failure has been
+    /// reported yet. The channel closes once every monitor has ended.
+    pub fn failure_watch(&self) -> watch::Receiver<Option<&'static str>> {
+        self.failure_rx.clone()
+    }
+
+    /// Services whose status is currently [`RuntimeStatus::Failed`].
+    pub fn failed_services(&self) -> Vec<&'static str> {
+        self.handles
+            .iter()
+            .filter(|handle| matches!(handle.status(), RuntimeStatus::Failed(_)))
+            .map(RuntimeHandle::service)
+            .collect()
+    }
+
     /// Number of running services.
     pub fn len(&self) -> usize {
         self.handles.len()
@@ -315,13 +523,24 @@ impl RuntimeHandles {
     ///
     /// Each service gets the time remaining before the deadline, so the whole
     /// drain is bounded by `timeout` rather than `timeout × services`.
-    pub async fn shutdown(mut self, timeout: Duration) -> RuntimeShutdownReport {
-        let deadline = Instant::now() + timeout;
+    pub async fn shutdown(self, timeout: Duration) -> RuntimeShutdownReport {
+        self.shutdown_with_budget(ShutdownBudget::new(timeout))
+            .await
+    }
+
+    /// Drains every service in reverse start order from one shared [`ShutdownBudget`].
+    ///
+    /// Each service receives the time remaining before the budget deadline, so
+    /// callers can also spend the same budget on realtime drain and module hooks.
+    pub async fn shutdown_with_budget(mut self, budget: ShutdownBudget) -> RuntimeShutdownReport {
+        // Why: the budget bounds `tokio::time::timeout`, so it deliberately stays on
+        // real monotonic time instead of the injectable `Clock` (which tokio timers
+        // do not observe); mixing the two would desynchronize the shared budget.
         let mut outcomes = Vec::with_capacity(self.handles.len());
 
         while let Some(handle) = self.handles.pop() {
             let service = handle.service();
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = budget.remaining();
 
             let drained = if remaining.is_zero() {
                 false
@@ -512,6 +731,144 @@ mod tests {
             *log.lock().unwrap(),
             vec!["start:a".to_string(), "drain:a".to_string()]
         );
+    }
+
+    #[derive(Debug)]
+    struct EarlyExitService;
+
+    impl RuntimeService for EarlyExitService {
+        fn name(&self) -> &'static str {
+            "early-exit"
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+                tokio::spawn(async move {
+                    let _ = status_tx.send(RuntimeStatus::Failed("exited early".to_string()));
+                });
+                Ok(
+                    RuntimeHandle::new("early-exit", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct DroppedStatusService;
+
+    impl RuntimeService for DroppedStatusService {
+        fn name(&self) -> &'static str {
+            "dropped-status"
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+                // Simulates a task that vanished (panic/abort) without publishing
+                // a terminal status.
+                drop(status_tx);
+                Ok(
+                    RuntimeHandle::new("dropped-status", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_status_channel_without_stopped_is_a_failure() {
+        let handles = RuntimeSupervisor::new()
+            .with_service(DroppedStatusService)
+            .start()
+            .await
+            .expect("starts");
+
+        let mut failures = handles.failure_watch();
+        let failed = failures
+            .wait_for(|value| value.is_some())
+            .await
+            .expect("dropped status must be reported as a failure");
+        assert_eq!(*failed, Some("dropped-status"));
+
+        let _ = handles.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn early_service_exit_is_published_on_the_failure_watch() {
+        let handles = RuntimeSupervisor::new()
+            .with_service(EarlyExitService)
+            .start()
+            .await
+            .expect("starts");
+
+        let mut failures = handles.failure_watch();
+        let failed = failures
+            .wait_for(|value| value.is_some())
+            .await
+            .expect("failure must be published");
+        assert_eq!(*failed, Some("early-exit"));
+        assert_eq!(handles.failed_services(), vec!["early-exit"]);
+
+        let _ = handles.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn task_guard_publishes_failed_on_unexpected_exit_and_stopped_on_shutdown() {
+        let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        drop(RuntimeTaskGuard::new(status_tx, shutdown_rx));
+        assert!(matches!(&*status_rx.borrow(), RuntimeStatus::Failed(_)));
+
+        let (status_tx, status_rx) = watch::channel(RuntimeStatus::Running);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        drop(RuntimeTaskGuard::new(status_tx, shutdown_rx));
+        assert_eq!(&*status_rx.borrow(), &RuntimeStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn shutdown_budget_counts_down_from_the_configured_total() {
+        let budget = ShutdownBudget::new(Duration::from_secs(5));
+        assert!(!budget.is_exhausted());
+        assert!(budget.remaining() <= Duration::from_secs(5));
+        assert!(ShutdownBudget::new(Duration::ZERO).is_exhausted());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_budget_is_deterministic_under_tokio_pause() {
+        let budget = ShutdownBudget::new(Duration::from_secs(10))
+            .with_pre_drain_delay(Duration::from_secs(2));
+        budget.pre_drain().await;
+
+        // tokio's paused clock auto-advanced exactly the pre-drain delay.
+        assert!(budget.remaining() <= Duration::from_secs(8));
+        assert!(budget.remaining() > Duration::from_secs(7));
+
+        // A future longer than the remaining budget is cut off deterministically.
+        let outcome = budget
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                1
+            })
+            .await;
+        assert_eq!(outcome, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_budget_bounds_drain_and_honors_pre_drain_delay() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = RuntimeSupervisor::new()
+            .with_service(RecordingService::hanging("slow", Arc::clone(&log)));
+        let handles = supervisor.start().await.expect("starts");
+
+        let budget = ShutdownBudget::new(Duration::from_secs(10))
+            .with_pre_drain_delay(Duration::from_secs(2));
+        budget.pre_drain().await;
+        let report = handles.shutdown_with_budget(budget).await;
+
+        assert!(!report.all_drained());
+        assert_eq!(report.failed().collect::<Vec<_>>(), ["slow"]);
     }
 
     #[tokio::test(start_paused = true)]

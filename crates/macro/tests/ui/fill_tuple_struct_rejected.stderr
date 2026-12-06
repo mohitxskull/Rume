@@ -1,0 +1,6 @@
+error: Fill can only be derived for structs with named fields
+ --> tests/ui/fill_tuple_struct_rejected.rs:4:1
+  |
+4 | / #[fills(Post)]
+5 | | struct Tuple(String);
+  | |_____________________^

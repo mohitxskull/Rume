@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Enterprise SAML/SCIM integrations and Saga workflow orchestration for Rume."
+description = "Enterprise SAML 2.0 and SCIM 2.0 integrations for Rume."
 
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
-rume-data.workspace = true
+rume-data = { workspace = true, optional = true }
 tokio.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -17,13 +17,15 @@ serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
+axum = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+secrecy = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 saml-rs = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 bergshamra = { workspace = true, optional = true }
-deadpool-redis = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
-sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 opentelemetry.workspace = true
@@ -34,9 +36,7 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
+scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
-redis = ["dep:deadpool-redis", "dep:redis"]
-sqlite = ["rume-data/sqlite", "dep:sqlx", "sqlx/sqlite"]
-postgres = ["rume-data/postgres", "dep:sqlx", "sqlx/postgres"]
-mysql = ["rume-data/mysql", "dep:sqlx", "sqlx/mysql"]
+redis = ["dep:rume-data", "rume-data/redis", "dep:redis"]
 enterprise = ["saml"]

@@ -3,10 +3,12 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 
 use crate::jobs::error::JobError;
 use crate::jobs::retry::RetryPolicy;
@@ -140,11 +142,23 @@ pub struct QueuedJob {
     /// Unique lease token fencing this claim attempt.
     pub lease_token: Option<String>,
     /// Earliest time when this job is eligible for execution.
-    pub available_at: Instant,
+    pub available_at: MonotonicInstant,
     /// Lease duration granted for this execution attempt.
     pub lease_duration: Duration,
     /// Optional W3C TraceContext traceparent string.
     pub trace_context: Option<String>,
+}
+
+impl QueuedJob {
+    /// Time remaining before this job is eligible to run, saturating at zero.
+    ///
+    /// Use this at Tokio timer boundaries:
+    /// `tokio::time::sleep(job.available_delay()).await`. Never convert
+    /// [`MonotonicInstant`] into a Tokio instant or compare the two clock
+    /// domains directly.
+    pub fn available_delay(&self) -> Duration {
+        self.available_at.saturating_duration_since(monotonic_now())
+    }
 }
 
 /// Pre-serialized job specification used by [`crate::jobs::batch::BatchBuilder`] and

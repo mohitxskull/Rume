@@ -308,3 +308,89 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod trace_and_graphiql_tests {
+    use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    struct TraceQuery;
+
+    #[Object]
+    impl TraceQuery {
+        async fn trace_id(&self) -> String {
+            rume_observability::TraceContext::current()
+                .map(|tc| tc.trace_id().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_extension_scopes_trace_context_into_resolvers() {
+        let app = graphql_routes_from_builder(
+            Schema::build(TraceQuery, EmptyMutation, EmptySubscription)
+                .extension(RumeTraceExtension),
+            GraphQlConfig::default(),
+        );
+
+        let tc = rume_observability::TraceContext::generate();
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"query":"{ traceId }"}"#))
+            .unwrap();
+        req.extensions_mut().insert(tc.clone());
+
+        let res = app.oneshot(req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["data"]["traceId"],
+            tc.trace_id().to_string(),
+            "the resolver must see the request's TraceContext: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn graphiql_toggle_controls_the_get_route() {
+        let get = |app: axum::Router| async move {
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/graphql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        let disabled = graphql_routes_from_builder(
+            Schema::build(TraceQuery, EmptyMutation, EmptySubscription),
+            GraphQlConfig::default(),
+        );
+        assert_eq!(
+            get(disabled).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "GraphiQL is off by default"
+        );
+
+        let enabled = graphql_routes_from_builder(
+            Schema::build(TraceQuery, EmptyMutation, EmptySubscription),
+            GraphQlConfig::default().with_graphiql(true),
+        );
+        let res = get(enabled).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+    }
+}

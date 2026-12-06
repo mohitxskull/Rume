@@ -2,7 +2,37 @@ use crate::util::run;
 
 /// Run workspace unit, integration, and (optionally) container tests.
 pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
-    run("cargo", &["test", "--workspace", "--lib"])?;
+    // Why --all-features --all-targets: default features silently skip every
+    // feature-gated test, and --lib skips the tests/ integration targets.
+    // Why exclude rume: its Docker-backed `containers` target must not run
+    // unless requested, so the facade's targets are selected explicitly below.
+    // Why exclude workbench: its Compose system test needs a release binary and
+    // a full stack; that qualification is owned by the dedicated CI job.
+    run(
+        "cargo",
+        &[
+            "test",
+            "--workspace",
+            "--exclude",
+            "rume",
+            "--exclude",
+            "workbench",
+            "--all-features",
+            "--all-targets",
+        ],
+    )?;
+    run(
+        "cargo",
+        &[
+            "test",
+            "-p",
+            "rume",
+            "--all-features",
+            "--lib",
+            "--bins",
+            "--examples",
+        ],
+    )?;
     run(
         "cargo",
         &[
@@ -11,12 +41,9 @@ pub fn run_test(containers: bool) -> Result<(), Box<dyn std::error::Error>> {
             "rume",
             "--test",
             "integration",
-            "--features",
-            "testing",
+            "--all-features",
         ],
     )?;
-    run("cargo", &["test", "-p", "rume-cli"])?;
-    run("cargo", &["test", "-p", "rume-macros"])?;
     if containers {
         run(
             "cargo",

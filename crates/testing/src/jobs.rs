@@ -2,8 +2,9 @@
 
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use rume_foundation::time::monotonic_now;
 use uuid::Uuid;
 
 use rume_messaging::jobs::error::JobError;
@@ -132,7 +133,7 @@ impl JobQueue for TestJobQueue {
             tenant_id: job.tenant_id(),
             assigned_worker: None,
             lease_token: None,
-            available_at: Instant::now() + delay,
+            available_at: monotonic_now() + delay,
             lease_duration: Duration::from_secs(60),
             trace_context: effective_tc,
         };
@@ -160,9 +161,8 @@ impl JobQueue for TestJobQueue {
                 .jobs
                 .write()
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
-            let now = Instant::now();
             for job in lock.iter_mut() {
-                if job.available_at <= now
+                if job.available_delay().is_zero()
                     && job.assigned_worker.is_none()
                     && !excluded.contains(&job.queue)
                 {
@@ -230,7 +230,7 @@ impl JobQueue for TestJobQueue {
             if let Some(existing) = lock_guard.iter_mut().find(|j| j.id == job.id) {
                 existing.assigned_worker = None;
                 existing.lease_token = None;
-                existing.available_at = Instant::now() + delay;
+                existing.available_at = monotonic_now() + delay;
             }
             Ok(())
         })
@@ -298,5 +298,48 @@ mod tests {
 
         queue.clear();
         assert!(!queue.has_enqueued::<EmailJob>());
+    }
+
+    #[tokio::test]
+    async fn deferred_job_becomes_available_after_advancing_the_test_clock() {
+        use std::sync::Arc;
+
+        use rume_foundation::time::{TestClock, scope};
+
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        scope(clock.clone(), async {
+            let queue = TestJobQueue::new();
+            queue
+                .enqueue_delayed(
+                    EmailJob {
+                        to: "later@example.com".into(),
+                        body: "later".into(),
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("enqueue delayed job");
+
+            assert!(
+                queue.dequeue_for("worker").await.unwrap().is_none(),
+                "deferred job must not be claimable before its delay elapses"
+            );
+
+            clock.advance(Duration::from_secs(10));
+            assert!(
+                queue.dequeue_for("worker").await.unwrap().is_none(),
+                "a partial advance must not make the job available"
+            );
+
+            clock.advance(Duration::from_secs(20));
+            let job = queue
+                .dequeue_for("worker")
+                .await
+                .unwrap()
+                .expect("job must be claimable once the test clock passes available_at");
+            assert_eq!(job.name, EmailJob::NAME);
+            assert_eq!(job.available_delay(), Duration::ZERO);
+        })
+        .await;
     }
 }

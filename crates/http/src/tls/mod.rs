@@ -47,10 +47,30 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
 
     #[test]
     fn tls_config_rejects_invalid_pem_or_missing_key() {
-        let bad_cert = TlsConfig::from_pem_bytes(b"not a pem", TEST_KEY_PEM);
-        assert!(bad_cert.is_err(), "malformed certificate PEM must fail");
-
-        let missing_key = TlsConfig::from_pem_bytes(TEST_CERT_PEM, b"");
-        assert!(missing_key.is_err(), "missing private key PEM must fail");
+        assert!(
+            matches!(
+                TlsConfig::from_pem_bytes(b"not a pem", TEST_KEY_PEM),
+                Err(TlsError::MissingCertificate)
+            ),
+            "malformed certificate PEM must fail with MissingCertificate"
+        );
+        assert!(
+            matches!(
+                TlsConfig::from_pem_bytes(TEST_CERT_PEM, b""),
+                Err(TlsError::MissingPrivateKey)
+            ),
+            "missing private key PEM must fail with MissingPrivateKey"
+        );
+        assert!(matches!(
+            TlsConfig::from_pem_bytes(
+                TEST_CERT_PEM,
+                b"-----BEGIN PRIVATE KEY-----\nnot-base64!\n-----END PRIVATE KEY-----\n"
+            ),
+            Err(TlsError::InvalidPrivateKey(_))
+        ));
+        // A file that cannot be read surfaces the I/O variant, not a panic.
+        let io_err =
+            TlsConfig::from_pem_files("/nonexistent/cert.pem", "/nonexistent/key.pem").unwrap_err();
+        assert!(matches!(io_err, TlsError::Io(_)), "{io_err:?}");
     }
 }

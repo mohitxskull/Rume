@@ -436,3 +436,57 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod signed_url_rotation_tests {
+    use super::*;
+
+    const KEY_1: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const KEY_2: &[u8] = b"fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn signed_url_canonicalizes_query_order_and_method_case() {
+        let signer = TokenSigner::new(KEY_1).expect("key");
+        let base = Url::parse("https://example.com/files/doc.pdf?b=2&a=1").unwrap();
+        let signed = SignedUrl::sign(&signer, "GET", &base, 5_000).expect("sign");
+
+        // Reordering the query (keeping expires/sig) must not invalidate it:
+        // the canonical message sorts the parameters.
+        let pairs: Vec<(String, String)> = signed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut reordered = signed.clone();
+        {
+            let mut query = reordered.query_pairs_mut();
+            query.clear();
+            for (k, v) in pairs.iter().rev() {
+                query.append_pair(k, v);
+            }
+        }
+        SignedUrl::verify(&signer, "GET", &reordered, 4_999).expect("query order is canonical");
+
+        // The HTTP method is case-insensitive.
+        SignedUrl::verify(&signer, "get", &signed, 4_999).expect("method case is normalized");
+    }
+
+    #[test]
+    fn signed_url_verifies_across_key_rotation() {
+        let old = TokenSigner::new(KEY_1).expect("old key");
+        let base = Url::parse("https://example.com/files/doc.pdf").unwrap();
+        let signed = SignedUrl::sign(&old, "GET", &base, 5_000).expect("sign");
+
+        let rotated = TokenSigner::new(KEY_2)
+            .expect("new key")
+            .with_previous_key(KEY_1)
+            .expect("previous key");
+        SignedUrl::verify(&rotated, "GET", &signed, 4_999)
+            .expect("a rotated signer must still accept the previous key");
+
+        let unrelated = TokenSigner::new(KEY_2).expect("new key");
+        assert!(
+            SignedUrl::verify(&unrelated, "GET", &signed, 4_999).is_err(),
+            "a signature from an unrelated key must not verify"
+        );
+    }
+}

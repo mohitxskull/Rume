@@ -22,35 +22,29 @@ pub fn run(key: &str, json: bool) {
         }
     };
 
-    // Look up the value without calling `resolved.get(key)` / `expose_secret()` so raw
-    // secret values never flow into CLI stdout/JSON output.
-    let (display_value, is_secret) = if resolved.secrets.contains_key(key) {
-        ("[redacted]".to_string(), true)
-    } else if let Some(v) = resolved.values.get(key) {
-        (redact_value(key, v), is_secret_key(key))
-    } else {
-        if json {
-            let err_json = serde_json::json!({
-                "error": format!("environment variable '{key}' is not defined")
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&err_json).unwrap_or_default()
-            );
-        } else {
-            eprintln!("error: environment variable '{key}' is not defined");
-            eprintln!("hint: check your .env files or process environment");
+    // Look up the entry without exposing secret plaintext, so raw secret values
+    // never flow into CLI stdout/JSON output.
+    let entry = resolved.entry(key);
+    let (display_value, is_secret) = match describe_entry(key, entry.map(|entry| entry.as_plain()))
+    {
+        Ok(described) => described,
+        Err(message) => {
+            if json {
+                let err_json = serde_json::json!({ "error": message });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: {message}");
+                eprintln!("hint: check your .env files or process environment");
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
     };
 
-    let source = resolved
-        .sources
-        .get(key)
-        .map(String::as_str)
-        .unwrap_or("unknown");
-
-    let from_file = resolved.file_keys.contains(key);
+    let source = resolved.source(key).unwrap_or("unknown");
+    let from_file = resolved.is_from_file(key);
     let source_type = if from_file { "env file" } else { "process env" };
 
     if json {
@@ -89,5 +83,52 @@ pub fn run(key: &str, json: bool) {
     if is_secret {
         println!();
         println!("Note: this value is treated as a secret and is redacted in output.");
+    }
+}
+
+/// Maps a resolved entry to its safe display value and secret flag.
+///
+/// The caller only ever passes [`EnvEntry::as_plain`], so a secret's plaintext
+/// cannot reach this command in the first place. A plain value stored under a
+/// secret-looking key is still redacted and flagged.
+fn describe_entry(key: &str, entry: Option<Option<&str>>) -> Result<(String, bool), String> {
+    match entry {
+        Some(None) => Ok(("[redacted]".to_string(), true)),
+        Some(Some(value)) => Ok((redact_value(key, value), is_secret_key(key))),
+        None => Err(format!("environment variable '{key}' is not defined")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_entries_never_expose_plaintext() {
+        assert_eq!(
+            describe_entry("DB_PASSWORD", Some(None)),
+            Ok(("[redacted]".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn plain_values_under_secret_keys_are_still_redacted_and_flagged() {
+        let (value, secret) = describe_entry("API_TOKEN", Some(Some("abc123"))).unwrap();
+        assert_ne!(value, "abc123");
+        assert!(secret);
+    }
+
+    #[test]
+    fn ordinary_values_pass_through_unflagged() {
+        assert_eq!(
+            describe_entry("HOST", Some(Some("localhost"))),
+            Ok(("localhost".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn missing_entries_report_the_key() {
+        let err = describe_entry("MISSING", None).unwrap_err();
+        assert!(err.contains("MISSING"));
     }
 }

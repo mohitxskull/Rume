@@ -1,6 +1,8 @@
 //! SCIM 2.0 (RFC 7643 / RFC 7644) protocol models, filter parser, and store.
 
 pub mod filter;
+#[cfg(feature = "scim")]
+pub mod http;
 pub mod store;
 
 pub use filter::{

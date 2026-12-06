@@ -3,22 +3,67 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+use std::time::Duration;
+
+/// Polls `condition` until it returns `true` or `timeout` elapses.
+///
+/// Why: tests that wait for a server-side TTL/lease/background state must not
+/// guess a wall-clock duration with a fixed `sleep`. Polling observes the real
+/// state transition and returns as soon as it happens, while the timeout keeps
+/// a broken condition from hanging the suite. Uses `tokio::time` so it also
+/// works under `#[tokio::test(start_paused = true)]`.
+pub async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use sqlx::AssertSqlSafe;
 #[cfg(any(feature = "postgres", feature = "redis"))]
 use testcontainers_modules::testcontainers::ImageExt;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "redis"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "redis",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 use testcontainers_modules::testcontainers::{ContainerAsync, runners::AsyncRunner};
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "redis"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "redis",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 use tokio::sync::OnceCell;
 
 /// Spawns a detached OS process that removes `container_id` as soon as this test binary exits.
 ///
-/// Why: `POSTGRES_NODE`, `MYSQL_NODE`, and `REDIS_NODE` live in `static OnceCell`s, and Rust never
-/// runs `Drop` on `static` items at process exit. Without an out-of-process reaper, every run of
-/// `cargo test -p rume --test containers` permanently leaks a running Docker container (even on
-/// normal exit, panic, or `SIGKILL`), eventually exhausting host RAM and swap.
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "redis"))]
+/// Why: `POSTGRES_NODE`, `MYSQL_NODE`, `REDIS_NODE`, `NATS_NODE`, and `RABBITMQ_NODE` live in
+/// `static OnceCell`s, and Rust never runs `Drop` on `static` items at process exit. Without an
+/// out-of-process reaper, every run of `cargo test -p rume --test containers` permanently leaks a
+/// running Docker container (even on normal exit, panic, or `SIGKILL`), eventually exhausting host
+/// RAM and swap.
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "redis",
+    feature = "nats",
+    feature = "rabbitmq"
+))]
 fn spawn_container_reaper(container_id: &str) {
     let pid = std::process::id();
     #[cfg(unix)]
@@ -213,5 +258,66 @@ pub async fn create_isolated_redis_backend() -> rume::cache::redis::RedisCacheBa
     let prefix = format!("rume:cache:{}:", uuid::Uuid::new_v4().simple());
     rume::cache::redis::RedisCacheBackend::new(&url)
         .expect("create redis backend")
-        .with_prefix(prefix)
+        .try_with_prefix(prefix)
+        .expect("valid cache prefix")
+}
+
+// ─── NATS Shared Container ───────────────────────────────────────────────────
+
+#[cfg(feature = "nats")]
+use testcontainers_modules::nats::Nats;
+
+#[cfg(feature = "nats")]
+static NATS_NODE: OnceCell<ContainerAsync<Nats>> = OnceCell::const_new();
+
+#[cfg(feature = "nats")]
+pub async fn shared_nats() -> &'static ContainerAsync<Nats> {
+    NATS_NODE
+        .get_or_init(|| async {
+            let container = Nats::default()
+                .start()
+                .await
+                .expect("start shared nats container");
+            spawn_container_reaper(container.id());
+            container
+        })
+        .await
+}
+
+#[cfg(feature = "nats")]
+pub async fn shared_nats_url() -> String {
+    let node = shared_nats().await;
+    let host = node.get_host().await.expect("host");
+    let port = node.get_host_port_ipv4(4222).await.expect("port");
+    format!("nats://{host}:{port}")
+}
+
+// ─── RabbitMQ Shared Container ───────────────────────────────────────────────
+
+#[cfg(feature = "rabbitmq")]
+use testcontainers_modules::rabbitmq::RabbitMq;
+
+#[cfg(feature = "rabbitmq")]
+static RABBITMQ_NODE: OnceCell<ContainerAsync<RabbitMq>> = OnceCell::const_new();
+
+#[cfg(feature = "rabbitmq")]
+pub async fn shared_rabbitmq() -> &'static ContainerAsync<RabbitMq> {
+    RABBITMQ_NODE
+        .get_or_init(|| async {
+            let container = RabbitMq::default()
+                .start()
+                .await
+                .expect("start shared rabbitmq container");
+            spawn_container_reaper(container.id());
+            container
+        })
+        .await
+}
+
+#[cfg(feature = "rabbitmq")]
+pub async fn shared_rabbitmq_url() -> String {
+    let node = shared_rabbitmq().await;
+    let host = node.get_host().await.expect("host");
+    let port = node.get_host_port_ipv4(5672).await.expect("port");
+    format!("amqp://{host}:{port}")
 }

@@ -6,7 +6,7 @@ SET status = 'in_flight',
     lease_token = $3
 WHERE id IN (
     SELECT id FROM rume_jobs
-    WHERE NOT (queue = ANY($4))
+    WHERE queue NOT IN (/*IN*/)
       AND ((status = 'pending' AND available_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
        OR (status = 'in_flight' AND lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT))
     ORDER BY priority DESC, available_at ASC, created_at ASC

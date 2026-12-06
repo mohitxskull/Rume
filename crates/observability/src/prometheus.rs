@@ -75,6 +75,7 @@ struct MetricFamily {
     samples: Vec<Sample>,
 }
 
+#[derive(Debug)]
 enum Sample {
     Scalar {
         name: String,
@@ -91,6 +92,12 @@ enum Sample {
 }
 
 impl Sample {
+    fn name(&self) -> &str {
+        match self {
+            Self::Scalar { name, .. } | Self::Histogram { name, .. } => name,
+        }
+    }
+
     fn labels(&self) -> &[(String, String)] {
         match self {
             Self::Scalar { labels, .. } | Self::Histogram { labels, .. } => labels,
@@ -130,6 +137,7 @@ fn render_resource_metrics(
                 .cmp(b.labels())
                 .then_with(|| a.sort_tiebreaker().cmp(b.sort_tiebreaker()))
         });
+        family.samples = dedupe_samples(std::mem::take(&mut family.samples), family.metric_type);
 
         if !family.description.is_empty() {
             let escaped = escape_help(&family.description);
@@ -169,6 +177,51 @@ fn render_resource_metrics(
         out.push_str("# EOF\n");
     }
 
+    out
+}
+
+/// Collapses samples that would render as the same Prometheus series.
+///
+/// Distinct OTel datapoints can sanitize to identical label sets (or lose all
+/// their `__*` labels), and duplicate `(name, labels)` lines are invalid
+/// exposition. Scalar values are summed; duplicate histograms keep the first.
+fn dedupe_samples(samples: Vec<Sample>, metric_type: MetricType) -> Vec<Sample> {
+    let mut seen: BTreeMap<(String, Vec<(String, String)>), usize> = BTreeMap::new();
+    let mut out: Vec<Sample> = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let key = (sample.name().to_string(), sample.labels().to_vec());
+        let Some(&index) = seen.get(&key) else {
+            seen.insert(key, out.len());
+            out.push(sample);
+            continue;
+        };
+        match (&mut out[index], sample) {
+            (
+                Sample::Scalar { value, .. },
+                Sample::Scalar {
+                    value: duplicate, ..
+                },
+            ) => {
+                // Why: only counters are additive. Summing colliding gauges
+                // would fabricate a value, and `to_string` emits lowercase
+                // `inf`, which is invalid exposition.
+                if metric_type == MetricType::Counter
+                    && let (Ok(first), Ok(second)) =
+                        (value.parse::<f64>(), duplicate.parse::<f64>())
+                {
+                    *value = format_f64(first + second);
+                } else {
+                    tracing::warn!(
+                        "dropping a duplicate non-counter series after label sanitization"
+                    );
+                }
+            }
+            (Sample::Histogram { .. }, Sample::Histogram { .. }) => {
+                tracing::warn!("dropping a duplicate histogram series after label sanitization");
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -374,6 +427,11 @@ fn sorted_labels_with_filter<'a>(
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for kv in attrs {
         let key = sanitize_label_name(kv.key.as_str());
+        // Why: Prometheus reserves the `__` prefix for its own use (`__name__`
+        // would even rename the sample), so user attributes must never emit it.
+        if key.starts_with("__") {
+            continue;
+        }
         if exclude_le && key == "le" {
             continue;
         }
@@ -781,6 +839,42 @@ mod tests {
     }
 
     #[test]
+    fn prometheus_drops_reserved_double_underscore_labels() {
+        let reader = Arc::new(ManualReader::builder().build());
+        let provider = SdkMeterProvider::builder()
+            .with_reader(TestManualReader(Arc::clone(&reader)))
+            .build();
+        let meter = provider.meter("test");
+        let counter = meter.u64_counter("reserved_labels_counter").build();
+        counter.add(
+            1,
+            &[
+                KeyValue::new("__name__", "hijacked"),
+                KeyValue::new("__custom", "internal"),
+                KeyValue::new("route", "/api"),
+            ],
+        );
+
+        let mut rm = ResourceMetrics::default();
+        reader.collect(&mut rm).expect("collect metrics");
+        let rendered = render_resource_metrics(&[rm], PrometheusFormat::Text004);
+
+        let sample_line = rendered
+            .lines()
+            .find(|l| l.starts_with("reserved_labels_counter{"))
+            .expect("sample line must exist");
+        assert!(
+            !sample_line.contains("__"),
+            "reserved labels must never be rendered: {sample_line}"
+        );
+        assert!(
+            sample_line.contains("route=\"/api\""),
+            "ordinary labels must survive: {sample_line}"
+        );
+        let _ = provider.shutdown();
+    }
+
+    #[test]
     fn prometheus_excludes_reserved_le_label_from_histogram() {
         let reader = Arc::new(ManualReader::builder().build());
         let provider = SdkMeterProvider::builder()
@@ -851,5 +945,52 @@ mod tests {
             "conflicting metric types must not be merged into the same family:\n{rendered}"
         );
         let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn duplicate_series_are_collapsed_after_label_sanitization() {
+        let scalar = |value: &str| Sample::Scalar {
+            name: "requests".into(),
+            labels: vec![],
+            value: value.into(),
+        };
+
+        // Counters are additive and formatted like every other float.
+        let deduped = dedupe_samples(vec![scalar("2"), scalar("3")], MetricType::Counter);
+        assert_eq!(deduped.len(), 1);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "5", "colliding counters are summed"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+
+        // Infinities must render in Prometheus form, not Rust's lowercase `inf`.
+        let deduped = dedupe_samples(vec![scalar("inf"), scalar("1")], MetricType::Counter);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "+Inf"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+
+        // Gauges are not additive: the duplicate is dropped and the first wins.
+        let deduped = dedupe_samples(vec![scalar("50"), scalar("50")], MetricType::Gauge);
+        assert_eq!(deduped.len(), 1);
+        match &deduped[0] {
+            Sample::Scalar { value, .. } => assert_eq!(value, "50"),
+            other => panic!("expected scalar, got {other:?}"),
+        }
+
+        // Histogram duplicates keep the first series.
+        let histogram = |count: u64| Sample::Histogram {
+            name: "latency".into(),
+            labels: vec![],
+            buckets: vec![("1".into(), count)],
+            sum: count.to_string(),
+            count,
+        };
+        let deduped = dedupe_samples(vec![histogram(1), histogram(2)], MetricType::Histogram);
+        assert_eq!(deduped.len(), 1);
+        match &deduped[0] {
+            Sample::Histogram { count, .. } => assert_eq!(*count, 1),
+            other => panic!("expected histogram, got {other:?}"),
+        }
     }
 }

@@ -4,7 +4,6 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use sqlx::{PgPool, Row};
-use uuid::Uuid;
 
 use crate::coordination::error::CoordinationError;
 use crate::coordination::leader::{LeaderElector, LeaderLease};
@@ -59,15 +58,6 @@ impl PostgresDistributedLock {
         }
     }
 
-    /// Initializes the `rume_locks` table and sequence if not already present.
-    pub async fn init_schema(&self) -> Result<(), CoordinationError> {
-        sqlx::raw_sql(Self::SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
-        Ok(())
-    }
-
     /// Prunes expired locks from the database to prevent unbounded table bloat.
     pub async fn prune_expired(&self) -> Result<usize, CoordinationError> {
         let res = sqlx::query(COORD_PRUNE_LOCKS_SQL)
@@ -90,7 +80,7 @@ impl DistributedLock for PostgresDistributedLock {
             // so pool checkout and query RTT count against the local lease deadline (`RC-01`).
             let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
-            let lease_id = Uuid::new_v4().to_string();
+            let lease_id = rume_foundation::id::uuid_v4().to_string();
 
             let row = sqlx::query(LOCK_ACQUIRE_SQL)
                 .bind(&res)
@@ -187,15 +177,6 @@ impl PostgresLeaderElector {
         }
     }
 
-    /// Initializes the `rume_leaders` table and sequence if not already present.
-    pub async fn init_schema(&self) -> Result<(), CoordinationError> {
-        sqlx::raw_sql(Self::SCHEMA)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoordinationError::Backend(e.to_string()))?;
-        Ok(())
-    }
-
     /// Prunes expired leader leases from the database.
     pub async fn prune_expired(&self) -> Result<usize, CoordinationError> {
         let res = sqlx::query(COORD_PRUNE_LEADERS_SQL)
@@ -257,7 +238,7 @@ impl LeaderElector for PostgresLeaderElector {
             // Why: Capture `pre_rtt` before dispatching `LEADER_RENEW_SQL` (`RC-01`) and read the
             // retained `remaining_ms` from `RETURNING term, remaining_ms` so `expires_at` reflects
             // the monotonic `GREATEST(expires_at, now + $1)` lease without post-RTT inflation.
-            let pre_rtt = std::time::Instant::now();
+            let pre_rtt = rume_foundation::time::monotonic_now();
             let (ttl_ms, _) = conservative_lease_deadline(ttl);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
 

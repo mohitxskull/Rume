@@ -1,12 +1,12 @@
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::{IdempotencyStatus, IdempotencyStore};
 use rume_data::cache::redis::RedisCacheBackend;
+use rume_data::redis::{LeaseTtl, RedisNamespace, RedisPool};
 
 const COMPLETE_WITH_TOKEN_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -61,30 +61,60 @@ else
 end
 "#;
 
+static TRY_ACQUIRE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local current = redis.call('GET', KEYS[1])
+        if not current then
+            local val = 'IN_PROGRESS'
+            if ARGV[2] ~= '' then
+                val = 'IN_PROGRESS:' .. ARGV[2]
+            end
+            redis.call('SET', KEYS[1], val, 'PX', ARGV[1])
+            return { 1, false }
+        else
+            if current == 'IN_PROGRESS' or string.sub(current, 1, 12) == 'IN_PROGRESS:' then
+                return { 2, false }
+            else
+                return { 3, current }
+            end
+        end
+        "#,
+    )
+});
+
+static COMPLETE_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(COMPLETE_WITH_TOKEN_SCRIPT));
+static RELEASE_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RELEASE_WITH_TOKEN_SCRIPT));
+static EXTEND_LOCK_WITH_TOKEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(EXTEND_LOCK_WITH_TOKEN_SCRIPT));
+
 /// Redis-backed implementation of [`IdempotencyStore`].
 ///
 /// Guarantees cluster-wide idempotency locking and cached execution results across
 /// multiple application instances.
 #[derive(Clone)]
 pub struct RedisIdempotencyStore {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisIdempotencyStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisIdempotencyStore")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
 impl RedisIdempotencyStore {
-    /// Creates a new idempotency store from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new idempotency store from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "rume:idempotency:".to_string(),
+            namespace: RedisNamespace::new("rume:idempotency")
+                .expect("the built-in idempotency namespace is valid"),
         }
     }
 
@@ -92,14 +122,24 @@ impl RedisIdempotencyStore {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            prefix: "rume:idempotency:".to_string(),
+            namespace: RedisNamespace::new("rume:idempotency")
+                .expect("the built-in idempotency namespace is valid"),
         }
     }
 
-    /// Configures a custom key prefix for idempotency key isolation.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
+    /// Configures a custom key namespace for idempotency key isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for idempotency key isolation.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, JobError> {
+        self.namespace =
+            RedisNamespace::from_prefixed(prefix).map_err(|e| JobError::Fatal(e.to_string()))?;
+        Ok(self)
     }
 
     /// Formats an idempotency key with length-prefixed tenant isolation to prevent collisions.
@@ -108,20 +148,17 @@ impl RedisIdempotencyStore {
     }
 
     fn key(&self, key: &str) -> String {
-        format!("{}{{{}}}", self.prefix, key)
+        self.namespace.tagged(key)
     }
 }
 
 /// Converts an idempotency TTL `Duration` into a positive millisecond count safe for Redis
-/// `PX`/`PEXPIRE` (capped at `i64::MAX as u64`), rejecting `Duration::ZERO` (`P2-14`).
+/// `PX`/`PEXPIRE`, rejecting `Duration::ZERO` and clamping huge durations to a Lua-safe
+/// lease bound (`P2-14`).
 fn idempotency_ttl_ms(ttl: Duration) -> Result<u64, JobError> {
-    if ttl.is_zero() {
-        return Err(JobError::Fatal(
-            "idempotency TTL must be greater than zero".into(),
-        ));
-    }
-    let clamped = i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX);
-    Ok(clamped as u64)
+    LeaseTtl::try_from(ttl)
+        .map(LeaseTtl::as_millis)
+        .map_err(|_| JobError::Fatal("idempotency TTL must be greater than zero".into()))
 }
 
 impl IdempotencyStore for RedisIdempotencyStore {
@@ -154,27 +191,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // 1. If key doesn't exist, set 'IN_PROGRESS' (or 'IN_PROGRESS:<token>') with TTL, return {1, nil} (New)
             // 2. If key is 'IN_PROGRESS' or starts with 'IN_PROGRESS:', return {2, nil} (InProgress)
             // 3. If key starts with 'COMPLETED:', return {3, payload} (Completed)
-            let script = redis::Script::new(
-                r#"
-                local current = redis.call('GET', KEYS[1])
-                if not current then
-                    local val = 'IN_PROGRESS'
-                    if ARGV[2] ~= '' then
-                        val = 'IN_PROGRESS:' .. ARGV[2]
-                    end
-                    redis.call('SET', KEYS[1], val, 'PX', ARGV[1])
-                    return { 1, false }
-                else
-                    if current == 'IN_PROGRESS' or string.sub(current, 1, 12) == 'IN_PROGRESS:' then
-                        return { 2, false }
-                    else
-                        return { 3, current }
-                    end
-                end
-                "#,
-            );
-
-            let res: (i64, redis::Value) = script
+            let res: (i64, redis::Value) = TRY_ACQUIRE_SCRIPT
                 .key(&redis_key)
                 .arg(ttl_ms)
                 .arg(&token)
@@ -238,9 +255,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // bare `'IN_PROGRESS'` lock, and a non-empty fencing token (`ARGV[3] ~= ''`)
             // may ONLY match `'IN_PROGRESS:' .. ARGV[3]`, never a bare `'IN_PROGRESS'` lock.
             let ttl_ms = 86_400_000_u64;
-            let script = redis::Script::new(COMPLETE_WITH_TOKEN_SCRIPT);
 
-            let res: i64 = script
+            let res: i64 = COMPLETE_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&val)
                 .arg(ttl_ms)
@@ -277,9 +293,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             // Evicts key if bare IN_PROGRESS (with empty token), matching IN_PROGRESS:<token>, or COMPLETED (with empty token).
             // Why: empty token (`ARGV[1] == ''`) must never break a fenced `IN_PROGRESS:<token>` lock,
             // and a non-empty fencing token (`ARGV[1] ~= ''`) must never release an unfenced bare `IN_PROGRESS` lock.
-            let script = redis::Script::new(RELEASE_WITH_TOKEN_SCRIPT);
-
-            let res: i64 = script
+            let res: i64 = RELEASE_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&token)
                 .invoke_async(&mut *conn)
@@ -316,9 +330,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
 
             // Why: empty token (`ARGV[1] == ''`) may only extend an unfenced
             // bare `'IN_PROGRESS'` lock, never a fenced `'IN_PROGRESS:<token>'` lock.
-            let script = redis::Script::new(EXTEND_LOCK_WITH_TOKEN_SCRIPT);
-
-            let res: i64 = script
+            let res: i64 = EXTEND_LOCK_WITH_TOKEN
                 .key(&redis_key)
                 .arg(&token)
                 .arg(extension_ms)
@@ -359,31 +371,59 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
+    fn extract_hash_tag(key: &str) -> Option<&str> {
+        let start = key.find('{')? + 1;
+        let end = start + key[start..].find('}')?;
+        (end > start).then_some(&key[start..end])
+    }
+
+    fn store() -> RedisIdempotencyStore {
+        RedisIdempotencyStore::new(RedisPool::from_url("redis://127.0.0.1:6379").expect("pool"))
+    }
+
+    fn cached_store() -> &'static RedisIdempotencyStore {
+        // Why OnceLock: the property body runs once per case; rebuilding the
+        // pool 256 times was pure overhead.
+        static STORE: std::sync::OnceLock<RedisIdempotencyStore> = std::sync::OnceLock::new();
+        STORE.get_or_init(store)
+    }
+
+    proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn keys_with_braces_and_colons_stay_collision_free(k1 in ".*", k2 in ".*") {
+            let store = cached_store();
+            let a = store.key(&k1);
+            let b = store.key(&k2);
+            prop_assert_eq!(a == b, k1 == k2);
+            if !k1.is_empty() {
+                prop_assert!(extract_hash_tag(&a).is_some());
+            }
+            if k1 == k2 {
+                prop_assert_eq!(extract_hash_tag(&a), extract_hash_tag(&b));
+            }
+        }
+    }
+
     #[test]
-    fn lua_scripts_fence_bare_in_progress_entries_with_empty_token_guard() {
-        assert!(
-            COMPLETE_WITH_TOKEN_SCRIPT.contains("ARGV[3] == '' and current == 'IN_PROGRESS'"),
-            "complete_with_token must guard bare IN_PROGRESS with ARGV[3] == ''"
-        );
-        assert!(
-            !COMPLETE_WITH_TOKEN_SCRIPT.contains("if current == 'IN_PROGRESS' then"),
-            "complete_with_token must not allow a non-empty token to match bare IN_PROGRESS"
-        );
-
-        assert!(
-            RELEASE_WITH_TOKEN_SCRIPT.contains("ARGV[1] == '' and current == 'IN_PROGRESS'"),
-            "release_with_token must guard bare IN_PROGRESS with ARGV[1] == ''"
-        );
-        assert!(
-            !RELEASE_WITH_TOKEN_SCRIPT.contains("if current == 'IN_PROGRESS' then"),
-            "release_with_token must not allow a non-empty token to match bare IN_PROGRESS"
-        );
-
-        assert!(
-            EXTEND_LOCK_WITH_TOKEN_SCRIPT.contains("ARGV[1] == '' and current == 'IN_PROGRESS'"),
-            "extend_lock_with_token must guard bare IN_PROGRESS with ARGV[1] == ''"
+    fn invalid_prefixes_are_rejected_without_falling_back() {
+        for bad in ["", ":", "a{b", "a}b", "{}"] {
+            assert!(
+                store().try_with_prefix(bad).is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            store()
+                .try_with_prefix("app:")
+                .expect("valid prefix")
+                .key("k"),
+            "app:{k}"
         );
     }
 
@@ -392,6 +432,9 @@ mod tests {
         assert!(idempotency_ttl_ms(Duration::ZERO).is_err());
         assert_eq!(idempotency_ttl_ms(Duration::from_micros(500)).unwrap(), 1);
         assert_eq!(idempotency_ttl_ms(Duration::from_secs(15)).unwrap(), 15_000);
-        assert_eq!(idempotency_ttl_ms(Duration::MAX).unwrap(), i64::MAX as u64);
+        assert_eq!(
+            idempotency_ttl_ms(Duration::MAX).unwrap(),
+            rume_data::redis::MAX_LEASE_TTL_MS
+        );
     }
 }

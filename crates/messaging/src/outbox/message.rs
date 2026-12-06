@@ -1,7 +1,6 @@
 //! Outbox message model and state representation.
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::events::Event;
 use crate::outbox::error::OutboxError;
@@ -84,7 +83,7 @@ impl OutboxMessage {
             serde_json::to_vec(event).map_err(|e| OutboxError::Serialization(e.to_string()))?;
 
         Ok(Self {
-            id: Uuid::new_v4().to_string(),
+            id: rume_foundation::id::uuid_v4().to_string(),
             event_type: E::TYPE.to_string(),
             payload,
             status: OutboxStatus::Pending,

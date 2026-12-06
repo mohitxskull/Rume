@@ -53,42 +53,45 @@ pub enum TenantRequirement {
 /// production-safe default.
 #[derive(Debug, Clone)]
 pub struct ServiceClientConfig {
-    /// Base URL of the target service (e.g. `http://orders:8080`).
-    pub base_url: String,
-    /// Identity asserted on every call (mTLS identity or service token subject).
-    pub service_identity: String,
-    /// Contract/API version sent in `x-api-version`.
-    pub api_version: String,
-    /// When set, calls must carry exactly this tenant ID.
-    pub expected_tenant: Option<String>,
-    /// Whether a tenant ID is mandatory.
-    pub tenant_requirement: TenantRequirement,
-    /// Overall timeout across all retry attempts.
-    pub timeout: Duration,
-    /// TCP/TLS connect timeout.
-    pub connect_timeout: Duration,
-    /// Retry policy (non-idempotent methods are not retried by default).
-    pub retry: RetryConfig,
-    /// Optional per-target circuit breaker settings.
-    pub circuit_breaker: Option<CircuitBreakerConfig>,
+    base_url: String,
+    service_identity: String,
+    api_version: String,
+    expected_tenant: Option<String>,
+    tenant_requirement: TenantRequirement,
+    timeout: Duration,
+    connect_timeout: Duration,
+    retry: RetryConfig,
+    circuit_breaker: Option<CircuitBreakerConfig>,
+    allow_private_networks: bool,
 }
 
 impl ServiceClientConfig {
-    /// Creates a config for `base_url` with `service_identity` and safe defaults.
-    pub fn new(base_url: impl Into<String>, service_identity: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into(),
-            service_identity: service_identity.into(),
-            ..Self::default()
+    /// Creates a validated config for `base_url` with `service_identity` and
+    /// production-safe defaults.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when `base_url` is not an
+    /// absolute `http(s)` URL with a host, or `service_identity` is empty or
+    /// not a valid header value.
+    pub fn try_new(
+        base_url: impl AsRef<str>,
+        service_identity: impl Into<String>,
+    ) -> Result<Self, ServiceClientError> {
+        let base_url = base_url.as_ref().trim().trim_end_matches('/').to_string();
+        let parsed = Url::parse(&base_url).map_err(|err| {
+            ServiceClientError::Config(format!("invalid base URL '{base_url}': {err}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(ServiceClientError::Config(format!(
+                "base URL '{base_url}' must be an absolute http(s) URL with a host"
+            )));
         }
-    }
-}
-
-impl Default for ServiceClientConfig {
-    fn default() -> Self {
-        Self {
-            base_url: String::new(),
-            service_identity: String::new(),
+        let service_identity = service_identity.into();
+        validate_header_value("service identity", &service_identity)
+            .map_err(|err| ServiceClientError::Config(err.to_string()))?;
+        Ok(Self {
+            base_url,
+            service_identity,
             api_version: DEFAULT_API_VERSION.to_string(),
             expected_tenant: None,
             tenant_requirement: TenantRequirement::Optional,
@@ -99,7 +102,151 @@ impl Default for ServiceClientConfig {
                 ..RetryConfig::default()
             },
             circuit_breaker: None,
+            allow_private_networks: false,
+        })
+    }
+
+    /// Base URL of the target service.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Identity asserted on every call.
+    pub fn service_identity(&self) -> &str {
+        &self.service_identity
+    }
+
+    /// Contract/API version sent in `x-api-version`.
+    pub fn api_version(&self) -> &str {
+        &self.api_version
+    }
+
+    /// Tenant the target service must match, if pinned.
+    pub fn expected_tenant(&self) -> Option<&str> {
+        self.expected_tenant.as_deref()
+    }
+
+    /// Whether a tenant ID is mandatory.
+    pub fn tenant_requirement(&self) -> TenantRequirement {
+        self.tenant_requirement
+    }
+
+    /// Overall timeout across all retry attempts.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// TCP/TLS connect timeout.
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// Retry policy.
+    pub fn retry(&self) -> &RetryConfig {
+        &self.retry
+    }
+
+    /// Optional per-target circuit breaker settings.
+    pub fn circuit_breaker(&self) -> Option<&CircuitBreakerConfig> {
+        self.circuit_breaker.as_ref()
+    }
+
+    /// Sets the contract/API version.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the value is empty or not
+    /// safe as an HTTP header value.
+    pub fn with_api_version(
+        mut self,
+        api_version: impl Into<String>,
+    ) -> Result<Self, ServiceClientError> {
+        let api_version = api_version.into();
+        validate_header_value("api version", &api_version)
+            .map_err(|err| ServiceClientError::Config(err.to_string()))?;
+        self.api_version = api_version;
+        Ok(self)
+    }
+
+    /// Pins the tenant the target service must match.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::InvalidTenant`] when the tenant is malformed.
+    pub fn with_expected_tenant(
+        mut self,
+        tenant: impl Into<String>,
+    ) -> Result<Self, ServiceClientError> {
+        let tenant = tenant.into();
+        validate_tenant(&tenant)?;
+        self.expected_tenant = Some(tenant);
+        Ok(self)
+    }
+
+    /// Sets whether a tenant ID is mandatory.
+    pub fn with_tenant_requirement(mut self, requirement: TenantRequirement) -> Self {
+        self.tenant_requirement = requirement;
+        self
+    }
+
+    /// Sets the overall timeout.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the timeout is zero.
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ServiceClientError> {
+        if timeout.is_zero() {
+            return Err(ServiceClientError::Config(
+                "timeout must be greater than zero".to_string(),
+            ));
         }
+        self.timeout = timeout;
+        Ok(self)
+    }
+
+    /// Sets the connect timeout.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when the timeout is zero.
+    pub fn with_connect_timeout(
+        mut self,
+        connect_timeout: Duration,
+    ) -> Result<Self, ServiceClientError> {
+        if connect_timeout.is_zero() {
+            return Err(ServiceClientError::Config(
+                "connect timeout must be greater than zero".to_string(),
+            ));
+        }
+        self.connect_timeout = connect_timeout;
+        Ok(self)
+    }
+
+    /// Sets the retry policy.
+    ///
+    /// # Errors
+    /// Returns [`ServiceClientError::Config`] when `max_attempts` is zero.
+    pub fn with_retry(mut self, retry: RetryConfig) -> Result<Self, ServiceClientError> {
+        if retry.max_attempts == 0 {
+            return Err(ServiceClientError::Config(
+                "retry max_attempts must be at least 1".to_string(),
+            ));
+        }
+        self.retry = retry;
+        Ok(self)
+    }
+
+    /// Sets the circuit breaker configuration.
+    pub fn with_circuit_breaker(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = Some(circuit_breaker);
+        self
+    }
+
+    /// Allows calls to private, loopback, and link-local targets (internal meshes, tests).
+    pub fn with_private_networks(mut self) -> Self {
+        self.allow_private_networks = true;
+        self
+    }
+
+    /// Whether private-network targets are allowed.
+    pub fn allows_private_networks(&self) -> bool {
+        self.allow_private_networks
     }
 }
 
@@ -429,6 +576,9 @@ impl ServiceHttpClient {
             .connect_timeout(config.connect_timeout)
             .attempt_timeout(config.timeout)
             .total_timeout(config.timeout);
+        if config.allow_private_networks {
+            builder = builder.allow_private_networks();
+        }
         if let Some(breaker) = &circuit_breaker {
             builder = builder.circuit_breaker(Arc::clone(breaker));
         }
@@ -677,36 +827,35 @@ mod tests {
 
     #[test]
     fn config_validation_fails_closed() {
-        let err = ServiceHttpClient::new(ServiceClientConfig::new("not a url", "svc"))
-            .expect_err("invalid url");
+        for (url, identity) in [
+            ("not a url", "svc"),
+            ("ftp://example.com", "svc"),
+            ("http://example.com", ""),
+        ] {
+            let err = ServiceClientConfig::try_new(url, identity).expect_err("invalid config");
+            assert!(matches!(err, ServiceClientError::Config(_)));
+        }
+
+        let err = ServiceClientConfig::try_new("http://example.com", "svc")
+            .expect("config")
+            .with_timeout(Duration::ZERO)
+            .expect_err("zero timeout");
         assert!(matches!(err, ServiceClientError::Config(_)));
 
-        let err = ServiceHttpClient::new(ServiceClientConfig::new("ftp://example.com", "svc"))
-            .expect_err("invalid scheme");
-        assert!(matches!(err, ServiceClientError::Config(_)));
-
-        let err = ServiceHttpClient::new(ServiceClientConfig::new("http://example.com", ""))
-            .expect_err("empty identity");
-        assert!(matches!(err, ServiceClientError::Config(_)));
-
-        let mut config = ServiceClientConfig::new("http://example.com", "svc");
-        config.timeout = Duration::ZERO;
-        let err = ServiceHttpClient::new(config).expect_err("zero timeout");
-        assert!(matches!(err, ServiceClientError::Config(_)));
-
-        let mut config = ServiceClientConfig::new("http://example.com", "svc");
-        config.expected_tenant = Some(String::new());
-        let err = ServiceHttpClient::new(config).expect_err("empty tenant");
+        let err = ServiceClientConfig::try_new("http://example.com", "svc")
+            .expect("config")
+            .with_expected_tenant("")
+            .expect_err("empty tenant");
         assert!(matches!(err, ServiceClientError::InvalidTenant(_)));
     }
 
     #[test]
     fn tenant_validation_fails_closed() {
-        let config = ServiceClientConfig {
-            expected_tenant: Some("acme".to_string()),
-            tenant_requirement: TenantRequirement::Required,
-            ..ServiceClientConfig::new("http://example.com", "svc")
-        };
+        let config = ServiceClientConfig::try_new("http://example.com", "svc")
+            .expect("config")
+            .with_expected_tenant("acme")
+            .expect("tenant")
+            .with_tenant_requirement(TenantRequirement::Required);
 
         let err = ServiceCallContext::new()
             .validate(&config)
@@ -734,13 +883,14 @@ mod tests {
     #[tokio::test]
     async fn http_client_propagates_context_and_maps_errors() {
         let peer = TestPeer::spawn().await;
-        let client = ServiceHttpClient::new(ServiceClientConfig {
-            base_url: peer.base_url.clone(),
-            service_identity: "orders-service".to_string(),
-            expected_tenant: Some("acme".to_string()),
-            tenant_requirement: TenantRequirement::Required,
-            ..ServiceClientConfig::default()
-        })
+        let client = ServiceHttpClient::new(
+            ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
+                .expect("config")
+                .with_private_networks()
+                .with_expected_tenant("acme")
+                .expect("tenant")
+                .with_tenant_requirement(TenantRequirement::Required),
+        )
         .expect("build client");
 
         let trace = TraceContext::generate();
@@ -809,12 +959,13 @@ mod tests {
     #[tokio::test]
     async fn tenant_mismatch_is_rejected_before_network_io() {
         let peer = TestPeer::spawn().await;
-        let client = ServiceHttpClient::new(ServiceClientConfig {
-            base_url: peer.base_url.clone(),
-            service_identity: "orders-service".to_string(),
-            expected_tenant: Some("other".to_string()),
-            ..ServiceClientConfig::default()
-        })
+        let client = ServiceHttpClient::new(
+            ServiceClientConfig::try_new(peer.base_url.clone(), "orders-service")
+                .expect("config")
+                .with_private_networks()
+                .with_expected_tenant("other")
+                .expect("tenant"),
+        )
         .expect("build client");
 
         let err = client
@@ -829,8 +980,10 @@ mod tests {
 
     #[tokio::test]
     async fn path_must_not_override_host() {
-        let client = ServiceHttpClient::new(ServiceClientConfig::new("http://example.com", "svc"))
-            .expect("build client");
+        let client = ServiceHttpClient::new(
+            ServiceClientConfig::try_new("http://example.com", "svc").expect("config"),
+        )
+        .expect("build client");
         let err = client
             .get::<Echo>("//evil.example/steal", &ServiceCallContext::new())
             .await

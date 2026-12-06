@@ -100,8 +100,13 @@ impl<B: DatabaseBackend> DatabasePool<B> {
         if !self.config.auto_migrate {
             return Ok(None);
         }
-        let migrator =
-            crate::persistence::migration::Migrator::new().with_rume_core(self.backend.dialect());
+        let migrator = crate::persistence::migration::Migrator::new()
+            .add_migrations(crate::persistence::migration::core_migrations(
+                self.backend.dialect(),
+            ))
+            .add_migrations(crate::persistence::migration::audit_migrations(
+                self.backend.dialect(),
+            ));
         self.apply_auto_migrations(&migrator).await
     }
 
@@ -391,6 +396,8 @@ impl<B: DatabaseBackend> DatabasePool<B> {
     pub async fn close_and_drain(&self, timeout: Duration) -> bool {
         self.is_closed.store(true, Ordering::SeqCst);
         self.semaphore.close();
+        // Why: the drain loop and final close use `tokio::time::sleep`/`timeout`, so the
+        // deadline stays on `tokio::time::Instant` rather than the injectable `Clock`.
         let start = tokio::time::Instant::now();
         while self.active_connections.load(Ordering::SeqCst) > 0
             || self.in_flight_transactions.load(Ordering::SeqCst) > 0

@@ -29,6 +29,7 @@ pub use backend::{
 };
 pub use builder::{
     BuiltQuery, DynamicDelete, DynamicInsert, DynamicSelect, DynamicUpdate, SqlDialect,
+    expand_in_placeholders,
 };
 pub use config::DatabaseConfig;
 pub use conventions::{

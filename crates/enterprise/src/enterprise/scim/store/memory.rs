@@ -105,7 +105,7 @@ impl ScimStore for InMemoryScimStore {
                 });
             }
             if user.id.is_empty() {
-                user.id = uuid::Uuid::new_v4().to_string();
+                user.id = rume_foundation::id::uuid_v4().to_string();
             }
             if inner.users.contains_key(&user.id) {
                 return Err(ScimStoreError::Conflict {
@@ -345,7 +345,7 @@ impl ScimStore for InMemoryScimStore {
                 });
             }
             if group.id.is_empty() {
-                group.id = uuid::Uuid::new_v4().to_string();
+                group.id = rume_foundation::id::uuid_v4().to_string();
             }
             if inner.groups.contains_key(&group.id) {
                 return Err(ScimStoreError::Conflict {

@@ -55,10 +55,14 @@ pub use crate::routing::{
     HealthStatus, Matcher, RouteGroup, RouteInfo, RouteRegistry, RouteSpec, Router,
     VersionHeaderLayer,
 };
-#[cfg(feature = "redis")]
+#[cfg(all(feature = "workflow", feature = "redis"))]
 pub use crate::saga::RedisSagaStore;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+#[cfg(all(
+    feature = "workflow",
+    any(feature = "sqlite", feature = "postgres", feature = "mysql")
+))]
 pub use crate::saga::SqlSagaStore;
+#[cfg(feature = "workflow")]
 pub use crate::saga::{InMemorySagaStore, Saga, SagaStore};
 #[cfg(feature = "scim")]
 pub use crate::scim::{ScimBearerAuthLayer, scim_routes};

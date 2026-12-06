@@ -19,6 +19,9 @@ use rume::util::whitespace::condense_whitespace;
 use std::time::Duration;
 
 proptest! {
+    // Security-relevant parsers get more than the default 256 cases.
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
     // -------------------------------------------------------------------------
     // 1. W3C TraceContext Invariants & Fuzzing
     // -------------------------------------------------------------------------
@@ -127,13 +130,22 @@ proptest! {
     }
 
     #[test]
-    fn condense_whitespace_eliminates_adjacent_spaces(
+    fn condense_whitespace_eliminates_adjacent_whitespace_without_losing_words(
         s in "\\PC*",
     ) {
         let condensed = condense_whitespace(&s);
-        prop_assert!(!condensed.contains("  "), "condensed string contains double spaces: '{condensed}'");
-        prop_assert!(!condensed.contains(" \t"), "condensed string contains space-tab");
-        prop_assert!(!condensed.contains("\t "), "condensed string contains tab-space");
+        // Independent oracle: no two adjacent whitespace characters survive, and
+        // the word sequence is unchanged.
+        prop_assert!(
+            condensed
+                .chars()
+                .zip(condensed.chars().skip(1))
+                .all(|(a, b)| !(a.is_whitespace() && b.is_whitespace())),
+            "condensed string keeps adjacent whitespace: '{condensed}'"
+        );
+        let before: Vec<&str> = s.split_whitespace().collect();
+        let after: Vec<&str> = condensed.split_whitespace().collect();
+        prop_assert_eq!(before, after);
     }
 
     // -------------------------------------------------------------------------
@@ -146,7 +158,21 @@ proptest! {
     }
 
     #[test]
-    fn parse_bytes_roundtrips_formatted_bytes(n in 0u64..100_000_000_000_000u64) {
+    fn parse_bytes_roundtrips_formatted_bytes(
+        n in prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(999u64),
+            Just(1000u64),
+            Just(1023u64),
+            Just(1024u64),
+            // Small-unit-biased ranges so B/KB/MB are not starved by TB draws.
+            0u64..2048u64,
+            0u64..1_048_576u64,
+            0u64..1_073_741_824u64,
+            0u64..100_000_000_000_000u64,
+        ],
+    ) {
         let formatted = format_bytes(n);
         let parsed = parse_bytes(&formatted);
         prop_assert!(parsed.is_ok(), "failed to parse formatted bytes '{formatted}' for {n}");
@@ -168,7 +194,19 @@ proptest! {
 
     #[test]
     fn parse_duration_roundtrips_formatted_duration(
-        millis in 0u64..3_600_000_u64,
+        millis in prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(999u64),
+            Just(1000u64),
+            Just(59_999u64),
+            Just(3_600_000u64),
+            // Sub-second / minute / hour boundaries, not just uniform millis.
+            0u64..1000u64,
+            0u64..60_000u64,
+            0u64..3_600_000u64,
+            0u64..86_400_000u64,
+        ],
     ) {
         let dur = Duration::from_millis(millis);
         let formatted = format_duration(dur);
@@ -192,6 +230,15 @@ proptest! {
         s in "[a-zA-Z0-9 _-]{3,64}",
     ) {
         let sl = slug(&s);
+        // Independent structural oracle (does not reuse Matcher::Slug itself).
+        prop_assert!(
+            sl.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "slug '{sl}' from '{s}' has characters outside [a-z0-9-]"
+        );
+        prop_assert!(!sl.starts_with('-'), "slug '{sl}' starts with '-'");
+        prop_assert!(!sl.ends_with('-'), "slug '{sl}' ends with '-'");
+        prop_assert!(!sl.contains("--"), "slug '{sl}' contains '--'");
         if sl.len() >= 3 {
             let validation = Matcher::Slug.validate(&sl);
             prop_assert!(validation.is_ok(), "slug '{sl}' from '{s}' failed Matcher::Slug: {:?}", validation.err());
@@ -208,6 +255,9 @@ proptest! {
         prop_assert!(!sc.contains(' '));
         prop_assert!(!kc.contains(' '));
         prop_assert!(!kc.contains('_'));
+        // Converting an already-converted value must be a fixed point.
+        prop_assert_eq!(snake_case(&sc), sc);
+        prop_assert_eq!(kebab_case(&kc), kc);
         let _ = cc;
         let _ = pc;
     }

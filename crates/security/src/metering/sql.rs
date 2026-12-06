@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue};
-use rume_data::sql;
+use crate::sql;
+use rume_data::persistence::migration::{Migration, Migrator};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, SqlDialect};
 
 use super::meter::{
     BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord, current_epoch_secs,
@@ -13,26 +14,29 @@ const CURRENT_WINDOW: &str = "current";
 const CURRENT_PERIOD_START: &str = "1970-01-01T00:00:00Z";
 const MYSQL_CURRENT_PERIOD_START: &str = "1970-01-01 00:00:00";
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
+/// Migration identifier for the usage metering tables.
+pub const USAGE_METERING_MIGRATION_ID: &str = "20261204_104_rume_usage_metering";
+
+/// Returns the usage-metering schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        USAGE_METERING_MIGRATION_ID,
+        "Initialize Rume usage metering tables",
+        dialect.select(
+            sql::PG_USAGE_METERING_SCHEMA,
+            sql::MYSQL_USAGE_METERING_SCHEMA,
+            sql::SQLITE_USAGE_METERING_SCHEMA,
+        ),
+    )]
 }
 
-fn period_start_for_dialect(dialect: &str) -> &'static str {
+fn period_start_for_dialect(dialect: SqlDialect) -> &'static str {
     // Why: MySQL 8.0+ strict mode rejects RFC 3339 `T`/`Z` literals in `DATETIME(6)`
     // columns (`RC-15`), so MySQL receives `"YYYY-MM-DD HH:MM:SS"` while Postgres/SQLite
     // keep the ISO-8601 UTC timestamp.
     match dialect {
-        "mysql" => MYSQL_CURRENT_PERIOD_START,
-        _ => CURRENT_PERIOD_START,
+        SqlDialect::MySql => MYSQL_CURRENT_PERIOD_START,
+        SqlDialect::Postgres | SqlDialect::Sqlite => CURRENT_PERIOD_START,
     }
 }
 
@@ -58,19 +62,14 @@ impl<B: DatabaseBackend> SqlUsageMeter<B> {
         Self { backend }
     }
 
-    /// Ensures the `rume_usage_counters` schema exists on the underlying backend.
-    pub async fn ensure_schema(&self) -> Result<(), MeteringError> {
-        let ddl = select_sql(
-            self.backend.dialect(),
-            sql::PG_USAGE_METERING_SCHEMA,
-            sql::MYSQL_USAGE_METERING_SCHEMA,
-            sql::SQLITE_USAGE_METERING_SCHEMA,
-        );
-        self.backend
-            .execute(ddl)
+    /// Runs the usage-metering migrations and returns a meter over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, MeteringError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(backend.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| MeteringError::Store(e.to_string()))
+            .map_err(|e| MeteringError::Store(e.to_string()))?;
+        Ok(Self::new(backend))
     }
 }
 
@@ -89,8 +88,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 MeteringError::Store(format!("usage quantity exceeds i64::MAX: {e}"))
             })?;
             let id = counter_id(tenant_id, metric);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_USAGE_METERING_INCREMENT,
                 sql::MYSQL_USAGE_METERING_INCREMENT,
                 sql::SQLITE_USAGE_METERING_INCREMENT,
@@ -118,8 +116,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
     ) -> BoxFuture<'a, Result<u64, MeteringError>> {
         Box::pin(async move {
             let id = counter_id(tenant_id, metric);
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_USAGE_METERING_GET,
                 sql::MYSQL_USAGE_METERING_GET,
                 sql::SQLITE_USAGE_METERING_GET,
@@ -148,7 +145,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
         Box::pin(async move {
             const BATCH_CLAIM_LEASE_MS: i64 = 60_000;
             let dialect = self.backend.dialect();
-            let claim_token = uuid::Uuid::new_v4().to_string();
+            let claim_token = rume_foundation::id::uuid_v4().to_string();
 
             // Phase 1 (short DB transaction — ZERO network I/O):
             // Why: decoupling DB locks from `BillingSink` network I/O prevents a slow
@@ -164,8 +161,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
 
             let mut batches_to_export: Vec<(String, Vec<UsageRecord>)> = Vec::new();
 
-            let pending_stmt = select_sql(
-                dialect,
+            let pending_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
                 sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
                 sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
@@ -177,8 +173,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                     return Err(MeteringError::Store(e.to_string()));
                 }
             };
-            let claim_stmt = select_sql(
-                dialect,
+            let claim_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_CLAIM,
                 sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
                 sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
@@ -224,8 +219,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 batches_to_export.push((batch_id, records));
             }
 
-            let list_stmt = select_sql(
-                dialect,
+            let list_stmt = dialect.select(
                 sql::PG_USAGE_METERING_LIST_NONZERO,
                 sql::MYSQL_USAGE_METERING_LIST_NONZERO,
                 sql::SQLITE_USAGE_METERING_LIST_NONZERO,
@@ -280,8 +274,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 }
 
                 if !ids_and_records.is_empty() {
-                    let dec_stmt = select_sql(
-                        dialect,
+                    let dec_stmt = dialect.select(
                         sql::PG_USAGE_METERING_DECREMENT,
                         sql::MYSQL_USAGE_METERING_DECREMENT,
                         sql::SQLITE_USAGE_METERING_DECREMENT,
@@ -307,9 +300,8 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                             return Err(MeteringError::Store(err.to_string()));
                         }
                     };
-                    let batch_id = uuid::Uuid::new_v4().to_string();
-                    let insert_batch_stmt = select_sql(
-                        dialect,
+                    let batch_id = rume_foundation::id::uuid_v4().to_string();
+                    let insert_batch_stmt = dialect.select(
                         sql::PG_USAGE_METERING_BATCH_INSERT,
                         sql::MYSQL_USAGE_METERING_BATCH_INSERT,
                         sql::SQLITE_USAGE_METERING_BATCH_INSERT,
@@ -342,14 +334,12 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             }
 
             // Phase 2 (OUTSIDE any DB transaction): export each claimed batch to `sink`.
-            let mark_exported_stmt = select_sql(
-                dialect,
+            let mark_exported_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
                 sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
                 sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
             );
-            let release_claim_stmt = select_sql(
-                dialect,
+            let release_claim_stmt = dialect.select(
                 sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
                 sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
                 sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
@@ -447,9 +437,18 @@ mod tests {
             sql::MYSQL_FEATURE_FLAGS_SCHEMA.contains("VARCHAR(128)"),
             "MySQL feature_flags_schema.sql must use VARCHAR(128) for tenant_id"
         );
-        assert_eq!(period_start_for_dialect("mysql"), "1970-01-01 00:00:00");
-        assert_eq!(period_start_for_dialect("postgres"), "1970-01-01T00:00:00Z");
-        assert_eq!(period_start_for_dialect("sqlite"), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::MySql),
+            "1970-01-01 00:00:00"
+        );
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::Postgres),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            period_start_for_dialect(SqlDialect::Sqlite),
+            "1970-01-01T00:00:00Z"
+        );
     }
 
     #[test]
@@ -520,16 +519,15 @@ mod tests {
             }
         }
 
-        let db_path = std::env::temp_dir().join(format!(
-            "rume-metering-rc12-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let db_dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = db_dir.path().join("metering.sqlite");
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
-        let meter_a = SqlUsageMeter::new(Arc::clone(&backend));
+        let meter_a = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
         let meter_b = SqlUsageMeter::new(Arc::clone(&backend));
-        meter_a.ensure_schema().await.expect("ensure_schema");
 
         // Record initial usage.
         meter_a
@@ -616,14 +614,12 @@ mod tests {
         assert_eq!(meter_a.flush(sink.as_ref()).await.unwrap(), 0);
 
         backend.close().await;
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[tokio::test]
     async fn slow_billing_sink_does_not_block_concurrent_record_usage() {
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         use rume_data::persistence::{DatabaseConfig, SqliteBackend};
@@ -631,7 +627,8 @@ mod tests {
 
         struct SlowSignalingSink {
             started: Arc<Notify>,
-            delay: Duration,
+            release: Arc<Notify>,
+            holding: Arc<AtomicBool>,
             exported: Mutex<Vec<UsageRecord>>,
         }
 
@@ -642,31 +639,38 @@ mod tests {
             ) -> BoxFuture<'a, Result<(), MeteringError>> {
                 let records = records.to_vec();
                 let started = Arc::clone(&self.started);
-                let delay = self.delay;
+                let release = Arc::clone(&self.release);
+                let holding = Arc::clone(&self.holding);
                 Box::pin(async move {
-                    started.notify_waiters();
-                    tokio::time::sleep(delay).await;
+                    started.notify_one();
+                    // Hold the RPC open until the test releases it, so a
+                    // blocking `record_usage` cannot quietly finish in time.
+                    while holding.load(Ordering::SeqCst) {
+                        release.notified().await;
+                    }
                     self.exported.lock().unwrap().extend(records);
                     Ok(())
                 })
             }
         }
 
-        let db_path = std::env::temp_dir().join(format!(
-            "rume-metering-rc04-{}.sqlite",
-            uuid::Uuid::new_v4()
-        ));
+        let db_dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = db_dir.path().join("metering.sqlite");
         let cfg = DatabaseConfig::new(db_path.to_string_lossy().as_ref()).with_max_connections(4);
         let backend = Arc::new(SqliteBackend::new(&cfg).await.expect("open sqlite"));
 
-        let meter = SqlUsageMeter::new(Arc::clone(&backend));
-        meter.ensure_schema().await.expect("ensure_schema");
+        let meter = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
         meter.record_usage("t1", "api", 5).await.expect("seed 5");
 
         let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let holding = Arc::new(AtomicBool::new(true));
         let sink = Arc::new(SlowSignalingSink {
             started: Arc::clone(&started),
-            delay: Duration::from_millis(300),
+            release: Arc::clone(&release),
+            holding: Arc::clone(&holding),
             exported: Mutex::new(Vec::new()),
         });
 
@@ -674,16 +678,19 @@ mod tests {
         let flush_sink = Arc::clone(&sink);
         let flush_task = tokio::spawn(async move { flush_meter.flush(flush_sink.as_ref()).await });
 
-        // Wait until `flush` is actively awaiting the 300ms BillingSink RPC.
+        // Wait until `flush` is actively awaiting the BillingSink RPC.
         started.notified().await;
 
-        // `record_usage` must complete while `flush` is awaiting the slow sink
-        // without deadlocking or blocking on the sink RPC.
-        meter
-            .record_usage("t1", "api", 1)
+        // `record_usage` must complete while `flush` is still held open. The
+        // timeout keeps a regression from hanging the suite, and the sink is
+        // only released afterwards, so a blocking implementation times out.
+        tokio::time::timeout(Duration::from_secs(5), meter.record_usage("t1", "api", 1))
             .await
+            .expect("record_usage must not block on the billing sink")
             .expect("record_usage during slow flush");
 
+        holding.store(false, Ordering::SeqCst);
+        release.notify_one();
         flush_task.await.unwrap().expect("slow flush completes");
         // Final flush exports the concurrent +1.
         meter.flush(sink.as_ref()).await.expect("drain +1");
@@ -697,9 +704,6 @@ mod tests {
         assert_eq!(total, 6);
 
         backend.close().await;
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[tokio::test]
@@ -711,8 +715,9 @@ mod tests {
                 .await
                 .expect("open sqlite memory"),
         );
-        let meter = SqlUsageMeter::new(Arc::clone(&backend));
-        meter.ensure_schema().await.expect("ensure_schema");
+        let _meter = SqlUsageMeter::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
 
         // Worker A inserts a staged batch with `tok-a`.
         backend

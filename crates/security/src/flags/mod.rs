@@ -64,15 +64,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sql_feature_flags_roundtrip_on_sqlite() {
         use rume_data::persistence::SqliteBackend;
         use std::sync::Arc;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let store = SqlFeatureFlags::new(backend);
-        store.ensure_schema().await.unwrap();
+        let store = SqlFeatureFlags::from_migrated(backend).await.unwrap();
 
         let global = FeatureFlag::new("dark_mode", true)
             .with_rollout(0)

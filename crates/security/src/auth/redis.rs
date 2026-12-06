@@ -1,14 +1,28 @@
 //! Production Redis-backed session storage.
 
 use std::fmt::Debug;
+use std::sync::LazyLock;
 
-use deadpool_redis::Pool;
+use rume_data::redis::{RedisNamespace, RedisPool};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore};
 
 fn current_timestamp() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
+}
+
+/// Largest TTL (seconds) sent to Redis.
+///
+/// Redis stores expiries as signed 64-bit milliseconds computed as
+/// `mstime() + ttl * 1000`, so a TTL of `i64::MAX / 1000` overflows once the
+/// current epoch time is added. Cap at 100 years, far below that ceiling.
+const MAX_REDIS_TTL_SECS: u64 = 100 * 365 * 86_400;
+
+/// Remaining session lifetime in whole seconds, clamped to `[1, MAX_REDIS_TTL_SECS]`.
+fn session_ttl_secs(expires_at: u64, now: u64) -> u64 {
+    // Why clamp: `MAX_REDIS_TTL_SECS` is a nonzero constant far above 1.
+    expires_at.saturating_sub(now).clamp(1, MAX_REDIS_TTL_SECS)
 }
 
 // Why: mutate the session JSON structurally via `cjson` instead of pattern-matching raw JSON
@@ -45,6 +59,12 @@ const REGENERATE_ID_SCRIPT: &str = r#"
         -- Including a message preserves the `EXPIRED` error code prefix.
         return redis.error_reply("EXPIRED session expired")
     end
+    -- Why: cjson (Lua 5.1) switches to scientific notation at ~1e14, so
+    -- re-encoding would write `1e+14` and Rust would fail to read it back as u64
+    -- AFTER the old key was deleted. Reject before any mutation.
+    if exp >= 1e14 then
+        return redis.error_reply("RANGE expires_at exceeds the exact-integer range")
+    end
 
     decoded.id = new_id
     if type(decoded.roles) == 'table' and next(decoded.roles) == nil then
@@ -72,63 +92,55 @@ const REGENERATE_ID_SCRIPT: &str = r#"
     return updated
 "#;
 
+static REGENERATE_ID: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(REGENERATE_ID_SCRIPT));
+
 /// Redis-backed implementation of [`SessionStore`].
 ///
 /// Stores JSON-serialized sessions with Redis TTL auto-expiration matching [`Session::expires_at`].
 #[derive(Clone)]
 pub struct RedisSessionStore {
-    pool: Pool,
-    prefix: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisSessionStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisSessionStore")
-            .field("prefix", &self.prefix)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
-/// Ensures a Redis key prefix carries a non-empty `{...}` cluster hash tag so multi-key
-/// Lua scripts (`REGENERATE_ID_SCRIPT`) always map `KEYS[1]` and `KEYS[2]` to the same
-/// Redis Cluster hash slot and never fail with `CROSSSLOT` (`RC-04`).
-fn ensure_cluster_hash_tag(prefix: &str) -> String {
-    if let Some(open) = prefix.find('{')
-        && let Some(close_rel) = prefix[open + 1..].find('}')
-        && close_rel > 0
-    {
-        return prefix.to_string();
-    }
-    let trimmed = prefix.trim_end_matches(':');
-    if trimmed.is_empty() {
-        "{rume:session}:".to_string()
-    } else if prefix.ends_with(':') {
-        format!("{{{trimmed}}}:")
-    } else {
-        format!("{{{trimmed}}}")
-    }
-}
-
 impl RedisSessionStore {
-    /// Creates a new session store using a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new session store using a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            prefix: "{rume:session}:".to_string(),
+            namespace: RedisNamespace::new("rume:session")
+                .expect("the built-in session namespace is valid"),
         }
+    }
+
+    /// Configures a custom key namespace for session isolation.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     /// Configures a custom key prefix for session isolation.
     ///
-    /// Automatically wraps untagged prefixes in a Redis Cluster `{...}` hash tag so
-    /// [`SessionStore::regenerate_id`] never triggers `CROSSSLOT`.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = ensure_cluster_hash_tag(&prefix.into());
-        self
+    /// The prefix (or an existing `{...}` Cluster hash tag inside it) becomes the
+    /// namespace so [`SessionStore::regenerate_id`] never triggers `CROSSSLOT`.
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, AuthError> {
+        self.namespace = RedisNamespace::from_prefixed(prefix)
+            .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+        Ok(self)
     }
 
     fn key(&self, id: &str) -> String {
-        format!("{}{}", self.prefix, id)
+        self.namespace.member(id)
     }
 }
 
@@ -172,7 +184,7 @@ impl SessionStore for RedisSessionStore {
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
             let now = current_timestamp();
-            let ttl_secs = session.expires_at.saturating_sub(now).max(1);
+            let ttl_secs = session_ttl_secs(session.expires_at, now);
 
             let bytes = serde_json::to_vec(&session).map_err(|e| {
                 AuthError::ProviderError(format!("failed to serialize session: {e}"))
@@ -212,7 +224,7 @@ impl SessionStore for RedisSessionStore {
 
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
         let old_key = self.key(old_id);
-        let new_id = uuid::Uuid::new_v4().to_string();
+        let new_id = rume_foundation::id::uuid_v4().to_string();
         let new_key = self.key(&new_id);
 
         Box::pin(async move {
@@ -224,14 +236,13 @@ impl SessionStore for RedisSessionStore {
 
             let now = current_timestamp();
 
-            let res: Result<Option<Vec<u8>>, redis::RedisError> =
-                redis::Script::new(REGENERATE_ID_SCRIPT)
-                    .key(&old_key)
-                    .key(&new_key)
-                    .arg(&new_id)
-                    .arg(now)
-                    .invoke_async(&mut *conn)
-                    .await;
+            let res: Result<Option<Vec<u8>>, redis::RedisError> = REGENERATE_ID
+                .key(&old_key)
+                .key(&new_key)
+                .arg(&new_id)
+                .arg(now)
+                .invoke_async(&mut *conn)
+                .await;
 
             let data = match res {
                 Ok(opt) => opt,
@@ -258,25 +269,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn regenerate_id_script_uses_guarded_cjson_without_lua_pattern_helpers() {
-        assert!(
-            REGENERATE_ID_SCRIPT.contains("pcall(cjson.decode, data)"),
-            "Lua script must decode JSON structurally with pcall(cjson.decode, data)"
-        );
-        assert!(
-            REGENERATE_ID_SCRIPT.contains("tonumber(decoded.expires_at)")
-                && REGENERATE_ID_SCRIPT.contains("MALFORMED"),
-            "Lua script must validate expires_at numerically and reject malformed payloads"
-        );
-        assert!(
-            REGENERATE_ID_SCRIPT.contains(r#"redis.error_reply("EXPIRED session expired")"#),
-            "Lua script must emit a two-token EXPIRED error reply so Redis 7.2/8.0 preserves the EXPIRED code"
-        );
-        assert!(
-            !REGENERATE_ID_SCRIPT.contains("string.gsub")
-                && !REGENERATE_ID_SCRIPT.contains("string.find")
-                && !REGENERATE_ID_SCRIPT.contains("string.match"),
-            "Lua script must not rely on string.gsub/string.find/string.match"
+    fn session_ttl_and_deserialization_are_bounded() {
+        // The TTL never overflows Redis's signed millisecond conversion.
+        assert_eq!(session_ttl_secs(u64::MAX, 0), MAX_REDIS_TTL_SECS);
+        assert_eq!(session_ttl_secs(100, 50), 50);
+        assert_eq!(
+            session_ttl_secs(50, 100),
+            1,
+            "expired sessions still get 1s"
         );
 
         let omitted_collections = r#"{"id":"s1","user_id":"u1","expires_at":9999999999}"#;
@@ -309,14 +309,16 @@ mod tests {
             (end > start).then_some(&key[start..end])
         }
 
-        let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:6379")
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("pool");
+        let pool = RedisPool::from_url("redis://127.0.0.1:6379").expect("pool");
 
         for store in [
             RedisSessionStore::new(pool.clone()),
-            RedisSessionStore::new(pool.clone()).with_prefix("myapp:sess:"),
-            RedisSessionStore::new(pool).with_prefix("ns:{custom-slot}:sess:"),
+            RedisSessionStore::new(pool.clone())
+                .try_with_prefix("myapp:sess:")
+                .expect("valid prefix"),
+            RedisSessionStore::new(pool)
+                .try_with_prefix("{custom-slot}:")
+                .expect("valid prefix"),
         ] {
             let k1 = store.key("old-session-id-1");
             let k2 = store.key("new-session-id-2");

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Method, Request, Response};
+use rume_foundation::ssrf::SsrfSafeDnsResolver;
 use thiserror::Error;
 
 use crate::resilience::circuit_breaker::{CircuitBreaker, TrialPermit};
@@ -37,6 +38,20 @@ pub enum OutboundHttpError {
     /// Service discovery failed to resolve any endpoints.
     #[error("service discovery error: {0}")]
     Discovery(String),
+    /// Internal retry state was inconsistent.
+    ///
+    /// This is defensive: the retry loop only continues after re-arming the
+    /// pending request, so it should be unreachable.
+    #[error("outbound http retry state error")]
+    RetryState,
+    /// Request target rejected by SSRF validation.
+    #[error("forbidden outbound host '{host}': {reason}")]
+    ForbiddenHost {
+        /// Rejected host.
+        host: String,
+        /// Why the host was rejected.
+        reason: String,
+    },
 }
 
 /// Retry configuration for [`RumeClient`] with exponential backoff and full jitter.
@@ -63,6 +78,28 @@ impl Default for RetryConfig {
     }
 }
 
+/// `reqwest` glue around the shared [`SsrfSafeDnsResolver`].
+///
+/// Why: the resolver logic lives once in `rume-foundation::ssrf`; this local
+/// newtype exists only because `reqwest::dns::Resolve` is a foreign trait and
+/// the orphan rule requires a type local to this crate.
+#[derive(Debug)]
+struct ReqwestSsrfResolver;
+
+impl reqwest::dns::Resolve for ReqwestSsrfResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = SsrfSafeDnsResolver
+                .resolve(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Builder for [`RumeClient`].
 #[derive(Debug, Default)]
 pub struct RumeClientBuilder {
@@ -74,6 +111,8 @@ pub struct RumeClientBuilder {
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
     redirect_policy: Option<reqwest::redirect::Policy>,
+    max_redirects: Option<usize>,
+    allow_private_networks: bool,
 }
 
 impl RumeClientBuilder {
@@ -85,10 +124,21 @@ impl RumeClientBuilder {
     /// Uses a pre-configured `reqwest::Client`.
     ///
     /// Passing a pre-built `reqwest::Client` overrides any [`Self::connect_timeout`],
-    /// [`Self::request_timeout`], and [`Self::redirect_policy`] settings configured on this
-    /// builder (a `tracing::warn!` is emitted at [`Self::build`] time if both are set).
+    /// [`Self::request_timeout`], [`Self::redirect_policy`], and SSRF DNS pinning configured
+    /// on this builder (a `tracing::warn!` is emitted at [`Self::build`] time if both are set).
+    /// The supplied client is responsible for its own DNS/SSRF policy.
     pub fn client(mut self, client: reqwest::Client) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Allows requests to private, loopback, and link-local network targets.
+    ///
+    /// SSRF DNS pinning is enabled by default: resolved addresses in RFC 6890
+    /// special-purpose ranges are rejected. Enable this only for internal
+    /// service meshes or tests that must reach private addresses.
+    pub fn allow_private_networks(mut self) -> Self {
+        self.allow_private_networks = true;
         self
     }
 
@@ -134,9 +184,24 @@ impl RumeClientBuilder {
         self
     }
 
-    /// Sets the HTTP redirect policy on the underlying `reqwest::Client` (default: `Policy::none()`).
+    /// Sets the HTTP redirect policy on the underlying `reqwest::Client`.
+    ///
+    /// Defaults to [`reqwest::redirect::Policy::none()`]. An explicit policy is
+    /// honored verbatim (including any SSRF behavior); prefer
+    /// [`Self::max_redirects`] unless you need custom policy semantics.
     pub fn redirect_policy(mut self, policy: reqwest::redirect::Policy) -> Self {
         self.redirect_policy = Some(policy);
+        self
+    }
+
+    /// Follows at most `max_redirects` redirects, validating every hop.
+    ///
+    /// Ignored when an explicit [`Self::redirect_policy`] is set. Hops are
+    /// rejected when private-network access is not allowed and the target host
+    /// fails SSRF validation, so a public URL cannot redirect into loopback or
+    /// link-local space. Zero disables redirects (the default).
+    pub fn max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = Some(max_redirects);
         self
     }
 
@@ -147,21 +212,51 @@ impl RumeClientBuilder {
                 if self.connect_timeout.is_some()
                     || self.request_timeout.is_some()
                     || self.redirect_policy.is_some()
+                    || self.max_redirects.is_some()
                 {
                     tracing::warn!(
-                        "RumeClientBuilder::client() overrides builder connect_timeout, request_timeout, and redirect_policy settings"
+                        "RumeClientBuilder::client() overrides builder connect_timeout, request_timeout, redirect_policy, and max_redirects settings"
                     );
                 }
                 client
             }
-            None => reqwest::Client::builder()
-                .redirect(
-                    self.redirect_policy
-                        .unwrap_or_else(reqwest::redirect::Policy::none),
-                )
-                .connect_timeout(self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT))
-                .timeout(self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))
-                .build()?,
+            None => {
+                // Why: redirects are off unless the caller opts in. A followed
+                // redirect is a second request with attacker-influenced target,
+                // so the opt-in policy re-validates every hop; `dns_resolver`
+                // never runs for IP-literal hosts, and `stop` would surface the
+                // 3xx as success instead of an error.
+                let redirect = if let Some(policy) = self.redirect_policy {
+                    policy
+                } else if let Some(limit) = self.max_redirects.filter(|limit| *limit > 0) {
+                    let validate_ssrf = !self.allow_private_networks;
+                    reqwest::redirect::Policy::custom(move |attempt| {
+                        match redirect_hop_allowed(
+                            attempt.previous().len(),
+                            limit,
+                            attempt.url().host_str(),
+                            validate_ssrf,
+                        ) {
+                            Ok(()) => attempt.follow(),
+                            Err(reason) => attempt.error(reason),
+                        }
+                    })
+                } else {
+                    reqwest::redirect::Policy::none()
+                };
+                let mut builder = reqwest::Client::builder()
+                    .redirect(redirect)
+                    .connect_timeout(self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT))
+                    .timeout(self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
+                // Why: pin DNS answers to public addresses by default so a
+                // caller-supplied URL cannot reach loopback/link-local/private
+                // targets (or rebind a public name to one); internal meshes opt
+                // out explicitly via `allow_private_networks`.
+                if !self.allow_private_networks {
+                    builder = builder.dns_resolver(Arc::new(ReqwestSsrfResolver));
+                }
+                builder.build()?
+            }
         };
         Ok(RumeClient {
             inner,
@@ -169,6 +264,7 @@ impl RumeClientBuilder {
             retry: self.retry,
             attempt_timeout: self.attempt_timeout,
             total_timeout: self.total_timeout,
+            allow_private_networks: self.allow_private_networks,
         })
     }
 }
@@ -181,6 +277,7 @@ pub struct RumeClient {
     retry: RetryConfig,
     attempt_timeout: Option<Duration>,
     total_timeout: Option<Duration>,
+    allow_private_networks: bool,
 }
 
 impl RumeClient {
@@ -231,6 +328,24 @@ impl RumeClient {
 
     /// Executes a `reqwest::Request` with trace propagation, circuit breaking, retries, and timeouts.
     pub async fn execute(&self, mut request: Request) -> Result<Response, OutboundHttpError> {
+        // Why: `dns_resolver` is skipped for IP-literal hosts, so literal
+        // loopback/link-local/private targets must be rejected here.
+        if !self.allow_private_networks {
+            let host =
+                request
+                    .url()
+                    .host_str()
+                    .ok_or_else(|| OutboundHttpError::ForbiddenHost {
+                        host: String::new(),
+                        reason: "missing host".to_string(),
+                    })?;
+            rume_foundation::ssrf::validate_host(host).map_err(|reason| {
+                OutboundHttpError::ForbiddenHost {
+                    host: host.to_string(),
+                    reason,
+                }
+            })?;
+        }
         inject_telemetry_headers(request.headers_mut());
 
         let active_permit = parking_lot::Mutex::new(None);
@@ -266,7 +381,11 @@ impl RumeClient {
         let mut pending = Some(request);
 
         for attempt in 1..=max_attempts {
-            let current_request = pending.take().expect("request must be present for attempt");
+            let Some(current_request) = pending.take() else {
+                // Why: the loop only continues after re-arming `pending`; this
+                // preserves that invariant without a panic if it ever changes.
+                return Err(OutboundHttpError::RetryState);
+            };
             let want_retry = attempt < max_attempts && can_retry_method;
             let (attempt_request, can_retry_after) = if want_retry {
                 match current_request.try_clone() {
@@ -300,7 +419,9 @@ impl RumeClient {
             }
         }
 
-        unreachable!("loop always returns on the final attempt")
+        // Why: the final attempt always returns; keep this defensive path
+        // non-panicking in case the loop bounds change.
+        Err(OutboundHttpError::RetryState)
     }
 
     async fn execute_single_attempt(
@@ -401,6 +522,28 @@ fn inject_telemetry_headers(headers: &mut reqwest::header::HeaderMap) {
     }
 }
 
+/// Whether a redirect hop may be followed.
+///
+/// Split out from the `reqwest` policy closure so the decision is unit-testable
+/// without a live server or a public hostname.
+fn redirect_hop_allowed(
+    previous_hops: usize,
+    max_redirects: usize,
+    host: Option<&str>,
+    validate_ssrf: bool,
+) -> Result<(), &'static str> {
+    if previous_hops >= max_redirects {
+        return Err("too many redirects");
+    }
+    if validate_ssrf {
+        match host {
+            Some(host) if rume_foundation::ssrf::validate_host(host).is_ok() => {}
+            _ => return Err("redirect target blocked by SSRF policy"),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,7 +585,10 @@ mod tests {
             }),
         );
         let base_url = spawn_test_server(app).await;
-        let client = RumeClient::new().expect("build client");
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
 
         let tc = TraceContext {
             traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
@@ -508,6 +654,7 @@ mod tests {
                 max_backoff: Duration::from_millis(20),
                 retry_non_idempotent: false,
             })
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -544,6 +691,7 @@ mod tests {
                 max_backoff: Duration::from_millis(20),
                 retry_non_idempotent: false,
             })
+            .allow_private_networks()
             .build()
             .expect("build default client");
 
@@ -567,6 +715,7 @@ mod tests {
                 retry_non_idempotent: false,
             })
             .retry_non_idempotent(true)
+            .allow_private_networks()
             .build()
             .expect("build retry post client");
 
@@ -611,6 +760,7 @@ mod tests {
                 max_attempts: 1,
                 ..RetryConfig::default()
             })
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -636,13 +786,22 @@ mod tests {
         assert!(matches!(err, OutboundHttpError::CircuitOpen));
 
         fail.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(65)).await;
-
-        let req = client
-            .get(&format!("{base_url}/cb"))
-            .build()
-            .expect("build req");
-        let resp = client.execute(req).await.expect("recovery probe");
+        // Why poll: sleeping a fixed 65ms for a 50ms reset window raced under
+        // CI load. Retry until the breaker admits a half-open probe, bounded.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let resp = loop {
+            let req = client
+                .get(&format!("{base_url}/cb"))
+                .build()
+                .expect("build req");
+            match client.execute(req).await {
+                Ok(resp) => break resp,
+                Err(OutboundHttpError::CircuitOpen) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("unexpected recovery probe error: {err:?}"),
+            }
+        };
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(breaker.state(), CircuitState::Closed);
     }
@@ -652,14 +811,17 @@ mod tests {
         let app = Router::new().route(
             "/slow",
             get(|| async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Why 2s vs a 100ms timeout: wide margin so a loaded CI box
+                // cannot make the "timeout" fire for the wrong reason.
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 StatusCode::OK
             }),
         );
         let base_url = spawn_test_server(app).await;
 
         let client = RumeClient::builder()
-            .total_timeout(Duration::from_millis(40))
+            .total_timeout(Duration::from_millis(100))
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -694,6 +856,7 @@ mod tests {
         let client = RumeClient::builder()
             .circuit_breaker(Arc::clone(&breaker))
             .total_timeout(Duration::from_millis(40))
+            .allow_private_networks()
             .build()
             .expect("build client");
 
@@ -707,6 +870,86 @@ mod tests {
             .expect_err("expected total timeout");
         assert!(matches!(err, OutboundHttpError::Timeout));
         assert_eq!(breaker.state(), CircuitState::Open);
+    }
+
+    #[tokio::test]
+    async fn rume_client_rejects_loopback_resolution_by_default() {
+        let app = Router::new().route("/ok", get(|| async { StatusCode::OK }));
+        let base_url = spawn_test_server(app).await;
+        let port = base_url.rsplit(':').next().expect("port");
+
+        let client = RumeClient::new().expect("build client");
+        let req = client
+            .get(&format!("http://localhost:{port}/ok"))
+            .build()
+            .expect("build request");
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("localhost must be rejected");
+        assert!(
+            matches!(err, OutboundHttpError::ForbiddenHost { .. }),
+            "expected SSRF rejection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_rejects_literal_loopback_ip_by_default() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/ok",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        // `spawn_test_server` returns a literal 127.0.0.1 URL, which never
+        // reaches a DNS resolver.
+        let base_url = spawn_test_server(app).await;
+
+        let client = RumeClient::new().expect("build client");
+        let req = client
+            .get(&format!("{base_url}/ok"))
+            .build()
+            .expect("build request");
+        let err = client
+            .execute(req)
+            .await
+            .expect_err("literal loopback IP must be rejected");
+        assert!(
+            matches!(err, OutboundHttpError::ForbiddenHost { .. }),
+            "expected SSRF rejection, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a rejected target must never be connected to"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_allow_private_networks_permits_loopback() {
+        let app = Router::new().route("/ok", get(|| async { StatusCode::OK }));
+        let base_url = spawn_test_server(app).await;
+        let port = base_url.rsplit(':').next().expect("port");
+
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
+        let req = client
+            .get(&format!("http://localhost:{port}/ok"))
+            .build()
+            .expect("build request");
+        let resp = client
+            .execute(req)
+            .await
+            .expect("private-network opt-out must allow loopback");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -735,7 +978,10 @@ mod tests {
                 }),
             );
         let base_url = spawn_test_server(app).await;
-        let client = RumeClient::new().expect("build client");
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .build()
+            .expect("build client");
 
         let req = client
             .get(&format!("{base_url}/redirect"))
@@ -744,5 +990,73 @@ mod tests {
         let resp = client.execute(req).await.expect("execute redirect");
         assert_eq!(resp.status(), StatusCode::FOUND);
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn redirect_hops_respect_the_limit_and_ssrf_policy() {
+        assert_eq!(
+            redirect_hop_allowed(0, 2, Some("example.com"), true),
+            Ok(())
+        );
+        assert_eq!(
+            redirect_hop_allowed(2, 2, Some("example.com"), true),
+            Err("too many redirects")
+        );
+        for blocked in ["127.0.0.1", "169.254.169.254", "localhost", "10.0.0.1"] {
+            assert_eq!(
+                redirect_hop_allowed(0, 2, Some(blocked), true),
+                Err("redirect target blocked by SSRF policy"),
+                "{blocked} must be blocked"
+            );
+        }
+        assert_eq!(
+            redirect_hop_allowed(0, 2, None, true),
+            Err("redirect target blocked by SSRF policy")
+        );
+        assert_eq!(
+            redirect_hop_allowed(0, 2, Some("127.0.0.1"), false),
+            Ok(()),
+            "private-network opt-out trusts the caller's target"
+        );
+    }
+
+    #[tokio::test]
+    async fn rume_client_follows_bounded_redirects_when_opted_in() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/internal-secret")],
+                    )
+                }),
+            )
+            .route(
+                "/internal-secret",
+                get(move || {
+                    let target_hits = Arc::clone(&target_hits_clone);
+                    async move {
+                        target_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let base_url = spawn_test_server(app).await;
+        let client = RumeClient::builder()
+            .allow_private_networks()
+            .max_redirects(3)
+            .build()
+            .expect("build client");
+
+        let req = client
+            .get(&format!("{base_url}/redirect"))
+            .build()
+            .expect("build req");
+        let resp = client.execute(req).await.expect("execute redirect");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     }
 }

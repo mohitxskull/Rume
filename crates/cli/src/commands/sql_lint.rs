@@ -8,6 +8,7 @@
 //!
 //! It runs from `rume sql:check --production` and from `rume doctor`.
 
+use rume::persistence::SqlDialect;
 use serde::Serialize;
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableAlgorithm, AlterTableLock, AlterTableOperation, ColumnDef,
@@ -57,65 +58,40 @@ impl Lint {
     }
 }
 
-/// SQL dialect the migration targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LintDialect {
-    /// PostgreSQL.
-    Postgres,
-    /// MySQL / MariaDB.
-    MySql,
-    /// SQLite.
-    Sqlite,
-    /// Unknown; no dialect-specific rules run.
-    Generic,
+/// Resolves a CLI/config dialect name.
+///
+/// `None` means "unknown": no dialect-specific rules run. This is deliberately a
+/// non-dialect fallback for user-supplied text, not a fourth SQL dialect.
+pub fn lint_dialect_from_name(name: Option<&str>) -> Option<SqlDialect> {
+    match name {
+        Some("postgres") | Some("postgresql") | Some("pg") => Some(SqlDialect::Postgres),
+        Some("mysql") | Some("mariadb") => Some(SqlDialect::MySql),
+        Some("sqlite") | Some("sqlite3") => Some(SqlDialect::Sqlite),
+        _ => None,
+    }
 }
 
-impl LintDialect {
-    /// Resolves from a CLI/config dialect name.
-    pub fn from_name(name: Option<&str>) -> Self {
-        match name {
-            Some("postgres") | Some("postgresql") | Some("pg") => Self::Postgres,
-            Some("mysql") | Some("mariadb") => Self::MySql,
-            Some("sqlite") | Some("sqlite3") => Self::Sqlite,
-            _ => Self::Generic,
-        }
-    }
+/// Resolves from a database URL scheme.
+pub fn lint_dialect_from_url(url: &str) -> Option<SqlDialect> {
+    SqlDialect::from_database_url(url).ok()
+}
 
-    /// Resolves from a database URL scheme.
-    pub fn from_url(url: &str) -> Self {
-        if url.starts_with("postgres") {
-            Self::Postgres
-        } else if url.starts_with("mysql") || url.starts_with("mariadb") {
-            Self::MySql
-        } else if url.starts_with("sqlite") || url.ends_with(".db") || url.ends_with(".sqlite") {
-            Self::Sqlite
-        } else {
-            Self::Generic
-        }
-    }
-
-    /// Stable lowercase name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::MySql => "mysql",
-            Self::Sqlite => "sqlite",
-            Self::Generic => "generic",
-        }
-    }
+/// Stable lowercase label for a resolved lint dialect.
+pub fn lint_dialect_label(dialect: Option<SqlDialect>) -> &'static str {
+    dialect.map_or("generic", SqlDialect::as_str)
 }
 
 /// Lints parsed statements for `dialect`.
-pub fn lint_statements(statements: &[Statement], dialect: LintDialect) -> Vec<Lint> {
+pub fn lint_statements(statements: &[Statement], dialect: Option<SqlDialect>) -> Vec<Lint> {
     let mut lints = Vec::new();
 
     for statement in statements {
         let line = statement.span().start.line as usize;
         match dialect {
-            LintDialect::Postgres => lint_postgres(statement, line, &mut lints),
-            LintDialect::MySql => lint_mysql(statement, line, &mut lints),
-            LintDialect::Sqlite => lint_sqlite(statement, line, &mut lints),
-            LintDialect::Generic => {}
+            Some(SqlDialect::Postgres) => lint_postgres(statement, line, &mut lints),
+            Some(SqlDialect::MySql) => lint_mysql(statement, line, &mut lints),
+            Some(SqlDialect::Sqlite) => lint_sqlite(statement, line, &mut lints),
+            None => {}
         }
     }
 
@@ -383,7 +359,7 @@ mod tests {
     fn rules(
         sql: &str,
         dialect: &dyn sqlparser::dialect::Dialect,
-        lint: LintDialect,
+        lint: Option<SqlDialect>,
     ) -> Vec<&'static str> {
         lint_statements(&parse(sql, dialect), lint)
             .into_iter()
@@ -397,7 +373,7 @@ mod tests {
             rules(
                 "CREATE INDEX idx_users_email ON users (email);",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             ),
             ["pg:create-index-lock"]
         );
@@ -405,7 +381,7 @@ mod tests {
             rules(
                 "CREATE INDEX CONCURRENTLY idx_users_email ON users (email);",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             )
             .is_empty()
         );
@@ -413,7 +389,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN tenant_id BIGINT NOT NULL;",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             ),
             ["pg:add-not-null-without-default"]
         );
@@ -421,7 +397,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD CONSTRAINT fk_team FOREIGN KEY (team_id) REFERENCES teams (id);",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             ),
             ["pg:add-foreign-key-not-valid"]
         );
@@ -429,7 +405,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD CONSTRAINT fk_team FOREIGN KEY (team_id) REFERENCES teams (id) NOT VALID;",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             )
             .is_empty()
         );
@@ -437,7 +413,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ALTER COLUMN email SET NOT NULL;",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             ),
             ["pg:set-not-null"]
         );
@@ -445,7 +421,7 @@ mod tests {
             rules(
                 "VACUUM FULL users;",
                 &PostgreSqlDialect {},
-                LintDialect::Postgres
+                Some(SqlDialect::Postgres)
             ),
             ["pg:vacuum-full"]
         );
@@ -457,7 +433,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN nickname VARCHAR(64);",
                 &MySqlDialect {},
-                LintDialect::MySql
+                Some(SqlDialect::MySql)
             ),
             ["mysql:alter-without-online"]
         );
@@ -465,7 +441,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN nickname VARCHAR(64), ALGORITHM=INPLACE, LOCK=NONE;",
                 &MySqlDialect {},
-                LintDialect::MySql
+                Some(SqlDialect::MySql)
             )
             .is_empty()
         );
@@ -473,7 +449,7 @@ mod tests {
             rules(
                 "ALTER TABLE users MODIFY COLUMN email TEXT;",
                 &MySqlDialect {},
-                LintDialect::MySql
+                Some(SqlDialect::MySql)
             ),
             ["mysql:alter-without-online", "mysql:modify-column-type"]
         );
@@ -485,7 +461,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN tenant_id BIGINT NOT NULL;",
                 &SQLiteDialect {},
-                LintDialect::Sqlite
+                Some(SqlDialect::Sqlite)
             ),
             ["sqlite:add-column-not-null-no-default"]
         );
@@ -493,7 +469,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN created_at TEXT DEFAULT CURRENT_TIMESTAMP;",
                 &SQLiteDialect {},
-                LintDialect::Sqlite
+                Some(SqlDialect::Sqlite)
             ),
             ["sqlite:add-column-non-constant-default"]
         );
@@ -501,7 +477,7 @@ mod tests {
             rules(
                 "ALTER TABLE users ADD COLUMN nickname TEXT DEFAULT 'anon';",
                 &SQLiteDialect {},
-                LintDialect::Sqlite
+                Some(SqlDialect::Sqlite)
             )
             .is_empty()
         );
@@ -510,18 +486,22 @@ mod tests {
     #[test]
     fn dialect_resolution_is_stable() {
         assert_eq!(
-            LintDialect::from_name(Some("postgres")),
-            LintDialect::Postgres
+            lint_dialect_from_name(Some("postgres")),
+            Some(SqlDialect::Postgres)
         );
         assert_eq!(
-            LintDialect::from_url("mysql://localhost/app"),
-            LintDialect::MySql
+            lint_dialect_from_url("mysql://localhost/app"),
+            Some(SqlDialect::MySql)
         );
         assert_eq!(
-            LintDialect::from_url("sqlite://app.db"),
-            LintDialect::Sqlite
+            lint_dialect_from_url("sqlite://app.db"),
+            Some(SqlDialect::Sqlite)
         );
-        assert_eq!(LintDialect::from_name(Some("mariadb")), LintDialect::MySql);
-        assert_eq!(LintDialect::from_name(None), LintDialect::Generic);
+        assert_eq!(
+            lint_dialect_from_name(Some("mariadb")),
+            Some(SqlDialect::MySql)
+        );
+        assert_eq!(lint_dialect_from_name(None), None);
+        assert_eq!(lint_dialect_label(None), "generic");
     }
 }

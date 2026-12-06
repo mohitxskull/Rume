@@ -9,12 +9,19 @@
 //! All responses use the RFC 9457 Problem Details format
 //! (<https://www.rfc-editor.org/rfc/rfc9457>).
 
+use std::borrow::Cow;
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+// Why: downstream crates (rume-app, rume-ai) keep bearer tokens in secret types
+// but do not depend on `secrecy` directly; re-export the two names they need.
+pub use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use tracing::{error, warn};
+
+use crate::state::Environment;
 
 /// The RFC 9457 problem type URI.
 const PROBLEM_TYPE_URI: &str = "about:blank";
@@ -35,14 +42,20 @@ fn problem_details_response(status: StatusCode, details: &ProblemDetails) -> Res
         .to_string()
     });
 
-    let builder = Response::builder()
-        .status(status)
-        .header(axum::http::header::CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
-    builder.body(Body::from(body)).unwrap()
+    // Why: `status` is a valid `StatusCode` and the content type is a valid
+    // static header value, so building the response cannot fail. Construct it
+    // directly instead of unwrapping a `Result` that is infallible by shape.
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(PROBLEM_JSON_MEDIA_TYPE),
+    );
+    response
 }
 
 /// A single validation error detail, with the field path and message.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationErrorDetail {
     /// Field path that failed validation.
     pub field: String,
@@ -258,6 +271,102 @@ impl AppError {
             Self::Public { status, .. } => *status,
         }
     }
+
+    /// The stable, transport-independent machine code for this error.
+    ///
+    /// HTTP, gRPC, and GraphQL all project this same value so a client can
+    /// branch on one code regardless of transport.
+    pub fn machine_code(&self) -> &'static str {
+        match self {
+            Self::NotFound | Self::NotFoundWithDetail { .. } => "NOT_FOUND",
+            Self::BadRequest { code, .. } => code,
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::Validation { .. } => "VALIDATION_FAILED",
+            Self::Conflict { code, .. } => code,
+            Self::Internal { .. } => "INTERNAL_ERROR",
+            Self::Public { code, .. } => code,
+        }
+    }
+
+    /// The client-visible message for this error in `env`.
+    ///
+    /// This is the single redaction choke point shared by every transport.
+    /// Diagnostic details for [`Self::NotFoundWithDetail`],
+    /// [`Self::BadRequest`], [`Self::Conflict`], and [`Self::Internal`] are
+    /// only surfaced when `env` is a development environment; any unknown or
+    /// empty environment name fails closed to the production message. Runtime
+    /// code should pass the request-scoped
+    /// [`Environment::for_error_rendering`](crate::state::Environment::for_error_rendering);
+    /// only explicit process-boundary code should use [`fail_closed_environment`].
+    pub fn public_message(&self, env: &Environment) -> Cow<'_, str> {
+        let development = env.in_development();
+        match self {
+            Self::NotFound => Cow::Borrowed("The requested resource was not found."),
+            Self::NotFoundWithDetail { message } => {
+                if development {
+                    Cow::Borrowed(message)
+                } else {
+                    Cow::Borrowed("The requested resource was not found.")
+                }
+            }
+            Self::BadRequest { message, .. } => {
+                if development {
+                    Cow::Borrowed(message)
+                } else {
+                    Cow::Borrowed("The request could not be processed.")
+                }
+            }
+            Self::Unauthorized => Cow::Borrowed("The request requires authentication."),
+            Self::Forbidden => Cow::Borrowed("The request is forbidden."),
+            Self::Validation { .. } => Cow::Borrowed("One or more fields failed validation."),
+            Self::Conflict { message, .. } => {
+                if development {
+                    Cow::Borrowed(message)
+                } else {
+                    Cow::Borrowed("The request conflicts with the current state of the resource.")
+                }
+            }
+            Self::Internal { source, .. } => {
+                if development {
+                    Cow::Owned(format!("Internal Error: {}", source.message))
+                } else {
+                    Cow::Borrowed("An unexpected error occurred.")
+                }
+            }
+            Self::Public { message, .. } => Cow::Borrowed(message),
+        }
+    }
+}
+
+/// Resolves the environment used for error rendering, failing closed.
+///
+/// [`Environment::from_env`] historically defaulted an unset environment to
+/// `development`, which disabled production redaction. Error rendering must
+/// never make that assumption: when no environment variable explicitly names
+/// a development environment, an unresolved `development` is treated as
+/// `production` so diagnostics stay redacted.
+pub fn fail_closed_environment() -> Environment {
+    let resolved = Environment::from_env();
+    let explicit_development = ["RUME_ENV", "RAILS_ENV", "NODE_ENV"].iter().any(|var| {
+        matches!(
+            std::env::var(*var).as_deref(),
+            Ok("development" | "dev" | "develop")
+        )
+    });
+    fail_closed_environment_from(resolved, explicit_development)
+}
+
+/// Applies the fail-closed rule to an already-resolved environment.
+///
+/// Split out so the decision is deterministic and testable without mutating
+/// process-wide environment variables.
+fn fail_closed_environment_from(resolved: Environment, explicit_development: bool) -> Environment {
+    if resolved.in_development() && !explicit_development {
+        Environment::new("production")
+    } else {
+        resolved
+    }
 }
 
 /// A Problem Details body with the standard fields filled in.
@@ -301,147 +410,60 @@ fn title_for(status: StatusCode) -> &'static str {
 
 impl AppError {
     /// Converts this error into an HTTP response using explicit environment configuration.
-    pub fn into_response_in_env(self, env: &crate::state::Environment) -> Response {
+    pub fn into_response_in_env(self, env: &Environment) -> Response {
         let status = self.status_code();
+        let code = self.machine_code();
+        let detail = self.public_message(env).into_owned();
 
-        match self {
-            Self::NotFound => problem_details_response(
-                status,
-                &problem(
-                    status,
-                    "Not Found",
-                    "The requested resource was not found.",
-                    "NOT_FOUND",
-                    None,
-                    None,
-                ),
-            ),
-            Self::NotFoundWithDetail { message } => {
-                warn!("not found: {}", message);
-                let detail = if env.in_development() {
-                    message
-                } else {
-                    "The requested resource was not found.".to_string()
-                };
-                problem_details_response(
-                    status,
-                    &problem(status, "Not Found", detail, "NOT_FOUND", None, None),
-                )
-            }
-            Self::BadRequest { code, message } => {
-                warn!("bad request: {}", message);
-                let detail = if env.in_development() {
-                    message
-                } else {
-                    "The request could not be processed.".to_string()
-                };
-                problem_details_response(
-                    status,
-                    &problem(status, "Bad Request", detail, code, None, None),
-                )
-            }
-            Self::Unauthorized => problem_details_response(
-                status,
-                &problem(
-                    status,
-                    "Unauthorized",
-                    "The request requires authentication.",
-                    "UNAUTHORIZED",
-                    None,
-                    None,
-                ),
-            ),
-            Self::Forbidden => problem_details_response(
-                status,
-                &problem(
-                    status,
-                    "Forbidden",
-                    "The request is forbidden.",
-                    "FORBIDDEN",
-                    None,
-                    None,
-                ),
-            ),
-            Self::Validation { details } => problem_details_response(
-                status,
-                &problem(
-                    status,
-                    "Validation Failed",
-                    "One or more fields failed validation.",
-                    "VALIDATION_FAILED",
-                    None,
-                    Some(details),
-                ),
-            ),
-            Self::Conflict { code, message } => {
-                warn!("conflict: {}", message);
-                let detail = if env.in_development() {
-                    message
-                } else {
-                    "The request conflicts with the current state of the resource.".to_string()
-                };
-                problem_details_response(
-                    status,
-                    &problem(status, "Conflict", detail, code, None, None),
-                )
-            }
-            Self::Internal { source, request_id } => {
+        // Log diagnostics server-side regardless of what the client sees.
+        match &self {
+            Self::NotFoundWithDetail { message } => warn!("not found: {}", message),
+            Self::BadRequest { message, .. } => warn!("bad request: {}", message),
+            Self::Conflict { message, .. } => warn!("conflict: {}", message),
+            Self::Internal { source, .. } => {
                 if let Some(ref bt) = source.backtrace {
                     error!(%source.message, span_context = ?source.span_context, backtrace = %bt, "internal server error");
                 } else {
                     error!(%source.message, span_context = ?source.span_context, "internal server error");
                 }
-                let (detail, instance) = if env.in_development() {
-                    (
-                        format!("Internal Error: {}", source.message),
-                        source.span_context.clone(),
-                    )
-                } else {
-                    ("An unexpected error occurred.".to_string(), None)
-                };
-                let mut prob = problem(
-                    status,
-                    "Internal Server Error",
-                    detail,
-                    "INTERNAL_ERROR",
-                    request_id,
-                    None,
-                );
-                prob.instance = instance;
-                problem_details_response(status, &prob)
             }
-            Self::Public {
-                status: custom_status,
-                code,
-                message,
-            } => {
-                // Developer-intentional client error: render as-is. Not
-                // logged — it is intentional, not an internal failure.
-                problem_details_response(
-                    custom_status,
-                    &ProblemDetails {
-                        r#type: PROBLEM_TYPE_URI.to_string(),
-                        title: title_for(custom_status).to_string(),
-                        status: custom_status.as_u16(),
-                        detail: message,
-                        instance: None,
-                        code: code.to_string(),
-                        request_id: None,
-                        details: None,
-                    },
-                )
-            }
+            _ => {}
         }
+
+        let (title, details, instance, request_id) = match &self {
+            Self::NotFound | Self::NotFoundWithDetail { .. } => ("Not Found", None, None, None),
+            Self::BadRequest { .. } => ("Bad Request", None, None, None),
+            Self::Unauthorized => ("Unauthorized", None, None, None),
+            Self::Forbidden => ("Forbidden", None, None, None),
+            Self::Validation { details } => {
+                ("Validation Failed", Some(details.clone()), None, None)
+            }
+            Self::Conflict { .. } => ("Conflict", None, None, None),
+            Self::Internal { source, request_id } => (
+                "Internal Server Error",
+                None,
+                if env.in_development() {
+                    source.span_context.clone()
+                } else {
+                    None
+                },
+                request_id.clone(),
+            ),
+            Self::Public { status, .. } => (title_for(*status), None, None, None),
+        };
+
+        let mut prob = problem(status, title, detail, code, request_id, details);
+        prob.instance = instance;
+        problem_details_response(status, &prob)
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // Why: rendering must follow the resolved environment consistently,
-        // including under `#[cfg(test)]`. Forcing the test environment here
-        // hid development/production Problem Details behaviour; `from_env()`
-        // already resolves "test" while a test harness is active.
-        let env = crate::state::Environment::from_env();
+        // Why: never resolve the process environment at response time. The
+        // application scopes its configured environment around each request;
+        // without one we fail closed to production redaction.
+        let env = Environment::for_error_rendering();
         self.into_response_in_env(&env)
     }
 }
@@ -633,17 +655,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn into_response_matches_explicit_environment_rendering() {
-        // `IntoResponse` must not special-case the test harness: it must render
-        // identically to `into_response_in_env(&Environment::from_env())`.
-        let env = crate::state::Environment::from_env();
+    async fn into_response_uses_the_scoped_environment_and_fails_closed_without_one() {
         let make = || AppError::Internal {
             source: InternalSource::new("boom").with_span_context("span-1"),
             request_id: Some("req-1".into()),
         };
-        let implicit = body_json(make().into_response()).await;
-        let explicit = body_json(make().into_response_in_env(&env)).await;
+
+        // Scoped development renders diagnostics, matching the explicit path.
+        let dev = crate::state::Environment::new("development");
+        let implicit = dev
+            .clone()
+            .scope(async { body_json(make().into_response()).await })
+            .await;
+        let explicit = body_json(make().into_response_in_env(&dev)).await;
         assert_eq!(implicit, explicit);
+        assert_eq!(
+            implicit["detail"].as_str(),
+            Some("Internal Error: boom"),
+            "scoped development environment must surface diagnostics"
+        );
+
+        // No scoped environment → fail closed to production redaction.
+        let unscoped = body_json(make().into_response()).await;
+        assert_eq!(
+            unscoped["detail"].as_str(),
+            Some("An unexpected error occurred.")
+        );
+        assert!(unscoped["instance"].is_null());
     }
 
     #[tokio::test]
@@ -789,5 +827,108 @@ mod tests {
         let dev_json: serde_json::Value = serde_json::from_slice(&dev_bytes).unwrap();
         assert_eq!(dev_json["code"], "NOT_FOUND");
         assert_eq!(dev_json["detail"], "internal row id 42 missing");
+    }
+
+    /// Every `AppError` variant, rebuilt per iteration because `AppError` is
+    /// not `Clone` and HTTP rendering consumes it.
+    fn sample_errors() -> Vec<AppError> {
+        vec![
+            AppError::NotFound,
+            AppError::not_found("secret detail: row 42"),
+            AppError::BadRequest {
+                code: "BAD_REQUEST",
+                message: "secret detail: bad input".into(),
+            },
+            AppError::Unauthorized,
+            AppError::Forbidden,
+            AppError::Validation {
+                details: vec![ValidationErrorDetail {
+                    field: "email".into(),
+                    message: "invalid format".into(),
+                }],
+            },
+            AppError::Conflict {
+                code: "CONFLICT",
+                message: "secret detail: version mismatch".into(),
+            },
+            AppError::Internal {
+                source: InternalSource::new("secret detail: db password"),
+                request_id: Some("req-matrix".into()),
+            },
+            AppError::Public {
+                status: StatusCode::IM_A_TEAPOT,
+                code: "TEAPOT_ERROR",
+                message: "I am a teapot.".into(),
+            },
+        ]
+    }
+
+    fn leaks_secret(message: &str) -> bool {
+        message.contains("secret detail")
+    }
+
+    #[tokio::test]
+    async fn http_matrix_uses_canonical_code_and_message() {
+        let dev = crate::state::Environment::new("development");
+        let prod = crate::state::Environment::new("production");
+
+        for env in [&dev, &prod] {
+            for err in sample_errors() {
+                let expected_code = err.machine_code();
+                let expected_message = err.public_message(env).into_owned();
+                let value = body_json(err.into_response_in_env(env)).await;
+                assert_eq!(value["code"].as_str(), Some(expected_code));
+                assert_eq!(value["detail"].as_str(), Some(expected_message.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn unset_or_unknown_environment_fails_closed_to_production() {
+        // Absent environment: `from_env` resolved to development, but nothing
+        // explicitly asked for it, so rendering must behave like production.
+        let env =
+            fail_closed_environment_from(crate::state::Environment::new("development"), false);
+        assert_eq!(env.name(), "production");
+        assert!(!env.in_development());
+
+        // Explicit development is still honored.
+        let env = fail_closed_environment_from(crate::state::Environment::new("development"), true);
+        assert!(env.in_development());
+
+        // Unknown / empty names never enable diagnostics.
+        for name in ["", "unknown", "staging"] {
+            let env = crate::state::Environment::new(name);
+            for err in sample_errors() {
+                assert!(
+                    !leaks_secret(err.public_message(&env).as_ref()),
+                    "{name} must not leak diagnostics for {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unset_environment_never_leaks_diagnostics_over_http() {
+        let env =
+            fail_closed_environment_from(crate::state::Environment::new("development"), false);
+        for err in sample_errors() {
+            let body = body_of(err.into_response_in_env(&env)).await;
+            assert!(
+                !body.contains("secret detail"),
+                "unset environment leaked diagnostics over HTTP: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_message_only_borrows_static_text_in_production() {
+        let prod = crate::state::Environment::new("production");
+        for err in sample_errors() {
+            assert!(matches!(
+                err.public_message(&prod),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
     }
 }

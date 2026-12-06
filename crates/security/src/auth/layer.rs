@@ -284,3 +284,65 @@ where
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use tower::{Layer, ServiceExt};
+
+    use super::*;
+    use crate::auth::policy::RequireRole;
+
+    #[derive(Clone)]
+    struct Widget;
+
+    #[derive(Clone)]
+    struct OkService;
+
+    impl Service<Request<Body>> for OkService {
+        type Response = Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: Request<Body>) -> Self::Future {
+            std::future::ready(Ok(Response::new(Body::empty())))
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_layer_rejects_missing_auth_user_with_401() {
+        let svc = PolicyLayer::new(RequireRole("admin")).layer(OkService);
+        let res = svc
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn policy_layer_rejects_missing_extension_resource_with_403() {
+        let svc = PolicyLayer::<_, FromExtension<Widget>>::from_extension(RequireRole("admin"))
+            .layer(OkService);
+        let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(AuthUser::new("u").with_role("admin"));
+        let res = svc.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn policy_layer_allows_authorized_request() {
+        let svc = PolicyLayer::<_, FromExtension<Widget>>::from_extension(RequireRole("admin"))
+            .layer(OkService);
+        let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(AuthUser::new("u").with_role("admin"));
+        req.extensions_mut().insert(Widget);
+        let res = svc.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

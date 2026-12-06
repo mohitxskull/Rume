@@ -1,11 +1,25 @@
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Supported database SQL dialects for newly scaffolded projects.
+///
+/// This is a `clap::ValueEnum` adapter over [`rume::persistence::SqlDialect`]:
+/// the canonical dialect type lives in `rume-foundation`, but `clap` cannot
+/// implement its foreign `ValueEnum` trait for it here.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewProjectDialect {
     Sqlite,
     Postgres,
     Mysql,
+}
+
+impl From<NewProjectDialect> for rume::persistence::SqlDialect {
+    fn from(dialect: NewProjectDialect) -> Self {
+        match dialect {
+            NewProjectDialect::Sqlite => Self::Sqlite,
+            NewProjectDialect::Postgres => Self::Postgres,
+            NewProjectDialect::Mysql => Self::MySql,
+        }
+    }
 }
 
 /// Mutating MCP tools that can be opted into with `rume mcp --allow`.
@@ -29,6 +43,27 @@ pub enum AiFormat {
     Copilot,
     /// Every format (only valid for `ai:rules`).
     All,
+}
+
+/// Rewrites the documented hidden `db:*` shortcuts into `db <command>`.
+///
+/// Why: `rume db:migrate` predates the nested `db` subcommand and is still
+/// documented and scripted against; normalizing argv keeps one implementation
+/// of each command instead of duplicating dispatch.
+pub fn normalize_db_shortcuts(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "db:status" => normalized.extend(["db".to_string(), "status".to_string()]),
+            "db:migrate" => normalized.extend(["db".to_string(), "migrate".to_string()]),
+            "db:rollback" => normalized.extend(["db".to_string(), "rollback".to_string()]),
+            "db:seed" => normalized.extend(["db".to_string(), "seed".to_string()]),
+            // Why: only an exact whole-argument match is rewritten; prompts and
+            // paths containing spaces must pass through verbatim.
+            _ => normalized.push(arg),
+        }
+    }
+    normalized
 }
 
 #[derive(Parser)]
@@ -191,25 +226,6 @@ pub enum Commands {
     Db {
         #[command(subcommand)]
         command: DbCommands,
-    },
-    /// Shortcut for `rume db status`.
-    #[command(name = "db:status", alias = "db-status", hide = true)]
-    DbStatus,
-    /// Shortcut for `rume db migrate`.
-    #[command(name = "db:migrate", alias = "db-migrate", hide = true)]
-    DbMigrate,
-    /// Shortcut for `rume db rollback`.
-    #[command(name = "db:rollback", alias = "db-rollback", hide = true)]
-    DbRollback,
-    /// Shortcut for `rume db seed`.
-    #[command(name = "db:seed", alias = "db-seed", hide = true)]
-    DbSeed {
-        /// Directory containing `.sql` seed files (defaults to `seeds`).
-        #[arg(long)]
-        path: Option<String>,
-        /// Comma-separated list of seed names to run.
-        #[arg(long, value_delimiter = ',')]
-        only: Option<Vec<String>>,
     },
     /// Validate SQL files in the project for syntax and non-empty queries.
     #[command(name = "sql:check", alias = "sql-check")]
@@ -499,6 +515,46 @@ pub enum ConfigCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_shortcuts_normalize_to_the_nested_subcommand() {
+        let args = normalize_db_shortcuts(["rume", "db:migrate", "--no-color"].map(String::from));
+        assert_eq!(args, ["rume", "db", "migrate", "--no-color"]);
+
+        let args = normalize_db_shortcuts(["rume", "db:status"].map(String::from));
+        assert_eq!(args, ["rume", "db", "status"]);
+
+        // Unrelated commands are untouched.
+        let args = normalize_db_shortcuts(["rume", "make:migration", "users"].map(String::from));
+        assert_eq!(args, ["rume", "make:migration", "users"]);
+    }
+
+    #[test]
+    fn db_shortcut_normalization_never_splits_other_arguments() {
+        let args = normalize_db_shortcuts(
+            [
+                "/usr/local/bin/rume app",
+                "ai:prompt",
+                "add users endpoint",
+                "--path",
+                "/My Dir/app",
+                "db:seed",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(
+            args,
+            [
+                "/usr/local/bin/rume app",
+                "ai:prompt",
+                "add users endpoint",
+                "--path",
+                "/My Dir/app",
+                "db",
+                "seed",
+            ]
+        );
+    }
 
     #[test]
     fn parses_mcp_command_flags() {

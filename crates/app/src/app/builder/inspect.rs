@@ -32,14 +32,16 @@ pub(crate) enum InspectTarget {
     Manifest,
 }
 
-/// Resolves the requested inspect target from `RUME_INSPECT` or CLI flags.
+/// Resolves the requested inspect target from supplied env/argv.
 ///
 /// Precedence matches the environment: `RUME_INSPECT` wins, then explicit
 /// flags. A bare `--inspect` means the manifest, since it is the superset.
-pub(crate) fn inspect_target() -> Option<InspectTarget> {
-    if let Ok(value) = std::env::var("RUME_INSPECT")
-        && !value.is_empty()
-    {
+/// This function reads no process state; `ProcessOverrides` supplies the values.
+pub(crate) fn parse_target(
+    env: impl Fn(&str) -> Option<String>,
+    args: &[String],
+) -> Option<InspectTarget> {
+    if let Some(value) = env("RUME_INSPECT").filter(|value| !value.is_empty()) {
         return Some(if value == "routes" {
             InspectTarget::Routes
         } else {
@@ -47,8 +49,7 @@ pub(crate) fn inspect_target() -> Option<InspectTarget> {
         });
     }
 
-    for arg in std::env::args_os() {
-        let arg = arg.to_string_lossy();
+    for arg in args {
         if arg == "--rume-inspect-routes" {
             return Some(InspectTarget::Routes);
         }
@@ -121,6 +122,12 @@ pub(crate) fn task_entries(tasks: &[TaskInfo]) -> Vec<TaskEntry> {
         .collect()
 }
 
+/// Environment lookup supplied by the caller.
+///
+/// Manifest assembly never reads the process environment itself: the run
+/// boundary (or a test) decides which values the manifest should see.
+pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// Assembles a validated manifest from already-collected parts.
 pub(crate) fn assemble(
     paths: &ProjectPaths,
@@ -128,8 +135,9 @@ pub(crate) fn assemble(
     packages: &[PackageEntry],
     tasks: &[TaskEntry],
     routes: &[RouteInfo],
+    env: EnvLookup<'_>,
 ) -> Result<Manifest, ManifestError> {
-    let mut builder = ManifestBuilder::new(project_info(paths));
+    let mut builder = ManifestBuilder::new(project_info(paths, env));
 
     for module in modules {
         builder = builder.module(module.clone());
@@ -140,7 +148,7 @@ pub(crate) fn assemble(
     for route in route_entries(routes) {
         builder = builder.route(route);
     }
-    for entry in config_entries(paths) {
+    for entry in config_entries(paths, env) {
         builder = builder.config(entry);
     }
     for task in tasks {
@@ -156,7 +164,7 @@ pub(crate) fn assemble(
     builder.build()
 }
 
-fn project_info(paths: &ProjectPaths) -> ProjectInfo {
+fn project_info(paths: &ProjectPaths, env: EnvLookup<'_>) -> ProjectInfo {
     let name = paths
         .root
         .file_name()
@@ -166,8 +174,8 @@ fn project_info(paths: &ProjectPaths) -> ProjectInfo {
         .to_string();
 
     let mut project = ProjectInfo::new(name).with_root(display_relative(&paths.root, &cwd()));
-    if let Some(dialect) = detect_dialect() {
-        project = project.with_dialect(dialect);
+    if let Some(dialect) = detect_dialect(env) {
+        project = project.with_dialect(dialect.as_str());
     }
     project
 }
@@ -184,21 +192,12 @@ fn display_relative(path: &Path, base: &Path) -> String {
     }
 }
 
-fn detect_dialect() -> Option<String> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let dialect = if url.starts_with("postgres") {
-        "postgres"
-    } else if url.starts_with("mysql") || url.starts_with("mariadb") {
-        "mysql"
-    } else if url.starts_with("sqlite") || url.ends_with(".db") || url.ends_with(".sqlite") {
-        "sqlite"
-    } else {
-        return None;
-    };
-    Some(dialect.to_string())
+fn detect_dialect(env: EnvLookup<'_>) -> Option<rume_foundation::SqlDialect> {
+    let url = env("DATABASE_URL")?;
+    rume_foundation::SqlDialect::from_database_url(&url).ok()
 }
 
-fn config_entries(paths: &ProjectPaths) -> Vec<ConfigEntry> {
+fn config_entries(paths: &ProjectPaths, env: EnvLookup<'_>) -> Vec<ConfigEntry> {
     let mut entries = Vec::new();
 
     if paths.config.is_dir()
@@ -220,7 +219,7 @@ fn config_entries(paths: &ProjectPaths) -> Vec<ConfigEntry> {
         "RABBITMQ_URL",
         "S3_ENDPOINT",
     ] {
-        if std::env::var_os(key).is_some() {
+        if env(key).is_some() {
             entries.push(ConfigEntry::new(key).with_source("env").detect_secret());
         }
     }
@@ -309,8 +308,8 @@ mod tests {
         ];
 
         let packages = vec![PackageEntry::new("billing", "1.2.3").with_rume_version_req("^0.1.0")];
-        let manifest =
-            assemble(&paths, &modules, &packages, &tasks, &routes).expect("valid manifest");
+        let manifest = assemble(&paths, &modules, &packages, &tasks, &routes, &|_| None)
+            .expect("valid manifest");
 
         assert_eq!(manifest.project.name, "rume-manifest-assemble-test");
         assert_eq!(

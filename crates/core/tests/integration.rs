@@ -24,9 +24,6 @@ pub mod concurrency_invariants;
 #[path = "integration/config.rs"]
 pub mod config;
 
-#[path = "integration/enterprise.rs"]
-pub mod enterprise;
-
 #[path = "integration/error.rs"]
 pub mod error;
 
@@ -41,9 +38,6 @@ pub mod health;
 
 #[path = "integration/http_baseline.rs"]
 pub mod http_baseline;
-
-#[path = "integration/http_smoke.rs"]
-pub mod http_smoke;
 
 #[path = "integration/lifecycle.rs"]
 pub mod lifecycle;
@@ -64,7 +58,7 @@ pub mod milestone_b_e2e;
 pub mod milestone_c_e2e;
 
 #[path = "integration/milestone_d_e2e.rs"]
-#[cfg(feature = "sqlite")]
+#[cfg(all(feature = "sqlite", feature = "workflow"))]
 pub mod milestone_d_e2e;
 
 #[path = "integration/milestone_e_e2e.rs"]
@@ -107,6 +101,7 @@ pub mod route_metadata;
 pub mod routing;
 
 #[path = "integration/saga.rs"]
+#[cfg(feature = "workflow")]
 pub mod saga;
 
 #[path = "integration/security.rs"]

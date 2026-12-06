@@ -1,1 +1,1 @@
-SELECT RELEASE_LOCK('rume_migrations_lock');
+SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'));

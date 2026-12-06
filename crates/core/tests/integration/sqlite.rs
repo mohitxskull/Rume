@@ -13,9 +13,12 @@ async fn test_sqlite_unified_database_conformance_suite() {
     let fixture = rume::testing::SqliteTestFixture::create()
         .await
         .expect("create sqlite fixture");
-    rume::testing::verify_database_conformance(fixture.pool(), "sqlite")
-        .await
-        .expect("sqlite database conformance suite must pass");
+    rume::testing::verify_database_conformance(
+        fixture.pool(),
+        rume::persistence::SqlDialect::Sqlite,
+    )
+    .await
+    .expect("sqlite database conformance suite must pass");
     fixture.close().await.expect("close sqlite fixture");
 }
 
@@ -546,4 +549,40 @@ async fn sqlite_transaction_raw_no_param_execute_and_error_mapping() {
         .await
         .expect_err("resolved tx must fail");
     assert!(matches!(after_err, PersistenceError::TransactionError(_)));
+}
+
+#[tokio::test]
+async fn sql_batch_store_conformance_sqlite() {
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+    crate::common::batches::sql_batch_store_round_trip(backend).await;
+}
+
+#[tokio::test]
+async fn sqlite_query_scalar_reports_unsupported_types_and_nulls() {
+    let backend = SqliteBackend::in_memory().await.expect("sqlite");
+
+    let err = backend
+        .query_scalar("SELECT X'deadbeef'")
+        .await
+        .expect_err("a BLOB has no scalar mapping");
+    assert!(
+        matches!(err, rume::persistence::PersistenceError::DecodeError { .. }),
+        "unsupported types must not masquerade as NULL: {err:?}"
+    );
+    backend
+        .execute("CREATE TABLE scalar_null (value TEXT)")
+        .await
+        .expect("schema");
+    backend
+        .execute("INSERT INTO scalar_null (value) VALUES (NULL)")
+        .await
+        .expect("insert null");
+    assert_eq!(
+        backend
+            .query_scalar("SELECT value FROM scalar_null")
+            .await
+            .expect("null"),
+        None,
+        "a real NULL still maps to Ok(None)"
+    );
 }

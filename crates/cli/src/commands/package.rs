@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::new::resolve_rume_dependency;
-use crate::commands::sql_lint::{LintDialect, LintSeverity};
+use crate::commands::sql_lint::LintSeverity;
 use crate::ui::sticker::{Instructions, Sticker};
 
 #[derive(Debug)]
@@ -339,7 +339,7 @@ impl PackageTestRunner for ProcessRunner {
         // `sqlparser` validation and production lint set, but exits the process on
         // failure. The package check is advisory, so call the shared lint directly
         // instead of spawning a child (which also keeps it working outside an app).
-        match crate::commands::sql_check::lint_path(migrations, LintDialect::Generic) {
+        match crate::commands::sql_check::lint_path(migrations, None) {
             Ok(findings) => {
                 let files = findings
                     .iter()

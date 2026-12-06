@@ -112,19 +112,41 @@ fn interpolate_recursive(
     let chars: Vec<char> = value.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            // Escaped substitution: \${VAR} -> literal ${VAR}
-            if let Some((end, var)) = read_substitution(&chars[i + 1..]) {
+        if chars[i] == '\\' {
+            // Backslash parity: `n` backslashes before `${VAR}` expand the
+            // substitution iff `n` is even, collapsing each pair to one
+            // literal backslash. Any other run is emitted verbatim.
+            let start = i;
+            while i < chars.len() && chars[i] == '\\' {
+                i += 1;
+            }
+            let count = i - start;
+            let substitution = if i < chars.len() && chars[i] == '$' {
+                read_substitution(&chars[i..])
+            } else {
+                None
+            };
+            if let Some((end, var)) = substitution {
+                let literal_backslashes = count / 2;
+                budget.consume_bytes(literal_backslashes, current_var)?;
+                for _ in 0..literal_backslashes {
+                    out.push('\\');
+                }
+                if count % 2 == 0 {
+                    // Let the next iteration expand the substitution.
+                    continue;
+                }
                 budget.consume_bytes(3 + var.len(), current_var)?;
                 out.push_str("${");
                 out.push_str(&var);
                 out.push('}');
-                i += 1 + end;
+                i += end;
                 continue;
             }
-            budget.consume_bytes(1, current_var)?;
-            out.push('\\');
-            i += 1;
+            budget.consume_bytes(count, current_var)?;
+            for _ in 0..count {
+                out.push('\\');
+            }
             continue;
         }
 
@@ -238,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn backslash_parity_controls_escaping() {
+        let vars = BTreeMap::from([("VAR".to_string(), "value".to_string())]);
+        let cases = [
+            // Odd runs escape the substitution and collapse pairs to one slash.
+            (r"\${VAR}", "${VAR}"),
+            (r"\\\${VAR}", r"\${VAR}"),
+            // Even runs leave the substitution live, with each pair collapsed.
+            (r"\\${VAR}", r"\value"),
+            (r"\\\\${VAR}", r"\\value"),
+            // Backslashes that do not precede a substitution are verbatim.
+            (r"C:\path\n", r"C:\path\n"),
+            (r"\\server\share", r"\\server\share"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                interpolate_value(input, &vars).unwrap(),
+                expected,
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn interpolates_recursive_references() {
         let vars = BTreeMap::from([
             ("A".to_string(), "${B}".to_string()),
@@ -342,6 +387,17 @@ mod tests {
         );
         assert!(err.to_string().contains("output size"));
     }
+
+    #[test]
+    fn backslash_runs_are_charged_to_the_output_budget() {
+        let template = "\\".repeat(MAX_INTERPOLATION_OUTPUT_BYTES + 1);
+        let err = interpolate_value(&template, &BTreeMap::new())
+            .expect_err("literal backslashes must count toward the output budget");
+        assert!(
+            matches!(err, EnvError::BudgetExceeded { .. }),
+            "expected BudgetExceeded, got: {err:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +406,8 @@ mod interpolate_value_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        // Security/parser properties get more than the default 256 cases.
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn interpolate_value_never_panics_on_arbitrary_utf8(
             input in "\\PC*",
@@ -377,7 +435,7 @@ mod interpolate_value_proptests {
         fn interpolate_value_acyclic_chains_respect_max_depth_without_leaking_values(
             depth in 1usize..=MAX_INTERPOLATION_DEPTH,
             excess in 1usize..=5,
-            leaf in "[a-zA-Z0-9_ ]{8,24}",
+            leaf in "[a-zA-Z0-9_]{8,24}",
         ) {
             let mut valid_vars = BTreeMap::new();
             for i in 0..depth.saturating_sub(1) {
@@ -404,10 +462,17 @@ mod interpolate_value_proptests {
                         && *depth == MAX_INTERPOLATION_DEPTH
             );
             prop_assert!(is_max_depth, "expected MaxDepthExceeded, got: {err:?}");
-            let expected = format!(
-                "maximum interpolation depth ({MAX_INTERPOLATION_DEPTH}) exceeded while interpolating ${{D{MAX_INTERPOLATION_DEPTH}}}"
+            // Why not the exact prose: the contract is that the error names the
+            // depth and never leaks the interpolated value.
+            let message = err.to_string();
+            prop_assert!(
+                message.contains("maximum interpolation depth"),
+                "unexpected message: {message}"
             );
-            prop_assert_eq!(err.to_string(), expected);
+            prop_assert!(
+                !message.contains(&leaf),
+                "error message leaked an interpolated value: {message}"
+            );
         }
 
         #[test]

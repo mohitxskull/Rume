@@ -155,22 +155,6 @@ pub async fn run(cli: Cli) {
             require_rume_project();
             db::run(command).await;
         }
-        Some(Commands::DbStatus) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Status).await;
-        }
-        Some(Commands::DbMigrate) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Migrate).await;
-        }
-        Some(Commands::DbRollback) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Rollback).await;
-        }
-        Some(Commands::DbSeed { path, only }) => {
-            require_rume_project();
-            db::run(crate::cli::DbCommands::Seed { path, only }).await;
-        }
         Some(Commands::SqlCheck {
             path,
             migrations,
@@ -189,16 +173,10 @@ pub async fn run(cli: Cli) {
                     "sql".to_string()
                 }
             });
-            sql_check::run(
-                &path,
-                &format,
-                json,
-                dialect.as_deref(),
-                db,
-                production,
-                strict,
-            )
-            .await;
+            let target_dialect = dialect
+                .as_deref()
+                .and_then(|name| name.parse::<rume::persistence::SqlDialect>().ok());
+            sql_check::run(&path, &format, json, target_dialect, db, production, strict).await;
         }
         Some(Commands::Task { command }) => {
             require_rume_project();

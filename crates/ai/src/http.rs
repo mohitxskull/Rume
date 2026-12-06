@@ -24,6 +24,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use futures_util::stream::{self, StreamExt};
+use rume_foundation::error::{ExposeSecret, SecretString};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -37,9 +38,9 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Interval between SSE keep-alive comments.
 pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// A bearer token that never appears in `Debug` output.
+/// A bearer token that never appears in `Debug` output and is zeroized on drop.
 #[derive(Clone)]
-pub struct McpToken(String);
+pub struct McpToken(SecretString);
 
 impl McpToken {
     /// Validates and wraps an HTTP bearer token.
@@ -57,12 +58,16 @@ impl McpToken {
                     .to_string(),
             );
         }
-        Ok(Self(token))
+        Ok(Self(SecretString::from(token)))
     }
 
     /// Constant-time comparison against a presented token.
     fn matches(&self, candidate: &str) -> bool {
-        self.0.as_bytes().ct_eq(candidate.as_bytes()).into()
+        self.0
+            .expose_secret()
+            .as_bytes()
+            .ct_eq(candidate.as_bytes())
+            .into()
     }
 }
 
@@ -180,6 +185,7 @@ impl HttpTransportConfig {
         let state = HttpState {
             server,
             auth: self.auth.clone(),
+            allow_remote: self.allow_remote,
         };
         Router::new()
             .route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
@@ -211,6 +217,7 @@ impl HttpTransportConfig {
 struct HttpState {
     server: Arc<McpServer>,
     auth: HttpAuth,
+    allow_remote: bool,
 }
 
 /// Bearer-auth middleware for every HTTP request.
@@ -221,7 +228,9 @@ async fn authenticate(
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let response = if authorized(&state.auth, request.headers()) {
+    let response = if let Some(rejection) = reject_cross_origin(&state, request.headers()) {
+        rejection
+    } else if authorized(&state.auth, request.headers()) {
         next.run(request).await
     } else {
         unauthorized()
@@ -231,6 +240,128 @@ async fn authenticate(
         response.status().as_u16()
     );
     response
+}
+
+/// Rejects cross-origin browser requests (DNS rebinding) before auth.
+///
+/// A loopback-bound server must only see loopback `Host` values, and any
+/// `Origin` must be same-origin with the `Host` that reached us.
+fn reject_cross_origin(state: &HttpState, headers: &HeaderMap) -> Option<Response> {
+    let host = match headers.get(header::HOST) {
+        Some(value) => match value.to_str() {
+            Ok(value) => Some(value),
+            // Why: a non-UTF-8 Host is attacker-controlled and cannot be
+            // compared safely; skipping the check would fail open.
+            Err(_) => return Some(StatusCode::FORBIDDEN.into_response()),
+        },
+        None => None,
+    };
+    let host_authority = host.and_then(parse_authority);
+    if host.is_some() && host_authority.is_none() {
+        return Some(StatusCode::FORBIDDEN.into_response());
+    }
+    if !state.allow_remote {
+        let Some(host_authority) = host_authority.as_ref() else {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        };
+        if !is_loopback_authority(host_authority) {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+    }
+    if let Some(host_authority) = host_authority.as_ref() {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        if let Some(origin) = origins.next() {
+            if origins.next().is_some() {
+                // Why: multiple Origin values are ambiguous; never pick one.
+                return Some(StatusCode::FORBIDDEN.into_response());
+            }
+            let Ok(origin) = origin.to_str() else {
+                return Some(StatusCode::FORBIDDEN.into_response());
+            };
+            if !origin_matches_authority(origin, host_authority, !state.allow_remote) {
+                return Some(StatusCode::FORBIDDEN.into_response());
+            }
+        }
+    } else if headers.contains_key(header::ORIGIN) {
+        return Some(StatusCode::FORBIDDEN.into_response());
+    }
+    None
+}
+
+/// Parses a `Host`/`Origin` authority, rejecting userinfo and malformed values.
+///
+/// `Authority` alone still accepts `user@host`, and its `host()` accessor
+/// silently discards the userinfo, so `127.0.0.1:80@evil.com` would look like
+/// `evil.com`. Userinfo has no legitimate place in these headers.
+fn parse_authority(value: &str) -> Option<axum::http::uri::Authority> {
+    let value = value.trim();
+    if value.contains('@') {
+        return None;
+    }
+    let authority: axum::http::uri::Authority = value.parse().ok()?;
+    // Why: the Authority parser accepts `[::1]evil.com`; a bracketed host may
+    // only be followed by an optional `:port`.
+    if let Some(rest) = value.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+    }
+    Some(authority)
+}
+
+fn is_loopback_authority(authority: &axum::http::uri::Authority) -> bool {
+    let host = authority.host();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn origin_matches_authority(
+    origin: &str,
+    host: &axum::http::uri::Authority,
+    require_plain_http: bool,
+) -> bool {
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let scheme = uri.scheme_str();
+    // Why: a loopback listener is plain HTTP; an `https` Origin cannot be
+    // same-origin with it even when both omit an explicit port.
+    if require_plain_http && scheme != Some("http") {
+        return false;
+    }
+    if !matches!(scheme, Some("http" | "https")) {
+        return false;
+    }
+    // An Origin is a scheme + authority only; a path or query is malformed.
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let Some(origin) = parse_authority(authority.as_str()) else {
+        return false;
+    };
+    if !origin.host().eq_ignore_ascii_case(host.host()) {
+        return false;
+    }
+    // Why: ports are part of the origin. A missing port means the scheme
+    // default, which cannot be inferred for a bare Host header, so only compare
+    // explicit-to-explicit or absent-to-absent and fail closed otherwise.
+    match (origin.port_u16(), host.port_u16()) {
+        (Some(origin), Some(host)) => origin == host,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn authorized(auth: &HttpAuth, headers: &HeaderMap) -> bool {
@@ -254,15 +385,13 @@ fn unauthorized() -> Response {
 }
 
 async fn post_mcp(State(state): State<HttpState>, headers: HeaderMap, body: Body) -> Response {
-    if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
-        let is_json = content_type
-            .to_str()
-            .ok()
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-        if !is_json {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
 
     let bytes = match axum::body::to_bytes(body, MAX_HTTP_REQUEST_BYTES).await {
@@ -398,6 +527,7 @@ mod tests {
         Request::builder()
             .method("POST")
             .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .expect("request")
@@ -415,6 +545,7 @@ mod tests {
         Request::builder()
             .method("GET")
             .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
             .header(header::ACCEPT, accept)
             .body(Body::empty())
             .expect("request")
@@ -425,6 +556,23 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("JSON body")
+    }
+
+    #[test]
+    fn mcp_token_debug_never_exposes_the_secret() {
+        let secret = "super-secret-bearer";
+        let token = McpToken::new(secret).expect("valid token");
+        assert_eq!(format!("{token:?}"), "McpToken([redacted])");
+
+        let config = HttpTransportConfig::new(
+            "127.0.0.1:9401".parse().expect("address"),
+            Some(secret.to_string()),
+            false,
+            false,
+        )
+        .expect("valid config");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret), "{debug}");
     }
 
     #[tokio::test]
@@ -517,6 +665,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_rejects_cross_origin_and_non_loopback_hosts() {
+        let app = app(&config(None));
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // DNS rebinding: a browser-visible non-loopback Host reaches a loopback bind.
+        let mut rebound = post(ping);
+        rebound
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("evil.example:9401"));
+        assert_eq!(send(&app, rebound).await.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin page posting to the loopback server.
+        let mut cross_origin = post(ping);
+        cross_origin
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:9401"));
+        cross_origin.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert_eq!(
+            send(&app, cross_origin).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Same-origin requests keep working.
+        let mut same_origin = post(ping);
+        same_origin
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:9401"));
+        same_origin.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9401"),
+        );
+        assert_eq!(send(&app, same_origin).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn post_requires_a_json_content_type() {
+        let app = app(&config(None));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:9401")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .expect("request");
+        assert_eq!(
+            send(&app, request).await.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+    }
+
+    #[tokio::test]
     async fn bearer_auth_rejects_missing_wrong_and_malformed_tokens() {
         let app = app(&config(Some("s3cret")));
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
@@ -600,6 +801,7 @@ mod tests {
             Request::builder()
                 .method("DELETE")
                 .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:9401")
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -674,5 +876,128 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+    }
+
+    fn state(allow_remote: bool) -> HttpState {
+        HttpState {
+            server: server(),
+            auth: HttpAuth::None,
+            allow_remote,
+        }
+    }
+
+    fn headers(pairs: &[(header::HeaderName, &[u8])]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                name.clone(),
+                HeaderValue::from_bytes(value).expect("header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn authority_parsing_rejects_userinfo_and_trailing_garbage() {
+        assert!(parse_authority("127.0.0.1:9401").is_some());
+        assert!(parse_authority("[::1]:9401").is_some());
+        assert!(
+            parse_authority("127.0.0.1:80@evil.com").is_none(),
+            "userinfo must never be stripped into a trusted host"
+        );
+        assert!(parse_authority("[::1]evil.com").is_none());
+        assert!(parse_authority("").is_none());
+    }
+
+    #[test]
+    fn origin_comparison_is_port_and_scheme_sensitive() {
+        let host = parse_authority("127.0.0.1:9401").expect("authority");
+        assert!(origin_matches_authority(
+            "http://127.0.0.1:9401",
+            &host,
+            true
+        ));
+        assert!(
+            !origin_matches_authority("http://127.0.0.1:8080", &host, true),
+            "another local port is a different origin"
+        );
+        assert!(!origin_matches_authority("http://127.0.0.1", &host, true));
+        assert!(
+            !origin_matches_authority("https://127.0.0.1:9401", &host, true),
+            "a plain-HTTP listener cannot share an https origin"
+        );
+        assert!(!origin_matches_authority(
+            "http://127.0.0.1:9401/x",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority(
+            "http://127.0.0.1:9401?q=1",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority(
+            "http://user@127.0.0.1:9401",
+            &host,
+            true
+        ));
+        assert!(!origin_matches_authority("null", &host, true));
+        assert!(!origin_matches_authority(
+            "ftp://127.0.0.1:9401",
+            &host,
+            true
+        ));
+
+        let bare = parse_authority("127.0.0.1").expect("authority");
+        assert!(origin_matches_authority("http://127.0.0.1", &bare, true));
+        assert!(!origin_matches_authority("https://127.0.0.1", &bare, true));
+    }
+
+    #[test]
+    fn cross_origin_guard_fails_closed() {
+        let state = state(false);
+        // Non-UTF-8 Host must be rejected, not skipped.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[(header::HOST, b"\xff"), (header::ORIGIN, b"http://x")])
+            )
+            .is_some()
+        );
+        // Missing Host on a loopback-only server must be rejected.
+        assert!(reject_cross_origin(&state, &HeaderMap::new()).is_some());
+        // Cross-port Origin over loopback is rejected.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[
+                    (header::HOST, b"127.0.0.1:9401"),
+                    (header::ORIGIN, b"http://127.0.0.1:8080"),
+                ])
+            )
+            .is_some()
+        );
+        // Multiple Origin headers are ambiguous and rejected.
+        let mut multiple = headers(&[(header::HOST, b"127.0.0.1:9401")]);
+        multiple.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9401"),
+        );
+        multiple.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example"),
+        );
+        assert!(reject_cross_origin(&state, &multiple).is_some());
+        // Same-origin loopback is accepted.
+        assert!(
+            reject_cross_origin(
+                &state,
+                &headers(&[
+                    (header::HOST, b"127.0.0.1:9401"),
+                    (header::ORIGIN, b"http://127.0.0.1:9401"),
+                ])
+            )
+            .is_none()
+        );
     }
 }

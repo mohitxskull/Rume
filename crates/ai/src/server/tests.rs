@@ -641,3 +641,36 @@ async fn batches_mix_calls_and_notifications() {
         .expect("error response");
     assert_eq!(empty["error"]["code"], -32600);
 }
+
+#[tokio::test]
+async fn oversized_batches_are_rejected_before_any_request_runs() {
+    let server = server();
+    let items: Vec<Value> = (0..=super::mcp::MAX_BATCH_SIZE)
+        .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }))
+        .collect();
+
+    let response = server
+        .handle_value(Value::Array(items))
+        .await
+        .expect("error response");
+    assert_eq!(response["error"]["code"], -32600);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("batch too large")),
+        "{response}"
+    );
+
+    // Exactly at the limit is still accepted.
+    let items: Vec<Value> = (0..super::mcp::MAX_BATCH_SIZE)
+        .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }))
+        .collect();
+    let response = server
+        .handle_value(Value::Array(items))
+        .await
+        .expect("batch response");
+    assert_eq!(
+        response.as_array().map(Vec::len),
+        Some(super::mcp::MAX_BATCH_SIZE)
+    );
+}

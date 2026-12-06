@@ -55,7 +55,12 @@ pub struct WorkerHandle {
     // Why: `watch::Sender<bool>` latches shutdown and abort states (`false` -> `true`)
     // so no worker, heartbeat, or recovery loop can lose a wakeup if the signal arrives
     // while an async operation is in-flight or before `select!` is polled.
-    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    //
+    // Polling and liveness are separate channels: `poll_shutdown_tx` stops dequeuing
+    // immediately, while `liveness_shutdown_tx` fires only after in-flight jobs drain
+    // so the worker keeps heartbeating and a peer reaper never reclaims its jobs.
+    poll_shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    liveness_shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     abort_requested: Arc<AtomicBool>,
     abort_tx: Arc<tokio::sync::watch::Sender<bool>>,
     in_flight_count: Arc<AtomicU32>,
@@ -87,7 +92,8 @@ impl WorkerHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.is_stopping.store(true, Ordering::SeqCst);
-            let _ = self.shutdown_tx.send(true);
+            let _ = self.poll_shutdown_tx.send(true);
+            let _ = self.liveness_shutdown_tx.send(true);
         }
         self.abort_requested.store(true, Ordering::SeqCst);
         let _ = self.abort_tx.send(true);
@@ -102,6 +108,11 @@ impl WorkerHandle {
 
     /// Signals the worker to stop, waits for in-flight jobs to complete, and awaits all tasks.
     ///
+    /// Two-phase, matching [`CronSchedulerHandle::shutdown`](crate::cron::CronSchedulerHandle::shutdown):
+    /// polling stops immediately, worker heartbeats and abandoned-job recovery keep running
+    /// until in-flight jobs drain, and only then are they stopped and joined. If the in-flight
+    /// wait times out, the liveness heartbeat stays up for a retry; [`Self::shutdown`] aborts it.
+    ///
     /// Does not consume `self`, allowing the caller to inspect task status or retry if shutdown times out.
     pub async fn try_shutdown(&mut self, timeout: Duration) -> bool {
         {
@@ -110,13 +121,14 @@ impl WorkerHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.is_stopping.store(true, Ordering::SeqCst);
-            let _ = self.shutdown_tx.send(true);
+            // Phase 1: stop dequeuing, but keep the liveness heartbeat alive.
+            let _ = self.poll_shutdown_tx.send(true);
         }
         // Why: use `tokio::time::Instant` so shutdown deadlines stay consistent with
         // Tokio sleeps/timeouts under paused virtual time as well as wall-clock time.
         let deadline = tokio::time::Instant::now() + timeout;
 
-        // 1. Wait for in-flight job handlers to complete
+        // 1. Wait for in-flight job handlers to complete while heartbeats stay alive.
         while self.in_flight_count.load(Ordering::SeqCst) > 0 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -124,6 +136,9 @@ impl WorkerHandle {
             }
             tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
         }
+
+        // Phase 2: jobs drained, now stop worker heartbeat and abandoned recovery.
+        let _ = self.liveness_shutdown_tx.send(true);
 
         // 2. Await the worker execution loop (caching only an observed join outcome)
         let worker_ok = match self.worker_result {

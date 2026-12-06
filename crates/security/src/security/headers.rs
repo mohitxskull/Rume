@@ -1,6 +1,5 @@
 //! Security headers middleware injecting standard HTTP defenses.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -17,54 +16,134 @@ const REFERRER_POLICY: &str = "referrer-policy";
 const PERMISSIONS_POLICY: &str = "permissions-policy";
 const X_XSS_PROTECTION: &str = "x-xss-protection";
 
+/// How the layer decides whether a request arrived over TLS.
+///
+/// Replaces the former `native_tls` / `trust_proxy_headers` / `trust_all_proxies` /
+/// `trusted_proxies` boolean matrix, whose combinations were easy to misconfigure.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TlsDetection {
+    /// Use the request URI scheme only (default).
+    #[default]
+    RequestScheme,
+    /// TLS is terminated in-process, so every request is treated as HTTPS.
+    Native,
+    /// Trust `x-forwarded-proto` / `Forwarded` from any peer (explicit opt-in).
+    TrustAnyProxy,
+    /// Trust forwarded proto headers only when the peer address is in this list.
+    TrustedProxies(Vec<std::net::IpAddr>),
+}
+
+impl TlsDetection {
+    fn is_https(
+        &self,
+        scheme_is_https: bool,
+        client_ip: Option<std::net::IpAddr>,
+        headers: &axum::http::HeaderMap,
+    ) -> bool {
+        if scheme_is_https {
+            return true;
+        }
+        match self {
+            Self::RequestScheme => false,
+            Self::Native => true,
+            Self::TrustAnyProxy => forwarded_headers_indicate_https(headers),
+            Self::TrustedProxies(proxies) => {
+                client_ip.is_some_and(|ip| proxies.contains(&ip))
+                    && forwarded_headers_indicate_https(headers)
+            }
+        }
+    }
+}
+
+/// Whether HSTS is gated on TLS detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HstsPolicy {
+    /// Inject HSTS only when [`TlsDetection`] reports HTTPS (default).
+    #[default]
+    RequireTls,
+    /// Always inject HSTS (explicit opt-out of the TLS requirement).
+    Always,
+}
+
 /// Configuration for HTTP security response headers.
+///
+/// Header values are validated into [`HeaderValue`]s when set and kept private,
+/// so an invalid or unparsed value cannot be injected later.
 #[derive(Debug, Clone)]
 pub struct SecurityHeadersConfig {
-    /// Content-Security-Policy header.
-    pub content_security_policy: Option<String>,
-    /// X-Frame-Options header (e.g. DENY, SAMEORIGIN).
-    pub x_frame_options: Option<String>,
-    /// X-Content-Type-Options header (typically nosniff).
-    pub x_content_type_options: Option<String>,
-    /// Strict-Transport-Security header (HSTS).
-    pub strict_transport_security: Option<String>,
-    /// Referrer-Policy header.
-    pub referrer_policy: Option<String>,
-    /// Permissions-Policy header.
-    pub permissions_policy: Option<String>,
-    /// X-XSS-Protection header (0 is standard modern recommendation).
-    pub x_xss_protection: Option<String>,
-    /// Arbitrary additional security headers.
-    pub custom_headers: BTreeMap<String, String>,
-    /// Whether HSTS injection strictly requires HTTPS or `x-forwarded-proto: https` (default: `true`).
-    pub hsts_require_tls: bool,
-    /// Whether native TLS is terminated in-process (default: `false`).
-    pub native_tls: bool,
-    /// Whether to trust `x-forwarded-proto` and `Forwarded` headers from reverse proxies (default: `false`).
-    pub trust_proxy_headers: bool,
-    /// Explicit opt-in to trust proxy headers from any client IP address (default: `false`).
-    pub trust_all_proxies: bool,
-    /// Optional list of trusted proxy IP addresses. When non-empty, proxy headers are only honored if the client IP matches.
-    pub trusted_proxies: Vec<std::net::IpAddr>,
+    content_security_policy: Option<HeaderValue>,
+    x_frame_options: Option<HeaderValue>,
+    x_content_type_options: Option<HeaderValue>,
+    strict_transport_security: Option<HeaderValue>,
+    referrer_policy: Option<HeaderValue>,
+    permissions_policy: Option<HeaderValue>,
+    x_xss_protection: Option<HeaderValue>,
+    custom_headers: Vec<(HeaderName, HeaderValue)>,
+    hsts_policy: HstsPolicy,
+    tls_detection: TlsDetection,
 }
 
 impl Default for SecurityHeadersConfig {
     fn default() -> Self {
         Self {
-            content_security_policy: Some("default-src 'self'".to_string()),
-            x_frame_options: Some("DENY".to_string()),
-            x_content_type_options: Some("nosniff".to_string()),
-            strict_transport_security: Some("max-age=31536000; includeSubDomains".to_string()),
-            referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
-            permissions_policy: Some("geolocation=(), camera=(), microphone=()".to_string()),
-            x_xss_protection: Some("0".to_string()),
-            custom_headers: BTreeMap::new(),
-            hsts_require_tls: true,
-            native_tls: false,
-            trust_proxy_headers: false,
-            trust_all_proxies: false,
-            trusted_proxies: Vec::new(),
+            content_security_policy: Some(HeaderValue::from_static("default-src 'self'")),
+            x_frame_options: Some(HeaderValue::from_static("DENY")),
+            x_content_type_options: Some(HeaderValue::from_static("nosniff")),
+            strict_transport_security: Some(HeaderValue::from_static(
+                "max-age=31536000; includeSubDomains",
+            )),
+            referrer_policy: Some(HeaderValue::from_static("strict-origin-when-cross-origin")),
+            permissions_policy: Some(HeaderValue::from_static(
+                "geolocation=(), camera=(), microphone=()",
+            )),
+            x_xss_protection: Some(HeaderValue::from_static("0")),
+            custom_headers: Vec::new(),
+            hsts_policy: HstsPolicy::RequireTls,
+            tls_detection: TlsDetection::RequestScheme,
         }
+    }
+}
+
+/// Error returned when a security header name or value is invalid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityHeaderError {
+    /// The header name is not a valid HTTP token.
+    InvalidName(String),
+    /// The header value contains invalid bytes (for example CR/LF).
+    InvalidValue {
+        /// Header name being configured.
+        header: String,
+        /// Parser diagnostics.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for SecurityHeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(name) => write!(f, "invalid security header name '{name}'"),
+            Self::InvalidValue { header, detail } => {
+                write!(f, "invalid value for security header '{header}': {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SecurityHeaderError {}
+
+fn header_value(name: &str, value: &str) -> Result<HeaderValue, SecurityHeaderError> {
+    HeaderValue::from_str(value).map_err(|err| SecurityHeaderError::InvalidValue {
+        header: name.to_string(),
+        detail: err.to_string(),
+    })
+}
+
+fn apply_named(headers: &mut axum::http::HeaderMap, name: &'static str, opt: &Option<HeaderValue>) {
+    if let Some(val) = opt
+        && let Ok(header_name) = HeaderName::from_bytes(name.as_bytes())
+        && !headers.contains_key(&header_name)
+    {
+        headers.insert(header_name, val.clone());
     }
 }
 
@@ -75,69 +154,103 @@ impl SecurityHeadersConfig {
     }
 
     /// Sets Content-Security-Policy.
-    pub fn with_csp(mut self, csp: impl Into<String>) -> Self {
-        self.content_security_policy = Some(csp.into());
-        self
+    pub fn with_csp(mut self, csp: impl Into<String>) -> Result<Self, SecurityHeaderError> {
+        let csp: String = csp.into();
+        self.content_security_policy = Some(header_value("content-security-policy", &csp)?);
+        Ok(self)
     }
 
     /// Sets X-Frame-Options.
-    pub fn with_frame_options(mut self, opt: impl Into<String>) -> Self {
-        self.x_frame_options = Some(opt.into());
-        self
+    pub fn with_frame_options(
+        mut self,
+        opt: impl Into<String>,
+    ) -> Result<Self, SecurityHeaderError> {
+        let opt: String = opt.into();
+        self.x_frame_options = Some(header_value("x-frame-options", &opt)?);
+        Ok(self)
     }
 
     /// Sets Strict-Transport-Security.
-    pub fn with_hsts(mut self, hsts: impl Into<String>) -> Self {
-        self.strict_transport_security = Some(hsts.into());
-        self
+    pub fn with_hsts(mut self, hsts: impl Into<String>) -> Result<Self, SecurityHeaderError> {
+        let hsts: String = hsts.into();
+        self.strict_transport_security = Some(header_value("strict-transport-security", &hsts)?);
+        Ok(self)
     }
 
-    /// Configures whether HSTS injection requires HTTPS or `x-forwarded-proto: https` (default: `true`).
+    /// Configures whether HSTS injection requires HTTPS (default: `true`).
     pub fn with_hsts_require_tls(mut self, require: bool) -> Self {
-        self.hsts_require_tls = require;
+        self.hsts_policy = if require {
+            HstsPolicy::RequireTls
+        } else {
+            HstsPolicy::Always
+        };
         self
     }
 
     /// Flags that native TLS is terminated in-process.
     pub fn with_native_tls(mut self, native: bool) -> Self {
-        self.native_tls = native;
+        self.tls_detection = if native {
+            TlsDetection::Native
+        } else {
+            TlsDetection::RequestScheme
+        };
         self
     }
 
     /// Configures whether reverse proxy headers (`x-forwarded-proto`, `Forwarded`) are trusted.
     pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
-        self.trust_proxy_headers = trust;
+        if trust {
+            if matches!(&self.tls_detection, TlsDetection::RequestScheme) {
+                // Why: trusting proxy headers without a proxy list trusts nobody,
+                // matching the old `trust_proxy_headers`-alone semantics.
+                self.tls_detection = TlsDetection::TrustedProxies(Vec::new());
+            }
+        } else {
+            self.tls_detection = TlsDetection::RequestScheme;
+        }
         self
     }
 
     /// Explicitly opts in to trusting reverse proxy headers from any client IP address.
     pub fn with_trust_all_proxies(mut self, trust: bool) -> Self {
-        self.trust_all_proxies = trust;
         if trust {
-            self.trust_proxy_headers = true;
+            self.tls_detection = TlsDetection::TrustAnyProxy;
+        } else if matches!(&self.tls_detection, TlsDetection::TrustAnyProxy) {
+            self.tls_detection = TlsDetection::TrustedProxies(Vec::new());
         }
         self
     }
 
-    /// Adds a trusted reverse proxy IP address and enables proxy header evaluation.
+    /// Adds a trusted reverse proxy IP address.
     pub fn with_trusted_proxy(mut self, ip: std::net::IpAddr) -> Self {
-        self.trust_proxy_headers = true;
-        self.trusted_proxies.push(ip);
+        let mut proxies = match self.tls_detection {
+            TlsDetection::TrustedProxies(proxies) => proxies,
+            _ => Vec::new(),
+        };
+        proxies.push(ip);
+        self.tls_detection = TlsDetection::TrustedProxies(proxies);
         self
     }
 
-    /// Sets the full list of trusted reverse proxy IP addresses and enables proxy header evaluation.
+    /// Sets the full list of trusted reverse proxy IP addresses.
     pub fn with_trusted_proxies(mut self, ips: Vec<std::net::IpAddr>) -> Self {
-        self.trust_proxy_headers = true;
-        self.trusted_proxies = ips;
+        self.tls_detection = TlsDetection::TrustedProxies(ips);
         self
     }
 
     /// Adds a custom header.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.custom_headers
-            .insert(name.into().to_lowercase(), value.into());
-        self
+    pub fn with_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, SecurityHeaderError> {
+        let name = name.into();
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| SecurityHeaderError::InvalidName(name.clone()))?;
+        let value: String = value.into();
+        let header_value = header_value(&name, &value)?;
+        self.custom_headers.push((header_name, header_value));
+        Ok(self)
     }
 }
 
@@ -205,16 +318,11 @@ where
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|ci| ci.0.ip());
-        let proxy_trusted = config.trust_proxy_headers
-            && (config.trust_all_proxies
-                || (!config.trusted_proxies.is_empty()
-                    && client_ip
-                        .map(|ip| config.trusted_proxies.contains(&ip))
-                        .unwrap_or(false)));
-
-        let is_https = config.native_tls
-            || req.uri().scheme() == Some(&axum::http::uri::Scheme::HTTPS)
-            || (proxy_trusted && forwarded_headers_indicate_https(req.headers()));
+        let is_https = config.tls_detection.is_https(
+            req.uri().scheme() == Some(&axum::http::uri::Scheme::HTTPS),
+            client_ip,
+            req.headers(),
+        );
 
         Box::pin(async move {
             let mut response = inner.call(req).await?;
@@ -222,29 +330,20 @@ where
 
             if let Some(csp) = &config.content_security_policy
                 && !headers.contains_key(CONTENT_SECURITY_POLICY)
-                && let Ok(val) = HeaderValue::from_str(csp)
             {
-                headers.insert(CONTENT_SECURITY_POLICY, val);
+                headers.insert(CONTENT_SECURITY_POLICY, csp.clone());
             }
 
+            let hsts_enabled = match config.hsts_policy {
+                HstsPolicy::Always => true,
+                HstsPolicy::RequireTls => is_https,
+            };
             if let Some(hsts) = &config.strict_transport_security
-                && (!config.hsts_require_tls || is_https)
+                && hsts_enabled
                 && !headers.contains_key(STRICT_TRANSPORT_SECURITY)
-                && let Ok(val) = HeaderValue::from_str(hsts)
             {
-                headers.insert(STRICT_TRANSPORT_SECURITY, val);
+                headers.insert(STRICT_TRANSPORT_SECURITY, hsts.clone());
             }
-
-            let apply_named =
-                |headers: &mut axum::http::HeaderMap, name: &'static str, opt: &Option<String>| {
-                    if let Some(val_str) = opt
-                        && let Ok(header_name) = HeaderName::from_bytes(name.as_bytes())
-                        && !headers.contains_key(&header_name)
-                        && let Ok(val) = HeaderValue::from_str(val_str)
-                    {
-                        headers.insert(header_name, val);
-                    }
-                };
 
             apply_named(headers, X_FRAME_OPTIONS, &config.x_frame_options);
             apply_named(
@@ -256,12 +355,9 @@ where
             apply_named(headers, PERMISSIONS_POLICY, &config.permissions_policy);
             apply_named(headers, X_XSS_PROTECTION, &config.x_xss_protection);
 
-            for (name, val_str) in &config.custom_headers {
-                if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes())
-                    && !headers.contains_key(&header_name)
-                    && let Ok(val) = HeaderValue::from_str(val_str)
-                {
-                    headers.insert(header_name, val);
+            for (header_name, val) in &config.custom_headers {
+                if !headers.contains_key(header_name) {
+                    headers.insert(header_name.clone(), val.clone());
                 }
             }
 
@@ -298,7 +394,11 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
     let mut rightmost_element: Option<&str> = None;
     for val in headers.get_all("forwarded") {
         if let Ok(s) = val.to_str() {
-            for elem in split_unquoted(s, ',') {
+            let Some(elements) = split_unquoted(s, ',') else {
+                // Malformed (unclosed quote/escape): never trust it.
+                return false;
+            };
+            for elem in elements {
                 let trimmed = elem.trim();
                 if !trimmed.is_empty() {
                     rightmost_element = Some(trimmed);
@@ -307,7 +407,10 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
         }
     }
     if let Some(elem) = rightmost_element {
-        for param in split_unquoted(elem, ';') {
+        let Some(params) = split_unquoted(elem, ';') else {
+            return false;
+        };
+        for param in params {
             if let Some((k, raw_v)) = param.trim().split_once('=')
                 && k.trim().eq_ignore_ascii_case("proto")
             {
@@ -322,7 +425,11 @@ fn forwarded_headers_indicate_https(headers: &axum::http::HeaderMap) -> bool {
 
 /// Splits `input` by `delim` while ignoring delimiters inside double-quoted strings
 /// (respecting `\"` and `\\` escapes per RFC 7239 / RFC 9110).
-fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
+///
+/// Returns `None` when the input ends inside a quote or an escape: the value is
+/// malformed and must be treated as untrusted (fail closed) rather than
+/// silently folded into the previous element.
+fn split_unquoted(input: &str, delim: char) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -346,8 +453,11 @@ fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
             start = idx + ch.len_utf8();
         }
     }
+    if in_quotes || escaped {
+        return None;
+    }
     parts.push(&input[start..]);
-    parts
+    Some(parts)
 }
 
 fn unquote_rfc7239(raw: &str) -> String {
@@ -470,5 +580,22 @@ mod tests {
             HeaderValue::from_static(r#"for=10.0.0.2;host="x,y";proto="https""#),
         );
         assert!(forwarded_headers_indicate_https(&h4));
+
+        // An unclosed quote must fail closed instead of swallowing the
+        // following elements into a spoofed `proto=https`.
+        let mut h5 = axum::http::HeaderMap::new();
+        h5.append(
+            "forwarded",
+            HeaderValue::from_static(r#"proto=https;host="x, for=10.0.0.1;proto=http"#),
+        );
+        assert!(!forwarded_headers_indicate_https(&h5));
+
+        // An unclosed quote at the end is equally malformed.
+        let mut h6 = axum::http::HeaderMap::new();
+        h6.append(
+            "forwarded",
+            HeaderValue::from_static(r#"proto=https;host="x"#),
+        );
+        assert!(!forwarded_headers_indicate_https(&h6));
     }
 }

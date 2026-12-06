@@ -8,10 +8,10 @@
 //! the CLI dashboard. It never includes secrets: the manifest is redacted and
 //! traces carry only method, path, status, timing, and IDs.
 
+use rume_foundation::time::MonotonicInstant;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use axum::Extension;
 use axum::Router;
@@ -179,7 +179,7 @@ struct DevInner {
     availability: Availability,
     lifecycle: Lifecycle,
     health_checks: HealthChecks,
-    started: Instant,
+    started: MonotonicInstant,
     role: RuntimeRole,
     environment: String,
     path: String,
@@ -247,6 +247,7 @@ impl DevState {
         lifecycle: Lifecycle,
         health_checks: HealthChecks,
         surface: DevSurfaceConfig,
+        environment: Environment,
     ) -> Self {
         let DevSurfaceConfig {
             role,
@@ -260,9 +261,9 @@ impl DevState {
                 availability,
                 lifecycle,
                 health_checks,
-                started: Instant::now(),
+                started: rume_foundation::time::monotonic_now(),
                 role,
-                environment: Environment::from_env().name().to_string(),
+                environment: environment.name().to_string(),
                 path,
                 traces: Mutex::new(VecDeque::with_capacity(capacity)),
                 capacity: capacity.max(1),
@@ -303,7 +304,9 @@ impl DevState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: self.inner.started.elapsed().as_secs(),
+            uptime_secs: rume_foundation::time::monotonic_now()
+                .saturating_duration_since(self.inner.started)
+                .as_secs(),
             availability: format!("{:?}", self.inner.availability.state()).to_ascii_lowercase(),
             lifecycle: format!("{:?}", self.inner.lifecycle.state()).to_ascii_lowercase(),
         }
@@ -364,12 +367,19 @@ impl DevAuth {
     }
 }
 
-/// Builds the authenticated dev router.
-pub fn router<S>(config: DevConfig, state: DevState) -> Result<Router<S>, DevConfigError>
+/// Builds the authenticated dev router for `environment`.
+///
+/// The caller supplies the application's configured environment; this function
+/// never reads the process environment.
+pub fn router<S>(
+    config: DevConfig,
+    state: DevState,
+    environment: &Environment,
+) -> Result<Router<S>, DevConfigError>
 where
     S: Clone + Send + Sync + 'static,
 {
-    config.validate(&Environment::from_env())?;
+    config.validate(environment)?;
 
     let base = config.path.trim_end_matches('/').to_string();
     let path = |suffix: &str| {
@@ -417,7 +427,7 @@ pub async fn record_request(
         .map(|id| id.as_str().to_string());
     let trace_id =
         rume_observability::TraceContext::current().map(|context| context.trace_id().to_string());
-    let started = Instant::now();
+    let started = rume_foundation::time::monotonic_now();
 
     let response = next.run(request).await;
 
@@ -427,7 +437,9 @@ pub async fn record_request(
             method,
             path,
             status: response.status().as_u16(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: rume_foundation::time::monotonic_now()
+                .saturating_duration_since(started)
+                .as_millis() as u64,
             request_id,
             trace_id,
             at_unix_ms: rume_foundation::time::now().timestamp_millis(),
@@ -565,11 +577,12 @@ mod tests {
             Lifecycle::new(),
             HealthChecks::new(),
             DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_capacity(2),
+            Environment::new("test"),
         )
     }
 
     fn app(config: DevConfig, state: DevState) -> Router<()> {
-        router::<()>(config, state).expect("dev router")
+        router::<()>(config, state, &Environment::new("test")).expect("dev router")
     }
 
     #[derive(Debug)]
@@ -603,6 +616,7 @@ mod tests {
             Lifecycle::new(),
             HealthChecks::new(),
             DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_probes(registry),
+            Environment::new("test"),
         )
     }
 

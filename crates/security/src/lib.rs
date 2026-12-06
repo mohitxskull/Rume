@@ -7,4 +7,9 @@ pub mod auth;
 pub mod flags;
 pub mod metering;
 pub mod security;
+pub mod sql;
 pub mod tenant;
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_support;

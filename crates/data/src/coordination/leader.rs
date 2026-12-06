@@ -3,6 +3,8 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
+
 use crate::coordination::lock::CoordinationFuture;
 
 /// A lease granted to an elected leader, containing a monotonic term to prevent split-brain mutations.
@@ -15,7 +17,7 @@ pub struct LeaderLease {
     /// Monotonically increasing election term / fencing token.
     pub term: u64,
     /// Expiration timestamp of the lease.
-    pub expires_at: Option<std::time::Instant>,
+    pub expires_at: Option<MonotonicInstant>,
 }
 
 impl LeaderLease {
@@ -30,7 +32,7 @@ impl LeaderLease {
     }
 
     /// Attaches an expiration timestamp.
-    pub fn with_expires_at(mut self, expires_at: std::time::Instant) -> Self {
+    pub fn with_expires_at(mut self, expires_at: MonotonicInstant) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -38,14 +40,14 @@ impl LeaderLease {
     /// Checks if this leadership lease has expired according to monotonic clock.
     pub fn is_expired(&self) -> bool {
         self.expires_at
-            .map(|exp| std::time::Instant::now() >= exp)
+            .map(|exp| monotonic_now() >= exp)
             .unwrap_or(false)
     }
 
     /// Returns the remaining duration before expiration, or None if already expired or unbounded.
     pub fn time_remaining(&self) -> Option<Duration> {
         self.expires_at
-            .and_then(|exp| exp.checked_duration_since(std::time::Instant::now()))
+            .and_then(|exp| exp.checked_duration_since(monotonic_now()))
     }
 }
 

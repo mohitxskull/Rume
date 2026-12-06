@@ -326,6 +326,60 @@ mod tests {
         assert_eq!(&spa_body[..], b"<html>spa</html>");
     }
 
+    #[tokio::test]
+    async fn static_dir_rejects_traversal_and_non_get_methods() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).expect("create public");
+        std::fs::write(public.join("ok.txt"), "ok").expect("write ok.txt");
+        std::fs::write(dir.path().join("secret.txt"), "top-secret").expect("write secret");
+
+        let router: axum::Router<()> = static_files_router(StaticFilesConfig::new(&public));
+
+        for uri in ["/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt"] {
+            let res = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_ne!(res.status(), StatusCode::OK, "{uri} must not resolve");
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                !body
+                    .windows(b"top-secret".len())
+                    .any(|w| w == b"top-secret"),
+                "{uri} leaked a file outside the served root"
+            );
+        }
+
+        let post = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ok.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let head = router
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/ok.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        let body = to_bytes(head.into_body(), usize::MAX).await.unwrap();
+        assert!(body.is_empty(), "HEAD must not carry a body");
+    }
+
     #[cfg(feature = "static-embed")]
     #[tokio::test]
     async fn embedded_assets_serve_with_mime_and_etag() {

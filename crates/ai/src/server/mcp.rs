@@ -17,6 +17,12 @@ use super::host::HostTools;
 use super::mutation::{Mutation, MutationPolicy};
 use super::util::{expect_object, to_pretty, to_value, tool_text, unknown_tool};
 
+/// Maximum number of requests accepted in a single JSON-RPC batch.
+///
+/// Every item is handled in sequence and may touch the filesystem or run a
+/// task, so an unbounded batch is a cheap denial-of-service vector.
+pub(crate) const MAX_BATCH_SIZE: usize = 100;
+
 /// A read-only-by-default MCP server over one project snapshot.
 pub struct McpServer {
     snapshot: ProjectSnapshot,
@@ -92,6 +98,18 @@ impl McpServer {
                         Response::failure(
                             Id::Null,
                             &McpError::InvalidRequest("empty batch".to_string()),
+                        )
+                        .into_value(),
+                    );
+                }
+                if items.len() > MAX_BATCH_SIZE {
+                    return Some(
+                        Response::failure(
+                            Id::Null,
+                            &McpError::InvalidRequest(format!(
+                                "batch too large: {} requests (max {MAX_BATCH_SIZE})",
+                                items.len()
+                            )),
                         )
                         .into_value(),
                     );

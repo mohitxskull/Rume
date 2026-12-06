@@ -261,20 +261,22 @@ fn service_err<T>(result: Result<T, ServiceError>) -> ServiceError {
 }
 
 fn contract_client_config(base_url: &str) -> ServiceClientConfig {
-    ServiceClientConfig {
-        base_url: base_url.to_string(),
-        service_identity: "orders-contract".to_string(),
-        expected_tenant: Some("acme".to_string()),
-        tenant_requirement: TenantRequirement::Required,
-        timeout: Duration::from_secs(5),
-        connect_timeout: Duration::from_secs(2),
-        retry: RetryConfig {
+    ServiceClientConfig::try_new(base_url, "orders-contract")
+        .expect("valid service client config")
+        // The test peer listens on loopback, which the SSRF guard blocks by default.
+        .with_private_networks()
+        .with_expected_tenant("acme")
+        .expect("valid tenant")
+        .with_tenant_requirement(TenantRequirement::Required)
+        .with_timeout(Duration::from_secs(5))
+        .expect("valid timeout")
+        .with_connect_timeout(Duration::from_secs(2))
+        .expect("valid connect timeout")
+        .with_retry(RetryConfig {
             max_attempts: 1,
             ..RetryConfig::default()
-        },
-        circuit_breaker: None,
-        ..ServiceClientConfig::default()
-    }
+        })
+        .expect("valid retry policy")
 }
 
 async fn run_contract_suite(api: &dyn OrdersApi) {
@@ -413,8 +415,9 @@ async fn contract_suite_passes_for_http_transport_and_propagates_context() {
 #[tokio::test]
 async fn http_transport_rejects_tenant_mismatch_before_sending() {
     let peer = TestPeer::spawn().await;
-    let mut config = contract_client_config(&peer.base_url);
-    config.expected_tenant = Some("other".to_string());
+    let config = contract_client_config(&peer.base_url)
+        .with_expected_tenant("other")
+        .expect("valid tenant");
     let client = ServiceHttpClient::new(config).expect("client");
 
     let err = client
@@ -448,9 +451,11 @@ async fn http_transport_rejects_missing_required_tenant() {
 #[tokio::test]
 async fn http_peer_rejects_mismatched_tenant() {
     let peer = TestPeer::spawn().await;
-    let mut config = contract_client_config(&peer.base_url);
-    config.expected_tenant = None;
-    config.tenant_requirement = TenantRequirement::Optional;
+    let config = ServiceClientConfig::try_new(&peer.base_url, "orders-contract")
+        .expect("config")
+        // The test peer listens on loopback, which the SSRF guard blocks by default.
+        .with_private_networks()
+        .with_tenant_requirement(TenantRequirement::Optional);
     let client = ServiceHttpClient::new(config).expect("client");
 
     let err = client

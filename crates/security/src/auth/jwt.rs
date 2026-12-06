@@ -10,13 +10,13 @@ use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::{BoxedUint, PublicKey as RsaPublicKey};
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier as _;
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
-use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::auth::error::AuthError;
@@ -493,8 +493,8 @@ fn parse_jwk_set(jwk_set: &JwkSet) -> Result<Vec<ParsedKey>, AuthError> {
 #[derive(Default)]
 struct JwksCache {
     keys: Vec<ParsedKey>,
-    fetched_at: Option<Instant>,
-    last_refresh_attempt: Option<Instant>,
+    fetched_at: Option<MonotonicInstant>,
+    last_refresh_attempt: Option<MonotonicInstant>,
 }
 
 struct DynamicJwks {
@@ -738,7 +738,7 @@ impl JwtVerifier {
         signing_input: &[u8],
         sig_bytes: &[u8],
     ) -> Result<(), AuthError> {
-        let now = Instant::now();
+        let now = monotonic_now();
         let needs_initial_or_ttl_refresh = {
             let cache = dynamic.cache.read().await;
             let ttl_expired = cache
@@ -754,7 +754,7 @@ impl JwtVerifier {
             let _refresh_guard = dynamic.refresh_lock.lock().await;
             let (should_fetch, has_cached_keys) = {
                 let cache = dynamic.cache.read().await;
-                let now_w = Instant::now();
+                let now_w = monotonic_now();
                 let ttl_expired = cache.fetched_at.is_none_or(|fetched| {
                     now_w.saturating_duration_since(fetched) >= dynamic.cache_ttl
                 });
@@ -774,7 +774,7 @@ impl JwtVerifier {
                     .fetch_jwks()
                     .await
                     .and_then(|set| parse_jwk_set(&set));
-                let completed_at = Instant::now();
+                let completed_at = monotonic_now();
                 let mut cache = dynamic.cache.write().await;
                 cache.last_refresh_attempt = Some(completed_at);
                 match fetch_result {
@@ -822,7 +822,7 @@ impl JwtVerifier {
                 if has_key_candidate(&cache.keys, alg, Some(kid_str)) {
                     false
                 } else {
-                    let now_w = Instant::now();
+                    let now_w = monotonic_now();
                     cache.last_refresh_attempt.is_none_or(|last| {
                         now_w.saturating_duration_since(last) >= dynamic.min_refresh_interval
                     })
@@ -835,7 +835,7 @@ impl JwtVerifier {
                     .fetch_jwks()
                     .await
                     .and_then(|set| parse_jwk_set(&set));
-                let completed_at = Instant::now();
+                let completed_at = monotonic_now();
                 let mut cache = dynamic.cache.write().await;
                 cache.last_refresh_attempt = Some(completed_at);
                 let parsed = fetch_result?;

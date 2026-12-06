@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::sql;
 use chrono::{DateTime, Utc};
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
-use rume_data::sql;
+use rume_data::persistence::migration::{Migration, Migrator};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue, SqlDialect};
 
 use super::WebhookError;
 use crate::outbox::repository::BoxFuture;
@@ -260,28 +261,15 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
     }
 }
 
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
+fn format_ts(dialect: SqlDialect, dt: DateTime<Utc>) -> String {
     match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
-}
-
-fn format_ts(dialect: &str, dt: DateTime<Utc>) -> String {
-    match dialect {
-        "mysql" => dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
-        "postgres" => dt.to_rfc3339(),
+        SqlDialect::MySql => dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
+        SqlDialect::Postgres => dt.to_rfc3339(),
         // Why: SQLite compares `TEXT` timestamps lexicographically. `DateTime::to_rfc3339`
         // omits fractional seconds when subsec == 0 (`...00Z` vs `...00.500000Z`), and
         // `'Z'` (ASCII 90) > `'.'` (ASCII 46), which inverts chronological ordering (`RC-31`).
         // Fixed-width 6-digit fractional UTC ensures strict lexicographic ordering.
-        _ => dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+        SqlDialect::Sqlite => dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
     }
 }
 
@@ -318,6 +306,22 @@ fn decode_delivery_row(row: &DbRow) -> Result<WebhookDeliveryRecord, WebhookErro
     })
 }
 
+/// Migration identifier for the webhook deliveries table.
+pub const WEBHOOK_DELIVERIES_MIGRATION_ID: &str = "20261204_102_rume_webhook_deliveries";
+
+/// Returns the webhook-delivery schema migrations for `dialect`.
+pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
+    vec![Migration::from_sql(
+        WEBHOOK_DELIVERIES_MIGRATION_ID,
+        "Initialize Rume webhook deliveries table",
+        dialect.select(
+            sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
+            sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
+            sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+        ),
+    )]
+}
+
 /// Persistent SQL [`WebhookDeliveryStore`] across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone)]
 pub struct SqlWebhookDeliveryStore<B: DatabaseBackend> {
@@ -330,19 +334,14 @@ impl<B: DatabaseBackend> SqlWebhookDeliveryStore<B> {
         Self { backend }
     }
 
-    /// Ensures the `rume_webhook_deliveries` schema exists on the underlying backend.
-    pub async fn ensure_schema(&self) -> Result<(), WebhookError> {
-        let ddl = select_sql(
-            self.backend.dialect(),
-            sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
-        );
-        self.backend
-            .execute(ddl)
+    /// Runs the webhook-delivery migrations and returns a store over `backend`.
+    pub async fn from_migrated(backend: Arc<B>) -> Result<Self, WebhookError> {
+        Migrator::new()
+            .add_migrations(migrations(backend.dialect()))
+            .run_pending_backend(backend.as_ref())
             .await
-            .map(|_| ())
-            .map_err(|e| WebhookError::Store(e.to_string()))
+            .map_err(|e| WebhookError::Store(e.to_string()))?;
+        Ok(Self::new(backend))
     }
 }
 
@@ -350,8 +349,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn upsert(&self, record: WebhookDeliveryRecord) -> BoxFuture<'_, Result<(), WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = select_sql(
-                dialect,
+            let stmt = dialect.select(
                 sql::PG_WEBHOOK_DELIVERIES_UPSERT,
                 sql::MYSQL_WEBHOOK_DELIVERIES_UPSERT,
                 sql::SQLITE_WEBHOOK_DELIVERIES_UPSERT,
@@ -387,8 +385,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn get(&self, id: &str) -> BoxFuture<'_, Result<Option<WebhookDeliveryRecord>, WebhookError>> {
         let id = id.to_string();
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_WEBHOOK_DELIVERIES_GET,
                 sql::MYSQL_WEBHOOK_DELIVERIES_GET,
                 sql::SQLITE_WEBHOOK_DELIVERIES_GET,
@@ -408,8 +405,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         let endpoint_id = endpoint_id.to_string();
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
                 sql::MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
                 sql::SQLITE_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
@@ -430,8 +426,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = select_sql(
-                dialect,
+            let stmt = dialect.select(
                 sql::PG_WEBHOOK_DELIVERIES_LIST_DUE,
                 sql::MYSQL_WEBHOOK_DELIVERIES_LIST_DUE,
                 sql::SQLITE_WEBHOOK_DELIVERIES_LIST_DUE,
@@ -469,7 +464,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
             let lease_until_str = format_ts(dialect, lease_until);
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
-            if dialect == "mysql" {
+            if dialect == SqlDialect::MySql {
                 let tx = self
                     .backend
                     .begin_transaction()
@@ -510,7 +505,9 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 return Ok(claimed);
             }
 
-            let stmt = if dialect == "postgres" {
+            // Why: MySQL returned above via the locked-claim transaction path, so
+            // this branch only distinguishes PostgreSQL from SQLite.
+            let stmt = if dialect == SqlDialect::Postgres {
                 sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE
             } else {
                 sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE
@@ -543,8 +540,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<bool, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = select_sql(
-                dialect,
+            let stmt = dialect.select(
                 sql::PG_WEBHOOK_DELIVERIES_COMPLETE,
                 sql::MYSQL_WEBHOOK_DELIVERIES_COMPLETE,
                 sql::SQLITE_WEBHOOK_DELIVERIES_COMPLETE,
@@ -570,7 +566,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 DbValue::Text(record.id),
                 expected_lease_val.clone(),
             ];
-            if dialect == "mysql" {
+            if dialect == SqlDialect::MySql {
                 // Why: MySQL positional `?` references `expected_lease` twice in
                 // `((? IS NULL AND next_attempt_at IS NULL) OR next_attempt_at = CAST(? AS DATETIME(6)))`.
                 params.push(expected_lease_val);
@@ -599,8 +595,9 @@ mod tests {
                 .await
                 .expect("sqlite memory"),
         );
-        let store = SqlWebhookDeliveryStore::new(backend);
-        store.ensure_schema().await.expect("ensure_schema");
+        let store = SqlWebhookDeliveryStore::from_migrated(backend)
+            .await
+            .expect("ensure_schema");
 
         // Whole-second timestamp (12:00:00.000000Z) vs fractional (12:00:00.500000Z).
         // With unpadded RFC 3339, "...00Z" > "...00.250000Z" because ASCII 'Z' (90) > '.' (46),
@@ -609,9 +606,12 @@ mod tests {
         let t_query = t_whole + chrono::Duration::milliseconds(250);
         let t_later = t_whole + chrono::Duration::milliseconds(500);
 
-        assert_eq!(format_ts("sqlite", t_whole), "2026-11-27T12:00:00.000000Z");
-        assert!(format_ts("sqlite", t_whole) < format_ts("sqlite", t_query));
-        assert!(format_ts("sqlite", t_query) < format_ts("sqlite", t_later));
+        assert_eq!(
+            format_ts(SqlDialect::Sqlite, t_whole),
+            "2026-11-27T12:00:00.000000Z"
+        );
+        assert!(format_ts(SqlDialect::Sqlite, t_whole) < format_ts(SqlDialect::Sqlite, t_query));
+        assert!(format_ts(SqlDialect::Sqlite, t_query) < format_ts(SqlDialect::Sqlite, t_later));
 
         let due_record = WebhookDeliveryRecord {
             id: "wh-whole".into(),

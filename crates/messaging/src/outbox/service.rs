@@ -6,7 +6,7 @@ use rume_foundation::runtime::{
     BoxFuture, RuntimeError, RuntimeHandle, RuntimeService, RuntimeStatus,
 };
 
-use super::relay::OutboxRelay;
+use super::relay::{DrainOutcome, OutboxRelay};
 use super::repository::OutboxRepository;
 
 /// Supervised wrapper around an [`OutboxRelay`] polling loop.
@@ -45,14 +45,36 @@ impl<R: OutboxRepository> RuntimeService for OutboxRelayService<R> {
         let relay = self.relay.clone();
         let interval = self.interval;
         Box::pin(async move {
-            let join = relay.start(interval);
-            Ok(RuntimeHandle::new("outbox-relay", move |timeout| {
-                Box::pin(async move {
-                    let drained = relay.drain(timeout).await;
-                    let joined = tokio::time::timeout(timeout, join).await.is_ok();
-                    drained && joined
-                })
-            }))
+            let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+            let (guard_shutdown_tx, guard_shutdown_rx) = tokio::sync::watch::channel(false);
+            let guard = rume_foundation::runtime::RuntimeTaskGuard::new(
+                status_tx.clone(),
+                guard_shutdown_rx,
+            );
+            // Why: `OutboxRelayHandle` owns drain plus join under ONE absolute deadline;
+            // applying `timeout` to each step separately could take up to `2 * timeout`.
+            let handle = relay.start_with_interval_guarded(interval, Some(guard));
+            Ok(RuntimeHandle::monitored(
+                "outbox-relay",
+                move |timeout| {
+                    Box::pin(async move {
+                        let _ = guard_shutdown_tx.send(true);
+                        let outcome = match handle.shutdown_outcome(timeout).await {
+                            DrainOutcome::Drained => (true, RuntimeStatus::Stopped),
+                            DrainOutcome::TimedOut => (false, RuntimeStatus::Stopped),
+                            // Why: surface a fatal drain error as a failed status
+                            // instead of silently returning `false` like a timeout.
+                            DrainOutcome::Failed(err) => {
+                                tracing::error!(error = %err, "Outbox relay failed to drain due to repository error");
+                                (false, RuntimeStatus::Failed(err.to_string()))
+                            }
+                        };
+                        status_tx.send_replace(outcome.1);
+                        outcome.0
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 

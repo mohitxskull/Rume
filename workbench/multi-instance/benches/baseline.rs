@@ -759,7 +759,8 @@ pub async fn run_full_production_suite(
         .expect("connect pg pool");
 
     let pg_backend = rume::persistence::postgres::PostgresBackend::from_pool(pg_pool.clone());
-    let migrator = rume::persistence::migration::Migrator::new().with_rume_core("postgres");
+    let migrator = rume::persistence::migration::Migrator::new()
+        .with_rume_core(rume::persistence::SqlDialect::Postgres);
     migrator
         .run_pending(&pg_backend)
         .await
@@ -777,11 +778,11 @@ pub async fn run_full_production_suite(
         run_competing_outbox_relays_benchmark(Arc::clone(&pg_db_pool), 300, 25, 4).await;
 
     // 6. Durable Job Worker Benchmark (8 competing tasks on PostgresJobQueue)
-    let job_queue = Arc::new(PostgresJobQueue::new(pg_pool.clone()));
-    job_queue
-        .init_schema()
-        .await
-        .expect("job queue init schema");
+    let job_queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pg_pool.clone())
+            .await
+            .expect("job queue init schema"),
+    );
     let job_stats = run_durable_job_worker_benchmark(Arc::clone(&job_queue), 300, 8).await;
 
     // 7. Full JobWorker Runtime Benchmark (8 distinct workers, handlers, heartbeats, acks, DB reconciliation)
@@ -993,6 +994,16 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
 #[allow(dead_code)]
 #[tokio::main]
 async fn main() {
+    // Why: a `harness = false` bench is enumerated by invoking it with
+    // `--list`. Without this branch, nextest (which lists every target under
+    // `--all-targets`) gets an unparseable banner instead of libtest-format
+    // lines and aborts with "creating test list failed". Declaring the entry
+    // as a benchmark also keeps `cargo nextest run` from executing it.
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("baseline: benchmark");
+        return;
+    }
+
     let concurrencies = [1, 8, 32, 64, 128];
     let results = run_full_production_suite(&concurrencies, 2_000).await;
     print_suite_report(&results);

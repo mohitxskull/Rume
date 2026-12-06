@@ -145,16 +145,65 @@ async fn lease_conformance(store: impl Store) {
     assert!(record.leased_until.is_none());
 }
 
+async fn renew_lease_conformance(store: &impl Store) {
+    let id = seed(store, "renew-1").await;
+    let lease = Duration::from_secs(30);
+
+    let claimed = store
+        .claim_run(&id, lease, at(100))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    let token = claimed.lease_token.expect("token");
+
+    // The current holder extends its lease.
+    assert!(
+        store
+            .renew_lease(&id, &token, lease, at(110))
+            .await
+            .expect("renew")
+    );
+    let record = store.load(&id).await.expect("load").expect("exists");
+    assert_eq!(record.leased_until, Some(at(140)));
+
+    // A stale token cannot renew.
+    assert!(
+        !store
+            .renew_lease(&id, "stale-token", lease, at(111))
+            .await
+            .expect("renew stale")
+    );
+
+    // An expired lease cannot be renewed: another worker may already own it.
+    assert!(
+        !store
+            .renew_lease(&id, &token, lease, at(140))
+            .await
+            .expect("renew expired")
+    );
+
+    let reclaimed = store
+        .claim_run(&id, lease, at(140))
+        .await
+        .expect("claim")
+        .expect("reclaimed");
+    assert_ne!(reclaimed.lease_token.as_deref(), Some(token.as_str()));
+}
+
 #[tokio::test]
 async fn in_memory_store_enforces_leases() {
-    lease_conformance(InMemoryStore::new()).await;
+    let store = InMemoryStore::new();
+    renew_lease_conformance(&store).await;
+    lease_conformance(store).await;
 }
 
 #[tokio::test]
 async fn sqlite_store_enforces_leases() {
     let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-    let store = SqlWorkflowStore::new(backend);
-    store.ensure_schema().await.expect("schema");
+    let store = SqlWorkflowStore::from_migrated(backend)
+        .await
+        .expect("schema");
+    renew_lease_conformance(&store).await;
     lease_conformance(store).await;
 }
 

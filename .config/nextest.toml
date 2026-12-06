@@ -1,0 +1,28 @@
+# cargo-nextest configuration for the Rume workspace.
+#
+# Nextest runs every test in its own process and does NOT run doctests; CI keeps
+# `cargo test --doc` in a separate job for those.
+
+[profile.default]
+# Report every failure instead of stopping at the first one.
+fail-fast = false
+
+[profile.ci]
+# The container-backed suites have their own serialized profile below.
+# Nextest is process-per-test, so the shared `OnceCell` containers used by the
+# `containers` integration target cannot be shared across tests; keep that
+# target out of the general matrix and run it once, serially.
+default-filter = "not binary(containers)"
+retries = 0
+
+[profile.containers]
+# Real Postgres/MySQL/Redis (plus NATS/RabbitMQ) containers back these suites.
+# One test at a time keeps Docker and host memory bounded.
+test-threads = 1
+fail-fast = false
+slow-timeout = { period = "120s" }
+
+[profile.workbench]
+# The Compose stack is qualified by its dedicated job, which builds the
+# release binary and tears the stack down; the test matrix must not run it.
+default-filter = "not test(compose_multi_instance_system_qualification)"

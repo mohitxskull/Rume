@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
-use tokio::time::Instant;
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
 
 use crate::persistence::backend::{DatabaseBackend, DbValue};
 use crate::persistence::error::PersistenceError;
@@ -70,7 +70,7 @@ pub struct ReadWritePool<B: DatabaseBackend> {
     replicas: Vec<DatabasePool<B>>,
     config: ReadWriteConfig,
     next_replica: Arc<AtomicUsize>,
-    created_at: Instant,
+    created_at: MonotonicInstant,
     // Why: 0 encodes "no write recorded yet" while any recorded write stores
     // `elapsed_nanos + 1`. This avoids an `Instant::now()` colliding with 0ns at pool
     // creation and keeps `fetch_max` lock-free and monotonically non-decreasing.
@@ -102,7 +102,7 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             replicas,
             config,
             next_replica: Arc::new(AtomicUsize::new(0)),
-            created_at: Instant::now(),
+            created_at: monotonic_now(),
             last_write_nanos_plus_one: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -125,9 +125,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
     /// Records that a write occurred now, pinning subsequent reads to the primary pool
     /// for [`ReadWriteConfig::ryow_window`].
     pub fn record_write(&self) {
-        let elapsed_ns = self
-            .created_at
-            .elapsed()
+        let elapsed_ns = monotonic_now()
+            .saturating_duration_since(self.created_at)
             .as_nanos()
             .min(u64::MAX as u128 - 1) as u64;
         self.last_write_nanos_plus_one
@@ -144,7 +143,10 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             return false;
         }
         let last_elapsed_ns = last - 1;
-        let now_elapsed_ns = self.created_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let now_elapsed_ns = monotonic_now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
         let since_write = Duration::from_nanos(now_elapsed_ns.saturating_sub(last_elapsed_ns));
         since_write < self.config.ryow_window
     }

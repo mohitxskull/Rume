@@ -13,11 +13,60 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use chrono::{FixedOffset, TimeZone, Utc};
+    use chrono::{DateTime, FixedOffset, TimeZone, Utc};
     use rume_data::coordination::lock::CoordinationFuture;
     use rume_data::coordination::{LeaderElector, LeaderLease};
+    use rume_foundation::time::{Clock, MonotonicInstant};
 
     use super::*;
+
+    /// Test clock whose wall-clock and monotonic readings follow tokio's virtual clock.
+    ///
+    /// [`rume_foundation::time::TestClock`] is frozen and does not advance with
+    /// `#[tokio::test(start_paused = true)]`, which would desynchronize the scheduler's
+    /// lease/tick math from the virtual timers. Deriving both readings from
+    /// `tokio::time::Instant` keeps them in lockstep with paused time.
+    #[derive(Debug, Clone)]
+    struct TokioTestClock {
+        base: DateTime<Utc>,
+        origin: tokio::time::Instant,
+    }
+
+    impl TokioTestClock {
+        fn new(base: DateTime<Utc>) -> Self {
+            Self {
+                base,
+                origin: tokio::time::Instant::now(),
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.origin.elapsed()
+        }
+    }
+
+    impl Clock for TokioTestClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.base + chrono::Duration::from_std(self.elapsed()).unwrap_or(chrono::Duration::MAX)
+        }
+
+        fn monotonic_now(&self) -> MonotonicInstant {
+            MonotonicInstant::ZERO + self.elapsed()
+        }
+    }
+
+    fn test_clock() -> Arc<TokioTestClock> {
+        Arc::new(TokioTestClock::new(
+            Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap(),
+        ))
+    }
+
+    async fn with_test_clock<T>(
+        clock: &Arc<TokioTestClock>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        rume_foundation::time::scope(clock.clone(), future).await
+    }
 
     #[derive(Debug, Default)]
     struct InMemoryLeaderElector {
@@ -39,7 +88,7 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = Instant::now();
+                let now = rume_foundation::time::monotonic_now();
                 let next_term = match leases.get(role) {
                     Some(existing) if !existing.is_expired() => {
                         if existing.candidate_id == candidate_id {
@@ -68,7 +117,7 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = Instant::now();
+                let now = rume_foundation::time::monotonic_now();
                 if let Some(existing) = leases.get_mut(role)
                     && !existing.is_expired()
                     && existing.candidate_id == candidate_id
@@ -126,8 +175,9 @@ mod tests {
         assert_eq!(next_6, Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 15).unwrap());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cron_scheduler_executes_only_on_elected_leader() {
+        let clock = test_clock();
         let elector = Arc::new(InMemoryLeaderElector::new());
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
@@ -172,8 +222,8 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_a = sched_a.start();
-        let handle_b = sched_b.start();
+        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
+        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
 
         tokio::time::sleep(Duration::from_millis(2200)).await;
 
@@ -185,18 +235,17 @@ mod tests {
             "only one leader should execute ticks, got a={a}, b={b}"
         );
 
-        handle_a
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle_a.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown a");
-        handle_b
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle_b.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown b");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cron_scheduler_fails_over_when_leader_steps_down() {
+        let clock = test_clock();
         let elector = Arc::new(InMemoryLeaderElector::new());
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
@@ -221,7 +270,7 @@ mod tests {
             )
             .expect("register a");
 
-        let handle_a = sched_a.start();
+        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(count_a.load(Ordering::SeqCst) >= 1, "primary should tick");
 
@@ -245,9 +294,8 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_b = sched_b.start();
-        handle_a
-            .shutdown(Duration::from_secs(1))
+        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
+        with_test_clock(&clock, handle_a.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown a");
 
@@ -257,8 +305,7 @@ mod tests {
             "standby should take over and tick after primary resigns"
         );
 
-        handle_b
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle_b.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown b");
     }
@@ -291,9 +338,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cron_scheduler_stops_firing_when_renew_stalls_past_lease_ttl() {
         use std::sync::atomic::AtomicBool;
+
+        let clock = test_clock();
 
         #[derive(Debug)]
         struct StallingRenewElector {
@@ -311,7 +360,7 @@ mod tests {
                     if !self.acquired.swap(true, Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         // Once leadership is lost after stalled renew, refuse re-acquisition.
@@ -376,7 +425,7 @@ mod tests {
             )
             .expect("register");
 
-        let handle = sched.start();
+        let handle = with_test_clock(&clock, async { sched.start() }).await;
         // Wait past the initial 150ms lease TTL (during which at most 1 tick could legitimately
         // fire if the test happened to start within 150ms of a wall-clock second boundary).
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -395,13 +444,12 @@ mod tests {
             "scheduler with stalled renew() past lease_ttl must NOT fire ticks after lease expiry"
         );
 
-        handle
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cron_standby_takeover_skips_stale_ticks_and_attaches_deterministic_idempotency_key() {
         use std::sync::atomic::AtomicBool;
 
@@ -510,7 +558,7 @@ mod tests {
                     if self.allow_leader.load(Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         Ok(None)
@@ -528,7 +576,7 @@ mod tests {
                     if self.allow_leader.load(Ordering::SeqCst) {
                         Ok(Some(
                             LeaderLease::new(role, candidate_id, 1)
-                                .with_expires_at(Instant::now() + ttl),
+                                .with_expires_at(rume_foundation::time::monotonic_now() + ttl),
                         ))
                     } else {
                         Ok(None)
@@ -552,6 +600,7 @@ mod tests {
             }
         }
 
+        let clock = test_clock();
         let elector = Arc::new(GatedElector {
             allow_leader: AtomicBool::new(false),
         });
@@ -572,7 +621,7 @@ mod tests {
             .register_job(spec, Arc::clone(&queue), || CronPingJob)
             .expect("register_job");
 
-        let handle = sched.start();
+        let handle = with_test_clock(&clock, async { sched.start() }).await;
 
         // Remain in standby across at least 2 full 1-second ticks so the initial
         // `next_scheduled` is firmly in the past.
@@ -582,7 +631,9 @@ mod tests {
             "standby must not enqueue jobs before becoming leader"
         );
 
-        let takeover_unix_ts = rume_foundation::time::now().timestamp();
+        let takeover_unix_ts = with_test_clock(&clock, async { rume_foundation::time::now() })
+            .await
+            .timestamp();
         let first_tick = queue.enqueued.notified();
         elector.allow_leader.store(true, Ordering::SeqCst);
 
@@ -592,8 +643,7 @@ mod tests {
             .await
             .expect("standby takeover must fire a future tick within 3s");
 
-        handle
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown");
 
@@ -622,8 +672,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cron_scheduler_isolates_handler_panics_and_continues_next_tick() {
+        let clock = test_clock();
         let elector = Arc::new(InMemoryLeaderElector::new());
         let attempts = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
@@ -656,13 +707,12 @@ mod tests {
             })
             .expect("register");
 
-        let handle = sched.start();
+        let handle = with_test_clock(&clock, async { sched.start() }).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while completed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        handle
-            .shutdown(Duration::from_secs(1))
+        with_test_clock(&clock, handle.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown");
 

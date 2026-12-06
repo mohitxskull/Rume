@@ -105,8 +105,18 @@ async fn test_redis_cache_ttl_expiration() {
     let initial = backend.get("temp:token").await.expect("get failed");
     assert_eq!(initial.as_deref(), Some(b"ephemeral-data".as_slice()));
 
-    // Wait for Redis TTL eviction
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait for Redis TTL eviction by observing the key disappear, not by
+    // guessing how long the server's 150ms TTL takes to elapse.
+    let backend_ref = &backend;
+    let evicted = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        backend_ref
+            .get("temp:token")
+            .await
+            .expect("get failed")
+            .is_none()
+    })
+    .await;
+    assert!(evicted, "value must expire after its 150ms TTL");
 
     // Value must be expired by the Redis server
     let expired = backend.get("temp:token").await.expect("get failed");
@@ -337,14 +347,22 @@ async fn test_redis_sliding_window_rate_limiter() {
         .expect("other client");
     assert_eq!(other_client.remaining, 2);
 
-    // Wait for sliding window to elapse (550ms)
-    tokio::time::sleep(Duration::from_millis(550)).await;
+    // Wait for the sliding window to elapse by probing until the limiter
+    // admits the client again. Rejected probes do not consume a slot (the Lua
+    // script only records timestamps for admitted requests), so the first
+    // admitted probe is equivalent to the single post-sleep check.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let s_after = loop {
+        match limiter.check("client-10.0.0.1").await {
+            Ok(status) => break status,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("sliding window did not elapse: {err:?}"),
+        }
+    };
 
     // First client can make requests again!
-    let s_after = limiter
-        .check("client-10.0.0.1")
-        .await
-        .expect("check after window");
     assert_eq!(s_after.remaining, 2);
 }
 
@@ -453,6 +471,29 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     assert_eq!(lease_b_new.candidate_id, "worker-2");
     assert_eq!(lease_b_new.term, 2);
+
+    // 7. Leadership auto-fails over on crash (TTL expiry), not just on resign
+    let expiring = elector_a
+        .try_acquire("expiring-role", "worker-a", Duration::from_millis(200))
+        .await
+        .expect("acquire expiring")
+        .expect("expiring lease");
+    assert_eq!(expiring.term, 1);
+
+    let mut successor = None;
+    for _ in 0..30 {
+        if let Ok(Some(lease)) = elector_b
+            .try_acquire("expiring-role", "worker-b", Duration::from_millis(200))
+            .await
+        {
+            successor = Some(lease);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let successor = successor.expect("a new leader must take over after TTL expiry");
+    assert_eq!(successor.candidate_id, "worker-b");
+    assert_eq!(successor.term, 2);
 }
 
 #[tokio::test]
@@ -460,8 +501,10 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
     let (_container, backend) = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
-    let registry = RedisHeartbeatRegistry::new(pool)
-        .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4()));
+    let registry = RedisHeartbeatRegistry::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
+            .expect("valid heartbeat namespace"),
+    );
 
     // Record worker-1 with short TTL (100ms) and worker-2 with long TTL (10s)
     registry
@@ -476,8 +519,13 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
     assert!(registry.is_alive("worker-1").await.expect("is alive 1"));
     assert!(registry.is_alive("worker-2").await.expect("is alive 2"));
 
-    // Wait for worker-1 to expire
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait for worker-1's 100ms heartbeat TTL to expire by polling liveness.
+    let registry_ref = &registry;
+    let expired = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        !registry_ref.is_alive("worker-1").await.expect("is alive 1")
+    })
+    .await;
+    assert!(expired, "worker-1 heartbeat must expire");
 
     assert!(!registry.is_alive("worker-1").await.expect("is alive 1"));
     assert!(registry.is_alive("worker-2").await.expect("is alive 2"));
@@ -594,6 +642,15 @@ async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
     assert_eq!(
         status_after,
         IdempotencyStatus::Completed(Some(b"actual-result".to_vec()))
+    );
+
+    // 7. Extending a completed key -> fails, the lock no longer exists
+    let ext_completed = store
+        .extend_lock_with_token(key, "token-A", Duration::from_secs(60))
+        .await;
+    assert!(
+        ext_completed.is_err(),
+        "extending a completed idempotency key must fail, got: {ext_completed:?}"
     );
 }
 
@@ -737,7 +794,20 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     let expired_session = Session::new("session_to_expire", "user_exp", 1);
     server_1.save(expired_session).await.expect("save expired");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Poll the read path until the 1-second session TTL has elapsed.
+    let server_ref = &server_1;
+    let expired = common::containers::wait_until(Duration::from_secs(3), move || async move {
+        server_ref
+            .load("session_to_expire")
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    assert!(
+        expired,
+        "session must expire before regeneration is attempted"
+    );
     let expired_err = server_1
         .regenerate_id("session_to_expire")
         .await
@@ -843,8 +913,14 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
         .await
         .expect("set key N");
 
-    // Advance 1.2s so B expires, but tag set must NOT shrink below A's or N's lifetime
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Wait for B's 1-second TTL to elapse by observing the key disappear; the
+    // tag set must NOT shrink below A's or N's lifetime.
+    let backend_ref = &backend;
+    let expired = common::containers::wait_until(Duration::from_secs(3), move || async move {
+        backend_ref.get("key_b").await.unwrap().is_none()
+    })
+    .await;
+    assert!(expired, "key_b must expire after its 1-second TTL");
 
     // B has expired
     assert!(backend.get("key_b").await.unwrap().is_none());
@@ -871,6 +947,39 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
     );
 }
 
+#[tokio::test]
+async fn test_redis_tag_invalidation_preserves_overwritten_values() {
+    let (_container, backend) = setup_redis_backend().await;
+
+    backend
+        .set_with_tags("key", b"old".to_vec(), &["old_tag"], None)
+        .await
+        .expect("set old value");
+    // Overwrite with a new generation and new tags: the old tag entry is stale.
+    backend
+        .set_with_tags("key", b"new".to_vec(), &["new_tag"], None)
+        .await
+        .expect("overwrite value");
+
+    assert_eq!(
+        backend
+            .invalidate_tag("old_tag")
+            .await
+            .expect("invalidate old tag"),
+        0,
+        "the stale tag must not evict the overwritten value"
+    );
+    assert_eq!(backend.get("key").await.unwrap(), Some(b"new".to_vec()));
+    assert_eq!(
+        backend
+            .invalidate_tag("new_tag")
+            .await
+            .expect("invalidate new tag"),
+        1
+    );
+    assert!(backend.get("key").await.unwrap().is_none());
+}
+
 #[cfg(feature = "saml")]
 #[tokio::test]
 async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
@@ -878,7 +987,8 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 
     let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    let cache = RedisSamlReplayCache::new(pool.clone()).with_max_clock_skew_secs(30);
+    let cache = RedisSamlReplayCache::new(rume::redis::RedisPool::new(pool.clone()))
+        .with_max_clock_skew_secs(30);
 
     let now = 1_700_000_000_u64;
     let assertion_id = format!("_saml_replay_{}", uuid::Uuid::new_v4().simple());
@@ -911,16 +1021,17 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 #[tokio::test]
 async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     use rume_foundation::time::{TestClock, scope};
-    use rume_http::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
+    use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
 
     let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    let store = RedisPresenceStore::new(pool)
-        .with_prefix(format!(
+    let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool))
+        .try_with_prefix(format!(
             "rume:test:presence:{}:",
             uuid::Uuid::new_v4().simple()
         ))
+        .expect("valid presence prefix")
         .with_default_ttl(Duration::from_secs(600));
 
     // Why: scope a frozen TestClock (starting at wall-clock now so the Redis key
@@ -1020,4 +1131,128 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
+    use rume_realtime::broadcast::{Member, PresenceStore, RedisPresenceStore};
+    use serde_json::json;
+
+    let _node = common::containers::shared_redis().await;
+    let pool = common::containers::create_isolated_redis_pool().await;
+    let prefix = format!("rume:test:presence:{}:", uuid::Uuid::new_v4().simple());
+    let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool.clone()))
+        .try_with_prefix(prefix.clone())
+        .expect("valid presence prefix")
+        .with_default_ttl(Duration::from_secs(600));
+
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join");
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A2" })),
+        )
+        .await
+        .expect("re-join");
+
+    let mut conn = pool.get().await.expect("redis connection");
+    let keys: Vec<String> = deadpool_redis::redis::cmd("KEYS")
+        .arg(format!("{prefix}*"))
+        .query_async(&mut conn)
+        .await
+        .expect("keys");
+    assert_eq!(keys.len(), 1, "one presence key expected");
+    let card: i64 = deadpool_redis::redis::cmd("ZCARD")
+        .arg(&keys[0])
+        .query_async(&mut conn)
+        .await
+        .expect("zcard");
+    assert_eq!(
+        card, 1,
+        "a re-join must replace the superseded payload instead of leaving it for TTL"
+    );
+}
+
+#[tokio::test]
+async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() {
+    let (_container, redis) = setup_redis_backend().await;
+    let memory = rume::cache::InMemoryCacheBackend::new();
+    let keys = ["a", "b", "c", "d", "e"];
+    let tags = ["x", "y"];
+
+    // Deterministic LCG: the same sequence runs on every machine.
+    let mut seed = 0x5eed_u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    for step in 0..200 {
+        let key = keys[(next() % keys.len() as u64) as usize];
+        let value = format!("v{}", next() % 97).into_bytes();
+        let tag = tags[(next() % tags.len() as u64) as usize];
+        match next() % 8 {
+            0 => {
+                redis.set(key, value.clone(), None).await.unwrap();
+                memory.set(key, value, None).await.unwrap();
+            }
+            1 => {
+                redis
+                    .set_with_tags(key, value.clone(), &[tag], None)
+                    .await
+                    .unwrap();
+                memory
+                    .set_with_tags(key, value, &[tag], None)
+                    .await
+                    .unwrap();
+            }
+            2 => assert_eq!(
+                redis.get(key).await.unwrap(),
+                memory.get(key).await.unwrap()
+            ),
+            3 => assert_eq!(
+                redis.exists(key).await.unwrap(),
+                memory.exists(key).await.unwrap()
+            ),
+            4 => assert_eq!(
+                redis.delete(key).await.unwrap(),
+                memory.delete(key).await.unwrap()
+            ),
+            5 => {
+                let mut a = redis.invalidate_tag_keys(tag).await.unwrap();
+                let mut b = memory.invalidate_tag_keys(tag).await.unwrap();
+                a.sort();
+                b.sort();
+                assert_eq!(a, b, "tag invalidation diverged at step {step}");
+            }
+            6 => {
+                redis.clear_prefix(key).await.unwrap();
+                memory.clear_prefix(key).await.unwrap();
+            }
+            _ => {
+                assert_eq!(
+                    redis.invalidate_tag(tag).await.unwrap(),
+                    memory.invalidate_tag(tag).await.unwrap()
+                );
+            }
+        }
+
+        for k in keys {
+            assert_eq!(
+                redis.get(k).await.unwrap(),
+                memory.get(k).await.unwrap(),
+                "backends diverged for key {k:?} at step {step}"
+            );
+        }
+    }
 }

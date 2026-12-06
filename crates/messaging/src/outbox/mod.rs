@@ -17,24 +17,45 @@
 
 pub mod error;
 pub mod message;
-#[cfg(feature = "mysql")]
-mod mysql;
-#[cfg(feature = "postgres")]
-mod postgres;
 pub mod relay;
 pub mod repository;
 pub mod service;
-#[cfg(feature = "sqlite")]
-mod sqlite;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod sql;
 
 pub use error::OutboxError;
 pub use message::{OutboxMessage, OutboxStatus};
 pub use relay::{
-    OutboxRelay, OutboxRelayConfig, OutboxSweeperConfig, RelayHealthCheck, RelayPollResult,
-    RelayStatus,
+    DrainOutcome, OutboxRelay, OutboxRelayConfig, OutboxSweeperConfig, RelayHealthCheck,
+    RelayPollResult, RelayStatus,
 };
 pub use repository::{BoxFuture, OutboxRepository, TransactionalOutbox};
 pub use service::OutboxRelayService;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub use sql::SqlOutboxRepository;
+
+/// Migration identifier for the transactional outbox table.
+pub const OUTBOX_MIGRATION_ID: &str = "20261205_001_rume_outbox";
+
+/// Returns the transactional outbox migrations for `dialect`.
+///
+/// The outbox schema is shared with `rume-data` (its backends include the same
+/// asset for `init_outbox_table`), so the DDL stays in `rume_data::sql` and this
+/// function only registers it in the migration ledger.
+pub fn migrations(
+    dialect: rume_foundation::sql::SqlDialect,
+) -> Vec<rume_data::persistence::migration::Migration> {
+    let schema = match dialect {
+        rume_foundation::sql::SqlDialect::Postgres => crate::sql::PG_OUTBOX_SCHEMA,
+        rume_foundation::sql::SqlDialect::MySql => crate::sql::MYSQL_OUTBOX_SCHEMA,
+        rume_foundation::sql::SqlDialect::Sqlite => crate::sql::SQLITE_OUTBOX_SCHEMA,
+    };
+    vec![rume_data::persistence::migration::Migration::from_sql(
+        OUTBOX_MIGRATION_ID,
+        "Initialize Rume transactional outbox table",
+        schema,
+    )]
+}
 
 /// Maximum exponential retry backoff applied to failed outbox messages (1 hour).
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", test))]
@@ -79,5 +100,24 @@ mod tests {
             (65, "pending", Some(MAX_OUTBOX_BACKOFF_SECS))
         );
         assert_eq!(compute_outbox_retry_state(4, 5), (5, "failed", None));
+    }
+
+    #[test]
+    fn outbox_migrations_cover_every_dialect() {
+        let mut schemas = Vec::new();
+        for dialect in [
+            rume_foundation::sql::SqlDialect::Postgres,
+            rume_foundation::sql::SqlDialect::MySql,
+            rume_foundation::sql::SqlDialect::Sqlite,
+        ] {
+            let migrations = migrations(dialect);
+            assert_eq!(migrations.len(), 1, "{dialect:?}");
+            assert_eq!(migrations[0].id, OUTBOX_MIGRATION_ID, "{dialect:?}");
+            let up_sql = migrations[0].up_sql.as_deref().expect("up sql");
+            assert!(!up_sql.trim().is_empty(), "{dialect:?} schema empty");
+            schemas.push(up_sql.to_string());
+        }
+        assert_ne!(schemas[0], schemas[1]);
+        assert_ne!(schemas[1], schemas[2]);
     }
 }

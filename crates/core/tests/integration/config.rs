@@ -22,14 +22,8 @@ fn loads_layered_env_files() {
 
     assert_eq!(resolved.get("HOST"), Some("local"));
     assert_eq!(resolved.get("PORT"), Some("2222"));
-    assert_eq!(
-        resolved.sources.get("HOST").map(String::as_str),
-        Some(".env.local")
-    );
-    assert_eq!(
-        resolved.sources.get("PORT").map(String::as_str),
-        Some(".env.development")
-    );
+    assert_eq!(resolved.source("HOST"), Some(".env.local"));
+    assert_eq!(resolved.source("PORT"), Some(".env.development"));
 }
 
 #[test]
@@ -57,7 +51,7 @@ fn resolves_file_values() {
     let resolved =
         ResolvedEnv::load_for_env_with_vars(root, "development", std::iter::empty()).unwrap();
 
-    assert_eq!(resolved.get("SECRET"), Some("topsecret"));
+    assert_eq!(resolved.expose_value("SECRET"), Some("topsecret"));
 }
 
 #[derive(Deserialize)]

@@ -2,14 +2,16 @@
 
 use core::marker::PhantomData;
 
-use crate::persistence::backend::{DatabaseBackend, DbValue};
-use crate::persistence::builder::{BuiltQuery, SqlDialect};
+use sea_query::{Asterisk, Expr, ExprTrait, Order as SeaOrder, Query, SelectStatement};
+
+use crate::persistence::backend::DatabaseBackend;
+use crate::persistence::builder::{BuiltQuery, DynamicSelect, SqlDialect};
 use crate::persistence::error::PersistenceError;
 use crate::persistence::{OffsetPage, OffsetPageRequest};
 
 use super::Model;
-use super::column::{Aggregate, Order};
-use super::condition::{Condition, quote_ident};
+use super::column::{Aggregate, Order, OrderDirection};
+use super::condition::{Condition, alias};
 
 /// A typed `SELECT` builder for a [`Model`].
 ///
@@ -101,10 +103,18 @@ impl<M: Model> ModelQuery<M> {
     /// # Errors
     /// Returns an error when the model declares no tenant column.
     pub fn for_tenant(mut self, scope: &super::TenantScope<M>) -> Result<Self, PersistenceError> {
-        let condition = M::tenant_condition(scope.tenant_id()).ok_or_else(|| {
-            PersistenceError::QueryFailed(format!("model '{}' has no tenant column", M::TABLE))
-        })?;
+        let condition = scope.condition()?;
         self.filters.push(condition);
+        self.tenant_scope_satisfied = true;
+        Ok(self)
+    }
+
+    /// Applies the tenant predicate for `tenant_id` and marks the scope satisfied.
+    ///
+    /// Shared by `for_tenant` and internal callers (writes, relationships) that
+    /// already hold a validated tenant ID.
+    pub(crate) fn with_tenant_id(mut self, tenant_id: &str) -> Result<Self, PersistenceError> {
+        self.filters.push(super::tenant_condition::<M>(tenant_id)?);
         self.tenant_scope_satisfied = true;
         Ok(self)
     }
@@ -139,26 +149,19 @@ impl<M: Model> ModelQuery<M> {
             )));
         }
 
-        let mut sql = String::from("SELECT ");
-        for (index, column) in M::COLUMNS.iter().enumerate() {
-            if index > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&quote_ident(dialect, column)?);
+        let mut stmt = Query::select();
+        for column in M::COLUMNS {
+            stmt.column(alias(column)?);
         }
-        sql.push_str(" FROM ");
-        sql.push_str(&quote_ident(dialect, M::TABLE)?);
+        stmt.from(alias(M::TABLE)?);
+        self.apply_filters(&mut stmt)?;
+        self.apply_orders(&mut stmt)?;
 
-        let mut params = Vec::new();
-        self.write_filters(dialect, &mut params, &mut sql)?;
-        self.write_orders(dialect, &mut sql)?;
         if let Some(limit) = self.limit {
-            let limit = i64::try_from(limit).map_err(|err| {
-                PersistenceError::QueryFailed(format!("LIMIT {limit} exceeds i64::MAX: {err}"))
+            i64::try_from(limit).map_err(|err| {
+                PersistenceError::QueryFailed(format!("LIMIT exceeds i64::MAX ({limit}): {err}"))
             })?;
-            sql.push_str(" LIMIT ");
-            push_placeholder(&mut sql, dialect, params.len());
-            params.push(DbValue::Int(limit));
+            stmt.limit(limit);
         }
 
         if let Some(offset) = self.offset {
@@ -167,15 +170,13 @@ impl<M: Model> ModelQuery<M> {
                     "OFFSET requires LIMIT".to_string(),
                 ));
             }
-            let offset = i64::try_from(offset).map_err(|err| {
-                PersistenceError::QueryFailed(format!("OFFSET {offset} exceeds i64::MAX: {err}"))
+            i64::try_from(offset).map_err(|err| {
+                PersistenceError::QueryFailed(format!("OFFSET exceeds i64::MAX ({offset}): {err}"))
             })?;
-            sql.push_str(" OFFSET ");
-            push_placeholder(&mut sql, dialect, params.len());
-            params.push(DbValue::Int(offset));
+            stmt.offset(offset);
         }
 
-        Ok(BuiltQuery::new(sql, params))
+        Ok(DynamicSelect::new(stmt).build(dialect))
     }
 
     /// Executes the query and hydrates every matching row.
@@ -183,7 +184,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<Vec<M>, PersistenceError> {
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let query = self.build(dialect)?;
         let rows = backend.fetch_all(&query.sql, &query.params).await?;
         rows.iter().map(M::from_row).collect()
@@ -194,7 +195,7 @@ impl<M: Model> ModelQuery<M> {
         &self,
         backend: &B,
     ) -> Result<Option<M>, PersistenceError> {
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
+        let dialect = backend.dialect();
         let mut query = self.clone();
         query.limit = Some(1);
         let query = query.build(dialect)?;
@@ -210,18 +211,24 @@ impl<M: Model> ModelQuery<M> {
         backend: &B,
     ) -> Result<u64, PersistenceError> {
         self.require_tenant_scope()?;
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
-        let mut sql = String::from("SELECT COUNT(*) FROM ");
-        sql.push_str(&quote_ident(dialect, M::TABLE)?);
 
-        let mut params = Vec::new();
-        self.write_filters(dialect, &mut params, &mut sql)?;
+        let mut stmt = Query::select();
+        stmt.expr(Expr::col(Asterisk).count())
+            .from(alias(M::TABLE)?);
+        self.apply_filters(&mut stmt)?;
 
-        let Some(raw) = backend.query_scalar_params(&sql, &params).await? else {
+        let query = DynamicSelect::new(stmt).build(backend.dialect());
+        let Some(raw) = backend
+            .query_scalar_params(&query.sql, &query.params)
+            .await?
+        else {
             return Ok(0);
         };
         raw.parse::<u64>()
-            .or_else(|_| raw.parse::<i64>().map(|value| value.max(0) as u64))
+            .or_else(|_| {
+                raw.parse::<i64>()
+                    .map(|value| u64::try_from(value).unwrap_or(0))
+            })
             .map_err(|err| {
                 PersistenceError::QueryFailed(format!(
                     "failed to parse COUNT(*) result '{raw}' as an integer: {err}"
@@ -235,15 +242,18 @@ impl<M: Model> ModelQuery<M> {
         backend: &B,
     ) -> Result<bool, PersistenceError> {
         self.require_tenant_scope()?;
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
 
-        let mut sql = String::from("SELECT EXISTS(SELECT 1 FROM ");
-        sql.push_str(&quote_ident(dialect, M::TABLE)?);
-        let mut params = Vec::new();
-        self.write_filters(dialect, &mut params, &mut sql)?;
-        sql.push(')');
+        let mut inner = Query::select();
+        inner.expr(Expr::value(1)).from(alias(M::TABLE)?);
+        self.apply_filters(&mut inner)?;
 
-        let raw = backend.query_scalar_params(&sql, &params).await?;
+        let mut stmt = Query::select();
+        stmt.expr(Expr::exists(inner));
+
+        let query = DynamicSelect::new(stmt).build(backend.dialect());
+        let raw = backend
+            .query_scalar_params(&query.sql, &query.params)
+            .await?;
         Ok(matches!(raw.as_deref(), Some("1" | "true" | "t")))
     }
 
@@ -270,16 +280,27 @@ impl<M: Model> ModelQuery<M> {
             )));
         }
 
-        let dialect = SqlDialect::from_str_name(backend.dialect())?;
-        let mut sql = String::from("SELECT ");
-        aggregate.render(dialect, &mut sql)?;
-        sql.push_str(" FROM ");
-        sql.push_str(&quote_ident(dialect, M::TABLE)?);
+        let mut stmt = Query::select();
+        // Why: SUM/AVG/MIN/MAX over BIGINT return NUMERIC on Postgres and
+        // NEWDECIMAL/DOUBLE on MySQL, which the scalar extractors cannot decode
+        // uniformly. Casting to text makes every dialect return one string form
+        // that the caller parses as `V`.
+        let aggregate_expr = aggregate.to_expr()?;
+        let aggregate_expr = match backend.dialect() {
+            // MySQL has no TEXT cast target; CHAR(65,535) covers every scalar.
+            SqlDialect::MySql => aggregate_expr.cast_as(sea_query::Alias::new("CHAR")),
+            SqlDialect::Postgres | SqlDialect::Sqlite => {
+                aggregate_expr.cast_as(sea_query::Alias::new("TEXT"))
+            }
+        };
+        stmt.expr(aggregate_expr).from(alias(M::TABLE)?);
+        self.apply_filters(&mut stmt)?;
 
-        let mut params = Vec::new();
-        self.write_filters(dialect, &mut params, &mut sql)?;
-
-        match backend.query_scalar_params(&sql, &params).await? {
+        let query = DynamicSelect::new(stmt).build(backend.dialect());
+        match backend
+            .query_scalar_params(&query.sql, &query.params)
+            .await?
+        {
             Some(raw) => raw.parse::<V>().map(Some).map_err(|err| {
                 PersistenceError::QueryFailed(format!(
                     "failed to parse aggregate result '{raw}': {err}"
@@ -308,32 +329,16 @@ impl<M: Model> ModelQuery<M> {
         Ok(OffsetPage::new(items, total, &request))
     }
 
-    fn write_filters(
-        &self,
-        dialect: SqlDialect,
-        params: &mut Vec<DbValue>,
-        sql: &mut String,
-    ) -> Result<(), PersistenceError> {
-        if self.filters.is_empty() {
-            return Ok(());
-        }
-        sql.push_str(" WHERE ");
-        for (index, filter) in self.filters.iter().enumerate() {
+    fn apply_filters(&self, stmt: &mut SelectStatement) -> Result<(), PersistenceError> {
+        for filter in &self.filters {
             filter.validate_table(M::TABLE)?;
-            if index > 0 {
-                sql.push_str(" AND ");
-            }
-            filter.render(dialect, params, sql)?;
+            stmt.and_where(filter.to_expr()?);
         }
         Ok(())
     }
 
-    fn write_orders(&self, dialect: SqlDialect, sql: &mut String) -> Result<(), PersistenceError> {
-        if self.orders.is_empty() {
-            return Ok(());
-        }
-        sql.push_str(" ORDER BY ");
-        for (index, order) in self.orders.iter().enumerate() {
+    fn apply_orders(&self, stmt: &mut SelectStatement) -> Result<(), PersistenceError> {
+        for order in &self.orders {
             if order.table != M::TABLE {
                 return Err(PersistenceError::QueryFailed(format!(
                     "model order references table '{}' but the query targets '{}'",
@@ -341,26 +346,15 @@ impl<M: Model> ModelQuery<M> {
                     M::TABLE
                 )));
             }
-            if index > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&quote_ident(dialect, order.table)?);
-            sql.push('.');
-            sql.push_str(&quote_ident(dialect, order.column)?);
-            sql.push(' ');
-            sql.push_str(order.as_sql_direction());
+            stmt.order_by(
+                (alias(order.table)?, alias(order.column)?),
+                match order.direction {
+                    OrderDirection::Asc => SeaOrder::Asc,
+                    OrderDirection::Desc => SeaOrder::Desc,
+                },
+            );
         }
         Ok(())
-    }
-}
-
-fn push_placeholder(sql: &mut String, dialect: SqlDialect, bound: usize) {
-    match dialect {
-        SqlDialect::Postgres => {
-            use core::fmt::Write as _;
-            let _ = write!(sql, "${}", bound + 1);
-        }
-        SqlDialect::Sqlite | SqlDialect::MySql => sql.push('?'),
     }
 }
 

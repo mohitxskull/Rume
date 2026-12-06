@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::Rng;
+
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ fn current_epoch_secs() -> u64 {
 
 fn random_b64_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
+    rume_foundation::id::fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -694,6 +694,43 @@ mod tests {
         assert!(matches!(
             client
                 .validate_callback(&store, &auth_state.state, Some(&auth_state.nonce), now + 11)
+                .await,
+            Err(AuthError::InvalidCredentials(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oauth2_callback_rejects_expired_state_and_still_consumes_it() {
+        let store = InMemoryOAuth2StateStore::new();
+        let client = OAuth2Client::new(OAuth2Config {
+            client_id: "rume-web".to_owned(),
+            client_secret: None,
+            authorization_endpoint: "https://idp.example.com/oauth2/authorize".to_owned(),
+            token_endpoint: "https://idp.example.com/oauth2/token".to_owned(),
+            redirect_uri: "https://app.example.com/callback".to_owned(),
+            scopes: vec!["profile".to_owned()],
+            issuer: Some("https://idp.example.com".to_owned()),
+            jwks_uri: None,
+        });
+
+        let now = current_epoch_secs();
+        let (_, auth_state) = client
+            .begin_authorization(&store, 60, now, None)
+            .await
+            .unwrap();
+
+        // `expires_at` is exclusive: the exact deadline is already expired.
+        assert!(matches!(
+            client
+                .validate_callback(&store, &auth_state.state, None, now + 60)
+                .await,
+            Err(AuthError::Expired)
+        ));
+
+        // Expiry must not leave the state replayable.
+        assert!(matches!(
+            client
+                .validate_callback(&store, &auth_state.state, None, now + 1)
                 .await,
             Err(AuthError::InvalidCredentials(_))
         ));

@@ -14,6 +14,7 @@ members = [
     "crates/manifest",
     "crates/ai",
     "crates/views",
+    "crates/realtime",
     "crates/ui",
     "crates/workflow",
     "crates/testing",
@@ -54,6 +55,7 @@ rume-graphql = { path = "crates/graphql", version = "=0.1.0" }
 rume-manifest = { path = "crates/manifest", version = "=0.1.0" }
 rume-ai = { path = "crates/ai", version = "=0.1.0" }
 rume-views = { path = "crates/views", version = "=0.1.0" }
+rume-realtime = { path = "crates/realtime", version = "=0.1.0" }
 rume-ui = { path = "crates/ui", version = "=0.1.0" }
 rume-workflow = { path = "crates/workflow", version = "=0.1.0" }
 rume-testing = { path = "crates/testing", version = "=0.1.0" }
@@ -110,7 +112,7 @@ zeroize = "1.9.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 bergshamra = { version = "0.12.0", default-features = false, features = ["rustcrypto"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql", "nats", "rabbitmq"] }
 garde = { version = "0.23.0", features = ["derive", "email", "url"] }
 # Constant-time comparison for security-sensitive equality checks (RC-14).
 subtle = "2.6.1"

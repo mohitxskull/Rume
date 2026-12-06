@@ -76,15 +76,16 @@ fn is_connection_error(err: &std::io::Error) -> bool {
 }
 
 /// Serve an Axum router over TLS on a pre-bound [`TcpListener`] with graceful shutdown drain.
-pub async fn serve_tls_listener<F>(
+pub async fn serve_tls_listener<F, D>(
     listener: TcpListener,
     router: Router<()>,
     tls_config: &TlsConfig,
     shutdown_signal: F,
-    shutdown_timeout: Duration,
+    drain_timeout: D,
 ) -> Result<(), std::io::Error>
 where
     F: Future<Output = ()> + Send,
+    D: Fn() -> Duration,
 {
     let (acceptor, acme_driver) = tls_config
         .build_acceptor()
@@ -216,12 +217,13 @@ where
     let _ = shutdown_tx.send(true);
     acme_guard.abort();
 
-    if tokio::time::timeout(shutdown_timeout, graceful.shutdown())
+    let remaining = drain_timeout();
+    if tokio::time::timeout(remaining, graceful.shutdown())
         .await
         .is_err()
     {
         tracing::warn!(
-            timeout_secs = shutdown_timeout.as_secs_f64(),
+            timeout_secs = remaining.as_secs_f64(),
             "TLS graceful shutdown drain timed out; forcing remaining connections closed"
         );
     }
@@ -325,7 +327,7 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
                 async move {
                     let _ = rx.await;
                 },
-                Duration::from_secs(2),
+                || Duration::from_secs(2),
             )
             .await
         });
@@ -372,7 +374,7 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
                 async move {
                     let _ = rx.await;
                 },
-                Duration::from_secs(2),
+                || Duration::from_secs(2),
             )
             .await
         });

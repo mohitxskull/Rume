@@ -4,6 +4,7 @@ use std::fmt::Display;
 use tracing::Instrument;
 
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
+use crate::persistence::builder::SqlDialect;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 use crate::persistence::row::{DbRow, FromRow};
@@ -16,14 +17,19 @@ pub struct SqlQuery<'a> {
     /// Originating asset path (e.g. "sql/postgres/issues/create.sql").
     pub path: &'a str,
     /// Target database dialect if dialect-specific (e.g. "postgres", "mysql", "sqlite").
-    pub dialect: Option<&'a str>,
+    pub dialect: Option<SqlDialect>,
     /// The embedded SQL statement string.
     pub sql: &'a str,
 }
 
 impl<'a> SqlQuery<'a> {
     /// Creates a new SQL query asset reference.
-    pub const fn new(name: &'a str, path: &'a str, dialect: Option<&'a str>, sql: &'a str) -> Self {
+    pub const fn new(
+        name: &'a str,
+        path: &'a str,
+        dialect: Option<SqlDialect>,
+        sql: &'a str,
+    ) -> Self {
         Self {
             name,
             path,
@@ -40,22 +46,21 @@ impl<'a> SqlQuery<'a> {
     fn span(&self) -> tracing::Span {
         tracing::info_span!(
             "db.query",
-            "db.system" = self.dialect.unwrap_or("sql"),
+            "db.system" = self.dialect.map_or("sql", SqlDialect::as_str),
             "db.statement.name" = self.name,
             "db.query.path" = self.path
         )
     }
 
     /// Validates that if this query targets a specific SQL dialect, the active backend matches.
-    pub fn check_dialect(&self, actual_dialect: &str) -> Result<(), PersistenceError> {
+    pub fn check_dialect(&self, actual_dialect: SqlDialect) -> Result<(), PersistenceError> {
         if let Some(expected) = self.dialect
-            && actual_dialect != "default"
-            && !actual_dialect.eq_ignore_ascii_case(expected)
+            && actual_dialect != expected
         {
             return Err(PersistenceError::DialectMismatch {
                 query: self.name.to_string(),
-                expected: expected.to_string(),
-                actual: actual_dialect.to_string(),
+                expected: expected.as_str().to_string(),
+                actual: actual_dialect.as_str().to_string(),
             });
         }
         Ok(())
@@ -253,18 +258,18 @@ mod tests {
     #[test]
     fn test_check_dialect_compatibility() {
         let generic_query = SqlQuery::new("users.list", "queries/users.sql", None, "SELECT 1");
-        assert!(generic_query.check_dialect("postgres").is_ok());
-        assert!(generic_query.check_dialect("sqlite").is_ok());
+        assert!(generic_query.check_dialect(SqlDialect::Postgres).is_ok());
+        assert!(generic_query.check_dialect(SqlDialect::Sqlite).is_ok());
 
         let pg_query = SqlQuery::new(
             "users.list",
             "queries/users.sql",
-            Some("postgres"),
+            Some(SqlDialect::Postgres),
             "SELECT $1",
         );
-        assert!(pg_query.check_dialect("postgres").is_ok());
+        assert!(pg_query.check_dialect(SqlDialect::Postgres).is_ok());
 
-        let mismatch = pg_query.check_dialect("sqlite").unwrap_err();
+        let mismatch = pg_query.check_dialect(SqlDialect::Sqlite).unwrap_err();
         match mismatch {
             PersistenceError::DialectMismatch {
                 query,

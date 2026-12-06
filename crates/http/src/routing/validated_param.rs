@@ -77,7 +77,6 @@ impl std::ops::Deref for ValidatedParam {
 mod tests {
     use super::*;
     use rume_foundation::error::AppError;
-    use std::collections::BTreeMap;
 
     #[test]
     fn validated_param_from_value_validates() {
@@ -87,15 +86,5 @@ mod tests {
 
         let err = ValidatedParam::from_value("id", "abc", Matcher::Number).unwrap_err();
         assert!(matches!(err, AppError::BadRequest { .. }));
-    }
-
-    #[test]
-    fn validated_param_from_value_missing_key() {
-        let params: BTreeMap<String, String> = BTreeMap::new();
-        let value = params.get("id").ok_or_else(|| AppError::BadRequest {
-            code: "MISSING_PARAM",
-            message: "missing parameter: id".to_string(),
-        });
-        assert!(value.is_err());
     }
 }

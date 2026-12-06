@@ -242,7 +242,9 @@ mod tests {
 
     #[tokio::test]
     async fn health_checks_run_all_ok() {
-        let checks = HealthChecks::new().register(OkCheck);
+        let checks = HealthChecks::new()
+            .register(OkCheck)
+            .expect("health check registration should succeed");
         let report = checks.run().await;
         assert!(report.is_healthy);
         assert_eq!(report.status, "ok");
@@ -250,7 +252,9 @@ mod tests {
 
     #[tokio::test]
     async fn health_checks_run_failed_is_not_healthy() {
-        let checks = HealthChecks::new().register(FailedCheck);
+        let checks = HealthChecks::new()
+            .register(FailedCheck)
+            .expect("health check registration should succeed");
         let report = checks.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "error");
@@ -258,7 +262,9 @@ mod tests {
 
     #[tokio::test]
     async fn health_checks_run_warning_is_not_healthy_but_not_error() {
-        let checks = HealthChecks::new().register(WarningCheck);
+        let checks = HealthChecks::new()
+            .register(WarningCheck)
+            .expect("health check registration should succeed");
         let report = checks.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "warning");
@@ -275,11 +281,13 @@ mod tests {
                 delay: Duration::from_millis(150),
                 order: Arc::clone(&order),
             })
+            .expect("health check registration should succeed")
             .register(TimingCheck {
                 name: "fast",
                 delay: Duration::from_millis(0),
                 order: Arc::clone(&order),
-            });
+            })
+            .expect("health check registration should succeed");
 
         let start = Instant::now();
         let report = checks.run().await;
@@ -303,7 +311,8 @@ mod tests {
                 name: "slow",
                 delay: Duration::from_millis(250),
                 order: Arc::new(Mutex::new(Vec::new())),
-            });
+            })
+            .expect("health check registration should succeed");
 
         let report = checks.run().await;
         assert!(!report.is_healthy);
@@ -327,7 +336,8 @@ mod tests {
             .register(CountingCheck {
                 name: "db",
                 runs: Arc::clone(&runs),
-            });
+            })
+            .expect("health check registration should succeed");
 
         // First run executes the check.
         let report1 = checks.run().await;
@@ -353,7 +363,8 @@ mod tests {
             .register(CountingCheck {
                 name: "db",
                 runs: Arc::clone(&runs),
-            });
+            })
+            .expect("health check registration should succeed");
 
         let _ = original.run().await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -370,7 +381,9 @@ mod tests {
     #[tokio::test]
     async fn health_check_degraded_when_warning() {
         // Warning without any Failed → overall Warning (degraded), not healthy.
-        let checks = HealthChecks::new().register(WarningCheck);
+        let checks = HealthChecks::new()
+            .register(WarningCheck)
+            .expect("health check registration should succeed");
         let report = checks.run().await;
         assert!(!report.is_healthy);
         assert_eq!(report.status, "warning");
@@ -383,7 +396,9 @@ mod tests {
         // refusing traffic or transitioning to termination.
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(FailedCheck),
+            health_checks: HealthChecks::new()
+                .register(FailedCheck)
+                .expect("health check registration should succeed"),
         };
 
         // Set availability to refusing traffic.
@@ -430,23 +445,26 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(expected = "is registered more than once")]
-    async fn health_check_duplicate_name_panics() {
-        // S-m6: registering two checks with the same name must panic — the
+    async fn health_check_duplicate_name_is_rejected() {
+        // S-m6: registering two checks with the same name must fail — the
         // cache keys on name, so a duplicate would let one result overwrite
         // the other and be reused for both checks.
-        HealthChecks::new().register(OkCheck).register(OkCheck);
+        let result = HealthChecks::new()
+            .register(OkCheck)
+            .expect("first registration")
+            .register(OkCheck);
+        let err = result.expect_err("duplicate registration must fail");
+        assert!(err.contains("is registered more than once"), "{err}");
     }
 
     #[tokio::test]
-    async fn health_check_duplicate_name_panics_with_message() {
-        let result = std::panic::catch_unwind(|| {
-            HealthChecks::new().register(OkCheck).register(OkCheck);
-        });
-        assert!(
-            result.is_err(),
-            "registering duplicate health check names must panic"
-        );
+    async fn health_check_duplicate_name_error_names_the_check() {
+        let mut checks = HealthChecks::new();
+        checks.add(OkCheck).expect("first registration");
+        let err = checks
+            .add(OkCheck)
+            .expect_err("duplicate registration must fail");
+        assert!(err.contains("is registered more than once"), "{err}");
     }
 
     #[tokio::test]
@@ -455,7 +473,9 @@ mod tests {
         // names, messages, or meta that could leak sensitive information.
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(OkCheck),
+            health_checks: HealthChecks::new()
+                .register(OkCheck)
+                .expect("health check registration should succeed"),
         };
         ctx.availability.set(AvailabilityState::Ready);
 
@@ -485,7 +505,9 @@ mod tests {
         // /health/ready must not expose it.
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(SensitiveCheck),
+            health_checks: HealthChecks::new()
+                .register(SensitiveCheck)
+                .expect("health check registration should succeed"),
         };
         ctx.availability.set(AvailabilityState::Ready);
 
@@ -514,7 +536,9 @@ mod tests {
     async fn health_ready_returns_error_when_unhealthy() {
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(FailedCheck),
+            health_checks: HealthChecks::new()
+                .register(FailedCheck)
+                .expect("health check registration should succeed"),
         };
         ctx.availability.set(AvailabilityState::Ready);
 
@@ -541,7 +565,9 @@ mod tests {
         // results without panicking or deadlocking.
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(OkCheck),
+            health_checks: HealthChecks::new()
+                .register(OkCheck)
+                .expect("health check registration should succeed"),
         };
         ctx.availability.set(AvailabilityState::Ready);
 
@@ -573,7 +599,8 @@ mod tests {
             .register(CountingCheck {
                 name: "db",
                 runs: Arc::clone(&runs),
-            });
+            })
+            .expect("health check registration should succeed");
 
         let _ = checks.run().await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -590,7 +617,9 @@ mod tests {
     async fn health_ready_strictly_requires_ready_state_rejecting_live() {
         let ctx = HealthRoutesState {
             availability: Availability::new(),
-            health_checks: HealthChecks::new().register(OkCheck),
+            health_checks: HealthChecks::new()
+                .register(OkCheck)
+                .expect("health check registration should succeed"),
         };
 
         // App starts in Live state during startup/migrations
@@ -713,7 +742,8 @@ mod tests {
                 .cache_ttl(Some(Duration::from_secs(60)))
                 .register(CountingCheck {
                     runs: Arc::clone(&runs),
-                }),
+                })
+                .expect("health check registration should succeed"),
         );
 
         let mut handles = Vec::new();
@@ -739,7 +769,9 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_populates_duration_ms() {
-        let hc = HealthChecks::new().register(OkCheck);
+        let hc = HealthChecks::new()
+            .register(OkCheck)
+            .expect("health check registration should succeed");
         let report = hc.run().await;
         assert_eq!(report.checks.len(), 1);
         assert!(report.checks[0].duration_ms.is_some());

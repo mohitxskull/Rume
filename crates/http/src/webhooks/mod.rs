@@ -129,13 +129,18 @@ pub struct VerifyWebhookSignatureService<S> {
     config: WebhookSignatureConfig,
 }
 
-fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
+pub(crate) fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
     let mut timestamp: Option<u64> = None;
     let mut sig_bytes: Option<[u8; 32]> = None;
 
     for part in header_val.split(',') {
         let part = part.trim();
         if let Some(ts_str) = part.strip_prefix("t=") {
+            // Why reject duplicates: with first/last-wins ambiguity an attacker
+            // could pair a fresh timestamp with a stale signature (or vice versa).
+            if timestamp.is_some() {
+                return None;
+            }
             timestamp = match ts_str.parse::<u64>() {
                 Ok(ts) => Some(ts),
                 Err(err) => {
@@ -144,6 +149,9 @@ fn parse_signature_header(header_val: &str) -> Option<(u64, [u8; 32])> {
                 }
             };
         } else if let Some(v1_hex) = part.strip_prefix("v1=") {
+            if sig_bytes.is_some() {
+                return None;
+            }
             let decoded = hex::decode(v1_hex).ok()?;
             if decoded.len() == 32 {
                 let mut arr = [0u8; 32];
@@ -310,6 +318,91 @@ mod tests {
                     .method("POST")
                     .uri("/webhook")
                     .header("X-Rume-Signature", &expired_sig)
+                    .body(Body::from(payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn inbound_webhook_middleware_rejects_future_skew_duplicates_bad_utf8_and_unknown_secret()
+    {
+        use axum::http::HeaderValue;
+
+        let secret = SecretString::from("whsec_inbound_secret".to_string());
+        let config = WebhookSignatureConfig::from_static_secret(secret.clone())
+            .with_max_age(Duration::from_secs(300));
+        let app = Router::new()
+            .route("/webhook", post(ok_echo))
+            .layer(VerifyWebhookSignatureLayer::new(config));
+
+        let now = rume_foundation::time::now().timestamp().max(0) as u64;
+        let payload = b"payload";
+        let valid = sign_webhook_payload(&secret, now, payload);
+
+        let send = |header: HeaderValue| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/webhook")
+                        .header("X-Rume-Signature", header)
+                        .body(Body::from(payload.as_slice()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+
+        // Future skew beyond max_age fails closed too.
+        let future = sign_webhook_payload(&secret, now + 600, payload);
+        assert_eq!(
+            send(HeaderValue::from_str(&future).unwrap()).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Duplicate t= or v1= is ambiguous, so it is rejected even when one copy is valid.
+        let dup_t = format!("{valid},t={now}");
+        assert_eq!(
+            send(HeaderValue::from_str(&dup_t).unwrap()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let dup_v1 = format!("{valid},v1={}", "00".repeat(32));
+        assert_eq!(
+            send(HeaderValue::from_str(&dup_v1).unwrap()).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Non-UTF-8 header bytes are an invalid signature, not a panic.
+        let bad_utf8 = HeaderValue::from_bytes(b"t=1,v1=\xff\xfe").unwrap();
+        assert_eq!(send(bad_utf8).await, StatusCode::UNAUTHORIZED);
+
+        // Unknown secret: 401 and the handler is never called.
+        struct NeverResolver;
+        impl WebhookSecretResolver for NeverResolver {
+            fn resolve_secret<'a>(
+                &'a self,
+                _headers: &'a HeaderMap,
+            ) -> Pin<Box<dyn Future<Output = Option<SecretString>> + Send + 'a>> {
+                Box::pin(async { None })
+            }
+        }
+        let app = Router::new()
+            .route("/webhook", post(|| async { StatusCode::IM_A_TEAPOT }))
+            .layer(VerifyWebhookSignatureLayer::new(
+                WebhookSignatureConfig::new(Arc::new(NeverResolver)),
+            ));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("X-Rume-Signature", &valid)
                     .body(Body::from(payload.as_slice()))
                     .unwrap(),
             )

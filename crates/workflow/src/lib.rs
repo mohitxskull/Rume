@@ -62,8 +62,10 @@
 mod engine;
 mod entry;
 mod error;
+pub mod lease;
 mod recovery;
 mod run;
+pub mod saga;
 mod sql;
 mod store;
 mod worker;
@@ -72,6 +74,7 @@ mod workflow;
 pub use engine::{Advance, DEFAULT_ADVANCE_LEASE, Engine};
 pub use entry::{Entry, StepStatus};
 pub use error::Error;
+pub use lease::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
 pub use recovery::{
     DEFAULT_RECOVERY_INTERVAL, DEFAULT_RECOVERY_LEASE, DEFAULT_RECOVERY_LIMIT, RecoveryReport,
     WorkflowRecovery,
@@ -79,7 +82,7 @@ pub use recovery::{
 pub use run::{Run, StepBuilder};
 pub use sql::{
     SqlWorkflowStore, WORKFLOW_LEASE_MIGRATION_ID, WORKFLOW_MIGRATION_ID,
-    migrator as workflow_migrator,
+    migrations as workflow_migrations, migrator as workflow_migrator,
 };
 pub use store::{
     BoxFuture, Commit, InMemoryStore, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store,

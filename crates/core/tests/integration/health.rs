@@ -129,7 +129,11 @@ async fn health_ready_returns_ok_when_all_checks_ok() {
         std::net::IpAddr::from([127, 0, 0, 1]),
         std::collections::BTreeMap::<String, String>::new(),
     )
-    .health_checks(HealthChecks::new().register(OkCheck))
+    .health_checks(
+        HealthChecks::new()
+            .register(OkCheck)
+            .expect("health check registration should succeed"),
+    )
     .build();
     ctx.availability.set(AvailabilityState::Ready);
 
@@ -157,7 +161,11 @@ async fn health_ready_returns_503_on_warning() {
         std::net::IpAddr::from([127, 0, 0, 1]),
         std::collections::BTreeMap::<String, String>::new(),
     )
-    .health_checks(HealthChecks::new().register(WarningCheck))
+    .health_checks(
+        HealthChecks::new()
+            .register(WarningCheck)
+            .expect("health check registration should succeed"),
+    )
     .build();
     ctx.availability.set(AvailabilityState::Ready);
 
@@ -181,7 +189,11 @@ async fn health_ready_returns_503_on_failed() {
         std::net::IpAddr::from([127, 0, 0, 1]),
         std::collections::BTreeMap::<String, String>::new(),
     )
-    .health_checks(HealthChecks::new().register(FailedCheck))
+    .health_checks(
+        HealthChecks::new()
+            .register(FailedCheck)
+            .expect("health check registration should succeed"),
+    )
     .build();
     ctx.availability.set(AvailabilityState::Ready);
 
@@ -206,7 +218,11 @@ async fn health_ready_excludes_debug_info() {
         std::net::IpAddr::from([127, 0, 0, 1]),
         std::collections::BTreeMap::<String, String>::new(),
     )
-    .health_checks(HealthChecks::new().register(OkCheck))
+    .health_checks(
+        HealthChecks::new()
+            .register(OkCheck)
+            .expect("health check registration should succeed"),
+    )
     .build();
     ctx.availability.set(AvailabilityState::Ready);
 

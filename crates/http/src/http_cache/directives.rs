@@ -6,9 +6,9 @@ use super::config::HttpCacheConfig;
 use super::headers::joined_header_values;
 
 /// Read/write behavior requested by a request's `Cache-Control` directives.
-pub(super) struct RequestCacheDirectives {
-    pub(super) skip_read: bool,
-    pub(super) skip_write: bool,
+pub(crate) struct RequestCacheDirectives {
+    pub(crate) skip_read: bool,
+    pub(crate) skip_write: bool,
 }
 
 fn parse_directive_delta_seconds(raw_value: Option<&str>) -> Option<u64> {
@@ -16,7 +16,7 @@ fn parse_directive_delta_seconds(raw_value: Option<&str>) -> Option<u64> {
     v.parse::<u64>().ok()
 }
 
-pub(super) fn parse_request_cache_control(
+pub(crate) fn parse_request_cache_control(
     headers: &axum::http::HeaderMap,
 ) -> RequestCacheDirectives {
     let mut directives = RequestCacheDirectives {
@@ -48,7 +48,7 @@ pub(super) fn parse_request_cache_control(
     directives
 }
 
-pub(super) fn response_cache_ttl(
+pub(crate) fn response_cache_ttl(
     headers: &axum::http::HeaderMap,
     config_ttl: Duration,
 ) -> Duration {
@@ -78,7 +78,7 @@ pub(super) fn response_cache_ttl(
     }
 }
 
-pub(super) fn is_cacheable_response(
+pub(crate) fn is_cacheable_response(
     headers: &axum::http::HeaderMap,
     vary_headers: &[HeaderName],
 ) -> bool {

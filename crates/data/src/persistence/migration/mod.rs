@@ -3,7 +3,10 @@
 mod preflight;
 mod runner;
 
-pub use preflight::{CREATE_MIGRATIONS_TABLE_DDL, migrations_schema_ddl};
+pub use preflight::{
+    CREATE_MIGRATIONS_TABLE_DDL, audit_migrations, auth_migrations, core_migrations,
+    migrations_schema_ddl,
+};
 pub use runner::{
     Migration, MigrationSummary, Migrator, RUME_AUDIT_MIGRATION_ID, RUME_AUTH_MIGRATION_ID,
     RUME_CORE_MIGRATION_ID,

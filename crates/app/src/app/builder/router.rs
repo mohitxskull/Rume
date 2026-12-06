@@ -2,10 +2,14 @@ use axum::routing::{MethodRouter, Router};
 
 #[cfg(feature = "static-embed")]
 use super::PackageAssetMount;
-use super::middleware::validate_middleware_config;
-use super::{BuildError, RumeBuilder};
+use super::middleware::{apply_middleware_pipeline, validate_middleware_config};
+use super::{
+    BuildError, MiddlewarePipeline, PackageState, RumeBuilder, RuntimeConfig, SurfaceConfig,
+    TransportConfig,
+};
 use crate::app::context::AppContext;
-use crate::package::{PackageContext, PackageError};
+#[cfg(feature = "static-embed")]
+use crate::package::PackageError;
 use rume_http::routing::RouteRegistry;
 use std::sync::Arc;
 
@@ -192,8 +196,10 @@ where
             Into<std::convert::Infallible> + 'static,
         <L::Service as tower::Service<axum::extract::Request>>::Future: Send + 'static,
     {
-        self.layers
+        self.middleware_pipeline
+            .layers
             .push(Box::new(move |router| router.layer(layer)));
+        self.record_layer_step();
         self
     }
 
@@ -285,7 +291,7 @@ where
     /// [`ApplicationMode::OpenApi`](crate::app::state::ApplicationMode::OpenApi)
     /// when exporting the OpenAPI specification.
     pub fn openapi_info(mut self, info: rume_http::openapi::OpenApiInfo) -> Self {
-        self.openapi_info = Some(info);
+        self.surface.openapi_info = Some(info);
         self
     }
 
@@ -294,7 +300,7 @@ where
     /// The specification is generated lazily when requested from the shared route registry,
     /// guaranteeing that routes registered after `.openapi()` and module routes are included.
     pub fn openapi(mut self, path: &str, info: rume_http::openapi::OpenApiInfo) -> Self {
-        self.openapi_info = Some(info.clone());
+        self.surface.openapi_info = Some(info.clone());
         let registry = Arc::clone(&self.route_registry);
         self.get(path, move || {
             let reg = Arc::clone(&registry);
@@ -362,10 +368,15 @@ where
     /// Build the router and return the finalized [`AppContext`] carrying all
     /// module-registered routes and health checks.
     fn build_router_with_ctx(
-        self,
+        mut self,
         ctx: AppContext<E, C, S>,
     ) -> Result<BuiltRouterWithCtx<E, C, S>, BuildError> {
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        // Why: config defaults and health-check registration mutate the context
+        // that will be bound as state, so run the shared preflight against the
+        // caller-provided context rather than the builder's original clone.
+        self.ctx = ctx;
+        let resolved = self.prepare_application(false)?;
+        let ctx = self.ctx.clone();
         self.build_router_with_resolved(ctx, &resolved.startup)
     }
 
@@ -379,78 +390,59 @@ where
         let effective_role = self.effective_role();
         let RumeBuilder {
             router,
-            middleware,
-            middleware_order,
-            groups,
-            groups_order,
-            applied_middleware,
-            applied_groups,
-            layers,
-            http_cache,
             route_registry,
-            body_limit,
-            cors,
-            compression,
-            redaction,
-            realtime,
-            ops,
-            dev,
-            dev_probes,
-            service_error,
-            package_error,
-            packages,
-            package_boots,
-            #[cfg(feature = "static-embed")]
-            package_assets,
-            config_defaults,
+            transport:
+                TransportConfig {
+                    body_limit,
+                    cors,
+                    compression,
+                    redaction,
+                    ..
+                },
+            middleware_pipeline:
+                MiddlewarePipeline {
+                    middleware,
+                    middleware_order,
+                    groups,
+                    groups_order,
+                    applied_middleware,
+                    applied_groups,
+                    layers,
+                    http_cache,
+                },
+            package_state:
+                PackageState {
+                    packages,
+                    #[cfg(feature = "static-embed")]
+                    package_assets,
+                    ..
+                },
+            surface:
+                SurfaceConfig {
+                    realtime,
+                    ops,
+                    dev,
+                    dev_probes,
+                    ..
+                },
+            runtime: RuntimeConfig {
+                tasks, environment, ..
+            },
             ..
         } = self;
 
-        if let Some(err) = service_error {
-            return Err(BuildError::Service(err));
-        }
-        if let Some(err) = package_error {
-            return Err(BuildError::Package(err));
-        }
-
-        // Package config defaults run before the application's values are
-        // considered: each closure only fills missing entries, so application
-        // configuration always wins.
-        for default in config_defaults {
-            if !(default.apply)(&mut ctx.config as &mut dyn std::any::Any) {
-                return Err(BuildError::Package(PackageError::ConfigDefault {
-                    package: default.package,
-                    expected_type: default.expected_type,
-                    message: "application config type does not match this package default"
-                        .to_string(),
-                }));
-            }
-        }
+        let resolved_environment =
+            environment.unwrap_or_else(rume_foundation::state::Environment::for_error_rendering);
 
         // --- Step 1: Module preflight & route mounting ---
+        // Service/package validation, config defaults, health-check registration,
+        // and package boot hooks already ran in `prepare_application`.
         let app_routes = route_registry
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
         let (module_axum, module_routes) =
             collect_and_validate_routes(startup_modules, &app_routes)?;
-        for m in startup_modules {
-            m.register_health_checks(&mut ctx.health_checks);
-        }
-
-        // Package boot hooks run once, after every package has registered and
-        // the module graph/health checks are known, but before serving traffic.
-        for (package, version, boot) in package_boots {
-            let package_ctx = PackageContext {
-                package,
-                version,
-                paths: ctx.paths.clone(),
-                availability: ctx.availability.clone(),
-                lifecycle: ctx.lifecycle.clone(),
-                services: ctx.services.clone(),
-            };
-            boot(package_ctx).map_err(BuildError::Package)?;
-        }
 
         let router = merge_module_router(router, module_axum)?;
         {
@@ -490,19 +482,14 @@ where
 
         // --- Step 3: Application phase: all references are now known valid ---
         //
-        // Middleware execution follows the standard onion model:
-        // 1. Group middleware members execute on entry in declaration order.
-        // 2. Individual middleware execute outside of groups, in registration order.
+        // Every `.layer()`, `.use_middleware()`, and `.use_group()` call recorded
+        // its position in one ordered pipeline. Tower layers wrap inner-to-outer,
+        // so `apply_middleware_pipeline` applies the log in reverse: request entry
+        // then follows the exact declaration order (group members expand at the
+        // group's position, in listed order).
         //
-        // In Tower / Axum, layers wrap around the inner router, so the layer
-        // applied LAST wraps on the OUTSIDE and runs FIRST on request entry.
-        // To achieve:
-        //   Request Entry: Individual (first -> last) -> Group (first -> last) -> Handler
-        //   Response Exit: Handler -> Group (last -> first) -> Individual (last -> first)
-        // we wrap the inner router with group members in reverse order, then wrap
-        // with individual middleware in reverse order.
         // Capture and record MatchedPath on the active tracing span if routes are present
-        let router = if !ctx.route_registry.is_empty() {
+        let mut router = if !ctx.route_registry.is_empty() {
             router.route_layer(axum::middleware::from_fn(
                 |req: axum::extract::Request, next: axum::middleware::Next| async move {
                     if let Some(mp) = req
@@ -523,11 +510,10 @@ where
             router
         };
 
-        // Why: Axum's `with_state(ctx)` snapshots `ctx` by value (including non-`Arc`
-        // `RouteRegistry` and `HealthChecks`), so cloning `ctx` into `with_state`
-        // and returning the finalized `ctx` keeps `TestAppParts.ctx`, `on_ready`,
-        // and `on_shutdown` in sync with module routes and health checks.
-        let mut router: Router<AppContext<E, C, S>> = router.with_state(ctx.clone());
+        // Why: state is bound exactly once by the terminal caller (`run` serves
+        // `router.with_state(serve_ctx)`; `into_test_parts` binds the finalized
+        // ctx). Binding here too double-applied `with_state` and snapshotted a
+        // second copy of `RouteRegistry`/`HealthChecks`.
 
         // 0a. Apply `HttpCacheLayer` strictly inside all user `.layer()` and `.middleware()`
         // layers so `TenantLayer` and auth middleware always run before cache key derivation.
@@ -535,110 +521,75 @@ where
             router = router.layer(cache_layer);
         }
 
-        // 0b. Apply deferred `.layer()` closures in reverse registration order so
-        // `.layer(A).layer(B)` executes `A` outside `B` on request entry, matching
-        // `.middleware(A).middleware(B)` top-to-bottom ordering.
-        // Why: Tower/Axum's `Router::layer` wraps inner-to-outer, so reversing `layers`
-        // establishes one unified top-to-bottom ordering contract across `.layer()` and
-        // `.middleware()`.
-        for layer_fn in layers.into_iter().rev() {
-            router = layer_fn(router);
-        }
-
-        // 1. Apply group middleware (innermost middleware layers)
-        for name in groups_order.iter().rev() {
-            if applied_groups.contains(name) {
-                let members = groups.get(name).ok_or_else(|| {
-                    BuildError::from(super::MiddlewareConfigError::UnknownGroup {
-                        name: name.clone(),
-                    })
-                })?;
-                for member in members.iter().rev() {
-                    let mw = middleware.get(member).ok_or_else(|| {
-                        BuildError::from(super::MiddlewareConfigError::UnknownGroupMember {
-                            group: name.clone(),
-                            member: member.clone(),
-                        })
-                    })?;
-                    router = mw(router);
-                }
-            }
-        }
-
-        // 2. Apply individual middleware (outermost user middleware layers)
-        for name in middleware_order.iter().rev() {
-            if applied_middleware.contains(name)
-                && let Some(mw) = middleware.get(name)
-            {
-                router = mw(router);
-            }
-        }
+        // 0b. Apply the unified user pipeline (`.layer()`, `.use_middleware()`,
+        // `.use_group()`) in reverse declaration order so request entry matches
+        // declaration order exactly.
+        router =
+            apply_middleware_pipeline(router, &middleware_order, layers, &middleware, &groups)?;
 
         // 2b. Mount protected ops and dev instrumentation outside user middleware but
         // inside the framework transport layers. Both have their own authentication and
         // must not be gated by tenant/auth middleware.
-        let inspection_manifest = if ops.is_some() || dev.is_some() {
+        if ops.is_some() || dev.is_some() {
             let modules = super::inspect::module_entries(startup_modules);
-            Some(
-                super::inspect::assemble(
-                    &ctx.paths,
-                    &modules,
-                    &packages,
-                    &[],
-                    ctx.route_registry.routes(),
-                )
-                .map_err(|err| BuildError::Ops(err.to_string()))?,
+            let tasks = super::inspect::task_entries(&tasks.list());
+            let manifest = super::inspect::assemble(
+                &ctx.paths,
+                &modules,
+                &packages,
+                &tasks,
+                ctx.route_registry.routes(),
+                &|key| std::env::var(key).ok(),
             )
-        } else {
-            None
-        };
+            .map_err(|err| BuildError::Ops(err.to_string()))?;
 
-        if let Some(ops) = ops {
-            let base = ops.path().to_string();
-            ensure_reserved_path_free(&ctx, &base, "ops")?;
+            if let Some(ops) = ops {
+                let base = ops.path().to_string();
+                ensure_reserved_path_free(&ctx, &base, "ops")?;
 
-            let manifest = inspection_manifest.clone().expect("built for ops");
-            let state = crate::app::ops::OpsState::new(
-                manifest,
-                ctx.availability.clone(),
-                ctx.lifecycle.clone(),
-                ctx.health_checks.clone(),
-            );
-            let ops_router = crate::app::ops::router(ops, state)
-                .map_err(|err| BuildError::Ops(err.to_string()))?;
-            router = router.merge(ops_router);
-        }
-
-        if let Some(dev) = dev {
-            let base = dev.path().to_string();
-            ensure_reserved_path_free(&ctx, &base, "dev")?;
-
-            let mut probes = std::collections::BTreeMap::new();
-            for probe in dev_probes {
-                let name = probe.name();
-                if probes.insert(name, probe).is_some() {
-                    return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
-                }
+                let state = crate::app::ops::OpsState::new(
+                    manifest.clone(),
+                    ctx.availability.clone(),
+                    ctx.lifecycle.clone(),
+                    ctx.health_checks.clone(),
+                    resolved_environment.clone(),
+                );
+                let ops_router = crate::app::ops::router(ops, state)
+                    .map_err(|err| BuildError::Ops(err.to_string()))?;
+                router = router.merge(ops_router);
             }
 
-            let manifest = inspection_manifest.expect("built for dev");
-            let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
-                .with_capacity(dev.capacity())
-                .with_probes(probes);
-            let state = crate::app::dev::DevState::new(
-                manifest,
-                ctx.availability.clone(),
-                ctx.lifecycle.clone(),
-                ctx.health_checks.clone(),
-                surface,
-            );
-            let dev_router = crate::app::dev::router(dev, state.clone())
-                .map_err(|err| BuildError::Dev(err.to_string()))?;
-            router = router.merge(dev_router);
-            router = router.layer(axum::middleware::from_fn_with_state(
-                state,
-                crate::app::dev::record_request,
-            ));
+            if let Some(dev) = dev {
+                let base = dev.path().to_string();
+                ensure_reserved_path_free(&ctx, &base, "dev")?;
+
+                let mut probes = std::collections::BTreeMap::new();
+                for probe in dev_probes {
+                    let name = probe.name();
+                    if probes.insert(name, probe).is_some() {
+                        return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
+                    }
+                }
+
+                let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
+                    .with_capacity(dev.capacity())
+                    .with_probes(probes);
+                let state = crate::app::dev::DevState::new(
+                    manifest,
+                    ctx.availability.clone(),
+                    ctx.lifecycle.clone(),
+                    ctx.health_checks.clone(),
+                    surface,
+                    resolved_environment.clone(),
+                );
+                let dev_router = crate::app::dev::router(dev, state.clone(), &resolved_environment)
+                    .map_err(|err| BuildError::Dev(err.to_string()))?;
+                router = router.merge(dev_router);
+                router = router.layer(axum::middleware::from_fn_with_state(
+                    state,
+                    crate::app::dev::record_request,
+                ));
+            }
         }
 
         // 3. Apply the 4-layer framework transport & observability onion.
@@ -696,6 +647,16 @@ where
         if let Some(hub) = realtime {
             router = router.layer(axum::Extension(hub));
         }
+
+        // Outermost layer: scope the application's configured environment for
+        // the whole request so `AppError::into_response` never has to read the
+        // process environment. Absent an injected value we fail closed.
+        router = router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let environment = resolved_environment.clone();
+                async move { environment.scope(next.run(req)).await }
+            },
+        ));
 
         Ok((router, ctx))
     }

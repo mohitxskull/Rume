@@ -510,8 +510,9 @@ async fn milestone_e_platform_scim_and_rpc_e2e() {
 
     // 2. SqlFeatureFlags (SQLite) + deterministic SHA-256 rollout
     let sql_backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite backend"));
-    let flag_store = SqlFeatureFlags::new(Arc::clone(&sql_backend));
-    flag_store.ensure_schema().await.expect("init flags schema");
+    let flag_store = SqlFeatureFlags::from_migrated(Arc::clone(&sql_backend))
+        .await
+        .expect("init flags schema");
 
     let flag = FeatureFlag::new("new_checkout", true)
         .with_rollout(50)
@@ -533,8 +534,9 @@ async fn milestone_e_platform_scim_and_rpc_e2e() {
     );
 
     // 3. SqlUsageMeter (SQLite) + BillingSink flush
-    let meter = SqlUsageMeter::new(Arc::clone(&sql_backend));
-    meter.ensure_schema().await.expect("init metering schema");
+    let meter = SqlUsageMeter::from_migrated(Arc::clone(&sql_backend))
+        .await
+        .expect("init metering schema");
     meter
         .record_usage("tenant-1", "api_requests", 12)
         .await

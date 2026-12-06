@@ -1,10 +1,9 @@
 //! Shared SSRF protection and hardened `reqwest::Client` construction for auth HTTP clients.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rume_foundation::ssrf::{is_forbidden_ip, validate_host};
+use rume_foundation::ssrf::{SsrfSafeDnsResolver, validate_host};
 use url::Url;
 
 use crate::auth::error::AuthError;
@@ -43,36 +42,22 @@ pub(crate) fn validate_outbound_url(
     Ok(())
 }
 
+/// `reqwest` glue around the shared [`SsrfSafeDnsResolver`].
+///
+/// Why: the resolver logic lives once in `rume-foundation::ssrf`; this local
+/// newtype exists only because `reqwest::dns::Resolve` is a foreign trait and
+/// the orphan rule requires a type local to this crate.
 #[derive(Debug)]
-struct SsrfSafeDnsResolver;
+struct ReqwestSsrfResolver;
 
-impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+impl reqwest::dns::Resolve for ReqwestSsrfResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs = SsrfSafeDnsResolver
+                .resolve(&host)
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("DNS resolution returned no addresses for '{host}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "SSRF protection blocked resolved private/internal IP {} for '{host}'",
-                            addr.ip()
-                        ),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(iter)
         })
@@ -88,7 +73,7 @@ pub(crate) fn build_hardened_client(
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(timeout);
     if !allow_http {
-        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        builder = builder.dns_resolver(Arc::new(ReqwestSsrfResolver));
     }
     builder
         .build()

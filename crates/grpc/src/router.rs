@@ -6,6 +6,12 @@ use tonic::service::Routes;
 /// Mounts tonic [`Routes`] onto an Axum [`Router`] with [`crate::trace::RumeGrpcTraceLayer`]
 /// applied so W3C `traceparent`/`tracestate` and validated `x-request-id` propagate into
 /// async gRPC handlers (`P2-07`).
+///
+/// Tenant and authenticated-user extensions inserted by the HTTP tenant/auth
+/// layers are preserved into tonic request extensions: tonic builds its
+/// request from the HTTP request parts, including extensions. Mount gRPC routes
+/// behind the same tenant/auth middleware as HTTP routes so `x-tenant-id` and
+/// `x-on-behalf-of` are parsed and validated exactly once, by the HTTP layer.
 pub fn mount_grpc_routes(router: Router, grpc_routes: Routes) -> Router {
     router.merge(
         grpc_routes
@@ -41,6 +47,10 @@ mod tests {
 
     use super::*;
 
+    /// Stand-in for extensions such as `Tenant`/`AuthUser` inserted by the HTTP layers.
+    #[derive(Clone, Debug)]
+    struct PropagatedExtension(&'static str);
+
     #[derive(Clone)]
     struct TestEchoService;
 
@@ -63,6 +73,11 @@ mod tests {
                 .get::<rume_foundation::RequestId>()
                 .map(|id| id.as_str().to_string())
                 .unwrap_or_default();
+            let propagated = req
+                .extensions()
+                .get::<PropagatedExtension>()
+                .map(|ext| ext.0)
+                .unwrap_or_default();
             Box::pin(async move {
                 let has_trace_ctx = rume_observability::TraceContext::current().is_some();
                 Ok(Response::builder()
@@ -74,6 +89,7 @@ mod tests {
                         if has_trace_ctx { "1" } else { "0" },
                     )
                     .header("x-test-request-id", req_id)
+                    .header("x-test-propagated-extension", propagated)
                     .body(TonicBody::empty())
                     .expect("valid test gRPC response"))
             })
@@ -113,6 +129,35 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1"),
             "mount_grpc_routes must wire RumeGrpcTraceLayer so TraceContext::current() is active"
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_grpc_routes_preserves_http_request_extensions() {
+        let routes = Routes::new(TestEchoService);
+        let app = Router::new().mount_grpc(routes);
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/test.Echo/Ping")
+            .version(Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(Body::empty())
+            .expect("valid test gRPC request");
+        // Tenant/AuthUser are inserted by the HTTP tenant/auth layers and reach the
+        // gRPC handler through tonic's HTTP-parts conversion. The marker proves the
+        // transport mechanism without depending on rume-security from rume-grpc.
+        req.extensions_mut()
+            .insert(PropagatedExtension("tenant-alpha"));
+
+        let res = app.oneshot(req).await.expect("router response");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("x-test-propagated-extension")
+                .and_then(|v| v.to_str().ok()),
+            Some("tenant-alpha"),
+            "HTTP request extensions must survive into the gRPC service"
         );
     }
 

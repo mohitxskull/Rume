@@ -68,6 +68,12 @@ async fn wait_for_health(url: &str, timeout: Duration) -> Result<(), String> {
 #[tokio::test]
 async fn test_compose_multi_instance_system_qualification() {
     if !is_docker_available() {
+        // Why fail in CI: a silent return turns a broken Docker runner into a
+        // green qualification job. Locally, skipping is intentional.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Docker is required for the compose qualification job but is unavailable"
+        );
         eprintln!("[compose_system_test] Docker daemon is not available; skipping compose test.");
         return;
     }
@@ -489,7 +495,14 @@ async fn test_compose_multi_instance_system_qualification() {
     // Restart Redis
     let restart_redis = guard.run_cmd(&["restart", "redis"]);
     assert!(restart_redis.status.success(), "failed to restart redis");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Wait for both instances to recover by polling their health endpoints
+    // instead of sleeping a fixed 3 seconds.
+    wait_for_health("http://127.0.0.1:8081/health", timeout)
+        .await
+        .expect("instance 1 failed to recover after Redis restart");
+    wait_for_health("http://127.0.0.1:8082/health", timeout)
+        .await
+        .expect("instance 2 failed to recover after Redis restart");
 
     // Both instances still respond
     let r1 = client

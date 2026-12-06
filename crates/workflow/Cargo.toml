@@ -10,13 +10,24 @@ description = "Durable, replayable workflows for Rume."
 rume-foundation.workspace = true
 rume-data.workspace = true
 rume-messaging.workspace = true
+rume-observability.workspace = true
+futures-util.workspace = true
+redis = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rume-data = { workspace = true, features = ["sqlite"] }
+
+[features]
+default = []
+redis = ["dep:redis", "rume-data/redis"]
+sqlite = ["rume-data/sqlite"]
+postgres = ["rume-data/postgres"]
+mysql = ["rume-data/mysql"]

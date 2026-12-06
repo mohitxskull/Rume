@@ -3,7 +3,7 @@ use std::fs;
 const TEMPLATE: &str = include_str!("../../../templates/src/model.rs.tpl");
 
 pub fn run(name: &str) {
-    super::validate_identifier(name, "model");
+    super::require_valid_identifier(name, "model");
 
     let module_name = name.to_ascii_lowercase().replace('-', "_");
     let struct_name = rume::util::pascal_case(&module_name);

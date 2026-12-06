@@ -5,32 +5,103 @@
 //! variant instead of guessing from the coarser gRPC status code.
 
 use axum::http::StatusCode;
-use rume_foundation::error::AppError;
+use rume_foundation::error::{AppError, ValidationErrorDetail};
+use rume_foundation::state::Environment;
 use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::{Code, Status};
 
 /// Metadata key carrying Rume's stable error machine code across gRPC.
 pub const ERROR_CODE_METADATA: &str = "x-rume-error-code";
 
-fn machine_code(err: &AppError) -> &'static str {
-    match err {
-        AppError::NotFound | AppError::NotFoundWithDetail { .. } => "NOT_FOUND",
-        AppError::BadRequest { code, .. } => code,
-        AppError::Unauthorized => "UNAUTHORIZED",
-        AppError::Forbidden => "FORBIDDEN",
-        AppError::Validation { .. } => "VALIDATION_FAILED",
-        AppError::Conflict { code, .. } => code,
-        AppError::Internal { .. } => "INTERNAL",
-        AppError::Public { code, .. } => code,
+/// Binary metadata key carrying structured validation error details.
+pub const ERROR_DETAILS_METADATA: &str = "x-rume-error-details-bin";
+
+// Why: gRPC metadata is ASCII unless the key is binary, and validation
+// messages are arbitrary UTF-8. Encode records with separator characters that
+// are escaped inside each field, then send the UTF-8 bytes through a `-bin`
+// metadata entry so nothing is lost or mangled in transit.
+const DETAIL_FIELD_SEP: char = '\u{1f}';
+const DETAIL_RECORD_SEP: char = '\u{1e}';
+
+fn escape_detail(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\u{1e}' => out.push_str("\\e"),
+            '\u{1f}' => out.push_str("\\f"),
+            _ => out.push(c),
+        }
     }
+    out
 }
 
-fn with_machine_code(status: Status, err: &AppError) -> Status {
-    let mut status = status;
-    if let Ok(value) = MetadataValue::try_from(machine_code(err)) {
+fn unescape_detail(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('e') => out.push('\u{1e}'),
+            Some('f') => out.push('\u{1f}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn encode_validation_details(details: &[ValidationErrorDetail]) -> String {
+    let record_sep = DETAIL_RECORD_SEP.to_string();
+    details
+        .iter()
+        .map(|detail| {
+            format!(
+                "{}{}{}",
+                escape_detail(&detail.field),
+                DETAIL_FIELD_SEP,
+                escape_detail(&detail.message)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(&record_sep)
+}
+
+fn decode_validation_details(encoded: &str) -> Vec<ValidationErrorDetail> {
+    if encoded.is_empty() {
+        return Vec::new();
+    }
+    encoded
+        .split(DETAIL_RECORD_SEP)
+        .filter_map(|record| {
+            let (field, message) = record.split_once(DETAIL_FIELD_SEP)?;
+            Some(ValidationErrorDetail {
+                field: unescape_detail(field),
+                message: unescape_detail(message),
+            })
+        })
+        .collect()
+}
+
+fn with_metadata(mut status: Status, err: &AppError) -> Status {
+    if let Ok(value) = MetadataValue::try_from(err.machine_code()) {
         status
             .metadata_mut()
             .insert(MetadataKey::from_static(ERROR_CODE_METADATA), value);
+    }
+    if let AppError::Validation { details } = err {
+        let encoded = encode_validation_details(details);
+        status.metadata_mut().insert_bin(
+            MetadataKey::from_static(ERROR_DETAILS_METADATA),
+            MetadataValue::from_bytes(encoded.as_bytes()),
+        );
     }
     status
 }
@@ -39,33 +110,35 @@ fn with_machine_code(status: Status, err: &AppError) -> Status {
 ///
 /// The status carries the stable Rume machine code in
 /// [`ERROR_CODE_METADATA`] so [`status_to_app_error`] can round-trip the
-/// shared variants. Diagnostic details of [`AppError::Internal`] are never
-/// placed in the status message.
+/// shared variants. Diagnostic details of [`AppError::Internal`] are only
+/// placed in the status message in an explicitly configured development
+/// environment.
 pub fn app_error_to_status(err: &AppError) -> Status {
+    app_error_to_status_in_env(
+        err,
+        &rume_foundation::state::Environment::for_error_rendering(),
+    )
+}
+
+/// Maps an [`AppError`] to a canonical [`tonic::Status`] using explicit
+/// environment configuration for redaction.
+///
+/// The status carries the same machine code as HTTP and GraphQL in
+/// [`ERROR_CODE_METADATA`], and [`AppError::Validation`] details in
+/// [`ERROR_DETAILS_METADATA`] so they survive a round trip.
+pub fn app_error_to_status_in_env(err: &AppError, env: &Environment) -> Status {
+    let message = err.public_message(env).into_owned();
     let status = match err {
-        AppError::NotFound => Status::not_found("not found"),
-        AppError::NotFoundWithDetail { message } => Status::not_found(message),
-        AppError::BadRequest { message, .. } => Status::invalid_argument(message),
-        AppError::Unauthorized => Status::unauthenticated("unauthorized"),
-        AppError::Forbidden => Status::permission_denied("forbidden"),
-        AppError::Validation { details } => {
-            if details.is_empty() {
-                Status::invalid_argument("validation failed")
-            } else {
-                let summary = details
-                    .iter()
-                    .map(|d| format!("{}: {}", d.field, d.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Status::invalid_argument(summary)
-            }
-        }
-        AppError::Conflict { message, .. } => Status::already_exists(message),
-        // Why: never expose internal diagnostic `source.message` to gRPC callers.
-        AppError::Internal { .. } => Status::internal("internal server error"),
-        AppError::Public {
-            status, message, ..
-        } => match *status {
+        AppError::NotFound | AppError::NotFoundWithDetail { .. } => Status::not_found(message),
+        AppError::BadRequest { .. } => Status::invalid_argument(message),
+        AppError::Unauthorized => Status::unauthenticated(message),
+        AppError::Forbidden => Status::permission_denied(message),
+        AppError::Validation { .. } => Status::invalid_argument(message),
+        AppError::Conflict { .. } => Status::already_exists(message),
+        // Why: [`AppError::public_message`] already redacts the diagnostic
+        // source outside development; never touch `source.message` here.
+        AppError::Internal { .. } => Status::internal(message),
+        AppError::Public { status, .. } => match *status {
             StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                 Status::invalid_argument(message)
             }
@@ -82,7 +155,7 @@ pub fn app_error_to_status(err: &AppError) -> Status {
             _ => Status::internal(message),
         },
     };
-    with_machine_code(status, err)
+    with_metadata(status, err)
 }
 
 /// Maps a [`tonic::Status`] received from a peer back to an [`AppError`].
@@ -104,11 +177,15 @@ pub fn status_to_app_error(status: &Status) -> AppError {
             "UNAUTHORIZED" => return AppError::Unauthorized,
             "FORBIDDEN" => return AppError::Forbidden,
             "VALIDATION_FAILED" => {
-                return AppError::Validation {
-                    details: Vec::new(),
-                };
+                let details = status
+                    .metadata()
+                    .get_bin(ERROR_DETAILS_METADATA)
+                    .and_then(|value| value.to_bytes().ok())
+                    .map(|bytes| decode_validation_details(&String::from_utf8_lossy(&bytes)))
+                    .unwrap_or_default();
+                return AppError::Validation { details };
             }
-            "INTERNAL" => {
+            "INTERNAL_ERROR" | "INTERNAL" => {
                 tracing::error!(
                     grpc.code = ?status.code(),
                     grpc.message = message,
@@ -215,15 +292,20 @@ mod tests {
             round_trip(AppError::Forbidden),
             AppError::Forbidden
         ));
-        assert!(matches!(
-            round_trip(AppError::Validation {
-                details: vec![ValidationErrorDetail {
-                    field: "email".to_string(),
-                    message: "invalid".to_string(),
-                }],
-            }),
-            AppError::Validation { .. }
-        ));
+        let validation = round_trip(AppError::Validation {
+            details: vec![ValidationErrorDetail {
+                field: "email".to_string(),
+                message: "invalid".to_string(),
+            }],
+        });
+        match validation {
+            AppError::Validation { details } => {
+                assert_eq!(details.len(), 1);
+                assert_eq!(details[0].field, "email");
+                assert_eq!(details[0].message, "invalid");
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
         assert!(matches!(
             round_trip(AppError::conflict("duplicate")),
             AppError::Conflict { .. }
@@ -292,5 +374,143 @@ mod tests {
             status_to_app_error(&Status::deadline_exceeded("too slow")).status_code(),
             StatusCode::GATEWAY_TIMEOUT
         );
+    }
+
+    /// Every `AppError` variant, rebuilt per iteration because `AppError` is
+    /// not `Clone` and HTTP rendering consumes it.
+    fn sample_errors() -> Vec<AppError> {
+        vec![
+            AppError::NotFound,
+            AppError::not_found("secret detail: row 42"),
+            AppError::BadRequest {
+                code: "BAD_REQUEST",
+                message: "secret detail: bad input".into(),
+            },
+            AppError::Unauthorized,
+            AppError::Forbidden,
+            AppError::Validation {
+                details: vec![ValidationErrorDetail {
+                    field: "email".into(),
+                    message: "invalid format".into(),
+                }],
+            },
+            AppError::Conflict {
+                code: "CONFLICT",
+                message: "secret detail: version mismatch".into(),
+            },
+            AppError::Internal {
+                source: InternalSource::new("secret detail: db password"),
+                request_id: Some("req-matrix".into()),
+            },
+            AppError::Public {
+                status: StatusCode::IM_A_TEAPOT,
+                code: "TEAPOT_ERROR",
+                message: "I am a teapot.".into(),
+            },
+        ]
+    }
+
+    async fn http_body(err: AppError, env: &Environment) -> String {
+        let response = err.into_response_in_env(env);
+        let (_parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("problem details body is readable");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn cross_transport_matrix_grpc_matches_http_codes_and_messages() {
+        let dev = Environment::new("development");
+        let prod = Environment::new("production");
+
+        for env in [&dev, &prod] {
+            for err in sample_errors() {
+                let expected_code = err.machine_code();
+                let expected_message = err.public_message(env).into_owned();
+
+                let status = app_error_to_status_in_env(&err, env);
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get(ERROR_CODE_METADATA)
+                        .and_then(|value| value.to_str().ok()),
+                    Some(expected_code),
+                    "gRPC machine code must match the canonical code"
+                );
+                assert_eq!(status.message(), expected_message.as_str());
+
+                let body = http_body(err, env).await;
+                assert!(
+                    body.contains(&format!("\"code\":\"{expected_code}\"")),
+                    "HTTP body must carry canonical code {expected_code}: {body}"
+                );
+                assert!(
+                    body.contains(expected_message.as_str()),
+                    "HTTP body must carry canonical message: {body}"
+                );
+
+                if !env.in_development() {
+                    assert!(!status.message().contains("secret detail"));
+                    assert!(!body.contains("secret detail"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validation_details_round_trip_through_binary_metadata() {
+        let details = vec![
+            ValidationErrorDetail {
+                field: "naïve\\field".into(),
+                message: "line\n\u{1f}separator\u{1e}record".into(),
+            },
+            ValidationErrorDetail {
+                field: "email".into(),
+                message: "must be a valid email".into(),
+            },
+        ];
+        let status = app_error_to_status_in_env(
+            &AppError::Validation {
+                details: details.clone(),
+            },
+            &Environment::new("production"),
+        );
+        match status_to_app_error(&status) {
+            AppError::Validation {
+                details: round_tripped,
+            } => {
+                assert_eq!(round_tripped, details);
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_environment_never_leaks_diagnostics_over_grpc() {
+        for env in [Environment::new(""), Environment::new("unknown")] {
+            for err in sample_errors() {
+                let status = app_error_to_status_in_env(&err, &env);
+                assert!(
+                    !status.message().contains("secret detail"),
+                    "environment '{}' leaked diagnostics: {}",
+                    env.name(),
+                    status.message()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_mapper_uses_the_scoped_environment() {
+        let status = rume_foundation::state::Environment::new("production")
+            .scope(async { app_error_to_status(&AppError::internal("secret detail")) })
+            .await;
+        assert!(!status.message().contains("secret detail"));
     }
 }

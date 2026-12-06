@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::SigningKey as P256SigningKey;
+use p384::ecdsa::SigningKey as P384SigningKey;
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::traits::PublicKeyParts;
 use serde_json::json;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384, Sha512};
 use signature::{RandomizedSigner, Signer};
 
 use super::*;
@@ -21,6 +22,19 @@ fn sign_hs256(secret: &[u8], header: &Value, claims: &Value) -> String {
     let p = b64(&serde_json::to_vec(claims).unwrap());
     let input = format!("{h}.{p}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(input.as_bytes());
+    format!("{input}.{}", b64(&mac.finalize().into_bytes()))
+}
+
+fn sign_hmac<M>(secret: &[u8], alg: &str, claims: &Value) -> String
+where
+    M: Mac + KeyInit,
+{
+    let header = json!({ "alg": alg, "typ": "JWT" });
+    let h = b64(&serde_json::to_vec(&header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let mut mac = <M as KeyInit>::new_from_slice(secret).unwrap();
     mac.update(input.as_bytes());
     format!("{input}.{}", b64(&mac.finalize().into_bytes()))
 }
@@ -88,10 +102,113 @@ fn sign_es256(signer: &P256SigningKey, header: &Value, claims: &Value) -> String
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
 
+fn sign_rsa<S>(signer: &S, header: &Value, claims: &Value) -> String
+where
+    S: RandomizedSigner<rsa::pkcs1v15::Signature>,
+{
+    let h = b64(&serde_json::to_vec(header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let mut rng = rand::rng();
+    let sig = signer.sign_with_rng(&mut rng, input.as_bytes());
+    let sig_bytes: Box<[u8]> = sig.into();
+    format!("{input}.{}", b64(&sig_bytes))
+}
+
+fn rsa_jwk_from_public(kid: &str, alg: &str, pub_key: &rsa::PublicKey) -> Jwk {
+    Jwk {
+        kty: "RSA".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: Some(vec!["verify".to_owned()]),
+        alg: Some(alg.to_owned()),
+        n: Some(b64(&pub_key.n().as_ref().to_be_bytes())),
+        e: Some(b64(&pub_key.e().to_be_bytes())),
+        crv: None,
+        x: None,
+        y: None,
+        k: None,
+    }
+}
+
+fn generate_rsa_jwk_and_signer_sha384(kid: &str) -> (Jwk, RsaSigningKey<Sha384>) {
+    let mut rng = rand::rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let jwk = rsa_jwk_from_public(kid, "RS384", &priv_key.to_public_key());
+    (jwk, RsaSigningKey::<Sha384>::new(priv_key))
+}
+
+fn generate_rsa_jwk_and_signer_sha512(kid: &str) -> (Jwk, RsaSigningKey<Sha512>) {
+    let mut rng = rand::rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let jwk = rsa_jwk_from_public(kid, "RS512", &priv_key.to_public_key());
+    (jwk, RsaSigningKey::<Sha512>::new(priv_key))
+}
+
+fn generate_es384_jwk_and_signer(kid: &str) -> (Jwk, P384SigningKey) {
+    let mut sk_bytes = [0u8; 48];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut sk_bytes);
+    let signing_key = P384SigningKey::from_bytes(&sk_bytes.into()).unwrap();
+    let verifying_key = signing_key.verifying_key();
+    let sec1 = verifying_key.to_sec1_point(false);
+    let sec1_bytes = sec1.as_bytes();
+    // Uncompressed SEC1 point is 0x04 || X (48B) || Y (48B).
+    assert_eq!(sec1_bytes.len(), 97);
+    let jwk = Jwk {
+        kty: "EC".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: None,
+        alg: Some("ES384".to_owned()),
+        n: None,
+        e: None,
+        crv: Some("P-384".to_owned()),
+        x: Some(b64(&sec1_bytes[1..49])),
+        y: Some(b64(&sec1_bytes[49..97])),
+        k: None,
+    };
+    (jwk, signing_key)
+}
+
+fn sign_es384(signer: &P384SigningKey, header: &Value, claims: &Value) -> String {
+    let h = b64(&serde_json::to_vec(header).unwrap());
+    let p = b64(&serde_json::to_vec(claims).unwrap());
+    let input = format!("{h}.{p}");
+    let sig: p384::ecdsa::Signature = signer.sign(input.as_bytes());
+    format!("{input}.{}", b64(&sig.to_bytes()))
+}
+
 fn config_with(algs: &[JwtAlgorithm]) -> JwtValidationConfig {
     JwtValidationConfig {
         allowed_algorithms: algs.iter().copied().collect(),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn jwt_verifier_accepts_every_supported_hmac_algorithm() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+    let secret = b"super-secret-hmac-key-32-bytes!!";
+    let verifier = JwtVerifier::from_hmac_secret(
+        secret,
+        config_with(&[
+            JwtAlgorithm::Hs256,
+            JwtAlgorithm::Hs384,
+            JwtAlgorithm::Hs512,
+        ]),
+    )
+    .unwrap();
+
+    for token in [
+        sign_hmac::<Hmac<Sha256>>(secret, "HS256", &claims),
+        sign_hmac::<Hmac<Sha384>>(secret, "HS384", &claims),
+        sign_hmac::<Hmac<Sha512>>(secret, "HS512", &claims),
+    ] {
+        assert_eq!(
+            verifier.verify(&token, now).await.unwrap().sub.as_deref(),
+            Some("alice")
+        );
     }
 }
 
@@ -161,6 +278,213 @@ async fn jwt_verifier_verifies_hs256_rs256_and_es256_tokens_and_rejects_tampered
         asym_verifier.verify(&tampered_es, now).await,
         Err(AuthError::InvalidCredentials(_))
     ));
+}
+
+#[tokio::test]
+async fn jwt_verifier_round_trips_rs384_rs512_and_es384() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+    let tamper = |token: &str| {
+        let mut token = token.to_string();
+        let last = token.pop().expect("non-empty token");
+        token.push(if last == 'A' { 'B' } else { 'A' });
+        token
+    };
+
+    let (rs384_jwk, rs384_signer) = generate_rsa_jwk_and_signer_sha384("rsa-384");
+    let rs384_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rs384_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs384]),
+    )
+    .unwrap();
+    let rs384_tok = sign_rsa(
+        &rs384_signer,
+        &json!({"alg": "RS384", "kid": "rsa-384"}),
+        &claims,
+    );
+    assert_eq!(
+        rs384_verifier
+            .verify(&rs384_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+    assert!(matches!(
+        rs384_verifier.verify(&tamper(&rs384_tok), now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    let (rs512_jwk, rs512_signer) = generate_rsa_jwk_and_signer_sha512("rsa-512");
+    let rs512_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rs512_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs512]),
+    )
+    .unwrap();
+    let rs512_tok = sign_rsa(
+        &rs512_signer,
+        &json!({"alg": "RS512", "kid": "rsa-512"}),
+        &claims,
+    );
+    assert_eq!(
+        rs512_verifier
+            .verify(&rs512_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+    assert!(matches!(
+        rs512_verifier.verify(&tamper(&rs512_tok), now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    let (es384_jwk, es384_signer) = generate_es384_jwk_and_signer("ec-384");
+    let es384_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![es384_jwk],
+        },
+        config_with(&[JwtAlgorithm::Es384]),
+    )
+    .unwrap();
+    let es384_tok = sign_es384(
+        &es384_signer,
+        &json!({"alg": "ES384", "kid": "ec-384"}),
+        &claims,
+    );
+    assert_eq!(
+        es384_verifier
+            .verify(&es384_tok, now)
+            .await
+            .unwrap()
+            .sub
+            .as_deref(),
+        Some("alice")
+    );
+
+    // A tampered ES384 signature must fail verification.
+    let mut tampered = es384_tok;
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    assert!(matches!(
+        es384_verifier.verify(&tampered, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+}
+
+#[tokio::test]
+async fn jwt_verifier_rejects_hmac_public_key_and_cross_algorithm_confusion() {
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+
+    // Classic HMAC-with-public-key confusion: an HS256 token keyed with the RSA modulus must
+    // not be accepted by an RS384 verifier even when HS256 is an allowed algorithm.
+    let (mut rsa_jwk, rsa_signer) = generate_rsa_jwk_and_signer_sha384("rsa-confuse");
+    rsa_jwk.alg = None;
+    let n_bytes = URL_SAFE_NO_PAD
+        .decode(rsa_jwk.n.as_deref().unwrap())
+        .unwrap();
+    let rsa_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rsa_jwk],
+        },
+        config_with(&[JwtAlgorithm::Hs256, JwtAlgorithm::Rs384]),
+    )
+    .unwrap();
+
+    let confused_hs = sign_hs256(
+        &n_bytes,
+        &json!({"alg": "HS256", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(matches!(
+        rsa_verifier.verify(&confused_hs, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Sanity check: the same verifier still accepts a genuine RS384 token.
+    let legit_rs = sign_rsa(
+        &rsa_signer,
+        &json!({"alg": "RS384", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(rsa_verifier.verify(&legit_rs, now).await.is_ok());
+
+    // Conversely, an asymmetric token must be rejected by an HMAC-only verifier.
+    let secret = b"super-secret-hmac-key-32-bytes!!";
+    let hmac_verifier =
+        JwtVerifier::from_hmac_secret(secret, config_with(&[JwtAlgorithm::Hs384])).unwrap();
+    let rs384_tok = sign_rsa(
+        &rsa_signer,
+        &json!({"alg": "RS384", "kid": "rsa-confuse"}),
+        &claims,
+    );
+    assert!(matches!(
+        hmac_verifier.verify(&rs384_tok, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+    let es384_tok = {
+        let (_, signer) = generate_es384_jwk_and_signer("ec-hmac");
+        sign_es384(&signer, &json!({"alg": "ES384", "kid": "ec-hmac"}), &claims)
+    };
+    assert!(matches!(
+        hmac_verifier.verify(&es384_tok, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Cross-key confusion: a valid signature must not be accepted when the token's `kid`
+    // points at a key of a different type, even if both algorithms are allowed.
+    let (mut rsa_jwk2, rsa_signer2) = generate_rsa_jwk_and_signer_sha384("rsa-cross");
+    rsa_jwk2.alg = None;
+    let (mut ec_jwk, ec_signer) = generate_es384_jwk_and_signer("ec-cross");
+    ec_jwk.alg = None;
+    let mixed_verifier = JwtVerifier::from_jwk_set(
+        JwkSet {
+            keys: vec![rsa_jwk2, ec_jwk],
+        },
+        config_with(&[JwtAlgorithm::Rs384, JwtAlgorithm::Es384]),
+    )
+    .unwrap();
+
+    let es_with_rsa_kid = sign_es384(
+        &ec_signer,
+        &json!({"alg": "ES384", "kid": "rsa-cross"}),
+        &claims,
+    );
+    assert!(matches!(
+        mixed_verifier.verify(&es_with_rsa_kid, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    let rs_with_ec_kid = sign_rsa(
+        &rsa_signer2,
+        &json!({"alg": "RS384", "kid": "ec-cross"}),
+        &claims,
+    );
+    assert!(matches!(
+        mixed_verifier.verify(&rs_with_ec_kid, now).await,
+        Err(AuthError::InvalidCredentials(_))
+    ));
+
+    // Sanity check: matching kid and algorithm pairs both verify.
+    let es_ok = sign_es384(
+        &ec_signer,
+        &json!({"alg": "ES384", "kid": "ec-cross"}),
+        &claims,
+    );
+    assert!(mixed_verifier.verify(&es_ok, now).await.is_ok());
+    let rs_ok = sign_rsa(
+        &rsa_signer2,
+        &json!({"alg": "RS384", "kid": "rsa-cross"}),
+        &claims,
+    );
+    assert!(mixed_verifier.verify(&rs_ok, now).await.is_ok());
 }
 
 #[tokio::test]
@@ -337,51 +661,57 @@ impl JwksFetcher for MockJwksFetcher {
 
 #[tokio::test(start_paused = true)]
 async fn jwt_verifier_refreshes_jwks_on_unknown_kid_and_rate_limits_miss_storms() {
-    let now = 1_700_000_000;
-    let claims = json!({ "sub": "alice", "exp": now + 300 });
-    let (jwk1, signer1) = generate_rsa_jwk_and_signer("kid-1");
-    let (jwk2, signer2) = generate_rsa_jwk_and_signer("kid-2");
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        let now = 1_700_000_000;
+        let claims = json!({ "sub": "alice", "exp": now + 300 });
+        let (jwk1, signer1) = generate_rsa_jwk_and_signer("kid-1");
+        let (jwk2, signer2) = generate_rsa_jwk_and_signer("kid-2");
 
-    let fetcher = Arc::new(MockJwksFetcher {
-        calls: AtomicUsize::new(0),
-        sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
-    });
+        let fetcher = Arc::new(MockJwksFetcher {
+            calls: AtomicUsize::new(0),
+            sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
+        });
 
-    struct SharedFetcher(Arc<MockJwksFetcher>);
-    impl JwksFetcher for SharedFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-            self.0.fetch_jwks()
+        struct SharedFetcher(Arc<MockJwksFetcher>);
+        impl JwksFetcher for SharedFetcher {
+            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+                self.0.fetch_jwks()
+            }
         }
-    }
 
-    let verifier = JwtVerifier::from_jwks_fetcher(
-        SharedFetcher(Arc::clone(&fetcher)),
-        config_with(&[JwtAlgorithm::Rs256]),
-        Duration::from_secs(300),
-        Duration::from_secs(30),
-    )
-    .unwrap();
+        let verifier = JwtVerifier::from_jwks_fetcher(
+            SharedFetcher(Arc::clone(&fetcher)),
+            config_with(&[JwtAlgorithm::Rs256]),
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
-    // 1st call fetches initial JWKS (kid-1)
-    let tok1 = sign_rs256(&signer1, &json!({"alg": "RS256", "kid": "kid-1"}), &claims);
-    assert!(verifier.verify(&tok1, now).await.is_ok());
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        // 1st call fetches initial JWKS (kid-1)
+        let tok1 = sign_rs256(&signer1, &json!({"alg": "RS256", "kid": "kid-1"}), &claims);
+        assert!(verifier.verify(&tok1, now).await.is_ok());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 
-    // Advance past min_refresh_interval (30s) -> unknown kid-2 triggers refresh
-    tokio::time::advance(Duration::from_secs(31)).await;
-    let tok2 = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": "kid-2"}), &claims);
-    assert!(verifier.verify(&tok2, now).await.is_ok());
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // Advance past min_refresh_interval (30s) -> unknown kid-2 triggers refresh
+        clock.advance(Duration::from_secs(31));
+        let tok2 = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": "kid-2"}), &claims);
+        assert!(verifier.verify(&tok2, now).await.is_ok());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
 
-    // Miss storm with bogus kids within 30s cooldown must NOT call fetcher again
-    for bogus in ["bogus-1", "bogus-2", "bogus-3"] {
-        let tok_bogus = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": bogus}), &claims);
-        assert!(matches!(
-            verifier.verify(&tok_bogus, now).await,
-            Err(AuthError::InvalidCredentials(_))
-        ));
-    }
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // Miss storm with bogus kids within 30s cooldown must NOT call fetcher again
+        for bogus in ["bogus-1", "bogus-2", "bogus-3"] {
+            let tok_bogus = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": bogus}), &claims);
+            assert!(matches!(
+                verifier.verify(&tok_bogus, now).await,
+                Err(AuthError::InvalidCredentials(_))
+            ));
+        }
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -539,183 +869,195 @@ async fn reqwest_jwks_fetcher_rejects_ssrf_and_redirects() {
 
 #[tokio::test(start_paused = true)]
 async fn jwks_ttl_refresh_failure_backs_off_for_min_refresh_interval() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct FlakyFetcher {
-        calls: Arc<AtomicUsize>,
-        fail: Arc<AtomicBool>,
-        jwk_set: JwkSet,
-    }
-
-    impl JwksFetcher for FlakyFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-            let calls = Arc::clone(&self.calls);
-            let fail = Arc::clone(&self.fail);
-            let set = self.jwk_set.clone();
-            Box::pin(async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                if fail.load(Ordering::SeqCst) {
-                    Err(AuthError::ProviderError("IdP unavailable".to_owned()))
-                } else {
-                    Ok(set)
-                }
-            })
+        struct FlakyFetcher {
+            calls: Arc<AtomicUsize>,
+            fail: Arc<AtomicBool>,
+            jwk_set: JwkSet,
         }
-    }
 
-    let secret = b"super-secret-jwks-backoff-key-01";
-    let valid_jwk = Jwk {
-        kty: "oct".to_owned(),
-        kid: Some("k1".to_owned()),
-        key_use: Some("sig".to_owned()),
-        key_ops: None,
-        alg: Some("HS256".to_owned()),
-        n: None,
-        e: None,
-        crv: None,
-        x: None,
-        y: None,
-        k: Some(URL_SAFE_NO_PAD.encode(secret)),
-    };
+        impl JwksFetcher for FlakyFetcher {
+            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+                let calls = Arc::clone(&self.calls);
+                let fail = Arc::clone(&self.fail);
+                let set = self.jwk_set.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if fail.load(Ordering::SeqCst) {
+                        Err(AuthError::ProviderError("IdP unavailable".to_owned()))
+                    } else {
+                        Ok(set)
+                    }
+                })
+            }
+        }
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let fail = Arc::new(AtomicBool::new(false));
-    let fetcher = FlakyFetcher {
-        calls: Arc::clone(&calls),
-        fail: Arc::clone(&fail),
-        jwk_set: JwkSet {
-            keys: vec![valid_jwk],
-        },
-    };
+        let secret = b"super-secret-jwks-backoff-key-01";
+        let valid_jwk = Jwk {
+            kty: "oct".to_owned(),
+            kid: Some("k1".to_owned()),
+            key_use: Some("sig".to_owned()),
+            key_ops: None,
+            alg: Some("HS256".to_owned()),
+            n: None,
+            e: None,
+            crv: None,
+            x: None,
+            y: None,
+            k: Some(URL_SAFE_NO_PAD.encode(secret)),
+        };
 
-    let mut cfg = JwtValidationConfig::default();
-    cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
-    let verifier = JwtVerifier::from_jwks_fetcher(
-        fetcher,
-        cfg,
-        Duration::from_secs(60),
-        Duration::from_secs(30),
-    )
-    .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let fetcher = FlakyFetcher {
+            calls: Arc::clone(&calls),
+            fail: Arc::clone(&fail),
+            jwk_set: JwkSet {
+                keys: vec![valid_jwk],
+            },
+        };
 
-    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
-    let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
-    let signing_input = format!("{header_b64}.{payload_b64}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
-    mac.update(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let token = format!("{signing_input}.{sig_b64}");
+        let mut cfg = JwtValidationConfig::default();
+        cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
+        let verifier = JwtVerifier::from_jwks_fetcher(
+            fetcher,
+            cfg,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
 
-    // Initial fetch succeeds (calls = 1).
-    verifier.verify(&token, 1_000).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let token = format!("{signing_input}.{sig_b64}");
 
-    // Advance past cache_ttl (60s) and make IdP fail.
-    tokio::time::advance(Duration::from_secs(61)).await;
-    fail.store(true, Ordering::SeqCst);
+        // Initial fetch succeeds (calls = 1).
+        verifier.verify(&token, 1_000).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // First post-TTL request attempts refresh (calls = 2) and falls back consistently to cached
-    // keys rather than failing Request 1 while succeeding Request 2 (`P2-18`).
-    verifier.verify(&token, 1_061).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Advance past cache_ttl (60s) and make IdP fail.
+        clock.advance(Duration::from_secs(61));
+        fail.store(true, Ordering::SeqCst);
 
-    // Second request 5s later (within min_refresh_interval = 30s) must NOT hammer IdP (calls still 2).
-    tokio::time::advance(Duration::from_secs(5)).await;
-    verifier.verify(&token, 1_066).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // First post-TTL request attempts refresh (calls = 2) and falls back consistently to cached
+        // keys rather than failing Request 1 while succeeding Request 2 (`P2-18`).
+        verifier.verify(&token, 1_061).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // After min_refresh_interval elapses, refresh is retried (calls = 3).
-    tokio::time::advance(Duration::from_secs(26)).await;
-    fail.store(false, Ordering::SeqCst);
-    verifier.verify(&token, 1_092).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // Second request 5s later (within min_refresh_interval = 30s) must NOT hammer IdP (calls still 2).
+        clock.advance(Duration::from_secs(5));
+        verifier.verify(&token, 1_066).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // After min_refresh_interval elapses, refresh is retried (calls = 3).
+        clock.advance(Duration::from_secs(26));
+        fail.store(false, Ordering::SeqCst);
+        verifier.verify(&token, 1_092).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn jwks_slow_timeout_still_enforces_full_backoff_after_completion() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    tokio::time::pause();
+        tokio::time::pause();
 
-    struct SlowFailFetcher {
-        calls: Arc<AtomicUsize>,
-        slow_fail: Arc<AtomicBool>,
-        jwk_set: JwkSet,
-    }
-
-    impl JwksFetcher for SlowFailFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-            let calls = Arc::clone(&self.calls);
-            let slow_fail = Arc::clone(&self.slow_fail);
-            let set = self.jwk_set.clone();
-            Box::pin(async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                if slow_fail.load(Ordering::SeqCst) {
-                    // Simulate a 15s network timeout (> min_refresh_interval = 10s).
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                    Err(AuthError::ProviderError("IdP timed out".to_owned()))
-                } else {
-                    Ok(set)
-                }
-            })
+        struct SlowFailFetcher {
+            calls: Arc<AtomicUsize>,
+            slow_fail: Arc<AtomicBool>,
+            jwk_set: JwkSet,
         }
-    }
 
-    let secret = b"super-secret-jwks-slow-backoff-1";
-    let valid_jwk = Jwk {
-        kty: "oct".to_owned(),
-        kid: Some("k1".to_owned()),
-        key_use: Some("sig".to_owned()),
-        key_ops: None,
-        alg: Some("HS256".to_owned()),
-        n: None,
-        e: None,
-        crv: None,
-        x: None,
-        y: None,
-        k: Some(URL_SAFE_NO_PAD.encode(secret)),
-    };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let slow_fail = Arc::new(AtomicBool::new(false));
-    let fetcher = SlowFailFetcher {
-        calls: Arc::clone(&calls),
-        slow_fail: Arc::clone(&slow_fail),
-        jwk_set: JwkSet {
-            keys: vec![valid_jwk],
-        },
-    };
-    let mut cfg = JwtValidationConfig::default();
-    cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
-    let verifier = JwtVerifier::from_jwks_fetcher(
-        fetcher,
-        cfg,
-        Duration::from_secs(60),
-        Duration::from_secs(10),
-    )
-    .unwrap();
+        impl JwksFetcher for SlowFailFetcher {
+            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+                let calls = Arc::clone(&self.calls);
+                let slow_fail = Arc::clone(&self.slow_fail);
+                let set = self.jwk_set.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if slow_fail.load(Ordering::SeqCst) {
+                        // Simulate a 15s network timeout (> min_refresh_interval = 10s).
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        Err(AuthError::ProviderError("IdP timed out".to_owned()))
+                    } else {
+                        Ok(set)
+                    }
+                })
+            }
+        }
 
-    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
-    let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
-    let signing_input = format!("{header_b64}.{payload_b64}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
-    mac.update(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let token = format!("{signing_input}.{sig_b64}");
+        let secret = b"super-secret-jwks-slow-backoff-1";
+        let valid_jwk = Jwk {
+            kty: "oct".to_owned(),
+            kid: Some("k1".to_owned()),
+            key_use: Some("sig".to_owned()),
+            key_ops: None,
+            alg: Some("HS256".to_owned()),
+            n: None,
+            e: None,
+            crv: None,
+            x: None,
+            y: None,
+            k: Some(URL_SAFE_NO_PAD.encode(secret)),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow_fail = Arc::new(AtomicBool::new(false));
+        let fetcher = SlowFailFetcher {
+            calls: Arc::clone(&calls),
+            slow_fail: Arc::clone(&slow_fail),
+            jwk_set: JwkSet {
+                keys: vec![valid_jwk],
+            },
+        };
+        let mut cfg = JwtValidationConfig::default();
+        cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
+        let verifier = JwtVerifier::from_jwks_fetcher(
+            fetcher,
+            cfg,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        )
+        .unwrap();
 
-    verifier.verify(&token, 1_000).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let token = format!("{signing_input}.{sig_b64}");
 
-    // Expire TTL and trigger a 15s slow timeout failure.
-    tokio::time::advance(Duration::from_secs(61)).await;
-    slow_fail.store(true, Ordering::SeqCst);
-    verifier.verify(&token, 1_061).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+        verifier.verify(&token, 1_000).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Immediately (and 5s after completion, well within min_refresh_interval = 10s),
-    // backoff MUST prevent another fetch even though the previous attempt took 15s (`P2-18`).
-    tokio::time::advance(Duration::from_secs(5)).await;
-    verifier.verify(&token, 1_081).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Expire TTL and trigger a 15s slow timeout failure.
+        clock.advance(Duration::from_secs(61));
+        slow_fail.store(true, Ordering::SeqCst);
+        verifier.verify(&token, 1_061).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Immediately (and 5s after completion, well within min_refresh_interval = 10s),
+        // backoff MUST prevent another fetch even though the previous attempt took 15s (`P2-18`).
+        clock.advance(Duration::from_secs(5));
+        verifier.verify(&token, 1_081).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    })
+    .await;
 }
 
 #[test]

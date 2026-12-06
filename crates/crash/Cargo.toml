@@ -12,7 +12,8 @@ name = "rume-crash"
 path = "src/main.rs"
 
 [dependencies]
-rume = { path = "../core", features = ["postgres", "redis"] }
+rume = { path = "../core", features = ["postgres", "redis", "workflow"] }
 tokio.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+serde.workspace = true

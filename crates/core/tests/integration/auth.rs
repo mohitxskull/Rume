@@ -336,9 +336,30 @@ async fn policy_layer_guards_router_branch() {
 
 #[tokio::test]
 async fn test_auth_provider_error_maps_to_500() {
-    let err = AuthError::ProviderError("downstream OIDC timeout".into());
-    let app_err = AppError::from(err);
-    assert_eq!(app_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    struct FailingScheme;
+
+    impl AuthenticationScheme for FailingScheme {
+        fn authenticate<'a>(
+            &'a self,
+            _parts: &'a axum::http::request::Parts,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<AuthUser>, AuthError>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(AuthError::ProviderError("downstream OIDC timeout".into())) })
+        }
+    }
+
+    let router = rume::routing::Router::new()
+        .route("/secret", get(|| async { "secret" }))
+        .layer(AuthLayer::required().scheme(FailingScheme));
+    let app = TestApp::new(router);
+
+    let res = app.get("/secret").await;
+    assert_eq!(
+        res.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a provider outage must fail closed, never degrade to guest"
+    );
 }
 
 #[tokio::test]

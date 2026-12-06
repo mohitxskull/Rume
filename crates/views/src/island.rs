@@ -68,9 +68,11 @@ impl IslandAssets {
 }
 
 fn validate_asset_url(url: &str) -> Result<(), IslandError> {
-    let allowed = url.starts_with('/')
-        || url.starts_with("./")
-        || url.starts_with("../")
+    let path_like = url.starts_with('/') || url.starts_with("./") || url.starts_with("../");
+    // Why: `//host/x.js` (and `/\host`, which browsers normalize the same way)
+    // is protocol-relative and would load the module from an arbitrary origin.
+    let protocol_relative = url.starts_with("//") || url.starts_with("/\\");
+    let allowed = (path_like && !protocol_relative)
         || url.starts_with("http://")
         || url.starts_with("https://");
     if url.is_empty() || !allowed {
@@ -266,6 +268,33 @@ mod tests {
             assets.script_tag("Bad"),
             Err(IslandError::InvalidAssetUrl(_))
         ));
+    }
+
+    #[test]
+    fn protocol_relative_asset_urls_are_rejected() {
+        for url in ["//evil.example/x.js", "/\\evil.example/x.js"] {
+            let assets = IslandAssets::new().with("Counter", url);
+            assert!(
+                matches!(
+                    assets.script_tag("Counter"),
+                    Err(IslandError::InvalidAssetUrl(_))
+                ),
+                "{url} must not load from another origin"
+            );
+        }
+
+        for url in [
+            "/assets/x.js",
+            "./x.js",
+            "../x.js",
+            "https://cdn.example/x.js",
+        ] {
+            let assets = IslandAssets::new().with("Counter", url);
+            assert!(
+                assets.script_tag("Counter").is_ok(),
+                "{url} must be allowed"
+            );
+        }
     }
 
     #[test]

@@ -588,6 +588,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             #tenant_create
 
+            /// Explicitly bypasses tenant scoping (administrative use).
+            pub fn unscoped(mut self) -> Self {
+                self.inner = self.inner.unscoped();
+                self
+            }
+
             #(#create_setters)*
 
             /// Executes the insert and returns the stored row.
@@ -630,6 +636,21 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 dialect: #crate_path::SqlDialect,
             ) -> ::core::result::Result<#crate_path::BuiltQuery, #crate_path::PersistenceError> {
                 self.inner.build_update(dialect)
+            }
+
+            /// Scopes this update to `scope`'s tenant.
+            pub fn for_tenant(
+                mut self,
+                scope: &#crate_path::TenantScope<#struct_ident>,
+            ) -> ::core::result::Result<Self, #crate_path::PersistenceError> {
+                self.inner = self.inner.for_tenant(scope)?;
+                ::core::result::Result::Ok(self)
+            }
+
+            /// Explicitly bypasses tenant scoping (administrative use).
+            pub fn unscoped(mut self) -> Self {
+                self.inner = self.inner.unscoped();
+                self
             }
 
             #(#update_setters)*
@@ -943,12 +964,15 @@ fn expand_eager_loader(
                         ),
                     )
                 })?;
-            let tenants: ::std::vec::Vec<#crate_path::DbValue> = parents
-                .iter()
-                .filter_map(|parent| {
+            let mut tenants: ::std::vec::Vec<#crate_path::DbValue> = ::std::vec::Vec::new();
+            for parent in parents.iter() {
+                if let ::core::option::Option::Some(tenant) =
                     <#struct_ident as #crate_path::Model>::column_value(parent, parent_tenant)
-                })
-                .collect();
+                    && !tenants.contains(&tenant)
+                {
+                    tenants.push(tenant);
+                }
+            }
             query = query
                 .filter(#crate_path::Condition::column_in(
                     <#target as #crate_path::Model>::TABLE,
@@ -981,7 +1005,10 @@ fn expand_eager_loader(
             #tenant_guard
             let children = query.get(backend).await?;
             let mut grouped: ::std::vec::Vec<(
-                #crate_path::DbValue,
+                (
+                    ::core::option::Option<#crate_path::DbValue>,
+                    #crate_path::DbValue,
+                ),
                 ::std::sync::Arc<#target>,
             )> = ::std::vec::Vec::new();
             for child in children {
@@ -991,7 +1018,20 @@ fn expand_eager_loader(
                         <#target as #crate_path::Model>::PRIMARY_KEY,
                     )
                 {
-                    grouped.push((key, ::std::sync::Arc::new(child)));
+                    // Why: group by tenant too, or a child owned by another
+                    // tenant can attach to a parent whose key it shares.
+                    // Why: the tenant is part of the join key only when both
+                    // sides are tenant-scoped. A global target has no tenant to
+                    // group by, so including the parent's tenant would make
+                    // every lookup miss.
+                    let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                        .filter(|_| {
+                            <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                        })
+                        .and_then(|column| {
+                            <#target as #crate_path::Model>::column_value(&child, column)
+                        });
+                    grouped.push(((tenant, key), ::std::sync::Arc::new(child)));
                 }
             }
             for parent in parents.iter_mut() {
@@ -1003,9 +1043,16 @@ fn expand_eager_loader(
                 if key == #crate_path::DbValue::Null {
                     continue;
                 }
+                let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#struct_ident as #crate_path::Model>::column_value(parent, column)
+                    });
                 let row = grouped
                     .iter()
-                    .find(|entry| entry.0 == key)
+                    .find(|entry| entry.0 == (tenant.clone(), key.clone()))
                     .map(|entry| ::std::sync::Arc::clone(&entry.1));
                 parent.#field.set_loaded_shared(row);
             }
@@ -1029,7 +1076,10 @@ fn expand_eager_loader(
             #tenant_guard
             let children = query.get(backend).await?;
             let mut grouped: ::std::vec::Vec<(
-                #crate_path::DbValue,
+                (
+                    ::core::option::Option<#crate_path::DbValue>,
+                    #crate_path::DbValue,
+                ),
                 ::std::sync::Arc<#target>,
             )> = ::std::vec::Vec::new();
             for child in children {
@@ -1038,8 +1088,15 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
-                if !grouped.iter().any(|entry| entry.0 == key) {
-                    grouped.push((key, ::std::sync::Arc::new(child)));
+                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#target as #crate_path::Model>::column_value(&child, column)
+                    });
+                if !grouped.iter().any(|entry| entry.0 == (tenant.clone(), key.clone())) {
+                    grouped.push(((tenant, key), ::std::sync::Arc::new(child)));
                 }
             }
             for parent in parents.iter_mut() {
@@ -1051,9 +1108,16 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
+                let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#struct_ident as #crate_path::Model>::column_value(parent, column)
+                    });
                 let row = grouped
                     .iter()
-                    .find(|entry| entry.0 == key)
+                    .find(|entry| entry.0 == (tenant.clone(), key.clone()))
                     .map(|entry| ::std::sync::Arc::clone(&entry.1));
                 parent.#field.set_loaded_shared(row);
             }
@@ -1077,7 +1141,10 @@ fn expand_eager_loader(
             #tenant_guard
             let children = query.get(backend).await?;
             let mut grouped: ::std::vec::Vec<(
-                #crate_path::DbValue,
+                (
+                    ::core::option::Option<#crate_path::DbValue>,
+                    #crate_path::DbValue,
+                ),
                 ::std::vec::Vec<#target>,
             )> = ::std::vec::Vec::new();
             for child in children {
@@ -1086,10 +1153,20 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
-                match grouped.iter_mut().find(|entry| entry.0 == key) {
+                let tenant = <#target as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#struct_ident as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#target as #crate_path::Model>::column_value(&child, column)
+                    });
+                match grouped
+                    .iter_mut()
+                    .find(|entry| entry.0 == (tenant.clone(), key.clone()))
+                {
                     ::core::option::Option::Some(entry) => entry.1.push(child),
                     ::core::option::Option::None => {
-                        grouped.push((key, ::std::vec![child]));
+                        grouped.push(((tenant, key), ::std::vec![child]));
                     }
                 }
             }
@@ -1102,7 +1179,17 @@ fn expand_eager_loader(
                 else {
                     continue;
                 };
-                match grouped.iter_mut().find(|entry| entry.0 == key) {
+                let tenant = <#struct_ident as #crate_path::Model>::TENANT_COLUMN
+                    .filter(|_| {
+                        <#target as #crate_path::Model>::TENANT_COLUMN.is_some()
+                    })
+                    .and_then(|column| {
+                        <#struct_ident as #crate_path::Model>::column_value(parent, column)
+                    });
+                match grouped
+                    .iter_mut()
+                    .find(|entry| entry.0 == (tenant.clone(), key.clone()))
+                {
                     ::core::option::Option::Some(entry) => {
                         parent.#field.set_loaded(::core::mem::take(&mut entry.1));
                     }

@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use rume_foundation::time::{MonotonicInstant, monotonic_now};
+
 use crate::cache::error::CacheError;
 
 /// Pinned boxed future type alias for async cache operations.
@@ -65,7 +67,7 @@ pub trait CacheBackend: Debug + Send + Sync + 'static {
 }
 
 type CacheMap = std::sync::Arc<
-    tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, Option<tokio::time::Instant>)>>,
+    tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, Option<MonotonicInstant>)>>,
 >;
 
 #[derive(Debug, Default)]
@@ -106,6 +108,23 @@ impl TagIndex {
             self.remove_key(key);
         }
         Some(keys)
+    }
+
+    /// Removes `tag` from the index without touching the keys themselves.
+    ///
+    /// Use when the tag set is going away but its members survive the
+    /// operation (e.g. `clear_prefix` only clears tags under the prefix).
+    fn drop_tag(&mut self, tag: &str) {
+        if let Some(keys) = self.tag_to_keys.remove(tag) {
+            for key in keys {
+                if let Some(tags) = self.key_to_tags.get_mut(&key) {
+                    tags.remove(tag);
+                    if tags.is_empty() {
+                        self.key_to_tags.remove(&key);
+                    }
+                }
+            }
+        }
     }
 
     fn clear(&mut self) {
@@ -151,7 +170,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn get(&self, key: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((val, expires_at)) = map.get(&key) {
@@ -174,7 +193,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| tokio::time::Instant::now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -197,10 +216,10 @@ impl CacheBackend for InMemoryCacheBackend {
             // the newly written value (`RC-34`).
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = tokio::time::Instant::now();
-            // Why: use `checked_add` so huge TTLs (e.g. `Duration::MAX`) never panic
-            // on `Instant` overflow; an unrepresentably distant expiry is treated as no TTL.
-            let expires_at = ttl.and_then(|t| now.checked_add(t));
+            let now = monotonic_now();
+            // Why: `MonotonicInstant` addition saturates, so huge TTLs (e.g.
+            // `Duration::MAX`) never panic on overflow.
+            let expires_at = ttl.map(|t| now + t);
             tag_index.remove_key(&key);
             map.insert(key, (value, expires_at));
             Ok(())
@@ -223,8 +242,8 @@ impl CacheBackend for InMemoryCacheBackend {
             // the synchronous inserts so cancellation can never publish mismatched state.
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = tokio::time::Instant::now();
-            let expires_at = ttl.and_then(|t| now.checked_add(t));
+            let now = monotonic_now();
+            let expires_at = ttl.map(|t| now + t);
             tag_index.remove_key(&key);
             map.insert(key.clone(), (value, expires_at));
             for tag in tags_vec {
@@ -253,7 +272,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn exists(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = tokio::time::Instant::now();
+            let now = monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((_, expires_at)) = map.get(&key) {
@@ -273,7 +292,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| tokio::time::Instant::now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -300,7 +319,7 @@ impl CacheBackend for InMemoryCacheBackend {
             for key in keys {
                 if let Some((_, expires_at)) = map.remove(&key) {
                     if let Some(exp) = expires_at
-                        && tokio::time::Instant::now() >= exp
+                        && monotonic_now() >= exp
                     {
                         continue;
                     }
@@ -352,7 +371,9 @@ impl CacheBackend for InMemoryCacheBackend {
                 .cloned()
                 .collect();
             for tag in tags_to_remove {
-                tag_index.remove_tag(&tag);
+                // Why: surviving keys outside the prefix may still belong to this
+                // tag index entry; only the tag itself is cleared, not those keys.
+                tag_index.drop_tag(&tag);
             }
             Ok(())
         })
@@ -366,6 +387,30 @@ impl CacheBackend for InMemoryCacheBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clear_prefix_keeps_surviving_keys_in_their_other_tags() {
+        let backend = InMemoryCacheBackend::new();
+        backend
+            .set_with_tags("other:k", b"v".to_vec(), &["app:t1", "global:t2"], None)
+            .await
+            .unwrap();
+
+        backend.clear_prefix("app:").await.unwrap();
+
+        assert_eq!(
+            backend.get("other:k").await.unwrap(),
+            Some(b"v".to_vec()),
+            "a key outside the cleared prefix must survive"
+        );
+        assert_eq!(
+            backend.invalidate_tag("global:t2").await.unwrap(),
+            1,
+            "surviving keys must stay evictable through their other tags"
+        );
+        assert_eq!(backend.get("other:k").await.unwrap(), None);
+        assert_eq!(backend.invalidate_tag("app:t1").await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn delete_prunes_tag_map_and_expired_get_evicts_entry() {
@@ -456,5 +501,25 @@ mod tests {
         assert_eq!(backend.get("k").await.unwrap(), Some(b"v4".to_vec()));
         assert_eq!(backend.invalidate_tag("tag_2").await.unwrap(), 1);
         assert_eq!(backend.get("k").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_is_driven_by_the_scoped_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        rume_foundation::time::scope(clock.clone(), async move {
+            let backend = InMemoryCacheBackend::new();
+            backend
+                .set("k", b"v".to_vec(), Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            assert_eq!(backend.get("k").await.unwrap(), Some(b"v".to_vec()));
+
+            clock.advance(Duration::from_secs(6));
+            assert_eq!(backend.get("k").await.unwrap(), None);
+            assert!(!backend.exists("k").await.unwrap());
+        })
+        .await;
     }
 }

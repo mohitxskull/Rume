@@ -1,0 +1,5 @@
+error: Fill cannot be derived for enums
+ --> tests/ui/fill_enum_rejected.rs:5:1
+  |
+5 | enum BadEnum {
+  | ^^^^

@@ -31,15 +31,54 @@ fn mw_add_route(
     })
 }
 
-#[test]
-fn known_middleware_applied_successfully() {
+/// Returns a boxed middleware closure that records each request entry.
+#[allow(clippy::type_complexity)]
+fn mw_recording(
+    label: &'static str,
+    log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> Box<
+    dyn Fn(Router<AppContext<(), (), ()>>) -> Router<AppContext<(), (), ()>>
+        + Send
+        + Sync
+        + 'static,
+> {
+    Box::new(move |router: Router<AppContext<(), (), ()>>| {
+        let log = std::sync::Arc::clone(&log);
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let log = std::sync::Arc::clone(&log);
+                async move {
+                    log.lock().expect("log lock").push(label);
+                    next.run(req).await
+                }
+            },
+        ))
+    })
+}
+
+#[tokio::test]
+async fn known_middleware_applied_successfully() {
+    use tower::ServiceExt;
+
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
         .middleware("auth", mw_add_route("/auth"))
         .use_middleware("auth");
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/auth")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
 }
 
 #[test]
@@ -115,34 +154,76 @@ fn duplicate_group_definition_is_rejected() {
     ));
 }
 
-#[test]
-fn middleware_applied_in_registration_order() {
-    // Named middleware wraps the router in registration order. We can't
-    // observe request-time ordering without a live HTTP client, but we can
-    // verify that all applied middleware are present and the result is Ok.
+#[tokio::test]
+async fn middleware_applied_in_registration_order() {
+    use std::sync::{Arc, Mutex};
+
+    use tower::ServiceExt;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
-        .middleware("first", mw_add_route("/first"))
-        .middleware("second", mw_add_route("/second"))
+        .middleware("first", mw_recording("first", Arc::clone(&log)))
+        .middleware("second", mw_recording("second", Arc::clone(&log)))
         .use_middleware("first")
-        .use_middleware("second");
+        .use_middleware("second")
+        .route("/ping", axum::routing::get(|| async { "pong" }));
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        *log.lock().expect("log lock"),
+        vec!["first", "second"],
+        "request entry must follow registration order"
+    );
 }
 
-#[test]
-fn group_members_applied_in_declaration_order() {
+#[tokio::test]
+async fn group_members_applied_in_declaration_order() {
+    use std::sync::{Arc, Mutex};
+
+    use tower::ServiceExt;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
     let ctx = test_ctx();
     let builder = RumeBuilder::new(ctx)
-        .middleware("a", mw_add_route("/a"))
-        .middleware("b", mw_add_route("/b"))
-        .middleware("c", mw_add_route("/c"))
+        .middleware("a", mw_recording("a", Arc::clone(&log)))
+        .middleware("b", mw_recording("b", Arc::clone(&log)))
+        .middleware("c", mw_recording("c", Arc::clone(&log)))
         .group("stack", &["a", "b", "c"])
-        .use_group("stack");
+        .use_group("stack")
+        .route("/ping", axum::routing::get(|| async { "pong" }));
 
-    let router = builder.build_router(test_ctx());
-    assert!(router.is_ok());
+    let router = builder
+        .build_router(test_ctx())
+        .expect("router builds")
+        .with_state(test_ctx());
+    router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("request succeeds");
+    assert_eq!(
+        *log.lock().expect("log lock"),
+        vec!["a", "b", "c"],
+        "group members must run in the listed order on request entry"
+    );
 }
 
 #[test]
@@ -317,6 +398,78 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
 }
 
 #[tokio::test]
+async fn failed_runtime_service_start_never_shuts_down_unstarted_modules() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+
+    #[derive(Debug)]
+    struct FailingRuntime;
+
+    impl RuntimeService for FailingRuntime {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                Err(RuntimeError::Start {
+                    service: "failing",
+                    message: "boom".to_string(),
+                })
+            })
+        }
+    }
+
+    struct RecordingModule {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::module::Module for RecordingModule {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn on_start<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, crate::module::ModuleHookResult> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("start".to_string());
+                Ok(())
+            })
+        }
+
+        fn on_shutdown<'a>(
+            &'a self,
+            _ctx: &'a crate::module::ModuleContext,
+        ) -> crate::module::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("shutdown".to_string());
+            })
+        }
+    }
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = RumeBuilder::new(test_ctx())
+        .module(RecordingModule {
+            events: std::sync::Arc::clone(&events),
+        })
+        .service(FailingRuntime)
+        .run_with_listener_and_signal(listener, std::future::pending())
+        .await
+        .expect_err("a failed service start must abort the boot");
+
+    assert!(err.to_string().contains("boom"), "{err}");
+    assert_eq!(
+        *events.lock().unwrap(),
+        Vec::<String>::new(),
+        "a module that never started must never be shut down"
+    );
+}
+
+#[tokio::test]
 async fn worker_role_runs_only_matching_services_and_skips_http_binding() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -372,6 +525,125 @@ fn explicit_role_wins_over_ambient_configuration() {
     assert_eq!(
         builder.effective_role(),
         rume_foundation::runtime::RuntimeRole::Relay
+    );
+}
+
+#[tokio::test]
+async fn injected_environment_controls_http_error_rendering() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use rume_foundation::state::Environment;
+    use tower::ServiceExt;
+
+    let app = RumeBuilder::new(test_ctx())
+        .environment(Environment::new("development"))
+        .get("/boom", || async {
+            rume_foundation::error::AppError::internal("secret diagnostic")
+        })
+        .into_test_parts()
+        .expect("test parts build")
+        .router;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/boom")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+    assert_eq!(json["detail"], "Internal Error: secret diagnostic");
+}
+
+#[tokio::test]
+async fn fatal_runtime_service_refuses_traffic_and_triggers_shutdown() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService, RuntimeStatus,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct GatedFailingRuntime {
+        trigger: std::sync::Arc<Notify>,
+    }
+
+    impl RuntimeService for GatedFailingRuntime {
+        fn name(&self) -> &'static str {
+            "gated-failing"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let trigger = std::sync::Arc::clone(&self.trigger);
+            Box::pin(async move {
+                let (status_tx, status_rx) = tokio::sync::watch::channel(RuntimeStatus::Running);
+                tokio::spawn(async move {
+                    trigger.notified().await;
+                    let _ = status_tx.send(RuntimeStatus::Failed("boom".to_string()));
+                });
+                Ok(
+                    RuntimeHandle::new("gated-failing", |_timeout| Box::pin(async { true }))
+                        .with_status(status_rx),
+                )
+            })
+        }
+    }
+
+    let ctx = test_ctx();
+    let availability = ctx.availability.clone();
+    let trigger = std::sync::Arc::new(Notify::new());
+    let trigger_for_service = std::sync::Arc::clone(&trigger);
+
+    // Capture readiness at the start of shutdown, before it is reset to Unknown.
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed_hook = std::sync::Arc::clone(&observed);
+    let availability_hook = availability.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let run = tokio::spawn(async move {
+        RumeBuilder::new(ctx)
+            .service(GatedFailingRuntime {
+                trigger: trigger_for_service,
+            })
+            .on_shutdown(move |_| {
+                let observed = std::sync::Arc::clone(&observed_hook);
+                let availability = availability_hook.clone();
+                async move {
+                    *observed.lock().expect("observed lock") = Some(availability.state());
+                }
+            })
+            .run_with_listener_and_signal(listener, std::future::pending())
+            .await
+    });
+
+    for _ in 0..200 {
+        if availability.state() == AvailabilityState::Ready {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        availability.state(),
+        AvailabilityState::Ready,
+        "server must become ready before the fatal service exit is injected"
+    );
+
+    trigger.notify_one();
+
+    run.await
+        .expect("run task joins")
+        .expect("fatal service must trigger a controlled shutdown");
+
+    assert_eq!(
+        *observed.lock().expect("observed lock"),
+        Some(AvailabilityState::RefusingTraffic),
+        "a fatal runtime service must refuse traffic (making /health/ready return 503)"
     );
 }
 
@@ -792,7 +1064,9 @@ async fn into_test_parts_and_on_ready_observe_module_routes_and_health_checks() 
         }
 
         fn register_health_checks(&self, checks: &mut rume_http::routing::HealthChecks) {
-            checks.add(ModDbHealthCheck);
+            checks
+                .add(ModDbHealthCheck)
+                .expect("health check registration should succeed");
         }
     }
 
@@ -1309,8 +1583,8 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
 
 #[tokio::test]
 async fn rume_builder_realtime_attaches_hub_and_drains_on_shutdown() {
-    let hub = rume_http::realtime::RealtimeHub::new(
-        rume_http::realtime::RealtimeConfig::default()
+    let hub = rume_realtime::realtime::RealtimeHub::new(
+        rume_realtime::realtime::RealtimeConfig::default()
             .with_shutdown_drain_timeout(Duration::from_millis(200)),
     );
     let hub_check = hub.clone();
@@ -1324,7 +1598,7 @@ async fn rume_builder_realtime_attaches_hub_and_drains_on_shutdown() {
             .realtime(hub)
             .get(
                 "/hub-node",
-                |axum::Extension(h): axum::Extension<rume_http::realtime::RealtimeHub>| async move {
+                |axum::Extension(h): axum::Extension<rume_realtime::realtime::RealtimeHub>| async move {
                     h.node_id().to_string()
                 },
             )
@@ -1682,6 +1956,156 @@ async fn plain_http_shutdown_completes_within_shutdown_timeout_with_stalled_conn
     drop(tcp);
 }
 
+#[tokio::test(start_paused = true)]
+async fn total_shutdown_stays_within_one_shutdown_timeout() {
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Debug)]
+    struct StallingService;
+
+    impl RuntimeService for StallingService {
+        fn name(&self) -> &'static str {
+            "stalling"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            Box::pin(async {
+                Ok(RuntimeHandle::new("stalling", |_timeout| {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        true
+                    })
+                }))
+            })
+        }
+    }
+
+    let handler_entered = Arc::new(tokio::sync::Notify::new());
+    let handler_entered_clone = Arc::clone(&handler_entered);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_timeout = Duration::from_secs(1);
+    let pre_drain = Duration::from_millis(200);
+
+    let server = tokio::spawn(async move {
+        Rume::new()
+            .shutdown_timeout(shutdown_timeout)
+            .shutdown_pre_drain_delay(pre_drain)
+            .service(StallingService)
+            .get("/stall", move || {
+                let entered = Arc::clone(&handler_entered_clone);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<&'static str>().await
+                }
+            })
+            .on_shutdown(|_ctx| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            })
+            .run_with_listener_and_signal(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    handler_entered.notified().await;
+
+    let started = tokio::time::Instant::now();
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("shutdown must not hang")
+        .expect("server task must not panic")
+        .expect("server should shut down cleanly");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= shutdown_timeout + Duration::from_millis(1),
+        "total shutdown took {elapsed:?}, exceeding the {shutdown_timeout:?} budget (pre-drain {pre_drain:?})"
+    );
+    drop(tcp);
+}
+
+#[tokio::test]
+async fn pre_drain_serves_routes_but_refuses_readiness() {
+    use rume_http::routing::health_routes;
+
+    async fn status_of(addr: std::net::SocketAddr, path: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status code")
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        Rume::new()
+            .shutdown_timeout(Duration::from_millis(600))
+            .shutdown_pre_drain_delay(Duration::from_millis(400))
+            .router(health_routes())
+            .get("/ok", || async { "ok" })
+            .run_with_listener_and_signal(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Poll until the listener answers and readiness is OK.
+    let mut ready = 0;
+    for _ in 0..200 {
+        if let Ok(status) =
+            tokio::time::timeout(Duration::from_millis(100), status_of(addr, "/health/ready")).await
+        {
+            ready = status;
+            if status == 200 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ready, 200, "server must be ready before shutdown");
+
+    let _ = shutdown_tx.send(());
+
+    // During pre-drain the listener still serves normal routes, but
+    // readiness refuses traffic so load balancers stop routing to it.
+    assert_eq!(status_of(addr, "/health/ready").await, 503);
+    assert_eq!(status_of(addr, "/ok").await, 200);
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("shutdown must not hang")
+        .expect("server task must not panic")
+        .expect("server should shut down cleanly");
+}
+
 #[tokio::test]
 async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     use axum::body::{Body, to_bytes};
@@ -1858,9 +2282,16 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
     use crate::app::dev::DevConfig;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use rume_foundation::state::Environment;
     use tower::ServiceExt as _;
 
+    // Why: pin the environment explicitly. Dev-surface mounting is gated on it,
+    // and the process-level default is resolved from ambient state (env vars and
+    // the executable path), which differs between local runs and CI.
+    let environment = || Environment::new("development");
+
     let err = RumeBuilder::new(test_ctx())
+        .environment(environment())
         .dev(DevConfig::at("/_rume/dev"))
         .into_test_parts()
         .map(|_| ())
@@ -1868,6 +2299,7 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
     assert!(matches!(err, BuildError::Dev(_)));
 
     let parts = RumeBuilder::new(test_ctx())
+        .environment(environment())
         .get("/hello", || async { "hi" })
         .dev(
             DevConfig::at("/_rume/dev")

@@ -14,40 +14,25 @@ use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 use crate::persistence::row::{DbRow, FromRow};
 
-/// Supported SQL dialects for compiling dynamic `sea-query` statements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqlDialect {
-    /// SQLite dialect (`"..."` identifiers, `?` placeholders).
-    Sqlite,
-    /// PostgreSQL dialect (`"..."` identifiers, `$1, $2, ...` placeholders).
-    Postgres,
-    /// MySQL / MariaDB dialect (`` `...` `` identifiers, `?` placeholders).
-    MySql,
-}
+pub use rume_foundation::sql::SqlDialect;
 
-impl SqlDialect {
-    /// Parses a dialect name matching [`DatabaseBackend::dialect`] into a [`SqlDialect`].
-    pub fn from_str_name(dialect: &str) -> Result<Self, PersistenceError> {
-        match dialect.to_ascii_lowercase().as_str() {
-            "sqlite" => Ok(Self::Sqlite),
-            "postgres" | "postgresql" => Ok(Self::Postgres),
-            "mysql" | "mariadb" => Ok(Self::MySql),
-            _ => Err(PersistenceError::DialectMismatch {
-                query: "SqlDialect".to_string(),
-                expected: "sqlite | postgres | mysql".to_string(),
-                actual: dialect.to_string(),
-            }),
-        }
-    }
-
-    /// Returns the canonical lowercase dialect name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sqlite => "sqlite",
-            Self::Postgres => "postgres",
-            Self::MySql => "mysql",
-        }
-    }
+/// Expands `len` bind placeholders for an `IN (...)` list.
+///
+/// `start_idx` is the 1-based index of the first placeholder, typically
+/// `params.len() + 1`. PostgreSQL yields `$N, $N+1, ...`; MySQL and SQLite
+/// yield `?, ?, ...`. An empty list expands to an empty string.
+///
+/// ```
+/// use rume_data::persistence::{SqlDialect, expand_in_placeholders};
+///
+/// assert_eq!(expand_in_placeholders(SqlDialect::Postgres, 2, 3), "$2, $3, $4");
+/// assert_eq!(expand_in_placeholders(SqlDialect::Sqlite, 2, 3), "?, ?, ?");
+/// ```
+pub fn expand_in_placeholders(dialect: SqlDialect, start_idx: usize, len: usize) -> String {
+    (0..len)
+        .map(|offset| dialect.placeholder(start_idx.saturating_add(offset)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A compiled, parameterized SQL statement ready for execution via [`DatabasePool`] or
@@ -210,6 +195,22 @@ impl BuiltQuery {
     }
 }
 
+/// Converts a [`DbValue`] into the `sea-query` value that renders it.
+///
+/// `DbValue::Null` becomes an untyped `NULL` bind; [`sea_value_to_db_value`]
+/// maps it back to `DbValue::Null`.
+#[cfg(feature = "model")]
+pub(crate) fn db_value_to_sea_value(value: &DbValue) -> SeaValue {
+    match value {
+        DbValue::Null => SeaValue::String(None),
+        DbValue::Text(text) => SeaValue::String(Some(text.clone())),
+        DbValue::Int(int) => SeaValue::BigInt(Some(*int)),
+        DbValue::Float(float) => SeaValue::Double(Some(*float)),
+        DbValue::Bool(flag) => SeaValue::Bool(Some(*flag)),
+        DbValue::Bytes(bytes) => SeaValue::Bytes(Some(bytes.clone())),
+    }
+}
+
 fn sea_values_to_db_values(values: SeaValues) -> Vec<DbValue> {
     values.0.into_iter().map(sea_value_to_db_value).collect()
 }
@@ -293,7 +294,7 @@ macro_rules! impl_dynamic_statement {
                 &self,
                 pool: &DatabasePool<B>,
             ) -> Result<BuiltQuery, PersistenceError> {
-                let dialect = SqlDialect::from_str_name(pool.backend().dialect())?;
+                let dialect = pool.backend().dialect();
                 Ok(self.build(dialect))
             }
 
@@ -302,7 +303,7 @@ macro_rules! impl_dynamic_statement {
                 &self,
                 tx: &T,
             ) -> Result<BuiltQuery, PersistenceError> {
-                let dialect = SqlDialect::from_str_name(tx.dialect())?;
+                let dialect = tx.dialect();
                 Ok(self.build(dialect))
             }
         }
@@ -452,19 +453,28 @@ mod tests {
     }
 
     #[test]
-    fn sql_dialect_from_str_name_parses_known_and_rejects_unknown() {
+    fn sql_dialect_from_str_parses_known_and_rejects_unknown() {
+        assert_eq!("sqlite".parse::<SqlDialect>().unwrap(), SqlDialect::Sqlite);
         assert_eq!(
-            SqlDialect::from_str_name("sqlite").unwrap(),
-            SqlDialect::Sqlite
-        );
-        assert_eq!(
-            SqlDialect::from_str_name("PostgreSQL").unwrap(),
+            "PostgreSQL".parse::<SqlDialect>().unwrap(),
             SqlDialect::Postgres
         );
+        assert_eq!("mysql".parse::<SqlDialect>().unwrap(), SqlDialect::MySql);
+        assert!("oracle".parse::<SqlDialect>().is_err());
+    }
+
+    #[test]
+    fn expand_in_placeholders_matches_each_dialect() {
         assert_eq!(
-            SqlDialect::from_str_name("mysql").unwrap(),
-            SqlDialect::MySql
+            expand_in_placeholders(SqlDialect::Postgres, 1, 3),
+            "$1, $2, $3"
         );
-        assert!(SqlDialect::from_str_name("oracle").is_err());
+        assert_eq!(expand_in_placeholders(SqlDialect::Postgres, 4, 2), "$4, $5");
+        assert_eq!(expand_in_placeholders(SqlDialect::MySql, 1, 3), "?, ?, ?");
+        assert_eq!(expand_in_placeholders(SqlDialect::Sqlite, 1, 3), "?, ?, ?");
+        // Empty lists render no placeholders for every dialect.
+        for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+            assert_eq!(expand_in_placeholders(dialect, 7, 0), "");
+        }
     }
 }

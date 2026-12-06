@@ -2,9 +2,12 @@
 
 use core::marker::PhantomData;
 
-use crate::persistence::backend::DbValue;
+use sea_query::{Expr, ExprTrait};
 
-use super::condition::{CompareOp, Condition};
+use crate::persistence::backend::DbValue;
+use crate::persistence::error::PersistenceError;
+
+use super::condition::{CompareOp, Condition, alias};
 
 /// Aggregate function kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,19 +24,6 @@ pub enum AggregateKind {
     Min,
     /// `MAX(column)`
     Max,
-}
-
-impl AggregateKind {
-    fn as_sql(self) -> &'static str {
-        match self {
-            Self::Count => "COUNT",
-            Self::CountDistinct => "COUNT(DISTINCT",
-            Self::Sum => "SUM",
-            Self::Avg => "AVG",
-            Self::Min => "MIN",
-            Self::Max => "MAX",
-        }
-    }
 }
 
 /// An aggregate expression over one typed column.
@@ -60,32 +50,17 @@ impl Aggregate {
         self.kind
     }
 
-    /// Renders the aggregate expression for `dialect`.
-    pub fn render(
-        &self,
-        dialect: crate::persistence::builder::SqlDialect,
-        out: &mut String,
-    ) -> Result<(), crate::persistence::error::PersistenceError> {
-        let table = super::condition::quote_ident(dialect, self.table)?;
-        let column = super::condition::quote_ident(dialect, self.column)?;
-        match self.kind {
-            AggregateKind::CountDistinct => {
-                out.push_str("COUNT(DISTINCT ");
-                out.push_str(&table);
-                out.push('.');
-                out.push_str(&column);
-                out.push(')');
-            }
-            kind => {
-                out.push_str(kind.as_sql());
-                out.push('(');
-                out.push_str(&table);
-                out.push('.');
-                out.push_str(&column);
-                out.push(')');
-            }
-        }
-        Ok(())
+    /// Converts the aggregate into a `sea-query` expression.
+    pub(crate) fn to_expr(self) -> Result<Expr, PersistenceError> {
+        let column = Expr::col((alias(self.table)?, alias(self.column)?));
+        Ok(match self.kind {
+            AggregateKind::Count => column.count(),
+            AggregateKind::CountDistinct => column.count_distinct(),
+            AggregateKind::Sum => column.sum(),
+            AggregateKind::Avg => column.avg(),
+            AggregateKind::Min => column.min(),
+            AggregateKind::Max => column.max(),
+        })
     }
 }
 
@@ -306,15 +281,6 @@ pub enum OrderDirection {
     Desc,
 }
 
-impl OrderDirection {
-    const fn as_sql(self) -> &'static str {
-        match self {
-            Self::Asc => "ASC",
-            Self::Desc => "DESC",
-        }
-    }
-}
-
 /// An `ORDER BY` term produced by [`Column::asc`] or [`Column::desc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Order {
@@ -337,9 +303,5 @@ impl Order {
     /// Returns the sort direction.
     pub const fn direction(&self) -> OrderDirection {
         self.direction
-    }
-
-    pub(crate) const fn as_sql_direction(&self) -> &'static str {
-        self.direction.as_sql()
     }
 }

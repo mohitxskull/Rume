@@ -10,29 +10,120 @@ use std::path::{Path, PathBuf};
 
 use figment::Figment;
 use figment::providers::Serialized;
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 
 use crate::env::error::EnvError;
 use crate::env::interpolation::interpolate_value_with_literals;
 use crate::env::secrets::{is_secret_key, value_looks_sensitive};
 
-/// A resolved environment: the merged values plus where each one came from.
+/// A resolved environment value.
+#[derive(Clone)]
+pub enum EnvValue {
+    /// Non-secret plaintext value.
+    Plain(String),
+    /// Secret value held in [`SecretString`]; expose only explicitly.
+    Secret(SecretString),
+}
+
+impl EnvValue {
+    /// Plain value, or `None` when the value is secret.
+    pub fn as_plain(&self) -> Option<&str> {
+        match self {
+            Self::Plain(value) => Some(value),
+            Self::Secret(_) => None,
+        }
+    }
+
+    /// Secret plaintext, or `None` when the value is not secret.
+    pub fn expose_secret(&self) -> Option<&str> {
+        match self {
+            Self::Secret(secret) => Some(secret.expose_secret()),
+            Self::Plain(_) => None,
+        }
+    }
+
+    /// Effective value regardless of secret-ness.
+    ///
+    /// This is the explicit escape hatch for consumers that must use the value
+    /// (for example to open a connection); never log its result.
+    pub fn expose_value(&self) -> &str {
+        match self {
+            Self::Plain(value) => value,
+            Self::Secret(secret) => secret.expose_secret(),
+        }
+    }
+
+    /// Whether this value is secret.
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Secret(_))
+    }
+}
+
+impl std::fmt::Debug for EnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
+            Self::Secret(_) => f.debug_tuple("Secret").field(&"[REDACTED]").finish(),
+        }
+    }
+}
+
+/// One resolved environment entry: value, provenance, and origin kept together.
+#[derive(Debug, Clone)]
+pub struct EnvEntry {
+    value: EnvValue,
+    source: String,
+    from_file: bool,
+}
+
+impl EnvEntry {
+    /// The value, plaintext or secret.
+    pub fn value(&self) -> &EnvValue {
+        &self.value
+    }
+
+    /// Plain value, or `None` when this entry is secret.
+    pub fn as_plain(&self) -> Option<&str> {
+        self.value.as_plain()
+    }
+
+    /// Secret plaintext, or `None` when this entry is not secret.
+    pub fn expose_secret(&self) -> Option<&str> {
+        self.value.expose_secret()
+    }
+
+    /// Effective value regardless of secret-ness; explicit and never logged.
+    pub fn expose_value(&self) -> &str {
+        self.value.expose_value()
+    }
+
+    /// Provenance label (for example `.env`, `.env.local`, or `process env`).
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether the value originated from an env file rather than process env.
+    pub fn is_from_file(&self) -> bool {
+        self.from_file
+    }
+
+    /// Whether the value is secret.
+    pub fn is_secret(&self) -> bool {
+        self.value.is_secret()
+    }
+}
+
+/// A resolved environment: one entry per key carrying its value, provenance,
+/// and secret-ness inseparably.
 ///
-/// Secret-typed values (detected via [`is_secret_key`])
-/// are stored in [`secrecy::SecretBox`] and only exposed through
-/// [`SecretBox::expose_secret`](secrecy::SecretBox::expose_secret)
-/// at the final consumption point, never in logs or error responses.
+/// Secret-typed values (detected via [`is_secret_key`]) are held in
+/// [`secrecy::SecretString`] and only exposed through explicit
+/// [`EnvEntry::expose_secret`] / [`EnvValue::expose_secret`] calls, never in
+/// [`Debug`] output or error responses.
 #[derive(Debug, Default)]
 pub struct ResolvedEnv {
-    /// Resolved non-secret variable values.
-    pub values: BTreeMap<String, String>,
-    /// Resolved secret variable values, held in [`SecretBox`].
-    pub secrets: BTreeMap<String, SecretBox<String>>,
-    /// Provenance for each resolved value.
-    pub sources: BTreeMap<String, String>,
-    /// Keys that originated from an env file (as opposed to process env only).
-    pub file_keys: BTreeSet<String>,
+    entries: BTreeMap<String, EnvEntry>,
 }
 
 impl ResolvedEnv {
@@ -65,18 +156,85 @@ impl ResolvedEnv {
         load_merged_map_for_env_with_vars(dir, env_name, process_vars)
     }
 
-    /// Look up a resolved value. Secret values are exposed via `expose_secret()`.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.secrets
-            .get(key)
-            .map(|s| s.expose_secret().as_str())
-            .or_else(|| self.values.get(key).map(String::as_str))
+    /// Look up an entry by key.
+    pub fn entry(&self, key: &str) -> Option<&EnvEntry> {
+        self.entries.get(key)
     }
 
-    /// Look up a resolved secret value, returning the [`SecretBox`] without
+    /// Look up a non-secret plain value.
+    ///
+    /// Secret entries return `None`; use [`Self::expose_secret`] for those.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).and_then(EnvEntry::as_plain)
+    }
+
+    /// Explicitly look up a secret value's plaintext.
+    pub fn expose_secret(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).and_then(EnvEntry::expose_secret)
+    }
+
+    /// Explicitly look up the effective value regardless of secret-ness.
+    pub fn expose_value(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(EnvEntry::expose_value)
+    }
+
+    /// Look up a resolved secret value, returning the [`SecretString`] without
     /// exposing the plaintext.
-    pub fn get_secret(&self, key: &str) -> Option<&SecretBox<String>> {
-        self.secrets.get(key)
+    pub fn get_secret(&self, key: &str) -> Option<&SecretString> {
+        match &self.entries.get(key)?.value {
+            EnvValue::Secret(secret) => Some(secret),
+            EnvValue::Plain(_) => None,
+        }
+    }
+
+    /// Iterate over every entry in key order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &EnvEntry)> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| (key.as_str(), entry))
+    }
+
+    /// Iterate over keys in order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Iterate over keys that originated from an env file.
+    pub fn file_keys(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.is_from_file())
+            .map(|(key, _)| key.as_str())
+    }
+
+    /// Provenance for `key`, when resolved.
+    pub fn source(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(EnvEntry::source)
+    }
+
+    /// Whether `key` is secret.
+    pub fn is_secret(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(EnvEntry::is_secret)
+    }
+
+    /// Whether `key` originated from an env file.
+    pub fn is_from_file(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(EnvEntry::is_from_file)
+    }
+
+    /// Whether `key` was resolved.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Number of resolved entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no entries were resolved.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -134,38 +292,35 @@ where
 {
     let mut parsed: BTreeMap<String, figment::value::Value> = BTreeMap::new();
     let known_secrets: Vec<&str> = resolved
-        .secrets
+        .entries
         .values()
-        .map(|s| s.expose_secret().as_str())
+        .filter_map(|entry| entry.expose_secret())
         .collect();
-    let secret_keys: BTreeSet<String> = resolved.secrets.keys().cloned().collect();
+    let secret_keys: BTreeSet<String> = resolved
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.is_secret())
+        .map(|(key, _)| key.clone())
+        .collect();
 
     // Why: insert all exact keys before any lowercase aliases so an uppercase
-    // key (e.g. `DATABASE_URL` in `secrets`) can never overwrite an explicit
-    // lowercase key (e.g. `database_url` in `values`).
-    for (key, value) in &resolved.values {
-        parsed.insert(key.clone(), figment::value::Value::from(value.as_str()));
-    }
-    for (key, secret) in &resolved.secrets {
+    // key (e.g. `DATABASE_URL`, held as a secret) can never overwrite an
+    // explicit lowercase key (e.g. `database_url`, held as plaintext).
+    for (key, entry) in &resolved.entries {
         parsed.insert(
             key.clone(),
-            figment::value::Value::from(secret.expose_secret().as_str()),
+            figment::value::Value::from(entry.expose_value()),
         );
     }
-    for (key, value) in &resolved.values {
+    for (key, entry) in &resolved.entries {
         parsed
             .entry(key.to_ascii_lowercase())
-            .or_insert_with(|| figment::value::Value::from(value.as_str()));
-    }
-    for (key, secret) in &resolved.secrets {
-        parsed
-            .entry(key.to_ascii_lowercase())
-            .or_insert_with(|| figment::value::Value::from(secret.expose_secret().as_str()));
+            .or_insert_with(|| figment::value::Value::from(entry.expose_value()));
     }
 
     // Why: `extract_lossy` uses figment's `LossyInterpreter`, which coerces a
     // raw `Value::String` into `bool`/`u16`/`usize`/etc. at extraction time
-    // ("true" -> true, "8080" -> 8080) while keeping `String`/`SecretBox<String>`
+    // ("true" -> true, "8080" -> 8080) while keeping `String`/`SecretString`
     // targets as the literal string ("001234" keeps its leading zeros).
     //
     // `LossyInterpreter` does not parse structured strings into sequences/maps,
@@ -272,11 +427,16 @@ where
         })?;
 
         for (key, raw_value, is_single_quoted) in parse_dotenv(&content, &path)? {
-            let (value, is_file_sourced) =
+            // Why: single-quoted `.env` values are literal by definition; only
+            // double-quoted and bare values may use the `file:` indirection.
+            let (value, is_file_sourced) = if is_single_quoted {
+                (raw_value, false)
+            } else {
                 resolve_value(raw_value, dir).map_err(|source| EnvError::Io {
                     path: path.clone(),
                     source,
-                })?;
+                })?
+            };
 
             // Why: both single-quoted values and `file:`-sourced secrets must be treated
             // as literal values so `${...}` sequences inside secret files are never
@@ -298,6 +458,9 @@ where
     // `file_keys` because they did not originate from an env file.
     for (key, value) in process_vars {
         literal_file_keys.remove(&key);
+        // Why: an overridden key is process-sourced now; keeping it in
+        // `file_keys` misreports its provenance (and is_from_file).
+        file_keys.remove(&key);
         merged.insert(key, (value, "process env".to_string()));
     }
 
@@ -317,9 +480,7 @@ where
         .collect();
     literal_keys.extend(literal_file_keys.iter().cloned());
 
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
-    let mut secrets: BTreeMap<String, SecretBox<String>> = BTreeMap::new();
-    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut entries: BTreeMap<String, EnvEntry> = BTreeMap::new();
 
     // Why: only interpolate values whose winning source is an env file
     // (`file_keys`, not overridden by `"process env"`, and not marked literal via
@@ -338,20 +499,22 @@ where
         } else {
             value.clone()
         };
-        if is_secret_key(key) || value_looks_sensitive(&resolved_value) {
-            secrets.insert(key.clone(), SecretBox::new(Box::new(resolved_value)));
+        let value = if is_secret_key(key) || value_looks_sensitive(&resolved_value) {
+            EnvValue::Secret(SecretString::from(resolved_value))
         } else {
-            values.insert(key.clone(), resolved_value);
-        }
-        sources.insert(key.clone(), source.clone());
+            EnvValue::Plain(resolved_value)
+        };
+        entries.insert(
+            key.clone(),
+            EnvEntry {
+                value,
+                source: source.clone(),
+                from_file: file_keys.contains(key),
+            },
+        );
     }
 
-    Ok(ResolvedEnv {
-        values,
-        secrets,
-        sources,
-        file_keys,
-    })
+    Ok(ResolvedEnv { entries })
 }
 
 /// Parse a `.env` file into raw `(key, value, is_single_quoted)` triples without expanding `${VAR}` references.
@@ -362,6 +525,13 @@ pub(crate) fn parse_dotenv(
     let mut entries = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
+        // Why: editors on Windows commonly write a UTF-8 BOM; it would otherwise
+        // become part of the first key (or break an initial comment).
+        let raw_line = if idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let trimmed = raw_line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -611,7 +781,10 @@ mod tests {
 
         let resolved = load_merged_map_in(dir.path()).unwrap();
 
-        assert_eq!(resolved.get("APP_KEY").unwrap(), "super-secret-value");
+        assert_eq!(
+            resolved.expose_secret("APP_KEY"),
+            Some("super-secret-value")
+        );
     }
 
     #[test]
@@ -629,6 +802,56 @@ mod tests {
         assert_eq!(resolved.get("LITERAL"), Some("val${OTHER}"));
         assert_eq!(resolved.get("REF_LITERAL"), Some("pre-val${OTHER}"));
         assert_eq!(resolved.get("DOUBLE"), Some("valexpanded"));
+    }
+
+    #[test]
+    fn single_quoted_file_indirection_never_reads_the_disk() {
+        // Single quotes are literal by definition: `'file:x'` must stay the
+        // string `file:x`, not be resolved (and fail) as a secret file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "LITERAL_PATH='file:does_not_exist.key'\n",
+        )
+        .unwrap();
+
+        let resolved =
+            load_merged_map_for_env_with_vars(dir.path(), "test", std::iter::empty()).unwrap();
+        assert_eq!(
+            resolved.get("LITERAL_PATH"),
+            Some("file:does_not_exist.key")
+        );
+    }
+
+    #[test]
+    fn utf8_bom_on_the_first_line_does_not_corrupt_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "\u{feff}FIRST=one\nSECOND=two\n").unwrap();
+
+        let resolved =
+            load_merged_map_for_env_with_vars(dir.path(), "test", std::iter::empty()).unwrap();
+        assert_eq!(resolved.get("FIRST"), Some("one"));
+        assert_eq!(resolved.get("SECOND"), Some("two"));
+    }
+
+    #[test]
+    fn process_override_clears_file_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "HOST=file-host\nFILE_ONLY=kept\n").unwrap();
+
+        let resolved = load_merged_map_for_env_with_vars(
+            dir.path(),
+            "test",
+            [("HOST".to_string(), "process-host".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(resolved.get("HOST"), Some("process-host"));
+        assert!(
+            !resolved.is_from_file("HOST"),
+            "an overridden key is process-sourced, not file-sourced"
+        );
+        assert!(resolved.is_from_file("FILE_ONLY"));
     }
 
     #[test]
@@ -665,9 +888,12 @@ mod tests {
 
         let resolved =
             load_merged_map_for_env_with_vars(dir.path(), "test", std::iter::empty()).unwrap();
-        assert_eq!(resolved.get("DB_PASSWORD"), Some("p@ss${OTHER_VAR}word"));
         assert_eq!(
-            resolved.get("CONN_STR"),
+            resolved.expose_secret("DB_PASSWORD"),
+            Some("p@ss${OTHER_VAR}word")
+        );
+        assert_eq!(
+            resolved.expose_secret("CONN_STR"),
             Some("postgres://u:p@ss${OTHER_VAR}word@h/db")
         );
     }
@@ -765,21 +991,46 @@ mod tests {
         );
     }
 
+    fn insert_plain(resolved: &mut ResolvedEnv, key: &str, value: &str) {
+        resolved.entries.insert(
+            key.to_string(),
+            EnvEntry {
+                value: EnvValue::Plain(value.to_string()),
+                source: "test".to_string(),
+                from_file: false,
+            },
+        );
+    }
+
+    fn insert_secret(resolved: &mut ResolvedEnv, key: &str, value: &str) {
+        resolved.entries.insert(
+            key.to_string(),
+            EnvEntry {
+                value: EnvValue::Secret(SecretString::from(value.to_string())),
+                source: "test".to_string(),
+                from_file: false,
+            },
+        );
+    }
+
     #[test]
-    fn load_merged_map_routes_secret_to_secrets_map() {
-        // A secret key written to a .env file must be routed to the secrets
-        // map (SecretBox), not the plain values map, avoiding plaintext
-        // exposure.
+    fn load_merged_map_keeps_secretness_with_value() {
+        // A secret key written to a .env file must stay behind the explicit
+        // secret accessor, never the plain lookup, avoiding plaintext exposure.
         let dir = tempfile::tempdir().unwrap();
         let env_file = dir.path().join(".env");
         std::fs::write(&env_file, "APP_KEY=super-secret-value\nHOST=localhost\n").unwrap();
 
         let resolved = load_merged_map_in(dir.path()).unwrap();
 
-        assert!(!resolved.values.contains_key("APP_KEY"));
-        assert!(resolved.secrets.contains_key("APP_KEY"));
-        assert_eq!(resolved.values.get("HOST"), Some(&"localhost".to_string()));
-        assert!(!resolved.secrets.contains_key("HOST"));
+        assert!(resolved.get("APP_KEY").is_none());
+        assert!(resolved.is_secret("APP_KEY"));
+        assert_eq!(
+            resolved.expose_secret("APP_KEY"),
+            Some("super-secret-value")
+        );
+        assert_eq!(resolved.get("HOST"), Some("localhost"));
+        assert!(!resolved.is_secret("HOST"));
     }
 
     #[test]
@@ -796,15 +1047,9 @@ mod tests {
         // fields and still yields u16 8080 / bool true when requested.
 
         let mut resolved = ResolvedEnv::default();
-        resolved
-            .values
-            .insert("PIN".to_string(), "001234".to_string());
-        resolved
-            .values
-            .insert("PORT".to_string(), "8080".to_string());
-        resolved
-            .values
-            .insert("FLAG".to_string(), "true".to_string());
+        insert_plain(&mut resolved, "PIN", "001234");
+        insert_plain(&mut resolved, "PORT", "8080");
+        insert_plain(&mut resolved, "FLAG", "true");
 
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -823,19 +1068,10 @@ mod tests {
     #[test]
     fn typed_collections_load_while_strings_stay_literal() {
         let mut resolved = ResolvedEnv::default();
-        resolved
-            .values
-            .insert("PORTS".to_string(), "[8080,8081]".to_string());
-        resolved.values.insert(
-            "LABELS".to_string(),
-            "{env=\"prod\",tier=\"web\"}".to_string(),
-        );
-        resolved
-            .values
-            .insert("RAW_LIST".to_string(), "[8080,8081]".to_string());
-        resolved
-            .values
-            .insert("PIN".to_string(), "001234".to_string());
+        insert_plain(&mut resolved, "PORTS", "[8080,8081]");
+        insert_plain(&mut resolved, "LABELS", "{env=\"prod\",tier=\"web\"}");
+        insert_plain(&mut resolved, "RAW_LIST", "[8080,8081]");
+        insert_plain(&mut resolved, "PIN", "001234");
 
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -857,11 +1093,10 @@ mod tests {
     #[test]
     fn secret_type_error_redacts_quoted_list_without_leaking() {
         let mut resolved = ResolvedEnv::default();
-        resolved.secrets.insert(
-            "API_SECRET".to_string(),
-            SecretBox::new(Box::new(
-                "[\"top-secret-alpha\",\"top-secret-beta\"]".to_string(),
-            )),
+        insert_secret(
+            &mut resolved,
+            "API_SECRET",
+            "[\"top-secret-alpha\",\"top-secret-beta\"]",
         );
 
         #[derive(Debug, serde::Deserialize)]
@@ -888,9 +1123,7 @@ mod tests {
 
         // Non-secret diagnostic text must be preserved.
         let mut non_secret_resolved = ResolvedEnv::default();
-        non_secret_resolved
-            .values
-            .insert("PORT".to_string(), "bad-port".to_string());
+        insert_plain(&mut non_secret_resolved, "PORT", "bad-port");
 
         #[derive(Debug, serde::Deserialize)]
         #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -910,28 +1143,35 @@ mod tests {
     #[test]
     fn secret_alias_does_not_overwrite_exact_lowercase_key() {
         let mut resolved = ResolvedEnv::default();
-        resolved.values.insert(
-            "database_url".to_string(),
-            "postgres://localhost/dev_db".to_string(),
+        insert_plain(&mut resolved, "database_url", "postgres://localhost/dev_db");
+        insert_secret(
+            &mut resolved,
+            "DATABASE_URL",
+            "postgres://user:pass@prod/db",
         );
-        resolved.secrets.insert(
-            "DATABASE_URL".to_string(),
-            SecretBox::new(Box::new("postgres://user:pass@prod/db".to_string())),
-        );
-        resolved.secrets.insert(
-            "API_TOKEN".to_string(),
-            SecretBox::new(Box::new("tok-123".to_string())),
-        );
+        insert_secret(&mut resolved, "API_TOKEN", "tok-123");
 
         #[derive(serde::Deserialize)]
         struct Typed {
             database_url: String,
-            api_token: SecretBox<String>,
+            api_token: SecretString,
         }
 
         let typed: Typed = load_from_resolved(resolved).unwrap();
         assert_eq!(typed.database_url, "postgres://localhost/dev_db");
         assert_eq!(typed.api_token.expose_secret(), "tok-123");
+    }
+
+    #[test]
+    fn debug_redacts_secret_values() {
+        let mut resolved = ResolvedEnv::default();
+        insert_secret(&mut resolved, "API_KEY", "super-secret-value");
+        insert_plain(&mut resolved, "HOST", "localhost");
+
+        let dbg = format!("{resolved:?}");
+        assert!(!dbg.contains("super-secret-value"), "secret leaked: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("localhost"));
     }
 
     #[test]
@@ -987,7 +1227,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resolved.get("URL"),
+            resolved.expose_value("URL"),
             Some("postgres://u:p@ss${LITERAL}@h/db")
         );
     }

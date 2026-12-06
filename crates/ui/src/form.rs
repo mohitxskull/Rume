@@ -464,4 +464,74 @@ mod tests {
         let label = Label::new("name", "<Name>").render();
         assert_eq!(label.as_str(), "<label for=\"name\">&lt;Name&gt;</label>");
     }
+
+    #[test]
+    fn input_kind_matrix_maps_every_variant_to_an_html_type() {
+        let cases = [
+            (InputKind::Text, "text"),
+            (InputKind::Email, "email"),
+            (InputKind::Password, "password"),
+            (InputKind::Search, "search"),
+            (InputKind::Tel, "tel"),
+            (InputKind::Url, "url"),
+            (InputKind::Number, "number"),
+            (InputKind::Date, "date"),
+            (InputKind::Checkbox, "checkbox"),
+            (InputKind::Radio, "radio"),
+            (InputKind::Hidden, "hidden"),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(kind.as_str(), expected, "wrong type for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn button_kind_matrix_maps_every_variant_to_an_html_type() {
+        for (kind, expected) in [
+            (ButtonKind::Button, "button"),
+            (ButtonKind::Submit, "submit"),
+            (ButtonKind::Reset, "reset"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn input_renders_optional_attributes_only_when_set() {
+        assert_eq!(
+            Input::new("q").render().as_str(),
+            "<input type=\"text\" name=\"q\" />"
+        );
+        assert_eq!(
+            Input::new("q")
+                .value("v")
+                .placeholder("p")
+                .autocomplete("off")
+                .disabled(true)
+                .render()
+                .as_str(),
+            "<input type=\"text\" name=\"q\" value=\"v\" placeholder=\"p\" autocomplete=\"off\" disabled />"
+        );
+    }
+
+    #[test]
+    fn field_without_hint_or_error_omits_describedby_and_required_marker() {
+        let field = Field::new("name", "Name").render();
+        let html = field.as_str();
+        assert!(html.contains("<label for=\"name\">Name</label>"));
+        assert!(!html.contains("aria-describedby"));
+        assert!(!html.contains("aria-invalid"));
+        assert!(!html.contains("aria-hidden"));
+    }
+
+    #[test]
+    fn field_wires_hint_only_and_error_only_describedby() {
+        let hint = Field::new("a", "A").hint("h").render();
+        assert!(hint.as_str().contains("aria-describedby=\"a-hint\""));
+        assert!(!hint.as_str().contains("aria-invalid"));
+
+        let error = Field::new("b", "B").error("e").render();
+        assert!(error.as_str().contains("aria-describedby=\"b-error\""));
+        assert!(error.as_str().contains("aria-invalid=\"true\""));
+    }
 }

@@ -10,7 +10,8 @@ use rume::persistence::config::DatabaseConfig;
 use rume::persistence::migration::{Migration, Migrator};
 use rume::persistence::seed::{SeedRegistry, SeedReport, SqlFileSeeder};
 use rume::persistence::{
-    DatabaseBackend, DatabasePool, MysqlBackend, PersistenceError, PostgresBackend, SqliteBackend,
+    DatabaseBackend, DatabasePool, MysqlBackend, PersistenceError, PostgresBackend, SqlDialect,
+    SqliteBackend,
 };
 
 use crate::cli::DbCommands;
@@ -351,7 +352,7 @@ where
     let resolved = rume::env::ResolvedEnv::load_for_env_with_vars(dir, env_name, process_vars)
         .map_err(|e| format!("failed to resolve environment: {e}"))?;
 
-    if let Some(url) = resolved.get("DATABASE_URL") {
+    if let Some(url) = resolved.expose_value("DATABASE_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             return Ok(Some(trimmed.to_string()));
@@ -381,24 +382,24 @@ pub(crate) enum BackendHandle {
     Mysql(MysqlBackend),
 }
 
-pub(crate) async fn connect_backend(url: &str) -> Result<(BackendHandle, &'static str), String> {
+pub(crate) async fn connect_backend(url: &str) -> Result<(BackendHandle, SqlDialect), String> {
     let config = DatabaseConfig::new(url);
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let backend = PostgresBackend::new(&config)
             .map_err(|e| format!("failed to initialize PostgreSQL backend: {e}"))?;
-        Ok((BackendHandle::Postgres(backend), "postgres"))
+        Ok((BackendHandle::Postgres(backend), SqlDialect::Postgres))
     } else if url.starts_with("mysql://") || url.starts_with("mariadb://") {
         // Why: MariaDB speaks the MySQL wire protocol and sqlx-mysql natively
         // accepts `mariadb://` URLs, so routing `mariadb://` to `MysqlBackend`
         // shares the MySQL pool/migrator without duplicating the backend.
         let backend = MysqlBackend::new(&config)
             .map_err(|e| format!("failed to initialize MySQL backend: {e}"))?;
-        Ok((BackendHandle::Mysql(backend), "mysql"))
+        Ok((BackendHandle::Mysql(backend), SqlDialect::MySql))
     } else {
         let backend = SqliteBackend::new(&config)
             .await
             .map_err(|e| format!("failed to initialize SQLite backend: {e}"))?;
-        Ok((BackendHandle::Sqlite(backend), "sqlite"))
+        Ok((BackendHandle::Sqlite(backend), SqlDialect::Sqlite))
     }
 }
 
@@ -614,7 +615,8 @@ pub async fn rollback() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendHandle, connect_backend, resolve_db_url_for_env_in, resolve_db_url_for_env_with_vars,
+        BackendHandle, SqlDialect, connect_backend, resolve_db_url_for_env_in,
+        resolve_db_url_for_env_with_vars,
     };
     use std::path::Path;
 
@@ -623,7 +625,7 @@ mod tests {
         let (handle, dialect) = connect_backend("mariadb://user:pass@localhost:3306/app")
             .await
             .expect("mariadb:// URL should initialize MySQL-compatible backend");
-        assert_eq!(dialect, "mysql");
+        assert_eq!(dialect, SqlDialect::MySql);
         assert!(matches!(handle, BackendHandle::Mysql(_)));
     }
 
@@ -632,19 +634,19 @@ mod tests {
         let (mysql_handle, mysql_dialect) = connect_backend("mysql://user:pass@localhost:3306/app")
             .await
             .expect("mysql:// URL should initialize MySQL backend");
-        assert_eq!(mysql_dialect, "mysql");
+        assert_eq!(mysql_dialect, SqlDialect::MySql);
         assert!(matches!(mysql_handle, BackendHandle::Mysql(_)));
 
         let (pg_handle, pg_dialect) = connect_backend("postgres://user:pass@localhost:5432/app")
             .await
             .expect("postgres:// URL should initialize PostgreSQL backend");
-        assert_eq!(pg_dialect, "postgres");
+        assert_eq!(pg_dialect, SqlDialect::Postgres);
         assert!(matches!(pg_handle, BackendHandle::Postgres(_)));
 
         let (sqlite_handle, sqlite_dialect) = connect_backend("sqlite::memory:")
             .await
             .expect("sqlite::memory: should initialize SQLite backend");
-        assert_eq!(sqlite_dialect, "sqlite");
+        assert_eq!(sqlite_dialect, SqlDialect::Sqlite);
         assert!(matches!(sqlite_handle, BackendHandle::Sqlite(_)));
     }
 
@@ -797,17 +799,6 @@ mod tests {
                 assert_eq!(only, Some(vec!["users".to_string(), "roles".to_string()]));
             }
             _ => panic!("expected DbCommands::Seed"),
-        }
-
-        let alias_parsed =
-            Cli::try_parse_from(["rume", "db:seed", "--path", "seeds", "--only", "users"])
-                .expect("rume db:seed alias should parse --path and --only");
-        match alias_parsed.command {
-            Some(Commands::DbSeed { path, only }) => {
-                assert_eq!(path.as_deref(), Some("seeds"));
-                assert_eq!(only, Some(vec!["users".to_string()]));
-            }
-            _ => panic!("expected Commands::DbSeed"),
         }
     }
 

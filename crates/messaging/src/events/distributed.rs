@@ -58,22 +58,99 @@ pub struct DistributedEventEnvelope {
     pub trace_context: Option<String>,
 }
 
+/// A type-erased factory for one supervised event bridge.
+type BridgeStarter = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<BridgeHandle, EventError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Registered bridge factories, kept cloneable and redacted in `Debug`.
+#[derive(Clone, Default)]
+struct BridgeStarters(Arc<std::sync::Mutex<Vec<BridgeStarter>>>);
+
+impl std::fmt::Debug for BridgeStarters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .0
+            .lock()
+            .map(|starters| starters.len())
+            .unwrap_or_default();
+        f.debug_tuple("BridgeStarters").field(&count).finish()
+    }
+}
+
+impl BridgeStarters {
+    fn push(&self, starter: BridgeStarter) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(starter);
+    }
+
+    fn snapshot(&self) -> Vec<BridgeStarter> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Distributed event bus bridging a local [`EventBus`] with a [`PubSub`] backend.
 #[derive(Debug, Clone)]
 pub struct DistributedEventBus {
     node_id: Uuid,
     local: EventBus,
     pubsub: Arc<dyn PubSub>,
+    bridge_starters: BridgeStarters,
+    /// Fate of the bridge tasks, observed by the runtime service handle.
+    status: watch::Sender<rume_foundation::runtime::RuntimeStatus>,
 }
 
 impl DistributedEventBus {
     /// Creates a new distributed event bus with a fresh unique `node_id`.
     pub fn new(local: EventBus, pubsub: Arc<dyn PubSub>) -> Self {
+        let (status, _) = watch::channel(rume_foundation::runtime::RuntimeStatus::Running);
         Self {
-            node_id: Uuid::new_v4(),
+            node_id: rume_foundation::id::uuid_v4(),
             local,
             pubsub,
+            bridge_starters: BridgeStarters::default(),
+            status,
         }
+    }
+
+    /// Registers event type `E` so [`RuntimeService::start`](rume_foundation::runtime::RuntimeService::start)
+    /// supervises its bridge.
+    pub fn with_bridge<E>(self) -> Self
+    where
+        E: Event + for<'de> Deserialize<'de>,
+    {
+        // Why not capture `self`: the starter is stored inside `self.bridge_starters`,
+        // so capturing the bus would create an `Arc` cycle. Capture only the fields
+        // `bridge` needs and rebuild a starter-free bus per invocation.
+        let node_id = self.node_id;
+        let local = self.local.clone();
+        let pubsub = Arc::clone(&self.pubsub);
+        let status = self.status.clone();
+        self.bridge_starters.push(Arc::new(move || {
+            let local = local.clone();
+            let pubsub = Arc::clone(&pubsub);
+            let status = status.clone();
+            Box::pin(async move {
+                DistributedEventBus {
+                    node_id,
+                    local,
+                    pubsub,
+                    bridge_starters: BridgeStarters::default(),
+                    status,
+                }
+                .bridge::<E>()
+                .await
+            })
+        }));
+        self
     }
 
     /// Returns this node's unique identifier.
@@ -138,8 +215,13 @@ impl DistributedEventBus {
         let local = self.local.clone();
         let pubsub = Arc::clone(&self.pubsub);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let guard = rume_foundation::runtime::RuntimeTaskGuard::new(
+            self.status.clone(),
+            shutdown_rx.clone(),
+        );
 
         let task = tokio::spawn(async move {
+            let _guard = guard;
             let mut backoff = BRIDGE_INITIAL_BACKOFF;
             loop {
                 let recv_res = tokio::select! {
@@ -287,6 +369,58 @@ impl DistributedEventBus {
         Ok(BridgeHandle {
             shutdown_tx,
             task: Some(task),
+        })
+    }
+}
+
+impl rume_foundation::runtime::RuntimeService for DistributedEventBus {
+    fn name(&self) -> &'static str {
+        "distributed-events"
+    }
+
+    fn role(&self) -> rume_foundation::runtime::RuntimeRole {
+        rume_foundation::runtime::RuntimeRole::Worker
+    }
+
+    fn start(
+        &self,
+    ) -> rume_foundation::runtime::BoxFuture<
+        '_,
+        Result<rume_foundation::runtime::RuntimeHandle, rume_foundation::runtime::RuntimeError>,
+    > {
+        let starters = self.bridge_starters.snapshot();
+        let status_tx = self.status.clone();
+        let status_rx = self.status.subscribe();
+        Box::pin(async move {
+            let mut bridges = Vec::with_capacity(starters.len());
+            for starter in starters {
+                match starter().await {
+                    Ok(bridge) => bridges.push(bridge),
+                    Err(err) => {
+                        for bridge in bridges {
+                            bridge.shutdown().await;
+                        }
+                        return Err(rume_foundation::runtime::RuntimeError::Start {
+                            service: "distributed-events",
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+
+            Ok(rume_foundation::runtime::RuntimeHandle::monitored(
+                "distributed-events",
+                move |_timeout| {
+                    Box::pin(async move {
+                        for bridge in bridges {
+                            bridge.shutdown().await;
+                        }
+                        status_tx.send_replace(rume_foundation::runtime::RuntimeStatus::Stopped);
+                        true
+                    })
+                },
+                status_rx,
+            ))
         })
     }
 }
@@ -523,5 +657,17 @@ mod tests {
         assert!(pubsub.attempts.load(Ordering::SeqCst) >= 3);
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_service_starts_and_stops_registered_bridges() {
+        use rume_foundation::runtime::RuntimeService as _;
+
+        let _sub_lock = crate::events::bus::tests::SUBSCRIBER_TEST_LOCK.lock().await;
+        let pubsub: Arc<dyn PubSub> = Arc::new(InMemoryPubSub::new());
+        let bus = DistributedEventBus::new(EventBus::new(), pubsub).with_bridge::<OrderPlaced>();
+
+        let handle = bus.start().await.expect("supervised bridge starts");
+        assert!(handle.shutdown(Duration::from_secs(1)).await);
     }
 }

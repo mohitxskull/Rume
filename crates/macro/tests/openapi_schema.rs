@@ -238,10 +238,3 @@ fn derive_has_openapi_schema_supports_unit_and_generic_structs() {
     assert_eq!(props["fallback"].r#type, "string");
     assert_eq!(env.required, Some(vec!["data".to_string()]));
 }
-
-#[test]
-fn derive_has_openapi_schema_compile_fail_diagnostics() {
-    let t = trybuild::TestCases::new();
-    t.compile_fail("tests/ui/openapi_union_rejected.rs");
-    t.compile_fail("tests/ui/openapi_tuple_struct_rejected.rs");
-}

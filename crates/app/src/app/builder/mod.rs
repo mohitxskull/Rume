@@ -9,8 +9,10 @@
 mod inspect;
 mod middleware;
 mod router;
+mod run;
 
 use axum::routing::Router;
+use run::{PreparedServe, shutdown_observability_guard};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -19,13 +21,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-use crate::app::builder::middleware::validate_middleware_config;
+use crate::app::builder::middleware::{AppliedStep, validate_middleware_config};
 use crate::app::builder::router::{collect_and_validate_routes, merge_module_router};
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
 use crate::package::{
-    PackageBoot, PackageConfigDefault, PackageError, RUME_VERSION, RumePackage,
+    PackageBoot, PackageConfigDefault, PackageContext, PackageError, RUME_VERSION, RumePackage,
     rume_version_matches,
 };
 use crate::service::ServiceError;
@@ -206,6 +208,119 @@ where
     }
 }
 
+/// Process-level configuration read from environment variables and argv.
+///
+/// Parsed once at the run boundary so [`RumeBuilder::new`] never reads ambient
+/// process state. Explicit builder setters always win over these values.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessOverrides {
+    role: Option<rume_foundation::runtime::RuntimeRole>,
+    mode: Option<ApplicationMode>,
+    task_name: Option<String>,
+    task_list: bool,
+    dev: Option<crate::app::dev::DevConfig>,
+    environment: Option<rume_foundation::state::Environment>,
+    inspect_target: Option<inspect::InspectTarget>,
+}
+
+impl ProcessOverrides {
+    /// Reads the process environment and argv.
+    pub fn from_env_and_args() -> Self {
+        let args: Vec<String> = std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let mut overrides = Self::parse(
+            |key| std::env::var(key).ok(),
+            &args,
+            crate::app::dev::DevConfig::from_env(),
+        );
+        // Why: resolve the environment once at the process boundary using the
+        // fail-closed rule, so response rendering never reads process env.
+        overrides.environment = Some(rume_foundation::error::fail_closed_environment());
+        overrides
+    }
+
+    fn parse(
+        env: impl Fn(&str) -> Option<String>,
+        args: &[String],
+        dev: Option<crate::app::dev::DevConfig>,
+    ) -> Self {
+        let has_arg = |name: &str| args.iter().any(|arg| arg == name);
+
+        let inspect = env("RUME_INSPECT");
+        let mode = if inspect.as_deref() == Some("openapi") || has_arg("--rume-inspect-openapi") {
+            Some(ApplicationMode::OpenApi)
+        } else if inspect.is_some() || has_arg("--inspect") || has_arg("--rume-inspect-routes") {
+            Some(ApplicationMode::Inspect)
+        } else if env("RUME_TASK").is_some_and(|value| !value.is_empty())
+            || env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
+            || args.iter().any(|arg| {
+                arg == "--rume-list-tasks"
+                    || arg == "--rume-task"
+                    || arg.starts_with("--rume-task=")
+            })
+        {
+            Some(ApplicationMode::Task)
+        } else {
+            None
+        };
+
+        let role = env("RUME_ROLE")
+            .and_then(|value| rume_foundation::runtime::RuntimeRole::parse(&value))
+            .or_else(|| {
+                args.iter().find_map(|arg| {
+                    arg.strip_prefix("--rume-role=")
+                        .and_then(rume_foundation::runtime::RuntimeRole::parse)
+                })
+            });
+
+        let task_name = args
+            .iter()
+            .enumerate()
+            .find_map(|(index, arg)| {
+                if arg == "--rume-task" {
+                    args.get(index + 1)
+                        .cloned()
+                        .filter(|value| !value.is_empty())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                args.iter().find_map(|arg| {
+                    arg.strip_prefix("--rume-task=")
+                        .map(str::to_string)
+                        .filter(|value| !value.is_empty())
+                })
+            })
+            .or_else(|| env("RUME_TASK").filter(|value| !value.is_empty()));
+
+        let task_list = env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
+            || has_arg("--rume-list-tasks");
+        let inspect_target = inspect::parse_target(&env, args);
+
+        Self {
+            role,
+            mode,
+            task_name,
+            task_list,
+            dev,
+            environment: None,
+            inspect_target,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.role.is_none()
+            && self.mode.is_none()
+            && self.task_name.is_none()
+            && !self.task_list
+            && self.dev.is_none()
+            && self.environment.is_none()
+            && self.inspect_target.is_none()
+    }
+}
+
 /// A configured Rume application.
 ///
 /// `Rume` is a marker type for the builder API. Every Rume application carries
@@ -305,8 +420,104 @@ where
     pub(crate) router: Router<AppContext<E, C, S>>,
 }
 
-/// Builder for a [`Rume`] application.
+/// HTTP transport and response configuration.
+struct TransportConfig {
+    bind: String,
+    body_limit: Option<usize>,
+    cors: Option<rume_http::transport::CorsConfig>,
+    compression: Option<rume_http::transport::CompressionConfig>,
+    redaction: Option<rume_observability::RedactionConfig>,
+    #[cfg(feature = "tls")]
+    tls: Option<rume_http::tls::TlsConfig>,
+}
+
+/// Named middleware, groups, and the declaration-ordered pipeline.
 #[allow(clippy::type_complexity)]
+struct MiddlewarePipeline<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    middleware: BTreeMap<
+        String,
+        Box<
+            dyn Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    >,
+    middleware_order: Vec<AppliedStep>,
+    groups: BTreeMap<String, Vec<String>>,
+    groups_order: Vec<String>,
+    applied_middleware: BTreeSet<String>,
+    applied_groups: BTreeSet<String>,
+    layers: Vec<
+        Box<
+            dyn FnOnce(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
+                + Send
+                + Sync
+                + 'static,
+        >,
+    >,
+    http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
+}
+
+/// Installed packages, their hooks/assets, and deferred registration errors.
+struct PackageState<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    packages: Vec<PackageEntry>,
+    package_boots: Vec<(String, &'static str, PackageBoot)>,
+    package_migrations: Migrator,
+    #[cfg(feature = "static-embed")]
+    package_assets: Vec<PackageAssetMount<E, C, S>>,
+    config_defaults: Vec<PackageConfigDefault>,
+    service_error: Option<ServiceError>,
+    package_error: Option<PackageError>,
+    _state: StateMarker<E, C, S>,
+}
+
+/// Keeps the generic parameters of [`PackageState`] constrained without
+/// storing any value of them (invariant in `E`, `C`, and `S`).
+type StateMarker<E, C, S> = std::marker::PhantomData<fn() -> (E, C, S)>;
+
+/// Optional operational, development, realtime, and OpenAPI surfaces.
+struct SurfaceConfig {
+    ops: Option<crate::app::ops::OpsConfig>,
+    dev: Option<crate::app::dev::DevConfig>,
+    dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
+    realtime: Option<rume_realtime::realtime::RealtimeHub>,
+    openapi_info: Option<rume_http::openapi::OpenApiInfo>,
+}
+
+/// Runtime role, lifecycle hooks, shutdown budget, tasks, and process inputs.
+struct RuntimeConfig<E, C, S>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
+    role: Option<rume_foundation::runtime::RuntimeRole>,
+    mode: ApplicationMode,
+    on_ready: Vec<ReadyHook<E, C, S>>,
+    on_shutdown: Vec<ShutdownHook<E, C, S>>,
+    shutdown_timeout: Duration,
+    shutdown_pre_drain_delay: Duration,
+    observability_guard: Option<rume_observability::ObservabilityGuard>,
+    tasks: crate::app::task::TaskRegistry<E, C, S>,
+    task_name: Option<String>,
+    task_error: Option<crate::app::task::TaskError>,
+    process: ProcessOverrides,
+    environment: Option<rume_foundation::state::Environment>,
+}
+
+/// Builder for a [`Rume`] application.
 pub struct RumeBuilder<E, C, S = ()>
 where
     E: Clone + Send + Sync + 'static,
@@ -320,94 +531,11 @@ where
     route_registry: Arc<std::sync::RwLock<RouteRegistry>>,
     /// Registered first-class application modules.
     modules: Vec<Arc<dyn crate::module::Module>>,
-    /// Supervised long-lived services (workers, relays, schedulers) started
-    /// after modules and drained in reverse order during shutdown.
-    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
-    /// Selected runtime role for this process (`RUME_ROLE` / `--rume-role`).
-    role: Option<rume_foundation::runtime::RuntimeRole>,
-    bind: String,
-    mode: ApplicationMode,
-    on_ready: Vec<ReadyHook<E, C, S>>,
-    on_shutdown: Vec<ShutdownHook<E, C, S>>,
-    /// Named middleware registered by alias. The closure wraps the router as a
-    /// Tower layer; it is applied only after `use_middleware` marks it.
-    middleware: BTreeMap<
-        String,
-        Box<
-            dyn Fn(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-    /// Insertion order of registered middleware names — this is the order in
-    /// which applied middleware wraps the router.
-    middleware_order: Vec<String>,
-    /// Named groups of middleware members, by alias (AdonisJS-style groups).
-    groups: BTreeMap<String, Vec<String>>,
-    /// Insertion order of registered group names — application order.
-    groups_order: Vec<String>,
-    /// Middleware names marked for application via `use_middleware`.
-    applied_middleware: BTreeSet<String>,
-    /// Group names marked for application via `use_group`.
-    applied_groups: BTreeSet<String>,
-    /// Deferred Tower layers registered via [`layer`](Self::layer), applied after
-    /// module routes are merged and outside [`http_cache`](Self::http_cache).
-    layers: Vec<
-        Box<
-            dyn FnOnce(Router<AppContext<E, C, S>>) -> Router<AppContext<E, C, S>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-    /// Optional HTTP response cache layer applied strictly inside all user `.layer()`
-    /// and `.middleware()` layers so tenant/auth layers always execute first.
-    http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
-    /// Maximum time to wait for all shutdown hooks before force-terminating.
-    shutdown_timeout: Duration,
-    /// Transport-level maximum request body size in bytes (default: 2 MiB; `None` disables the cap).
-    body_limit: Option<usize>,
-    /// Optional fail-closed CORS configuration (opt-in; `None` by default).
-    cors: Option<rume_http::transport::CorsConfig>,
-    /// Optional HTTP response compression configuration (opt-in; `None` by default).
-    compression: Option<rume_http::transport::CompressionConfig>,
-    /// Optional HTTP header & JSON PII redaction configuration for `ObservabilityLayer`.
-    redaction: Option<rume_observability::RedactionConfig>,
-    /// Optional native TLS configuration (feature-gated under `tls`).
-    #[cfg(feature = "tls")]
-    tls: Option<rume_http::tls::TlsConfig>,
-    /// Optional real-time WebSocket/SSE hub.
-    realtime: Option<rume_http::realtime::RealtimeHub>,
-    /// Optional protected operational surface.
-    ops: Option<crate::app::ops::OpsConfig>,
-    /// Optional development instrumentation surface.
-    dev: Option<crate::app::dev::DevConfig>,
-    /// Development probes registered by the application.
-    dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
-    /// Registered one-off application tasks.
-    tasks: crate::app::task::TaskRegistry<E, C, S>,
-    /// Deferred duplicate-task registration error surfaced during task execution.
-    task_error: Option<crate::app::task::TaskError>,
-    /// Deferred service binding error surfaced during preflight.
-    service_error: Option<ServiceError>,
-    /// Deferred package registration error surfaced during preflight.
-    package_error: Option<PackageError>,
-    /// Installed package identities in installation order.
-    packages: Vec<PackageEntry>,
-    /// Package boot hooks in installation order.
-    package_boots: Vec<(String, &'static str, PackageBoot)>,
-    /// Package migrations in installation order.
-    package_migrations: Migrator,
-    /// Embedded package asset mounts, keyed by validated namespace.
-    #[cfg(feature = "static-embed")]
-    package_assets: Vec<PackageAssetMount<E, C, S>>,
-    /// Package config defaults in installation order (applied at router build).
-    config_defaults: Vec<PackageConfigDefault>,
-    /// Selected task name for [`ApplicationMode::Task`].
-    task_name: Option<String>,
-    /// OpenAPI metadata used by [`ApplicationMode::OpenApi`] (populated via `.openapi()` or `.openapi_info()`).
-    openapi_info: Option<rume_http::openapi::OpenApiInfo>,
+    transport: TransportConfig,
+    middleware_pipeline: MiddlewarePipeline<E, C, S>,
+    package_state: PackageState<E, C, S>,
+    surface: SurfaceConfig,
+    runtime: RuntimeConfig<E, C, S>,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -423,46 +551,60 @@ where
             router: Router::new(),
             route_registry,
             modules: Vec::new(),
-            runtime_services: Vec::new(),
-            role: None,
-            bind: "127.0.0.1:3000".to_string(),
-            mode: ApplicationMode::Run,
-            on_ready: Vec::new(),
-            on_shutdown: Vec::new(),
-            middleware: BTreeMap::new(),
-            middleware_order: Vec::new(),
-            groups: BTreeMap::new(),
-            groups_order: Vec::new(),
-            applied_middleware: BTreeSet::new(),
-            applied_groups: BTreeSet::new(),
-            layers: Vec::new(),
-            http_cache: None,
-            shutdown_timeout: Duration::from_secs(30),
-            body_limit: Some(rume_http::transport::DEFAULT_BODY_LIMIT_BYTES),
-            cors: None,
-            compression: None,
-            redaction: None,
-            #[cfg(feature = "tls")]
-            tls: None,
-            realtime: None,
-            ops: None,
-            // Why: `rume dev` passes RUME_DEV_TOKEN to its children so the
-            // dashboard works without app boilerplate. The dev router still
-            // refuses to mount in production and still requires the token.
-            dev: crate::app::dev::DevConfig::from_env(),
-            dev_probes: Vec::new(),
-            tasks: crate::app::task::TaskRegistry::new(),
-            task_error: None,
-            service_error: None,
-            package_error: None,
-            packages: Vec::new(),
-            package_boots: Vec::new(),
-            package_migrations: Migrator::new(),
-            #[cfg(feature = "static-embed")]
-            package_assets: Vec::new(),
-            config_defaults: Vec::new(),
-            task_name: None,
-            openapi_info: None,
+            transport: TransportConfig {
+                bind: "127.0.0.1:3000".to_string(),
+                body_limit: Some(rume_http::transport::DEFAULT_BODY_LIMIT_BYTES),
+                cors: None,
+                compression: None,
+                redaction: None,
+                #[cfg(feature = "tls")]
+                tls: None,
+            },
+            middleware_pipeline: MiddlewarePipeline {
+                middleware: BTreeMap::new(),
+                middleware_order: Vec::new(),
+                groups: BTreeMap::new(),
+                groups_order: Vec::new(),
+                applied_middleware: BTreeSet::new(),
+                applied_groups: BTreeSet::new(),
+                layers: Vec::new(),
+                http_cache: None,
+            },
+            package_state: PackageState {
+                packages: Vec::new(),
+                package_boots: Vec::new(),
+                package_migrations: Migrator::new(),
+                #[cfg(feature = "static-embed")]
+                package_assets: Vec::new(),
+                config_defaults: Vec::new(),
+                service_error: None,
+                package_error: None,
+                _state: std::marker::PhantomData,
+            },
+            surface: SurfaceConfig {
+                ops: None,
+                // Why: process env is read at the run boundary via
+                // `ProcessOverrides`, never in `new()`.
+                dev: None,
+                dev_probes: Vec::new(),
+                realtime: None,
+                openapi_info: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_services: Vec::new(),
+                role: None,
+                mode: ApplicationMode::Run,
+                on_ready: Vec::new(),
+                on_shutdown: Vec::new(),
+                shutdown_timeout: Duration::from_secs(30),
+                shutdown_pre_drain_delay: Duration::ZERO,
+                observability_guard: None,
+                tasks: crate::app::task::TaskRegistry::new(),
+                task_name: None,
+                task_error: None,
+                process: ProcessOverrides::default(),
+                environment: None,
+            },
         }
     }
 
@@ -514,9 +656,9 @@ where
         A: ?Sized + Send + Sync + 'static,
     {
         if let Err(err) = self.ctx.services.register(service)
-            && self.service_error.is_none()
+            && self.package_state.service_error.is_none()
         {
-            self.service_error = Some(err);
+            self.package_state.service_error = Some(err);
         }
         self
     }
@@ -540,9 +682,9 @@ where
             .ctx
             .services
             .register_from_config::<A, F>(&config, factory)
-            && self.service_error.is_none()
+            && self.package_state.service_error.is_none()
         {
-            self.service_error = Some(err);
+            self.package_state.service_error = Some(err);
         }
         self
     }
@@ -556,12 +698,13 @@ where
         P: RumePackage,
     {
         if self
+            .package_state
             .packages
             .iter()
             .any(|installed| installed.name == package.name())
         {
-            if self.package_error.is_none() {
-                self.package_error = Some(PackageError::DuplicatePackage {
+            if self.package_state.package_error.is_none() {
+                self.package_state.package_error = Some(PackageError::DuplicatePackage {
                     package: package.name().to_string(),
                 });
             }
@@ -571,22 +714,24 @@ where
             match rume_version_matches(requirement, RUME_VERSION) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if self.package_error.is_none() {
-                        self.package_error = Some(PackageError::IncompatibleRumeVersion {
-                            package: package.name().to_string(),
-                            required: requirement.to_string(),
-                            actual: RUME_VERSION,
-                        });
+                    if self.package_state.package_error.is_none() {
+                        self.package_state.package_error =
+                            Some(PackageError::IncompatibleRumeVersion {
+                                package: package.name().to_string(),
+                                required: requirement.to_string(),
+                                actual: RUME_VERSION,
+                            });
                     }
                     return self;
                 }
                 Err(message) => {
-                    if self.package_error.is_none() {
-                        self.package_error = Some(PackageError::InvalidRumeVersionRequirement {
-                            package: package.name().to_string(),
-                            requirement: requirement.to_string(),
-                            message,
-                        });
+                    if self.package_state.package_error.is_none() {
+                        self.package_state.package_error =
+                            Some(PackageError::InvalidRumeVersionRequirement {
+                                package: package.name().to_string(),
+                                requirement: requirement.to_string(),
+                                message,
+                            });
                     }
                     return self;
                 }
@@ -596,18 +741,18 @@ where
         if let Some(requirement) = package.rume_version_req() {
             entry = entry.with_rume_version_req(requirement);
         }
-        self.packages.push(entry);
+        self.package_state.packages.push(entry);
         let registration = {
             let mut registrar =
                 crate::package::PackageRegistrar::new(package.name(), package.version(), &mut self);
             package.register(&mut registrar)
         };
         if let Err(err) = registration
-            && self.package_error.is_none()
+            && self.package_state.package_error.is_none()
         {
-            self.package_error = Some(err);
+            self.package_state.package_error = Some(err);
         }
-        self.package_boots.push((
+        self.package_state.package_boots.push((
             package.name().to_string(),
             package.version(),
             Box::new(move |ctx| package.boot(&ctx)),
@@ -616,12 +761,13 @@ where
     }
 
     pub(crate) fn push_config_default(&mut self, default: PackageConfigDefault) {
-        self.config_defaults.push(default);
+        self.package_state.config_defaults.push(default);
     }
 
     /// Migration identifiers already contributed by installed packages.
     pub(crate) fn package_migration_ids(&self) -> impl Iterator<Item = &str> + '_ {
-        self.package_migrations
+        self.package_state
+            .package_migrations
             .migrations()
             .iter()
             .map(|migration| migration.id.as_str())
@@ -630,8 +776,8 @@ where
     /// Appends package migrations, preserving their declaration order.
     pub(crate) fn extend_package_migrations(&mut self, migrations: Migrator) {
         for migration in migrations.migrations() {
-            let current = std::mem::take(&mut self.package_migrations);
-            self.package_migrations = current.add_migration(migration.clone());
+            let current = std::mem::take(&mut self.package_state.package_migrations);
+            self.package_state.package_migrations = current.add_migration(migration.clone());
         }
     }
 
@@ -640,13 +786,14 @@ where
     /// Rume does not run migrations itself: the application merges this
     /// [`Migrator`] with its own and decides when to call `run_pending`.
     pub fn package_migrations(&self) -> Migrator {
-        self.package_migrations.clone()
+        self.package_state.package_migrations.clone()
     }
 
     /// Package that already owns `namespace`, if any.
     #[cfg(feature = "static-embed")]
     pub(crate) fn package_asset_namespace_owner(&self, namespace: &str) -> Option<&str> {
-        self.package_assets
+        self.package_state
+            .package_assets
             .iter()
             .find(|asset| asset.namespace == namespace)
             .map(|asset| asset.package.as_str())
@@ -662,7 +809,7 @@ where
     ) where
         A: rume_http::static_files::RustEmbed + Send + Sync + 'static,
     {
-        self.package_assets.push(PackageAssetMount {
+        self.package_state.package_assets.push(PackageAssetMount {
             package: package.to_string(),
             namespace: namespace.to_string(),
             router: rume_http::static_files::embedded_assets_router::<A, AppContext<E, C, S>>(
@@ -695,7 +842,7 @@ where
     where
         R: rume_foundation::runtime::RuntimeService,
     {
-        self.runtime_services.push(Arc::new(service));
+        self.runtime.runtime_services.push(Arc::new(service));
         self
     }
 
@@ -706,42 +853,60 @@ where
     /// HTTP only; `Worker`, `Scheduler`, and `Relay` run matching services
     /// without binding a port.
     pub fn role(mut self, role: rume_foundation::runtime::RuntimeRole) -> Self {
-        self.role = Some(role);
+        self.runtime.role = Some(role);
+        self
+    }
+
+    /// Supplies pre-parsed process env/argv overrides.
+    ///
+    /// Use this to run deterministically without reading the ambient process
+    /// environment (the run boundary otherwise calls
+    /// [`ProcessOverrides::from_env_and_args`] automatically).
+    pub fn process_overrides(mut self, overrides: ProcessOverrides) -> Self {
+        self.runtime.process = overrides;
+        self
+    }
+
+    /// Reads process env/argv once at the run boundary.
+    fn apply_process_overrides(&mut self) {
+        if self.runtime.process.is_empty() {
+            self.runtime.process = ProcessOverrides::from_env_and_args();
+        }
+        if self.surface.dev.is_none() {
+            self.surface.dev = self.runtime.process.dev.clone();
+        }
+        if self.runtime.environment.is_none() {
+            self.runtime.environment = self.runtime.process.environment.clone();
+        }
+    }
+
+    /// Sets the environment used to render error responses.
+    ///
+    /// Defaults to the fail-closed production environment when unset and no
+    /// environment is scoped to the request.
+    pub fn environment(mut self, environment: rume_foundation::state::Environment) -> Self {
+        self.runtime.environment = Some(environment);
         self
     }
 
     /// Resolves the effective role from the builder, `RUME_ROLE`, or `--rume-role`.
     pub fn effective_role(&self) -> rume_foundation::runtime::RuntimeRole {
-        use rume_foundation::runtime::RuntimeRole;
-
-        if let Some(role) = self.role {
-            return role;
-        }
-        if let Ok(value) = std::env::var("RUME_ROLE")
-            && let Some(role) = RuntimeRole::parse(&value)
-        {
-            return role;
-        }
-        for arg in std::env::args_os() {
-            let arg = arg.to_string_lossy();
-            if let Some(value) = arg.strip_prefix("--rume-role=")
-                && let Some(role) = RuntimeRole::parse(value)
-            {
-                return role;
-            }
-        }
-        RuntimeRole::All
+        self.runtime
+            .role
+            .or(self.runtime.process.role)
+            .unwrap_or(rume_foundation::runtime::RuntimeRole::All)
     }
 
     /// Decomposes the builder into the parts a test application needs.
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
+        self.apply_process_overrides();
         let modules = self.modules.clone();
-        let resolved_modules = crate::app::lifecycle::resolve_modules(&modules)?;
-        let on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let shutdown_timeout = self.shutdown_timeout;
+        let resolved_modules = self.prepare_application(false)?;
+        let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
-        let mode = self.mode;
+        let mode = self.runtime.mode;
 
         let (app_router, ctx) = self.build_router_with_resolved(ctx, &resolved_modules.startup)?;
 
@@ -765,15 +930,22 @@ where
     pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
-        let packages = self.packages.clone();
-        let tasks = inspect::task_entries(&self.tasks.list());
+        let packages = self.package_state.packages.clone();
+        let tasks = inspect::task_entries(&self.runtime.tasks.list());
 
         let registry = self
             .inspect_routes_preflight()
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
 
-        inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
-            .map_err(|err| BuildError::Manifest(err.to_string()))
+        inspect::assemble(
+            &paths,
+            &modules,
+            &packages,
+            &tasks,
+            registry.routes(),
+            &|key| std::env::var(key).ok(),
+        )
+        .map_err(|err| BuildError::Manifest(err.to_string()))
     }
 
     /// Replaces the router under test together with its route registry.
@@ -792,13 +964,13 @@ where
 
     /// Sets the bind address.
     pub fn bind(mut self, addr: impl IntoBindAddr) -> Self {
-        self.bind = addr.into_bind_string();
+        self.transport.bind = addr.into_bind_string();
         self
     }
 
     /// Sets the startup mode.
     pub fn mode(mut self, mode: ApplicationMode) -> Self {
-        self.mode = mode;
+        self.runtime.mode = mode;
         self
     }
 
@@ -821,7 +993,7 @@ where
         Fut: Future<Output = R> + Send + 'static,
         R: IntoHookResult + 'static,
     {
-        self.on_ready.push(Box::new(move |ctx| {
+        self.runtime.on_ready.push(Box::new(move |ctx| {
             Box::pin(async move { f(ctx).await.into_hook_result() })
         }));
         self
@@ -833,7 +1005,9 @@ where
         F: FnOnce(AppContext<E, C, S>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.on_shutdown.push(Box::new(move |ctx| Box::pin(f(ctx))));
+        self.runtime
+            .on_shutdown
+            .push(Box::new(move |ctx| Box::pin(f(ctx))));
         self
     }
 
@@ -859,50 +1033,70 @@ where
 
     /// Sets the graceful shutdown timeout.
     pub fn shutdown_timeout(mut self, duration: Duration) -> Self {
-        self.shutdown_timeout = duration;
+        self.runtime.shutdown_timeout = duration;
+        self
+    }
+
+    /// Sets an optional delay before draining during shutdown.
+    ///
+    /// The delay is charged against the shutdown budget, so total shutdown
+    /// still never exceeds `shutdown_timeout`.
+    pub fn shutdown_pre_drain_delay(mut self, delay: Duration) -> Self {
+        self.runtime.shutdown_pre_drain_delay = delay;
         self
     }
 
     /// Set the transport-level maximum request body size in bytes (default: 2 MiB).
     pub fn body_limit(mut self, max_bytes: usize) -> Self {
-        self.body_limit = Some(max_bytes);
+        self.transport.body_limit = Some(max_bytes);
         self
     }
 
     /// Disable the transport-level request body size limit.
     pub fn without_body_limit(mut self) -> Self {
-        self.body_limit = None;
+        self.transport.body_limit = None;
         self
     }
 
     /// Enable fail-closed CORS middleware with the given [`rume_http::transport::CorsConfig`].
     pub fn cors(mut self, config: rume_http::transport::CorsConfig) -> Self {
-        self.cors = Some(config);
+        self.transport.cors = Some(config);
         self
     }
 
     /// Enable HTTP response compression (gzip, brotli, zstd) with the given [`rume_http::transport::CompressionConfig`].
     pub fn compression(mut self, config: rume_http::transport::CompressionConfig) -> Self {
-        self.compression = Some(config);
+        self.transport.compression = Some(config);
         self
     }
 
     /// Configure structured PII redaction on the framework [`ObservabilityLayer`](crate::app::observability::ObservabilityLayer).
     pub fn redaction(mut self, config: rume_observability::RedactionConfig) -> Self {
-        self.redaction = Some(config);
+        self.transport.redaction = Some(config);
+        self
+    }
+
+    /// Transfers ownership of an initialized [`rume_observability::ObservabilityGuard`].
+    ///
+    /// Rume only shuts down OpenTelemetry providers it owns. Passing a guard
+    /// here makes this application responsible for flushing and shutting them
+    /// down during graceful shutdown; without it, global observability state
+    /// is left untouched.
+    pub fn observability_guard(mut self, guard: rume_observability::ObservabilityGuard) -> Self {
+        self.runtime.observability_guard = Some(guard);
         self
     }
 
     /// Enable native TLS (HTTP/1.1 + HTTP/2 ALPN, and optional ACME) with the given [`rume_http::tls::TlsConfig`].
     #[cfg(feature = "tls")]
     pub fn tls(mut self, config: rume_http::tls::TlsConfig) -> Self {
-        self.tls = Some(config);
+        self.transport.tls = Some(config);
         self
     }
 
-    /// Attach a [`rume_http::realtime::RealtimeHub`] to application extensions and graceful shutdown.
-    pub fn realtime(mut self, hub: rume_http::realtime::RealtimeHub) -> Self {
-        self.realtime = Some(hub);
+    /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
+    pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
+        self.surface.realtime = Some(hub);
         self
     }
 
@@ -911,7 +1105,7 @@ where
     /// The surface is disabled by default. [`crate::app::ops::OpsConfig`] must
     /// configure authentication; otherwise the application fails to build.
     pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
-        self.ops = Some(config);
+        self.surface.ops = Some(config);
         self
     }
 
@@ -920,7 +1114,7 @@ where
     /// Requires a bearer token and refuses to mount in production. It records
     /// a bounded ring of request traces for the `rume dev` dashboard.
     pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
-        self.dev = Some(config);
+        self.surface.dev = Some(config);
         self
     }
 
@@ -928,7 +1122,7 @@ where
     ///
     /// Probe names must be unique; a duplicate fails the build.
     pub fn dev_probe(mut self, probe: impl rume_foundation::runtime::DevProbe) -> Self {
-        self.dev_probes.push(Arc::new(probe));
+        self.surface.dev_probes.push(Arc::new(probe));
         self
     }
 
@@ -960,7 +1154,7 @@ where
     /// Apply an [`rume_http::http_cache::HttpCacheLayer`] strictly inside all user
     /// `.layer()` and `.middleware()` layers so tenant/auth extractors always run first.
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
-        self.http_cache = Some(layer);
+        self.middleware_pipeline.http_cache = Some(layer);
         self
     }
 
@@ -990,55 +1184,83 @@ where
         Fut: Future<Output = R> + Send + 'static,
         R: IntoHookResult + 'static,
     {
-        if let Err(err) = self.tasks.register(
+        if let Err(err) = self.runtime.tasks.register(
             name,
             description,
             Box::new(move |ctx| Box::pin(async move { handler(ctx).await.into_hook_result() })),
-        ) && self.task_error.is_none()
+        ) && self.runtime.task_error.is_none()
         {
-            self.task_error = Some(err);
+            self.runtime.task_error = Some(err);
         }
     }
 
     /// Select the task name to run when executing in [`ApplicationMode::Task`].
     pub fn task_name(mut self, name: impl Into<String>) -> Self {
-        self.task_name = Some(name.into());
+        self.runtime.task_name = Some(name.into());
         self
     }
 
     fn effective_mode(&self) -> ApplicationMode {
-        if std::env::var_os("RUME_INSPECT").as_deref() == Some(std::ffi::OsStr::new("openapi"))
-            || std::env::args_os()
-                .any(|a| a.as_os_str() == std::ffi::OsStr::new("--rume-inspect-openapi"))
-        {
-            ApplicationMode::OpenApi
-        } else if std::env::var_os("RUME_INSPECT").is_some()
-            || std::env::args_os().any(|a| {
-                a.as_os_str() == std::ffi::OsStr::new("--inspect")
-                    || a.as_os_str() == std::ffi::OsStr::new("--rume-inspect-routes")
-            })
-        {
-            ApplicationMode::Inspect
-        } else if std::env::var("RUME_TASK").is_ok_and(|v| !v.is_empty())
-            || std::env::var("RUME_TASK_LIST").is_ok_and(|v| !v.is_empty())
-            || std::env::args_os().any(|a| {
-                let s = a.to_string_lossy();
-                s == "--rume-list-tasks" || s == "--rume-task" || s.starts_with("--rume-task=")
-            })
-        {
-            ApplicationMode::Task
-        } else {
-            self.mode
+        self.runtime.process.mode.unwrap_or(self.runtime.mode)
+    }
+
+    /// One preflight pipeline shared by every entry point.
+    ///
+    /// Surfaces deferred service/package errors, resolves the module DAG, and
+    /// (unless `side_effect_free`) applies package config defaults, registers
+    /// module health checks, and runs package boot hooks. Inspection passes
+    /// `true` so it stays free of startup side effects.
+    fn prepare_application(
+        &mut self,
+        side_effect_free: bool,
+    ) -> Result<crate::app::lifecycle::ResolvedModules, BuildError> {
+        if let Some(err) = self.package_state.service_error.clone() {
+            return Err(BuildError::Service(err));
         }
+        if let Some(err) = self.package_state.package_error.clone() {
+            return Err(BuildError::Package(err));
+        }
+
+        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+
+        if !side_effect_free {
+            // Package config defaults run before the application's values are
+            // considered: each closure only fills missing entries, so application
+            // configuration always wins.
+            for default in std::mem::take(&mut self.package_state.config_defaults) {
+                if !(default.apply)(&mut self.ctx.config as &mut dyn std::any::Any) {
+                    return Err(BuildError::Package(PackageError::ConfigDefault {
+                        package: default.package,
+                        expected_type: default.expected_type,
+                        message: "application config type does not match this package default"
+                            .to_string(),
+                    }));
+                }
+            }
+
+            for module in &resolved.startup {
+                module.register_health_checks(&mut self.ctx.health_checks);
+            }
+
+            // Package boot hooks run once, after every package has registered and
+            // the module graph/health checks are known, but before serving traffic.
+            for (package, version, boot) in std::mem::take(&mut self.package_state.package_boots) {
+                let package_ctx = PackageContext {
+                    package,
+                    version,
+                    paths: self.ctx.paths.clone(),
+                    availability: self.ctx.availability.clone(),
+                    lifecycle: self.ctx.lifecycle.clone(),
+                    services: self.ctx.services.clone(),
+                };
+                boot(package_ctx).map_err(BuildError::Package)?;
+            }
+        }
+
+        Ok(resolved)
     }
 
     fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
-        if let Some(err) = self.service_error.clone() {
-            return Err(BuildError::Service(err).into());
-        }
-        if let Some(err) = self.package_error.clone() {
-            return Err(BuildError::Package(err).into());
-        }
         // Why: `Inspect` and `OpenApi` modes run `ModuleRegistry` DAG validation,
         // middleware validation, CORS config validation, `collect_and_validate_routes`,
         // and the actual Axum router merge so module cycles, misconfigured
@@ -1048,16 +1270,16 @@ where
         // `rume openapi export` remain side-effect-free, and also skip
         // `Module::register_health_checks` (so duplicate health-check names are
         // detected by the serving build rather than inspection).
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
+        let resolved = self.prepare_application(true)?;
         validate_middleware_config(
-            &self.middleware,
-            &self.middleware_order,
-            &self.groups,
-            &self.groups_order,
-            &self.applied_middleware,
-            &self.applied_groups,
+            &self.middleware_pipeline.middleware,
+            &self.middleware_pipeline.middleware_order,
+            &self.middleware_pipeline.groups,
+            &self.middleware_pipeline.groups_order,
+            &self.middleware_pipeline.applied_middleware,
+            &self.middleware_pipeline.applied_groups,
         )?;
-        if let Some(ref cors_cfg) = self.cors {
+        if let Some(ref cors_cfg) = self.transport.cors {
             let _ = cors_cfg.build_layer().map_err(BuildError::from)?;
         }
         let app_routes = self
@@ -1086,13 +1308,13 @@ where
     }
 
     pub(crate) fn run_inspect_mode(self) -> Result<(), std::io::Error> {
-        let target = inspect::inspect_target();
+        let target = self.runtime.process.inspect_target;
         // Why: capture metadata before `inspect_routes_preflight` consumes the
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
         let modules = inspect::module_entries(&self.modules);
-        let packages = self.packages.clone();
-        let tasks = inspect::task_entries(&self.tasks.list());
+        let packages = self.package_state.packages.clone();
+        let tasks = inspect::task_entries(&self.runtime.tasks.list());
 
         let registry = self.inspect_routes_preflight()?;
 
@@ -1103,9 +1325,15 @@ where
                 println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
             }
             Some(inspect::InspectTarget::Manifest) | None => {
-                let manifest =
-                    inspect::assemble(&paths, &modules, &packages, &tasks, registry.routes())
-                        .map_err(|err| std::io::Error::other(err.to_string()))?;
+                let manifest = inspect::assemble(
+                    &paths,
+                    &modules,
+                    &packages,
+                    &tasks,
+                    registry.routes(),
+                    &|key| std::env::var(key).ok(),
+                )
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
                 let json = manifest
                     .to_json_pretty()
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -1122,6 +1350,7 @@ where
 
     pub(crate) fn run_openapi_mode(mut self) -> Result<(), std::io::Error> {
         let info = self
+            .surface
             .openapi_info
             .take()
             .unwrap_or_else(|| rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0"));
@@ -1133,49 +1362,31 @@ where
     }
 
     fn resolve_cli_task_name(&self) -> Option<String> {
-        let mut args = std::env::args_os();
-        while let Some(arg) = args.next() {
-            let s = arg.to_string_lossy();
-            if s == "--rume-task" {
-                if let Some(val) = args.next() {
-                    let v = val.to_string_lossy().into_owned();
-                    if !v.is_empty() {
-                        return Some(v);
-                    }
-                }
-            } else if let Some(val) = s.strip_prefix("--rume-task=")
-                && !val.is_empty()
-            {
-                return Some(val.to_string());
-            }
-        }
-        if let Ok(val) = std::env::var("RUME_TASK")
-            && !val.is_empty()
-        {
-            return Some(val);
-        }
-        self.task_name.clone()
+        self.runtime
+            .process
+            .task_name
+            .clone()
+            .or_else(|| self.runtime.task_name.clone())
     }
 
     pub(crate) async fn run_task_mode(mut self) -> Result<(), std::io::Error> {
-        if let Some(err) = self.task_error.take() {
+        if let Some(err) = self.runtime.task_error.take() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 err.to_string(),
             ));
         }
 
-        let list_mode = std::env::var("RUME_TASK_LIST").is_ok_and(|v| !v.is_empty())
-            || std::env::args_os()
-                .any(|a| a.as_os_str() == std::ffi::OsStr::new("--rume-list-tasks"));
+        let list_mode = self.runtime.process.task_list;
         let selected_task = self.resolve_cli_task_name();
 
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
-        let mut tasks = std::mem::take(&mut self.tasks);
-        let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let shutdown_timeout = self.shutdown_timeout;
+        let resolved = self.prepare_application(false)?;
+        let mut tasks = std::mem::take(&mut self.runtime.tasks);
+        let mut on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
+        let observability_guard = self.runtime.observability_guard.take();
 
         let (_router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1223,20 +1434,23 @@ where
         )
         .await;
 
+        shutdown_observability_guard(observability_guard).await;
         result
     }
 
     fn prepare_serve(mut self) -> Result<PreparedServe<E, C, S>, std::io::Error> {
         let role = self.effective_role();
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
-        let on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let runtime_services = std::mem::take(&mut self.runtime_services);
-        let shutdown_timeout = self.shutdown_timeout;
+        let resolved = self.prepare_application(false)?;
+        let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
+        let on_ready = std::mem::take(&mut self.runtime.on_ready);
+        let runtime_services = std::mem::take(&mut self.runtime.runtime_services);
+        let shutdown_timeout = self.runtime.shutdown_timeout;
+        let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
-        let tls = self.tls.take();
-        let realtime = self.realtime.clone();
+        let tls = self.transport.tls.take();
+        let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
+        let observability_guard = self.runtime.observability_guard.take();
 
         let (router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1248,11 +1462,13 @@ where
             on_ready,
             on_shutdown,
             shutdown_timeout,
+            shutdown_pre_drain_delay,
             runtime_services,
             role,
             #[cfg(feature = "tls")]
             tls,
             realtime,
+            observability_guard,
         })
     }
 
@@ -1263,10 +1479,11 @@ where
     }
 
     /// Runs the application with a custom shutdown signal.
-    pub async fn run_with_signal<F>(self, signal: F) -> Result<(), std::io::Error>
+    pub async fn run_with_signal<F>(mut self, signal: F) -> Result<(), std::io::Error>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.apply_process_overrides();
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1279,7 +1496,7 @@ where
             return self.run_background_role(role, signal).await;
         }
 
-        let bind_addr = self.bind.clone();
+        let bind_addr = self.transport.bind.clone();
         let prepared = self.prepare_serve()?;
 
         // --- Step 2: Bind listener ---
@@ -1295,13 +1512,14 @@ where
 
     /// Runs the application on an already-bound listener with a custom signal.
     pub async fn run_with_listener_and_signal<F>(
-        self,
+        mut self,
         listener: TcpListener,
         signal: F,
     ) -> Result<(), std::io::Error>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.apply_process_overrides();
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1318,322 +1536,114 @@ where
         let prepared = self.prepare_serve()?;
         Self::run_with_bound_listener(prepared, listener, signal).await
     }
-
-    /// Boots modules, runs only the runtime services matching `role`, waits for
-    /// the shutdown signal, drains services, then shuts modules down.
-    ///
-    /// Used for `worker`, `scheduler`, and `relay` processes. It never binds an
-    /// HTTP listener.
-    async fn run_background_role<F>(
-        mut self,
-        role: rume_foundation::runtime::RuntimeRole,
-        signal: F,
-    ) -> Result<(), std::io::Error>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let resolved = crate::app::lifecycle::resolve_modules(&self.modules)?;
-        let mut on_shutdown = std::mem::take(&mut self.on_shutdown);
-        let on_ready = std::mem::take(&mut self.on_ready);
-        let runtime_services = std::mem::take(&mut self.runtime_services);
-        let shutdown_timeout = self.shutdown_timeout;
-        let ctx = self.ctx.clone();
-
-        if let Err(err) = crate::app::lifecycle::run_startup(
-            &ctx,
-            &resolved.startup,
-            on_ready,
-            &mut on_shutdown,
-            shutdown_timeout,
-            None,
-        )
-        .await
-        {
-            crate::app::observability::shutdown_global_observability_async().await;
-            return Err(std::io::Error::other(err.to_string()));
-        }
-
-        let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
-        for service in runtime_services {
-            if role.includes(service.role()) {
-                supervisor = supervisor.add_shared(service);
-            }
-        }
-        if supervisor.services().is_empty() {
-            tracing::warn!(
-                role = role.as_str(),
-                "no runtime services registered for this role; process will idle until shutdown"
-            );
-        }
-
-        let handles = match supervisor.start().await {
-            Ok(handles) => handles,
-            Err(err) => {
-                crate::app::lifecycle::run_shutdown(
-                    &ctx,
-                    on_shutdown,
-                    resolved.shutdown,
-                    shutdown_timeout,
-                )
-                .await;
-                crate::app::observability::shutdown_global_observability_async().await;
-                return Err(std::io::Error::other(err.to_string()));
-            }
-        };
-
-        signal.await;
-
-        let report = handles.shutdown(shutdown_timeout).await;
-        if !report.all_drained() {
-            tracing::error!(
-                failed = ?report.failed().collect::<Vec<_>>(),
-                "runtime services failed to drain within the shutdown timeout"
-            );
-        }
-
-        crate::app::lifecycle::run_shutdown(&ctx, on_shutdown, resolved.shutdown, shutdown_timeout)
-            .await;
-        crate::app::observability::shutdown_global_observability_async().await;
-        Ok(())
-    }
-
-    async fn run_with_bound_listener<F>(
-        prepared: PreparedServe<E, C, S>,
-        listener: TcpListener,
-        signal: F,
-    ) -> Result<(), std::io::Error>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let PreparedServe {
-            router,
-            serve_ctx,
-            startup_modules,
-            shutdown_modules,
-            on_ready,
-            mut on_shutdown,
-            shutdown_timeout,
-            runtime_services,
-            role,
-            #[cfg(feature = "tls")]
-            tls,
-            realtime,
-        } = prepared;
-
-        let addr = listener.local_addr()?;
-
-        // Shutdown signal monitoring for boot hooks and server.
-        // Use a watch channel instead of AtomicBool+Notify so the shutdown
-        // signal latches: `rx.wait_for()` returns immediately if `send(true)`
-        // already happened before the waiter registered, preventing the
-        // lost-wakeup hang (RC-01).
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-
-        let sf_task = shutdown_tx.clone();
-        let signal_handle = tokio::spawn(async move {
-            signal.await;
-            let _ = sf_task.send(true);
-        });
-        // Why: abort the signal watcher task on any early exit (startup failure,
-        // bind/serve error, or cancellation) so it never leaks as a detached task.
-        struct AbortOnDrop(tokio::task::JoinHandle<()>);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let _signal_guard = AbortOnDrop(signal_handle);
-
-        // --- Step 3–6: Boot, module on_start, application on_ready, and Ready transition ---
-        crate::app::lifecycle::run_startup(
-            &serve_ctx,
-            &startup_modules,
-            on_ready,
-            &mut on_shutdown,
-            shutdown_timeout,
-            Some(shutdown_rx.clone()),
-        )
-        .await?;
-
-        // --- Step 6b: Start supervised runtime services (workers, relays, schedulers) ---
-        let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
-        for service in runtime_services {
-            if role.includes(service.role()) {
-                supervisor = supervisor.add_shared(service);
-            }
-        }
-        let runtime_handles = match supervisor.start().await {
-            Ok(handles) => handles,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to start runtime services; shutting down");
-                serve_ctx
-                    .availability
-                    .set(AvailabilityState::RefusingTraffic);
-                crate::app::lifecycle::run_shutdown(
-                    &serve_ctx,
-                    on_shutdown,
-                    shutdown_modules,
-                    shutdown_timeout,
-                )
-                .await;
-                crate::app::observability::shutdown_global_observability_async().await;
-                return Err(std::io::Error::other(err));
-            }
-        };
-
-        // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
-        let shutdown_lifecycle = serve_ctx.lifecycle.clone();
-        let shutdown_availability = serve_ctx.availability.clone();
-        let shutdown_realtime = realtime.clone();
-        let drain_check_rx = shutdown_rx.clone();
-
-        let graceful_signal = async move {
-            let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
-            tracing::info!(
-                "shutdown signal received: transitioning to Terminating / RefusingTraffic"
-            );
-            shutdown_lifecycle.set(LifecycleState::Terminating);
-            shutdown_availability.set(AvailabilityState::RefusingTraffic);
-            // Why: initiate_shutdown only broadcasts the shutdown signal so the HTTP/TLS
-            // accept loop exits immediately instead of blocking on connection drain.
-            if let Some(hub) = shutdown_realtime {
-                hub.initiate_shutdown();
-            }
-        };
-
-        let result = {
-            #[cfg(feature = "tls")]
-            {
-                if let Some(tls_config) = tls {
-                    println!("listening on https://{addr}");
-                    rume_http::tls::serve_tls_listener(
-                        listener,
-                        router.with_state(serve_ctx.clone()),
-                        &tls_config,
-                        graceful_signal,
-                        shutdown_timeout,
-                    )
-                    .await
-                } else {
-                    println!("listening on http://{addr}");
-                    serve_plain_http(
-                        listener,
-                        router.with_state(serve_ctx.clone()),
-                        graceful_signal,
-                        shutdown_timeout,
-                    )
-                    .await
-                }
-            }
-            #[cfg(not(feature = "tls"))]
-            {
-                println!("listening on http://{addr}");
-                serve_plain_http(
-                    listener,
-                    router.with_state(serve_ctx.clone()),
-                    graceful_signal,
-                    shutdown_timeout,
-                )
-                .await
-            }
-        };
-
-        // --- Step 7b: Drain runtime services in reverse start order before modules ---
-        let runtime_report = runtime_handles.shutdown(shutdown_timeout).await;
-        if !runtime_report.all_drained() {
-            tracing::error!(
-                failed = ?runtime_report.failed().collect::<Vec<_>>(),
-                "runtime services failed to drain within the shutdown timeout"
-            );
-        }
-
-        if let Some(hub) = realtime {
-            if *drain_check_rx.borrow() {
-                hub.wait_drained().await;
-            } else {
-                hub.shutdown().await;
-            }
-        }
-
-        // --- Step 8: Post-drain shutdown hooks (modules shut down in reverse topological order) ---
-        crate::app::lifecycle::run_shutdown(
-            &serve_ctx,
-            on_shutdown,
-            shutdown_modules,
-            shutdown_timeout,
-        )
-        .await;
-
-        // --- Step 9: Flush and shut down global OpenTelemetry providers after drain/hooks (`RC-06`) ---
-        crate::app::observability::shutdown_global_observability_async().await;
-
-        result.map_err(|err| {
-            std::io::Error::new(err.kind(), format!("server error on {addr}: {err}"))
-        })
-    }
-}
-
-struct PreparedServe<E, C, S>
-where
-    E: Clone + Send + Sync + 'static,
-    C: Clone + Send + Sync + 'static,
-    S: Clone + Send + Sync + 'static,
-{
-    router: Router<AppContext<E, C, S>>,
-    serve_ctx: AppContext<E, C, S>,
-    startup_modules: Vec<Arc<dyn crate::module::Module>>,
-    shutdown_modules: Vec<Arc<dyn crate::module::Module>>,
-    on_ready: Vec<ReadyHook<E, C, S>>,
-    on_shutdown: Vec<ShutdownHook<E, C, S>>,
-    shutdown_timeout: Duration,
-    runtime_services: Vec<Arc<dyn rume_foundation::runtime::RuntimeService>>,
-    role: rume_foundation::runtime::RuntimeRole,
-    #[cfg(feature = "tls")]
-    tls: Option<rume_http::tls::TlsConfig>,
-    realtime: Option<rume_http::realtime::RealtimeHub>,
-}
-
-async fn serve_plain_http<F>(
-    listener: TcpListener,
-    app: Router<()>,
-    graceful_signal: F,
-    shutdown_timeout: Duration,
-) -> Result<(), std::io::Error>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let (signal_fired_tx, signal_fired_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve_fut = std::future::IntoFuture::into_future(
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            graceful_signal.await;
-            let _ = signal_fired_tx.send(());
-        }),
-    );
-    tokio::pin!(serve_fut);
-
-    tokio::select! {
-        res = &mut serve_fut => res,
-        _ = signal_fired_rx => {
-            // Why: Bound plain-HTTP post-signal connection drain by `shutdown_timeout`
-            // (matching `serve_tls_listener`) so stalled/keep-alive clients cannot hang
-            // graceful shutdown indefinitely and prevent `run_shutdown()` hooks from running.
-            match tokio::time::timeout(shutdown_timeout, serve_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tracing::warn!(
-                        timeout_ms = shutdown_timeout.as_millis() as u64,
-                        "plain-HTTP graceful shutdown drain timed out; force-closing remaining connections"
-                    );
-                    Ok(())
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn builder_does_not_own_an_observability_guard_by_default() {
+        // Rume must never shut down process-global OTel state it was not given.
+        let builder = Rume::new();
+        assert!(builder.runtime.observability_guard.is_none());
+    }
+
+    fn test_builder() -> RumeBuilder<(), (), ()> {
+        let ctx = AppContext::new(
+            (),
+            (),
+            ProjectPaths::from_current_dir(),
+            crate::app::state::Availability::new(),
+            rume_http::routing::HealthChecks::new(),
+            (),
+        );
+        RumeBuilder::new(ctx)
+    }
+
+    #[test]
+    fn process_overrides_parse_precedence_matches_previous_behavior() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let env = |key: &str| match key {
+            "RUME_ROLE" => Some("worker".to_string()),
+            "RUME_TASK" => Some("reindex".to_string()),
+            _ => None,
+        };
+        let args = vec![
+            "app".to_string(),
+            "--rume-role=relay".to_string(),
+            "--rume-task=other".to_string(),
+        ];
+        let overrides = ProcessOverrides::parse(env, &args, None);
+
+        // Env wins over argv for the role (previous `effective_role` order).
+        assert_eq!(overrides.role, Some(RuntimeRole::Worker));
+        // Argv wins over env for the task name (previous `resolve_cli_task_name` order).
+        assert_eq!(overrides.task_name.as_deref(), Some("other"));
+        assert_eq!(overrides.mode, Some(ApplicationMode::Task));
+    }
+
+    #[test]
+    fn inspect_mode_precedence_is_openapi_then_inspect() {
+        let args = vec!["app".to_string()];
+        assert_eq!(
+            ProcessOverrides::parse(|_| Some("openapi".into()), &args, None).mode,
+            Some(ApplicationMode::OpenApi)
+        );
+        assert_eq!(
+            ProcessOverrides::parse(|_| Some("routes".into()), &args, None).mode,
+            Some(ApplicationMode::Inspect)
+        );
+        assert_eq!(ProcessOverrides::parse(|_| None, &args, None).mode, None);
+    }
+
+    #[test]
+    fn inspect_target_is_parsed_at_the_process_boundary() {
+        let args = vec!["app".to_string()];
+        let overrides = ProcessOverrides::parse(
+            |key| (key == "RUME_INSPECT").then(|| "routes".to_string()),
+            &args,
+            None,
+        );
+        assert_eq!(
+            overrides.inspect_target,
+            Some(inspect::InspectTarget::Routes)
+        );
+
+        assert_eq!(
+            inspect::parse_target(|_| None, &["app".into(), "--inspect".into()]),
+            Some(inspect::InspectTarget::Manifest)
+        );
+        assert_eq!(inspect::parse_target(|_| None, &args), None);
+    }
+
+    #[test]
+    fn explicit_builder_role_wins_over_process_overrides() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let overrides = ProcessOverrides {
+            role: Some(RuntimeRole::Worker),
+            ..ProcessOverrides::default()
+        };
+        let builder = test_builder()
+            .role(RuntimeRole::Relay)
+            .process_overrides(overrides);
+        assert_eq!(builder.effective_role(), RuntimeRole::Relay);
+    }
+
+    #[test]
+    fn process_role_applies_when_builder_has_no_explicit_role() {
+        use rume_foundation::runtime::RuntimeRole;
+
+        let overrides = ProcessOverrides {
+            role: Some(RuntimeRole::Worker),
+            ..ProcessOverrides::default()
+        };
+        let builder = test_builder().process_overrides(overrides);
+        assert_eq!(builder.effective_role(), RuntimeRole::Worker);
+    }
+}

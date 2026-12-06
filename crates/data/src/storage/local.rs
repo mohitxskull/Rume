@@ -90,7 +90,7 @@ impl LocalFsObjectStore {
 
         // Why: Write sidecars via temp file + rename in the same `.rume-meta` directory so
         // concurrent `head()`/`list()` readers never observe a half-written JSON sidecar.
-        let tmp_path = parent.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
+        let tmp_path = parent.join(format!("{TEMP_PREFIX}{}", rume_foundation::id::uuid_v4()));
         if let Err(e) = tokio::fs::write(&tmp_path, &payload).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(ObjectStoreError::Io(e));
@@ -221,7 +221,7 @@ impl ObjectStore for LocalFsObjectStore {
             let size = data.len() as u64;
             let etag = sha256_hex(&data);
 
-            let tmp_path = parent.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
+            let tmp_path = parent.join(format!("{TEMP_PREFIX}{}", rume_foundation::id::uuid_v4()));
             if let Err(e) = tokio::fs::write(&tmp_path, &data).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(ObjectStoreError::Io(e));

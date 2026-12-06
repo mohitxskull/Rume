@@ -4,6 +4,13 @@
 //! identity extractors ([`Authenticated`], [`OptionalAuth`]), session storage, and declarative
 //! authorization policies ([`Policy`], [`RequireRole`], [`RequirePermission`]).
 
+/// Returns the append-only auth, session, API-key, RBAC, and tenant migrations.
+pub fn migrations(
+    dialect: rume_data::persistence::SqlDialect,
+) -> Vec<rume_data::persistence::migration::Migration> {
+    rume_data::persistence::migration::auth_migrations(dialect)
+}
+
 pub mod api_key;
 pub mod error;
 pub mod identity;

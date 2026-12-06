@@ -21,8 +21,8 @@
 //!     )
 //! ```
 
+use rume_foundation::time::MonotonicInstant;
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use axum::Extension;
 use axum::Router;
@@ -31,6 +31,7 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rume_foundation::error::{ExposeSecret, SecretString};
 use rume_foundation::health::{HealthChecks, HealthReport};
 use rume_foundation::state::{Availability, Environment, Lifecycle};
 use rume_foundation::util::safe_equal;
@@ -79,8 +80,31 @@ pub struct OpsAuth {
 
 #[derive(Clone)]
 enum OpsAuthSource {
-    Bearer(String),
+    Bearer(OpsToken),
     Custom(std::sync::Arc<dyn OpsAuthorizer>),
+}
+
+/// Ops bearer token that redacts itself in `Debug`.
+///
+/// `SecretString` zeroizes the backing allocation on drop and never exposes the
+/// value through `Debug` or `Display`.
+#[derive(Clone)]
+struct OpsToken(SecretString);
+
+impl OpsToken {
+    fn new(token: impl Into<String>) -> Self {
+        Self(SecretString::from(token.into()))
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.0.expose_secret().as_bytes()
+    }
+}
+
+impl std::fmt::Debug for OpsToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 impl std::fmt::Debug for OpsAuth {
@@ -96,7 +120,7 @@ impl OpsAuth {
     /// Requires `Authorization: Bearer <token>`.
     pub fn bearer(token: impl Into<String>) -> Self {
         Self {
-            source: OpsAuthSource::Bearer(token.into()),
+            source: OpsAuthSource::Bearer(OpsToken::new(token)),
         }
     }
 
@@ -182,8 +206,16 @@ impl OpsConfig {
 
     /// Validates the path and requires authentication.
     pub fn validate(&self) -> Result<(), OpsConfigError> {
-        if self.auth.is_none() {
-            return Err(OpsConfigError::MissingAuth);
+        match &self.auth {
+            None => return Err(OpsConfigError::MissingAuth),
+            Some(OpsAuth {
+                source: OpsAuthSource::Bearer(token),
+            }) if token.as_bytes().iter().all(u8::is_ascii_whitespace) => {
+                // Why: an empty bearer token would accept `Authorization: Bearer `
+                // from anyone.
+                return Err(OpsConfigError::EmptyBearerToken);
+            }
+            Some(_) => {}
         }
         if !self.path.starts_with('/')
             || self.path.contains("..")
@@ -203,6 +235,8 @@ impl OpsConfig {
 pub enum OpsConfigError {
     /// Authentication was not configured.
     MissingAuth,
+    /// A bearer token was configured but is empty or whitespace-only.
+    EmptyBearerToken,
     /// The base path is invalid.
     InvalidPath {
         /// Offending path.
@@ -215,6 +249,9 @@ impl std::fmt::Display for OpsConfigError {
         match self {
             Self::MissingAuth => f.write_str(
                 "ops surface requires authentication: call OpsConfig::auth(...) or remove .ops(...)",
+            ),
+            Self::EmptyBearerToken => f.write_str(
+                "ops bearer token must not be empty or whitespace-only",
             ),
             Self::InvalidPath { path } => write!(
                 f,
@@ -233,7 +270,7 @@ pub struct OpsState {
     availability: Availability,
     lifecycle: Lifecycle,
     health_checks: HealthChecks,
-    started: Instant,
+    started: MonotonicInstant,
     environment: String,
     path: String,
     capabilities: Vec<&'static str>,
@@ -246,14 +283,15 @@ impl OpsState {
         availability: Availability,
         lifecycle: Lifecycle,
         health_checks: HealthChecks,
+        environment: Environment,
     ) -> Self {
         Self {
             manifest,
             availability,
             lifecycle,
             health_checks,
-            started: Instant::now(),
-            environment: Environment::from_env().name().to_string(),
+            started: rume_foundation::time::monotonic_now(),
+            environment: environment.name().to_string(),
             path: String::new(),
             capabilities: Vec::new(),
         }
@@ -292,7 +330,9 @@ impl OpsState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: self.started.elapsed().as_secs(),
+            uptime_secs: rume_foundation::time::monotonic_now()
+                .saturating_duration_since(self.started)
+                .as_secs(),
             availability: self.availability_name(),
             lifecycle: self.lifecycle_name(),
         }
@@ -333,8 +373,16 @@ where
 {
     config.validate()?;
 
-    let base = config.path.trim_end_matches('/').to_string();
-    let path = |suffix: &str| {
+    // Why: destructure the validated config so `auth` is proven present by
+    // `validate` (and still checked here) instead of `.expect()`-ing it.
+    let OpsConfig {
+        path,
+        auth,
+        capabilities,
+    } = config;
+    let auth = auth.ok_or(OpsConfigError::MissingAuth)?;
+    let base = path.trim_end_matches('/').to_string();
+    let route_path = |suffix: &str| {
         if suffix.is_empty() {
             base.clone()
         } else {
@@ -344,24 +392,23 @@ where
 
     let mut routes: Router<S> = Router::new().route(&base, get(index));
 
-    if config.capabilities.contains(&OpsCapability::Health) {
-        routes = routes.route(&path("/health"), get(health));
+    if capabilities.contains(&OpsCapability::Health) {
+        routes = routes.route(&route_path("/health"), get(health));
     }
-    if config.capabilities.contains(&OpsCapability::Info) {
-        routes = routes.route(&path("/info"), get(info));
+    if capabilities.contains(&OpsCapability::Info) {
+        routes = routes.route(&route_path("/info"), get(info));
     }
-    if config.capabilities.contains(&OpsCapability::Modules) {
-        routes = routes.route(&path("/modules"), get(modules));
+    if capabilities.contains(&OpsCapability::Modules) {
+        routes = routes.route(&route_path("/modules"), get(modules));
     }
-    if config.capabilities.contains(&OpsCapability::Routes) {
-        routes = routes.route(&path("/routes"), get(routes_handler));
+    if capabilities.contains(&OpsCapability::Routes) {
+        routes = routes.route(&route_path("/routes"), get(routes_handler));
     }
-    if config.capabilities.contains(&OpsCapability::Config) {
-        routes = routes.route(&path("/config"), get(config_handler));
+    if capabilities.contains(&OpsCapability::Config) {
+        routes = routes.route(&route_path("/config"), get(config_handler));
     }
 
-    let auth = config.auth.expect("validated above");
-    let capabilities = config.capabilities.iter().copied().collect::<Vec<_>>();
+    let capabilities = capabilities.iter().copied().collect::<Vec<_>>();
     let state = state.with_surface(base.clone(), capabilities);
     Ok(routes
         .layer(Extension(state))
@@ -434,6 +481,7 @@ mod tests {
             Availability::new(),
             Lifecycle::new(),
             HealthChecks::new(),
+            Environment::new("test"),
         )
     }
 
@@ -450,9 +498,30 @@ mod tests {
     }
 
     #[test]
+    fn bearer_token_is_redacted_in_debug() {
+        let auth = OpsAuth::bearer("super-secret-ops-token");
+        let rendered = format!("{auth:?}");
+        assert_eq!(rendered, "OpsAuth::Bearer(<redacted>)");
+        assert!(!rendered.contains("super-secret-ops-token"));
+
+        let token = OpsToken::new("another-secret");
+        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert_eq!(token.as_bytes(), b"another-secret");
+    }
+
+    #[test]
     fn missing_auth_fails_closed() {
         let err = router::<()>(OpsConfig::at("/_ops"), state()).expect_err("must fail");
         assert_eq!(err, OpsConfigError::MissingAuth);
+    }
+
+    #[test]
+    fn empty_bearer_token_fails_closed() {
+        for token in ["", "   ", "\t"] {
+            let err = router::<()>(OpsConfig::at("/_ops").auth(OpsAuth::bearer(token)), state())
+                .expect_err("an empty bearer token must be rejected");
+            assert_eq!(err, OpsConfigError::EmptyBearerToken, "{token:?}");
+        }
     }
 
     #[test]

@@ -1,12 +1,52 @@
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
-
-use deadpool_redis::Pool;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::BoxFuture;
 use crate::jobs::reliability::HeartbeatRegistry;
 use rume_data::cache::redis::RedisCacheBackend;
+use rume_data::redis::{LeaseTtl, RedisNamespace, RedisPool};
+
+static RECORD_HEARTBEAT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        local expires_at = now_ms + tonumber(ARGV[2])
+        redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
+        return 1
+        "#,
+    )
+});
+
+static IS_ALIVE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+        if not score then return 0 end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        if tonumber(score) > now_ms then return 1 else return 0 end
+        "#,
+    )
+});
+
+static REAP_DEAD_WORKERS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.replicate_commands then redis.replicate_commands() end
+        local server_time = redis.call('TIME')
+        local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
+        local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+        if #dead > 0 then
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
+        end
+        return dead
+        "#,
+    )
+});
 
 /// Redis-backed implementation of [`HeartbeatRegistry`].
 ///
@@ -14,24 +54,25 @@ use rume_data::cache::redis::RedisCacheBackend;
 /// across a cluster and reliably detect/reap deceased workers.
 #[derive(Clone)]
 pub struct RedisHeartbeatRegistry {
-    pool: Pool,
-    set_key: String,
+    pool: RedisPool,
+    namespace: RedisNamespace,
 }
 
 impl Debug for RedisHeartbeatRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisHeartbeatRegistry")
-            .field("set_key", &self.set_key)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
 
 impl RedisHeartbeatRegistry {
-    /// Creates a new heartbeat registry from a `deadpool_redis::Pool`.
-    pub fn new(pool: Pool) -> Self {
+    /// Creates a new heartbeat registry from a [`RedisPool`].
+    pub fn new(pool: RedisPool) -> Self {
         Self {
             pool,
-            set_key: "rume:jobs:heartbeats".to_string(),
+            namespace: RedisNamespace::new("rume:jobs")
+                .expect("the built-in heartbeat namespace is valid"),
         }
     }
 
@@ -39,26 +80,38 @@ impl RedisHeartbeatRegistry {
     pub fn from_backend(backend: &RedisCacheBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
-            set_key: "rume:jobs:heartbeats".to_string(),
+            namespace: RedisNamespace::new("rume:jobs")
+                .expect("the built-in heartbeat namespace is valid"),
         }
     }
 
-    /// Configures a custom key for heartbeat tracking.
-    pub fn with_set_key(mut self, key: impl Into<String>) -> Self {
-        self.set_key = key.into();
+    /// Configures a custom key namespace for heartbeat tracking.
+    pub fn with_namespace(mut self, namespace: RedisNamespace) -> Self {
+        self.namespace = namespace;
         self
+    }
+
+    /// Configures a custom key prefix for heartbeat tracking.
+    ///
+    /// Invalid prefixes return an error instead of silently keeping the default.
+    pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, JobError> {
+        self.namespace =
+            RedisNamespace::from_prefixed(prefix).map_err(|e| JobError::Fatal(e.to_string()))?;
+        Ok(self)
+    }
+
+    /// The sorted-set key holding worker heartbeats.
+    fn set_key(&self) -> String {
+        self.namespace.plain("heartbeats")
     }
 }
 
 /// Converts a heartbeat `Duration` into a positive millisecond count safe for Redis scores,
-/// rejecting `Duration::ZERO` and saturating instead of wrapping on huge durations (`P2-14`).
+/// rejecting `Duration::ZERO` and clamping huge durations to a Lua-safe lease bound (`P2-14`).
 fn heartbeat_ttl_ms(ttl: Duration) -> Result<i64, JobError> {
-    if ttl.is_zero() {
-        return Err(JobError::Fatal(
-            "heartbeat TTL must be greater than zero".into(),
-        ));
-    }
-    Ok(i64::try_from(ttl.as_millis().max(1)).unwrap_or(i64::MAX))
+    LeaseTtl::try_from(ttl)
+        .map(LeaseTtl::as_i64)
+        .map_err(|_| JobError::Fatal("heartbeat TTL must be greater than zero".into()))
 }
 
 impl HeartbeatRegistry for RedisHeartbeatRegistry {
@@ -78,19 +131,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compute expires_at using Redis server TIME to eliminate host clock skew
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                local expires_at = now_ms + tonumber(ARGV[2])
-                redis.call('ZADD', KEYS[1], expires_at, ARGV[1])
-                return 1
-                "#,
-            );
-
-            let _: () = script
-                .key(&self.set_key)
+            let set_key = self.set_key();
+            let _: () = RECORD_HEARTBEAT_SCRIPT
+                .key(&set_key)
                 .arg(&wid)
                 .arg(ttl_ms)
                 .invoke_async(&mut *conn)
@@ -111,18 +154,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Compare score against Redis server TIME to eliminate host clock skew
-            let script = redis::Script::new(
-                r#"
-                local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
-                if not score then return 0 end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                if tonumber(score) > now_ms then return 1 else return 0 end
-                "#,
-            );
-
-            let alive: i64 = script
-                .key(&self.set_key)
+            let set_key = self.set_key();
+            let alive: i64 = IS_ALIVE_SCRIPT
+                .key(&set_key)
                 .arg(&wid)
                 .invoke_async(&mut *conn)
                 .await
@@ -141,21 +175,9 @@ impl HeartbeatRegistry for RedisHeartbeatRegistry {
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
 
             // Query dead worker IDs with score <= Redis server TIME, remove them atomically, and return list
-            let script = redis::Script::new(
-                r#"
-                if redis.replicate_commands then redis.replicate_commands() end
-                local server_time = redis.call('TIME')
-                local now_ms = tonumber(server_time[1]) * 1000 + math.floor(tonumber(server_time[2]) / 1000)
-                local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-                if #dead > 0 then
-                    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-                end
-                return dead
-                "#,
-            );
-
-            let dead_workers: Vec<String> = script
-                .key(&self.set_key)
+            let set_key = self.set_key();
+            let dead_workers: Vec<String> = REAP_DEAD_WORKERS_SCRIPT
+                .key(&set_key)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| JobError::Fatal(e.to_string()))?;
@@ -174,6 +196,9 @@ mod tests {
         assert!(heartbeat_ttl_ms(Duration::ZERO).is_err());
         assert_eq!(heartbeat_ttl_ms(Duration::from_micros(500)).unwrap(), 1);
         assert_eq!(heartbeat_ttl_ms(Duration::from_secs(30)).unwrap(), 30_000);
-        assert_eq!(heartbeat_ttl_ms(Duration::MAX).unwrap(), i64::MAX);
+        assert_eq!(
+            heartbeat_ttl_ms(Duration::MAX).unwrap(),
+            rume_data::redis::MAX_LEASE_TTL_MS as i64
+        );
     }
 }

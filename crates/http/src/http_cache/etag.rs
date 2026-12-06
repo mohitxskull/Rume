@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 
-pub(super) fn compute_etag(body: &[u8], weak: bool) -> String {
+pub(crate) fn compute_etag(body: &[u8], weak: bool) -> String {
     let digest = Sha256::digest(body);
     let hex_digest = hex::encode(digest);
     if weak {
@@ -52,7 +52,7 @@ fn strip_single_weak_prefix(etag: &str) -> Option<&str> {
     }
 }
 
-pub(super) fn etag_matches_weak(header_val: &str, current_etag: &str) -> bool {
+pub(crate) fn etag_matches_weak(header_val: &str, current_etag: &str) -> bool {
     let Some(current_norm) = strip_single_weak_prefix(current_etag) else {
         return false;
     };
@@ -61,15 +61,16 @@ pub(super) fn etag_matches_weak(header_val: &str, current_etag: &str) -> bool {
     })
 }
 
-pub(super) fn etag_matches_strong(header_val: &str, current_etag: &str) -> bool {
+pub(crate) fn etag_matches_strong(header_val: &str, current_etag: &str) -> bool {
+    // RFC 9110 13.1.1: `*` matches any current representation, weak ETag or not.
+    if split_etag_list(header_val).into_iter().any(|c| c == "*") {
+        return true;
+    }
     let current = current_etag.trim();
     if current.starts_with("W/") || strip_single_weak_prefix(current).is_none() {
         return false;
     }
-    split_etag_list(header_val).into_iter().any(|candidate| {
-        if candidate == "*" {
-            return true;
-        }
-        !candidate.starts_with("W/") && candidate == current
-    })
+    split_etag_list(header_val)
+        .into_iter()
+        .any(|candidate| !candidate.starts_with("W/") && candidate == current)
 }

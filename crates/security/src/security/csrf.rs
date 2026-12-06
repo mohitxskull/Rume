@@ -58,39 +58,64 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Cookie `SameSite` policy.
+///
+/// `None` is only representable together with a `Secure` cookie: the constructor
+/// and [`CsrfConfig::with_same_site`] force `Secure` for it, matching browser
+/// requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SameSitePolicy {
+    /// Send the cookie only on same-site requests.
+    #[default]
+    Strict,
+    /// Send the cookie on same-site and top-level cross-site navigations.
+    Lax,
+    /// Send the cookie on all requests; requires `Secure`.
+    None,
+}
+
+impl SameSitePolicy {
+    /// Parses a `SameSite` value (case-insensitive), defaulting to [`Self::Strict`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "lax" => Self::Lax,
+            "none" => Self::None,
+            _ => Self::Strict,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+
+    fn requires_secure(self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// CSRF protection configuration.
+///
+/// Fields are private and every value is validated on construction, so an
+/// invalid secret length or `SameSite=None` without `Secure` cannot be built.
 #[derive(Clone)]
 pub struct CsrfConfig {
-    /// Header name to read the client token from (default: `x-csrf-token`).
-    pub header_name: String,
-    /// Cookie name storing the CSRF token (default: `csrf_token`).
-    pub cookie_name: String,
-    /// Set of URL path prefixes exempt from CSRF validation.
-    pub exempt_prefixes: BTreeSet<String>,
+    header_name: String,
+    cookie_name: String,
+    exempt_prefixes: BTreeSet<String>,
     /// Optional secret key for HMAC-signing tokens to defeat subdomain cookie tossing.
-    ///
-    /// Full subdomain cookie-tossing protection applies to session-bound requests (carrying a
-    /// configured session cookie or authenticated [`AuthUser`] extension); anonymous requests
-    /// bind to `"anon"`.
-    pub secret: Option<Zeroizing<Vec<u8>>>,
-    /// Lifetime of signed CSRF tokens before expiration (default: 12 hours).
-    pub token_ttl: Duration,
-    /// Optional session cookie name used to bind CSRF tokens to the caller's session
-    /// (default: `Some("rume_session")`).
-    pub session_cookie_name: Option<String>,
-    /// Explicit opt-in to allow unauthenticated double-submit tokens when `secret` is None.
-    /// Default is `false` (fail-closed) to protect against subdomain cookie-tossing in production.
-    pub allow_unauthenticated: bool,
-    /// Whether to automatically generate and inject the CSRF cookie on safe requests (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
-    pub auto_inject_cookie: bool,
-    /// Cookie path (default: `/`).
-    pub cookie_path: String,
-    /// Cookie SameSite policy (default: `Strict`).
-    pub cookie_same_site: String,
-    /// Cookie Secure flag (default: `true`; set to `false` only for local non-TLS development/testing).
-    pub cookie_secure: bool,
-    /// Cookie HttpOnly flag (default: `false` so client-side JavaScript can read it for double-submit headers).
-    pub cookie_http_only: bool,
+    secret: Option<Zeroizing<Vec<u8>>>,
+    token_ttl: Duration,
+    session_cookie_name: Option<String>,
+    allow_unauthenticated: bool,
+    auto_inject_cookie: bool,
+    cookie_path: String,
+    cookie_same_site: SameSitePolicy,
+    cookie_secure: bool,
+    cookie_http_only: bool,
 }
 
 impl std::fmt::Debug for CsrfConfig {
@@ -112,8 +137,28 @@ impl std::fmt::Debug for CsrfConfig {
     }
 }
 
-impl Default for CsrfConfig {
-    fn default() -> Self {
+impl CsrfConfig {
+    /// Creates a CSRF configuration signed with `secret` (minimum
+    /// [`MIN_CSRF_SECRET_LEN`] bytes).
+    pub fn signed(secret: impl Into<Vec<u8>>) -> Result<Self, CsrfConfigError> {
+        Self::base().with_secret(secret)
+    }
+
+    /// Creates an HMAC-less double-submit configuration.
+    ///
+    /// This is only safe when the cookie cannot be set by a sibling subdomain;
+    /// prefer [`Self::signed`] in production.
+    pub fn double_submit() -> Self {
+        Self {
+            allow_unauthenticated: true,
+            ..Self::base()
+        }
+    }
+}
+
+impl CsrfConfig {
+    /// Shared defaults for the explicit constructors.
+    fn base() -> Self {
         Self {
             header_name: "x-csrf-token".to_string(),
             cookie_name: "csrf_token".to_string(),
@@ -124,7 +169,7 @@ impl Default for CsrfConfig {
             allow_unauthenticated: false,
             auto_inject_cookie: false,
             cookie_path: "/".to_string(),
-            cookie_same_site: "Strict".to_string(),
+            cookie_same_site: SameSitePolicy::Strict,
             cookie_secure: true,
             cookie_http_only: false,
         }
@@ -132,11 +177,6 @@ impl Default for CsrfConfig {
 }
 
 impl CsrfConfig {
-    /// Creates a default CSRF configuration.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Sets custom header name.
     pub fn with_header(mut self, header: impl Into<String>) -> Self {
         self.header_name = header.into().to_lowercase();
@@ -188,8 +228,8 @@ impl CsrfConfig {
     /// Auto-generates a cryptographically strong 32-byte HMAC secret for token signing.
     pub fn with_random_secret(mut self) -> Self {
         let mut secret = Vec::with_capacity(32);
-        secret.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        secret.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
+        secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
         self.secret = Some(Zeroizing::new(secret));
         self
     }
@@ -214,13 +254,26 @@ impl CsrfConfig {
     }
 
     /// Sets the cookie SameSite attribute (default: `Strict`).
-    pub fn with_same_site(mut self, same_site: impl Into<String>) -> Self {
-        self.cookie_same_site = same_site.into();
+    ///
+    /// `SameSite=None` forces the `Secure` flag on. Use
+    /// [`SameSitePolicy::parse`] to map a configured string explicitly; invalid
+    /// values are never silently accepted here.
+    pub fn with_same_site(mut self, same_site: SameSitePolicy) -> Self {
+        self.cookie_same_site = same_site;
+        if self.cookie_same_site.requires_secure() {
+            self.cookie_secure = true;
+        }
         self
     }
 
     /// Sets the cookie Secure flag.
+    ///
+    /// Ignored (`true` retained) when the SameSite policy is [`SameSitePolicy::None`].
     pub fn with_secure(mut self, secure: bool) -> Self {
+        if !secure && self.cookie_same_site.requires_secure() {
+            tracing::warn!("SameSite=None requires Secure; ignoring with_secure(false)");
+            return self;
+        }
         self.cookie_secure = secure;
         self
     }
@@ -249,7 +302,7 @@ impl CsrfConfig {
     }
 
     fn generate_token_at(&self, binding_context: &str, issued_at_secs: u64) -> String {
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let nonce = rume_foundation::id::uuid_v4().simple().to_string();
         if let Some(secret) = &self.secret {
             let sig = compute_csrf_hmac(secret, binding_context, issued_at_secs, &nonce);
             format!("{nonce}.{issued_at_secs:x}.{sig}")
@@ -312,7 +365,10 @@ impl CsrfConfig {
     pub fn make_cookie_header(&self, token: &str) -> String {
         let mut cookie = format!(
             "{}={}; Path={}; SameSite={}",
-            self.cookie_name, token, self.cookie_path, self.cookie_same_site
+            self.cookie_name,
+            token,
+            self.cookie_path,
+            self.cookie_same_site.as_str()
         );
         if self.cookie_secure {
             cookie.push_str("; Secure");
@@ -344,8 +400,30 @@ fn compute_csrf_hmac(
     to_hex(&mac.finalize().into_bytes())
 }
 
-fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
+/// Why a request cannot be bound to a CSRF session context.
+#[derive(Debug, PartialEq, Eq)]
+enum CsrfBindingError {
+    /// More than one distinct session cookie value was presented.
+    ConflictingSessionCookies,
+}
+
+fn derive_session_binding(
+    req: &Request<Body>,
+    config: &CsrfConfig,
+) -> Result<String, CsrfBindingError> {
+    // Why: session cookies are client-controlled and can be duplicated
+    // (cookie tossing), while the auth layer only accepts the first cookie it
+    // can actually verify. Bind to the identity that authorized the request
+    // first, so a token signed for a tossed cookie can never ride a victim's
+    // authenticated session.
+    if let Some(user) = req.extensions().get::<AuthUser>()
+        && !user.id.is_empty()
+    {
+        return Ok(user.id.clone());
+    }
+
     if let Some(ref session_cookie_name) = config.session_cookie_name {
+        let mut found: Option<&str> = None;
         for header_val in req.headers().get_all(COOKIE) {
             if let Ok(cookies) = header_val.to_str() {
                 for pair in cookies.split(';') {
@@ -353,27 +431,31 @@ fn derive_session_binding(req: &Request<Body>, config: &CsrfConfig) -> String {
                         && name == session_cookie_name
                         && !value.is_empty()
                     {
-                        return value.to_string();
+                        // Why: conflicting duplicates mean an attacker stacked
+                        // a cookie. Without a verified identity there is no safe
+                        // binding, and falling back to the anonymous context
+                        // would accept a token any attacker can mint.
+                        if found.is_some_and(|first| first != value) {
+                            return Err(CsrfBindingError::ConflictingSessionCookies);
+                        }
+                        found = Some(value);
                     }
                 }
             }
         }
+        if let Some(value) = found {
+            return Ok(value.to_string());
+        }
     }
 
-    if let Some(user) = req.extensions().get::<AuthUser>()
-        && !user.id.is_empty()
-    {
-        return user.id.clone();
-    }
-
-    ANON_BINDING_CONTEXT.to_string()
+    Ok(ANON_BINDING_CONTEXT.to_string())
 }
 
 /// Tower Layer enforcing CSRF token validation on mutating requests.
 ///
-/// A secret is required to construct a layer; there is no `Default` because
-/// a secret-less layer would fail closed on every mutating request
-/// (RC-15 root cause: `Default()` vs `new()` contradiction).
+/// Build it with an explicit [`CsrfConfig`] constructor: a signed secret
+/// ([`CsrfConfig::signed`]) or an intentionally HMAC-less double-submit setup
+/// ([`CsrfConfig::double_submit`]).
 #[derive(Debug, Clone)]
 pub struct CsrfLayer {
     config: Arc<CsrfConfig>,
@@ -388,7 +470,7 @@ impl CsrfLayer {
     /// of the time behind a load balancer. Use [`CsrfLayer::with_random_secret`]
     /// as the explicit single-instance alternative.
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self, CsrfConfigError> {
-        let config = CsrfConfig::default().with_secret(secret.as_ref().to_vec())?;
+        let config = CsrfConfig::signed(secret.as_ref().to_vec())?;
         Ok(Self::with_config(config))
     }
 
@@ -397,22 +479,11 @@ impl CsrfLayer {
     /// This is an explicit opt-in. Prefer `CsrfLayer::new(secret)` with a
     /// shared secret in multi-instance deployments.
     pub fn with_random_secret() -> Self {
-        Self::with_config(CsrfConfig::default().with_random_secret())
+        Self::with_config(CsrfConfig::base().with_random_secret())
     }
 
     /// Creates a CSRF protection layer with custom configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `config.secret` is `Some` with fewer than [`MIN_CSRF_SECRET_LEN`] bytes.
     pub fn with_config(config: CsrfConfig) -> Self {
-        assert!(
-            config
-                .secret
-                .as_ref()
-                .is_none_or(|s| s.len() >= MIN_CSRF_SECRET_LEN),
-            "CSRF HMAC secret must be at least {MIN_CSRF_SECRET_LEN} bytes; supply a high-entropy shared key or use CsrfLayer::with_random_secret()"
-        );
         if config.secret.is_none() && !config.allow_unauthenticated {
             tracing::warn!(
                 "CsrfLayer initialized without HMAC secret or allow_unauthenticated; CSRF token verification will fail closed"
@@ -468,16 +539,19 @@ where
 
         Box::pin(async move {
             let method = req.method();
-            let session_binding = derive_session_binding(&req, &config);
 
             // Safe HTTP methods do not mutate state and are exempt from CSRF
             if matches!(
                 *method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
             ) {
+                // Why: a binding conflict (tossed duplicate session cookie) must
+                // never block or lock out a safe request; it only disables cookie
+                // injection because there is no trustworthy binding to sign.
+                let session_binding = derive_session_binding(&req, &config).ok();
                 // If auto_inject_cookie is enabled, ensure the client has a valid cookie token
                 let mut token_to_inject = None;
-                if config.auto_inject_cookie {
+                if let (true, Some(binding)) = (config.auto_inject_cookie, session_binding) {
                     // Why: cap candidate CSRF cookies before HMAC verification on safe methods
                     // too, matching the mutating-method branch so a `GET` carrying thousands of
                     // forged CSRF cookies cannot trigger unbounded HMAC work.
@@ -492,10 +566,10 @@ where
                             (name == config.cookie_name).then_some(value)
                         })
                         .take(MAX_CSRF_COOKIE_CANDIDATES)
-                        .any(|value| config.verify_token_for_session(value, &session_binding));
+                        .any(|value| config.verify_token_for_session(value, &binding));
 
                     if !has_valid_cookie {
-                        token_to_inject = Some(config.generate_token_for_session(&session_binding));
+                        token_to_inject = Some(config.generate_token_for_session(&binding));
                     }
                 }
 
@@ -523,6 +597,19 @@ where
                     return inner.call(req).await;
                 }
             }
+
+            // Fail closed only for non-exempt, mutating requests.
+            let session_binding = match derive_session_binding(&req, &config) {
+                Ok(binding) => binding,
+                Err(CsrfBindingError::ConflictingSessionCookies) => {
+                    let err = AppError::Public {
+                        status: StatusCode::FORBIDDEN,
+                        code: "CSRF_SESSION_COOKIE_CONFLICT",
+                        message: "Conflicting session cookies; refusing CSRF binding".into(),
+                    };
+                    return Ok(err.into_response());
+                }
+            };
 
             // Extract token from request header
             let Some(header_val) = req.headers().get(&config.header_name) else {
@@ -619,9 +706,7 @@ mod tests {
             }
         );
         assert_eq!(
-            CsrfConfig::default()
-                .with_secret(vec![0u8; 31])
-                .unwrap_err(),
+            CsrfConfig::base().with_secret(vec![0u8; 31]).unwrap_err(),
             CsrfConfigError::SecretTooShort {
                 min: 32,
                 actual: 31,
@@ -629,21 +714,11 @@ mod tests {
         );
     }
 
-    #[test]
-    #[should_panic(expected = "CSRF HMAC secret must be at least 32 bytes")]
-    fn test_csrf_layer_with_config_rejects_short_secret() {
-        let config = CsrfConfig {
-            secret: Some(Zeroizing::new(vec![1u8; 16])),
-            ..Default::default()
-        };
-        let _ = CsrfLayer::with_config(config);
-    }
+    #[tokio::test]
+    async fn test_csrf_with_random_secret_and_explicit_secret_sign_and_verify() {
+        use tower::ServiceExt;
 
-    #[test]
-    fn test_csrf_with_random_secret_and_explicit_secret_sign_and_verify() {
-        let config = CsrfConfig::default()
-            .with_secret(b"high-entropy-shared-secret-key!!".to_vec())
-            .unwrap();
+        let config = CsrfConfig::signed(b"high-entropy-shared-secret-key!!".to_vec()).unwrap();
         let token = config.generate_token();
         assert!(config.verify_token(&token));
 
@@ -651,17 +726,69 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("high-entropy"));
 
-        let _layer = CsrfLayer::with_random_secret();
-        let short_struct = CsrfConfig {
-            secret: Some(Zeroizing::new(vec![0u8; 16])),
-            ..Default::default()
-        };
-        assert!(!short_struct.verify_token("anything.1.deadbeef"));
+        // Drive the layer instead of merely constructing it: a safe method
+        // passes, a mutating one without the header is rejected, and a matching
+        // header/cookie pair is accepted.
+        let layer = CsrfLayer::with_random_secret();
+        let header_name = layer.config.header_name.clone();
+        let cookie_name = layer.config.cookie_name.clone();
+        let anon_token = layer
+            .config
+            .generate_token_for_session(ANON_BINDING_CONTEXT);
+
+        let inner = tower::service_fn(|_req: Request<Body>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
+        });
+        let mut service = layer.layer(inner);
+
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(get).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(post).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .header(header_name, &anon_token)
+            .body(Body::empty())
+            .unwrap();
+        let res = service.ready().await.unwrap().call(post).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn same_site_none_requires_secure() {
+        let config = CsrfConfig::double_submit()
+            .with_secure(false)
+            .with_same_site(SameSitePolicy::None);
+        assert!(config.cookie_secure);
+        assert_eq!(config.cookie_same_site, SameSitePolicy::None);
+        assert!(config.make_cookie_header("tok").contains("SameSite=None"));
+        assert!(config.make_cookie_header("tok").contains("Secure"));
+
+        // Lowering SameSite away from None may then disable Secure.
+        let relaxed = config
+            .with_same_site(SameSitePolicy::Lax)
+            .with_secure(false);
+        assert!(!relaxed.cookie_secure);
     }
 
     #[test]
     fn test_csrf_token_is_bound_to_session_and_expires() {
-        let config = CsrfConfig::default()
+        let config = CsrfConfig::base()
             .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
             .unwrap()
             .with_token_ttl(Duration::from_secs(300));
@@ -686,7 +813,7 @@ mod tests {
         use tower::ServiceExt;
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
-        let config = CsrfConfig::default().with_secret(secret.clone()).unwrap();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
         let token_for_a = config.generate_token_for_session("sess-A");
 
         let app = Router::new()
@@ -732,13 +859,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_csrf_binds_to_the_authenticated_identity_not_a_tossed_cookie() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        // The attacker's token is valid for the tossed cookie they control.
+        let attacker_token = config.generate_token_for_session("tossed");
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        // The auth layer authenticated the victim; CSRF must bind to that
+        // identity, not to the first (tossed) raw cookie.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header("x-csrf-token", &attacker_token)
+                    .header(COOKIE, "rume_session=tossed; rume_session=victim-session")
+                    .extension(AuthUser::new("victim"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_csrf_fails_closed_on_conflicting_duplicate_session_cookies() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        // An unauthenticated attacker can mint a token bound to the anonymous
+        // context, so the anonymous fallback is not a safe binding.
+        let anon_token = config.generate_token_for_session(ANON_BINDING_CONTEXT);
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header("x-csrf-token", &anon_token)
+                    .header(
+                        COOKIE,
+                        format!(
+                            "rume_session=victim; rume_session=tossed; csrf_token={anon_token}"
+                        ),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "conflicting session cookies must never downgrade to the anonymous binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_csrf_conflicting_cookies_do_not_block_safe_or_exempt_requests() {
+        use axum::Router;
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let app = Router::new()
+            .route("/safe", get(|| async { StatusCode::OK }))
+            .route("/logout", post(|| async { StatusCode::OK }))
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::with_config(
+                CsrfConfig::base()
+                    .with_secret(secret)
+                    .expect("secret")
+                    .exempt("/logout"),
+            ));
+        let tossed = "rume_session=victim; rume_session=tossed";
+
+        // A tossed cookie must not lock a user out of safe navigation...
+        let safe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/safe")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe.status(), StatusCode::OK);
+
+        // ...or of an exempt route such as logout.
+        let logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/logout")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::OK);
+
+        // A non-exempt mutation still fails closed.
+        let mutate = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header(COOKIE, tossed)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mutate.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn test_csrf_caps_matching_cookie_candidates() {
         use axum::Router;
         use axum::routing::post;
         use tower::ServiceExt;
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
-        let config = CsrfConfig::default().with_secret(secret.clone()).unwrap();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
         let valid_token = config.generate_token();
 
         let app = Router::new()
@@ -789,7 +1053,7 @@ mod tests {
     async fn safe_method_auto_inject_cookie_caps_csrf_cookie_candidates() {
         use tower::ServiceExt;
 
-        let mut config = CsrfConfig::default()
+        let mut config = CsrfConfig::base()
             .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
             .unwrap();
         config.auto_inject_cookie = true;

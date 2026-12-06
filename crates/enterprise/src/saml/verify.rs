@@ -1,5 +1,6 @@
-use super::assertion::{SamlAssertion, SamlParser};
+use super::assertion::{SamlAssertion, SamlParser, VerifiedSamlAssertion};
 use super::redis_replay::AsyncSamlReplayCache;
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use thiserror::Error;
@@ -245,32 +246,115 @@ impl SamlReplayCache for InMemorySamlReplayCache {
     }
 }
 /// Configuration for full SAML 2.0 Web Browser SSO assertion validation.
+///
+/// The four inputs that make validation meaningful are mandatory: expected
+/// audience (SP entity ID), expected issuer (IdP entity ID), expected
+/// recipient (ACS URL), and a replay cache. There is deliberately no `Default`.
+#[derive(Clone, Copy)]
 pub struct SamlValidationConfig<'a> {
-    /// Expected service provider audience URI.
-    pub expected_audience: Option<&'a str>,
-    /// Expected IdP issuer URI.
-    pub expected_issuer: Option<&'a str>,
-    /// Expected Response `@Destination` URI.
-    pub expected_destination: Option<&'a str>,
-    /// Expected `SubjectConfirmationData/@Recipient` ACS URL.
-    pub expected_recipient: Option<&'a str>,
-    /// Expected `InResponseTo` AuthnRequest ID (checked against both signed
-    /// `SubjectConfirmationData/@InResponseTo` and outer `Response/@InResponseTo`).
-    pub expected_in_response_to: Option<&'a str>,
-    /// Allowed clock skew in seconds for `NotBefore` / `NotOnOrAfter` checks (default: `0`).
-    pub clock_skew_secs: u64,
-    /// Optional replay-protection cache rejecting reused assertion IDs.
-    pub replay_cache: Option<&'a dyn SamlReplayCache>,
-    /// Whether at least one valid bearer `<SubjectConfirmation>` is required (default: `true`).
-    ///
-    /// Why: SAML 2.0 Web Browser SSO profile requires a valid bearer confirmation with
-    /// `NotOnOrAfter`; callers performing partial assertion checks (`validate`/`validate_strict`)
-    /// opt out explicitly via `require_bearer_confirmation: false`.
-    pub require_bearer_confirmation: bool,
+    expected_audience: &'a str,
+    expected_issuer: &'a str,
+    expected_recipient: &'a str,
+    expected_destination: Option<&'a str>,
+    expected_in_response_to: Option<&'a str>,
+    clock_skew_secs: u64,
+    replay_cache: &'a dyn SamlReplayCache,
+    require_bearer_confirmation: bool,
 }
 
-impl Default for SamlValidationConfig<'_> {
-    fn default() -> Self {
+impl<'a> SamlValidationConfig<'a> {
+    /// Creates a config requiring audience, issuer, recipient, and replay protection.
+    pub fn new(
+        expected_audience: &'a str,
+        expected_issuer: &'a str,
+        expected_recipient: &'a str,
+        replay_cache: &'a dyn SamlReplayCache,
+    ) -> Self {
+        Self {
+            expected_audience,
+            expected_issuer,
+            expected_recipient,
+            expected_destination: None,
+            expected_in_response_to: None,
+            clock_skew_secs: 0,
+            replay_cache,
+            require_bearer_confirmation: true,
+        }
+    }
+
+    /// Sets the expected `<Response Destination>` URI.
+    pub fn with_destination(mut self, destination: &'a str) -> Self {
+        self.expected_destination = Some(destination);
+        self
+    }
+
+    /// Sets the expected `InResponseTo` AuthnRequest correlation ID.
+    pub fn with_in_response_to(mut self, id: &'a str) -> Self {
+        self.expected_in_response_to = Some(id);
+        self
+    }
+
+    /// Sets the allowed clock skew for `NotBefore` / `NotOnOrAfter` checks.
+    pub fn with_clock_skew(mut self, secs: u64) -> Self {
+        self.clock_skew_secs = secs;
+        self
+    }
+
+    /// Sets whether at least one valid bearer `<SubjectConfirmation>` is required.
+    pub fn with_bearer_confirmation(mut self, require: bool) -> Self {
+        self.require_bearer_confirmation = require;
+        self
+    }
+
+    /// Expected SP audience URI.
+    pub fn expected_audience(&self) -> &'a str {
+        self.expected_audience
+    }
+
+    /// Expected IdP issuer URI.
+    pub fn expected_issuer(&self) -> &'a str {
+        self.expected_issuer
+    }
+
+    /// Expected ACS recipient URI.
+    pub fn expected_recipient(&self) -> &'a str {
+        self.expected_recipient
+    }
+
+    /// Configured replay cache.
+    pub fn replay_cache(&self) -> &'a dyn SamlReplayCache {
+        self.replay_cache
+    }
+}
+
+/// Internal check set shared by the strict config and the explicit partial
+/// helpers ([`SamlParser::validate`] / [`SamlParser::validate_strict`]).
+pub(crate) struct ValidationRequirements<'a> {
+    pub(crate) expected_audience: Option<&'a str>,
+    pub(crate) expected_issuer: Option<&'a str>,
+    pub(crate) expected_destination: Option<&'a str>,
+    pub(crate) expected_recipient: Option<&'a str>,
+    pub(crate) expected_in_response_to: Option<&'a str>,
+    pub(crate) clock_skew_secs: u64,
+    pub(crate) replay_cache: Option<&'a dyn SamlReplayCache>,
+    pub(crate) require_bearer_confirmation: bool,
+}
+
+impl<'a> ValidationRequirements<'a> {
+    fn from_config(config: &SamlValidationConfig<'a>) -> Self {
+        Self {
+            expected_audience: Some(config.expected_audience),
+            expected_issuer: Some(config.expected_issuer),
+            expected_destination: config.expected_destination,
+            expected_recipient: Some(config.expected_recipient),
+            expected_in_response_to: config.expected_in_response_to,
+            clock_skew_secs: config.clock_skew_secs,
+            replay_cache: Some(config.replay_cache),
+            require_bearer_confirmation: config.require_bearer_confirmation,
+        }
+    }
+
+    pub(crate) fn partial() -> Self {
         Self {
             expected_audience: None,
             expected_issuer: None,
@@ -279,7 +363,7 @@ impl Default for SamlValidationConfig<'_> {
             expected_in_response_to: None,
             clock_skew_secs: 0,
             replay_cache: None,
-            require_bearer_confirmation: true,
+            require_bearer_confirmation: false,
         }
     }
 }
@@ -309,15 +393,11 @@ impl SamlParser {
         current_epoch_sec: u64,
         expected_audience: Option<&str>,
     ) -> Result<(), SamlError> {
-        Self::validate_with_config(
-            assertion,
-            current_epoch_sec,
-            &SamlValidationConfig {
-                expected_audience,
-                require_bearer_confirmation: false,
-                ..Default::default()
-            },
-        )
+        let requirements = ValidationRequirements {
+            expected_audience,
+            ..ValidationRequirements::partial()
+        };
+        Self::validate_requirements(assertion, current_epoch_sec, &requirements)
     }
 
     /// Strictly validates time conditions, audience, issuer, and destination against the assertion.
@@ -332,64 +412,29 @@ impl SamlParser {
         expected_issuer: Option<&str>,
         expected_destination: Option<&str>,
     ) -> Result<(), SamlError> {
-        Self::validate_with_config(
-            assertion,
-            current_epoch_sec,
-            &SamlValidationConfig {
-                expected_audience,
-                expected_issuer,
-                expected_destination,
-                require_bearer_confirmation: false,
-                ..Default::default()
-            },
-        )
+        let requirements = ValidationRequirements {
+            expected_audience,
+            expected_issuer,
+            expected_destination,
+            ..ValidationRequirements::partial()
+        };
+        Self::validate_requirements(assertion, current_epoch_sec, &requirements)
     }
 
     /// Validates a SAML assertion against the full SAML 2.0 HTTP POST Web Browser SSO profile.
     ///
-    /// In addition to every check performed by [`Self::validate_with_config`], this entry point
-    /// mandates:
-    /// - cryptographic signature verification (`assertion.is_signature_verified()`),
-    /// - a valid `<AuthnStatement>` with `AuthnInstant` and `<AuthnContext>` (`assertion.has_authn_statement`),
-    /// - bearer `<SubjectConfirmation>` enforcement (`require_bearer_confirmation: true`),
-    /// - a configured SP audience (`config.expected_audience.is_some()`),
-    /// - a configured ACS URL (`config.expected_recipient.is_some()`), and
-    /// - a replay-protection cache (`config.replay_cache.is_some()`).
+    /// Requires a [`VerifiedSamlAssertion`] and a [`SamlValidationConfig`] carrying the SP
+    /// audience, IdP issuer, ACS recipient, and replay cache, plus a valid
+    /// `<AuthnStatement>` with `AuthnInstant` and `<AuthnContext>`.
     pub fn validate_browser_sso(
-        assertion: &SamlAssertion,
+        assertion: &VerifiedSamlAssertion,
         current_epoch_sec: u64,
         config: &SamlValidationConfig<'_>,
     ) -> Result<(), SamlError> {
-        if !assertion.is_signature_verified() {
-            return Err(SamlError::MissingSignatureVerifier);
-        }
         if !assertion.has_authn_statement {
             return Err(SamlError::Malformed(
                 "missing required AuthnStatement (with AuthnInstant and AuthnContext) for SAML Web Browser SSO"
                     .into(),
-            ));
-        }
-        if config.expected_audience.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_audience (SP entity ID) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
-        if config.expected_issuer.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_issuer (IdP entity ID) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
-        if config.expected_recipient.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_recipient (ACS URL) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
-        if config.replay_cache.is_none() {
-            return Err(SamlError::Malformed(
-                "replay_cache is required for HTTP POST SAML Web Browser SSO validation".into(),
             ));
         }
         // Why: SAML 2.0 HTTP POST Binding §3.5.5.2 requires verifying `<Response Destination="...">`
@@ -399,14 +444,14 @@ impl SamlParser {
             assertion
                 .destination
                 .as_ref()
-                .and(config.expected_recipient)
+                .map(|_| config.expected_recipient)
         });
-        let enforced = SamlValidationConfig {
+        let requirements = ValidationRequirements {
             expected_destination: effective_destination,
             require_bearer_confirmation: true,
-            ..*config
+            ..ValidationRequirements::from_config(config)
         };
-        Self::validate_with_config(assertion, current_epoch_sec, &enforced)
+        Self::validate_requirements(assertion, current_epoch_sec, &requirements)
     }
 
     /// Validates configured SAML assertion fields (time conditions with subsecond precision
@@ -414,38 +459,46 @@ impl SamlParser {
     /// `InResponseTo`, bearer `SubjectConfirmationData` when `require_bearer_confirmation` is
     /// `true`, and optional replay protection).
     ///
-    /// Note: this method checks only the fields configured in `config` and does **not** require
-    /// `<AuthnStatement>`, `expected_recipient`, or `replay_cache` unless configured. For full
-    /// SAML 2.0 HTTP POST Web Browser SSO enforcement, call [`Self::validate_browser_sso`].
+    /// The config always carries audience, issuer, recipient, and a replay cache. This method
+    /// does **not** require `<AuthnStatement>`; for full SAML 2.0 HTTP POST Web Browser SSO
+    /// enforcement, call [`Self::validate_browser_sso`].
     pub fn validate_with_config(
-        assertion: &SamlAssertion,
+        assertion: &VerifiedSamlAssertion,
         current_epoch_sec: u64,
         config: &SamlValidationConfig<'_>,
     ) -> Result<(), SamlError> {
+        Self::validate_requirements(
+            assertion,
+            current_epoch_sec,
+            &ValidationRequirements::from_config(config),
+        )
+    }
+
+    pub(crate) fn validate_requirements(
+        assertion: &SamlAssertion,
+        current_epoch_sec: u64,
+        config: &ValidationRequirements<'_>,
+    ) -> Result<(), SamlError> {
         let skew = config.clock_skew_secs;
 
-        if let Some(not_before) = assertion.not_before
-            && (current_epoch_sec.saturating_add(skew), 0u32)
-                < (not_before, assertion.not_before_subsec_nanos)
-        {
-            return Err(SamlError::NotYetValid {
-                not_before,
-                current: current_epoch_sec,
-            });
+        if let Some(not_before) = assertion.not_before {
+            let (nb_secs, nb_nanos) = timestamp_parts(not_before);
+            if (current_epoch_sec.saturating_add(skew), 0u32) < (nb_secs, nb_nanos) {
+                return Err(SamlError::NotYetValid {
+                    not_before: nb_secs,
+                    current: current_epoch_sec,
+                });
+            }
         }
 
         let not_on_or_after = assertion
             .not_on_or_after
             .ok_or(SamlError::MissingExpirationCondition)?;
+        let (noa_secs, noa_nanos) = timestamp_parts(not_on_or_after);
 
-        if (current_epoch_sec, 0u32)
-            >= (
-                not_on_or_after.saturating_add(skew),
-                assertion.not_on_or_after_subsec_nanos,
-            )
-        {
+        if (current_epoch_sec, 0u32) >= (noa_secs.saturating_add(skew), noa_nanos) {
             return Err(SamlError::Expired {
-                not_on_or_after,
+                not_on_or_after: noa_secs,
                 current: current_epoch_sec,
             });
         }
@@ -459,10 +512,11 @@ impl SamlParser {
                     .iter()
                     .all(|group| group.iter().any(|a| a == expected));
             if !matched {
-                let received = if assertion.audiences.is_empty() {
+                let audiences: Vec<&str> = assertion.audiences().collect();
+                let received = if audiences.is_empty() {
                     "<none>".to_string()
                 } else {
-                    assertion.audiences.join(", ")
+                    audiences.join(", ")
                 };
                 return Err(SamlError::AudienceMismatch {
                     expected: expected.to_string(),
@@ -541,14 +595,10 @@ impl SamlParser {
                     last_err = Some(SamlError::MissingExpirationCondition);
                     continue;
                 };
-                if (current_epoch_sec, 0u32)
-                    >= (
-                        scd_exp.saturating_add(skew),
-                        scd.not_on_or_after_subsec_nanos,
-                    )
-                {
+                let (scd_secs, scd_nanos) = timestamp_parts(scd_exp);
+                if (current_epoch_sec, 0u32) >= (scd_secs.saturating_add(skew), scd_nanos) {
                     last_err = Some(SamlError::Expired {
-                        not_on_or_after: scd_exp,
+                        not_on_or_after: scd_secs,
                         current: current_epoch_sec,
                     });
                     continue;
@@ -631,9 +681,9 @@ impl SamlParser {
             // validator with smaller skew cannot cause premature eviction before a peer
             // validator with larger skew stops accepting the assertion, and pruning stays
             // atomic with acceptance.
-            let replay_expires_at = not_on_or_after
+            let replay_expires_at = noa_secs
                 .saturating_add(max_skew)
-                .saturating_add(u64::from(assertion.not_on_or_after_subsec_nanos > 0));
+                .saturating_add(u64::from(noa_nanos > 0));
             let fresh =
                 cache.record_if_absent(&assertion.id, replay_expires_at, current_epoch_sec)?;
             if !fresh {
@@ -646,20 +696,21 @@ impl SamlParser {
 
     /// Validates a SAML assertion using an asynchronous replay-protection cache.
     pub async fn validate_with_async_replay(
-        assertion: &SamlAssertion,
+        assertion: &VerifiedSamlAssertion,
         current_epoch_sec: u64,
         config: &SamlValidationConfig<'_>,
         cache: &dyn AsyncSamlReplayCache,
     ) -> Result<(), SamlError> {
-        let sync_cfg = SamlValidationConfig {
+        let sync = ValidationRequirements {
             replay_cache: None,
-            ..*config
+            ..ValidationRequirements::from_config(config)
         };
-        Self::validate_with_config(assertion, current_epoch_sec, &sync_cfg)?;
+        Self::validate_requirements(assertion, current_epoch_sec, &sync)?;
 
         let not_on_or_after = assertion
             .not_on_or_after
             .ok_or(SamlError::MissingExpirationCondition)?;
+        let (noa_secs, noa_nanos) = timestamp_parts(not_on_or_after);
         let max_skew = cache.max_clock_skew_secs();
         if config.clock_skew_secs > max_skew {
             return Err(SamlError::Malformed(format!(
@@ -667,9 +718,9 @@ impl SamlParser {
                 config.clock_skew_secs
             )));
         }
-        let replay_expires_at = not_on_or_after
+        let replay_expires_at = noa_secs
             .saturating_add(max_skew)
-            .saturating_add(u64::from(assertion.not_on_or_after_subsec_nanos > 0));
+            .saturating_add(u64::from(noa_nanos > 0));
         let fresh = cache
             .record_if_absent_async(&assertion.id, replay_expires_at, current_epoch_sec)
             .await?;
@@ -682,43 +733,25 @@ impl SamlParser {
     /// Validates a SAML assertion against the full SAML 2.0 HTTP POST Web Browser SSO profile
     /// using an asynchronous replay-protection cache (e.g. [`super::RedisSamlReplayCache`]).
     pub async fn validate_browser_sso_async(
-        assertion: &SamlAssertion,
+        assertion: &VerifiedSamlAssertion,
         current_epoch_sec: u64,
         config: &SamlValidationConfig<'_>,
         cache: &dyn AsyncSamlReplayCache,
     ) -> Result<(), SamlError> {
-        if !assertion.is_signature_verified() {
-            return Err(SamlError::MissingSignatureVerifier);
-        }
         if !assertion.has_authn_statement {
             return Err(SamlError::Malformed(
                 "missing required AuthnStatement (with AuthnInstant and AuthnContext) for SAML Web Browser SSO"
                     .into(),
             ));
         }
-        if config.expected_audience.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_audience (SP entity ID) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
-        if config.expected_issuer.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_issuer (IdP entity ID) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
-        if config.expected_recipient.is_none() {
-            return Err(SamlError::Malformed(
-                "expected_recipient (ACS URL) is required for SAML Web Browser SSO validation"
-                    .into(),
-            ));
-        }
+        // Why: SAML 2.0 HTTP POST Binding §3.5.5.2 requires verifying `<Response Destination="...">`
+        // whenever present; default to `expected_recipient` (ACS URL) when `expected_destination`
+        // was not explicitly configured (`RC-14`).
         let effective_destination = config.expected_destination.or_else(|| {
             assertion
                 .destination
                 .as_ref()
-                .and(config.expected_recipient)
+                .map(|_| config.expected_recipient)
         });
         let enforced = SamlValidationConfig {
             expected_destination: effective_destination,
@@ -727,6 +760,10 @@ impl SamlParser {
         };
         Self::validate_with_async_replay(assertion, current_epoch_sec, &enforced, cache).await
     }
+}
+
+fn timestamp_parts(ts: DateTime<Utc>) -> (u64, u32) {
+    (ts.timestamp().max(0) as u64, ts.timestamp_subsec_nanos())
 }
 
 #[cfg(test)]

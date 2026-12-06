@@ -52,7 +52,9 @@ async fn setup_auth_sqlite() -> Arc<SqliteBackend> {
             .await
             .expect("create in-memory sqlite backend"),
     );
-    let migrator = Migrator::new().with_rume_auth("sqlite");
+    let migrator = Migrator::new().add_migrations(rume::persistence::migration::auth_migrations(
+        rume::persistence::SqlDialect::Sqlite,
+    ));
     let summary = migrator
         .run_pending(backend.as_ref())
         .await
@@ -102,117 +104,126 @@ fn sign_rs256_jwt(key: &SigningKey<Sha256>, kid: &str, claims: &serde_json::Valu
 
 #[tokio::test(start_paused = true)]
 async fn e2e_jwt_jwks_bearer_auth_and_kid_rotation_over_http() {
-    struct RotatingJwksFetcher {
-        calls: AtomicUsize,
-        sets: Vec<JwkSet>,
-    }
-
-    impl JwksFetcher for RotatingJwksFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, rume::auth::AuthError>> {
-            Box::pin(async move {
-                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-                let set = self
-                    .sets
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| self.sets.last().unwrap().clone());
-                Ok(set)
-            })
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    rume_foundation::time::scope(clock.clone(), async move {
+        struct RotatingJwksFetcher {
+            calls: AtomicUsize,
+            sets: Vec<JwkSet>,
         }
-    }
 
-    let now = now_epoch_secs();
-    let (jwk1, key1) = generate_rs256_jwk_and_key("kid-1");
-    let (jwk2, key2) = generate_rs256_jwk_and_key("kid-2");
-
-    let fetcher = Arc::new(RotatingJwksFetcher {
-        calls: AtomicUsize::new(0),
-        sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
-    });
-
-    struct SharedFetcher(Arc<RotatingJwksFetcher>);
-    impl JwksFetcher for SharedFetcher {
-        fn fetch_jwks(&self) -> BoxFuture<'_, Result<rume::auth::JwkSet, rume::auth::AuthError>> {
-            self.0.fetch_jwks()
+        impl JwksFetcher for RotatingJwksFetcher {
+            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, rume::auth::AuthError>> {
+                Box::pin(async move {
+                    let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                    let set = self
+                        .sets
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| self.sets.last().unwrap().clone());
+                    Ok(set)
+                })
+            }
         }
-    }
 
-    let cfg = JwtValidationConfig {
-        allowed_algorithms: BTreeSet::from([JwtAlgorithm::Rs256]),
-        expected_issuers: vec!["https://idp.rume.test".into()],
-        expected_audiences: vec!["rume-api".into()],
-        ..Default::default()
-    };
+        let now = now_epoch_secs();
+        let (jwk1, key1) = generate_rs256_jwk_and_key("kid-1");
+        let (jwk2, key2) = generate_rs256_jwk_and_key("kid-2");
 
-    let verifier = JwtVerifier::from_jwks_fetcher(
-        SharedFetcher(Arc::clone(&fetcher)),
-        cfg,
-        Duration::from_secs(300),
-        Duration::from_secs(30),
-    )
-    .expect("construct JwtVerifier from JWKS fetcher");
+        let fetcher = Arc::new(RotatingJwksFetcher {
+            calls: AtomicUsize::new(0),
+            sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
+        });
 
-    let scheme = BearerTokenScheme::from_jwt_verifier(verifier, JwtClaimsMapper::default());
-    let router = rume::routing::Router::new()
-        .route(
-            "/me",
-            get(|Authenticated(user): Authenticated<AuthUser>| async move {
-                Json(serde_json::json!({
-                    "id": user.id,
-                    "tenant_id": user.tenant_id,
-                    "roles": user.roles,
-                }))
-            }),
+        struct SharedFetcher(Arc<RotatingJwksFetcher>);
+        impl JwksFetcher for SharedFetcher {
+            fn fetch_jwks(
+                &self,
+            ) -> BoxFuture<'_, Result<rume::auth::JwkSet, rume::auth::AuthError>> {
+                self.0.fetch_jwks()
+            }
+        }
+
+        let cfg = JwtValidationConfig {
+            allowed_algorithms: BTreeSet::from([JwtAlgorithm::Rs256]),
+            expected_issuers: vec!["https://idp.rume.test".into()],
+            expected_audiences: vec!["rume-api".into()],
+            ..Default::default()
+        };
+
+        let verifier = JwtVerifier::from_jwks_fetcher(
+            SharedFetcher(Arc::clone(&fetcher)),
+            cfg,
+            Duration::from_secs(300),
+            Duration::from_secs(30),
         )
-        .layer(AuthLayer::required().scheme(scheme));
+        .expect("construct JwtVerifier from JWKS fetcher");
 
-    let app = TestApp::new(router);
+        let scheme = BearerTokenScheme::from_jwt_verifier(verifier, JwtClaimsMapper::default());
+        let router = rume::routing::Router::new()
+            .route(
+                "/me",
+                get(|Authenticated(user): Authenticated<AuthUser>| async move {
+                    Json(serde_json::json!({
+                        "id": user.id,
+                        "tenant_id": user.tenant_id,
+                        "roles": user.roles,
+                    }))
+                }),
+            )
+            .layer(AuthLayer::required().scheme(scheme));
 
-    let claims = serde_json::json!({
-        "sub": "user-jwt-1",
-        "iss": "https://idp.rume.test",
-        "aud": "rume-api",
-        "exp": now + 600,
-        "tenant_id": "tenant-alpha",
-        "roles": ["admin"],
-    });
+        let app = TestApp::new(router);
 
-    // 1. Token signed with kid-1 succeeds and triggers initial JWKS fetch.
-    let tok1 = sign_rs256_jwt(&key1, "kid-1", &claims);
-    let req1 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok1}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp1 = app.request(req1).await;
-    assert_eq!(resp1.status(), StatusCode::OK);
-    let body1: serde_json::Value = serde_json::from_str(&TestApp::body_text(resp1).await).unwrap();
-    assert_eq!(body1["id"], "user-jwt-1");
-    assert_eq!(body1["tenant_id"], "tenant-alpha");
-    assert_eq!(body1["roles"][0], "admin");
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        let claims = serde_json::json!({
+            "sub": "user-jwt-1",
+            "iss": "https://idp.rume.test",
+            "aud": "rume-api",
+            "exp": now + 600,
+            "tenant_id": "tenant-alpha",
+            "roles": ["admin"],
+        });
 
-    // 2. Advance past min_refresh_interval (30s) and send token with rotated kid-2.
-    tokio::time::advance(Duration::from_secs(31)).await;
-    let tok2 = sign_rs256_jwt(&key2, "kid-2", &claims);
-    let req2 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok2}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp2 = app.request(req2).await;
-    assert_eq!(resp2.status(), StatusCode::OK);
-    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // 1. Token signed with kid-1 succeeds and triggers initial JWKS fetch.
+        let tok1 = sign_rs256_jwt(&key1, "kid-1", &claims);
+        let req1 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok1}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = app.request(req1).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1: serde_json::Value =
+            serde_json::from_str(&TestApp::body_text(resp1).await).unwrap();
+        assert_eq!(body1["id"], "user-jwt-1");
+        assert_eq!(body1["tenant_id"], "tenant-alpha");
+        assert_eq!(body1["roles"][0], "admin");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 
-    // 3. Unknown kid -> 401 Unauthorized.
-    let tok_unknown = sign_rs256_jwt(&key2, "kid-unknown", &claims);
-    let req3 = Request::builder()
-        .uri("/me")
-        .header(AUTHORIZATION, format!("Bearer {tok_unknown}"))
-        .body(Body::empty())
-        .unwrap();
-    let resp3 = app.request(req3).await;
-    assert_eq!(resp3.status(), StatusCode::UNAUTHORIZED);
+        // 2. Advance past min_refresh_interval (30s) and send token with rotated kid-2.
+        clock.advance(Duration::from_secs(31));
+        let tok2 = sign_rs256_jwt(&key2, "kid-2", &claims);
+        let req2 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok2}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = app.request(req2).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
+        // 3. Unknown kid -> 401 Unauthorized.
+        let tok_unknown = sign_rs256_jwt(&key2, "kid-unknown", &claims);
+        let req3 = Request::builder()
+            .uri("/me")
+            .header(AUTHORIZATION, format!("Bearer {tok_unknown}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp3 = app.request(req3).await;
+        assert_eq!(resp3.status(), StatusCode::UNAUTHORIZED);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -608,127 +619,4 @@ async fn e2e_path_prefix_and_cached_db_tenant_resolution_with_membership_isolati
         .unwrap();
     let resp_unknown = app.request(req_unknown).await;
     assert_eq!(resp_unknown.status(), StatusCode::NOT_FOUND);
-}
-
-#[cfg(feature = "saml")]
-#[tokio::test]
-async fn e2e_saml_xmldsig_rsa_sha256_and_async_replay_protection() {
-    use rume::enterprise::{
-        InMemorySamlReplayCache, SamlError, SamlParser, SamlValidationConfig,
-        SyncReplayCacheAdapter, XmlDsigSamlVerifier,
-    };
-
-    let dir = tempfile::tempdir().expect("create temp dir for openssl keys");
-    let key_path = dir.path().join("idp.key.pem");
-    let cert_path = dir.path().join("idp.cert.pem");
-    let status = std::process::Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-subj",
-            "/CN=idp.rume.test",
-            "-days",
-            "30",
-            "-keyout",
-        ])
-        .arg(&key_path)
-        .arg("-out")
-        .arg(&cert_path)
-        .output()
-        .expect("run openssl to generate RSA keypair");
-    assert!(
-        status.status.success(),
-        "openssl failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let key_pem = std::fs::read_to_string(&key_path).expect("read key pem");
-    let cert_pem = std::fs::read_to_string(&cert_path).expect("read cert pem");
-    let cert_b64: String = cert_pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect();
-
-    let assertion_id = "_e2e_saml_assert_1";
-    let template = format!(
-        r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_e2e" Version="2.0" IssueInstant="1970-01-01T00:05:00Z" Destination="https://sp.rume.test/acs" InResponseTo="_req_e2e">
-  <saml:Issuer>https://idp.rume.test</saml:Issuer>
-  <saml:Assertion ID="{assertion_id}" Version="2.0" IssueInstant="1970-01-01T00:05:00Z">
-    <saml:Issuer>https://idp.rume.test</saml:Issuer>
-    <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
-      <ds:SignedInfo>
-        <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
-        <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-        <ds:Reference URI="#{assertion_id}">
-          <ds:Transforms>
-            <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
-            <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
-          </ds:Transforms>
-          <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
-          <ds:DigestValue/>
-        </ds:Reference>
-      </ds:SignedInfo>
-      <ds:SignatureValue/>
-      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>
-    </ds:Signature>
-    <saml:Subject>
-      <saml:NameID>alice@rume.test</saml:NameID>
-      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-        <saml:SubjectConfirmationData NotOnOrAfter="1970-01-01T00:16:40Z" Recipient="https://sp.rume.test/acs" InResponseTo="_req_e2e"/>
-      </saml:SubjectConfirmation>
-    </saml:Subject>
-    <saml:Conditions NotBefore="1970-01-01T00:01:40Z" NotOnOrAfter="1970-01-01T00:16:40Z">
-      <saml:AudienceRestriction>
-        <saml:Audience>https://sp.rume.test</saml:Audience>
-      </saml:AudienceRestriction>
-    </saml:Conditions>
-    <saml:AuthnStatement AuthnInstant="1970-01-01T00:05:00Z">
-      <saml:AuthnContext>
-        <saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef>
-      </saml:AuthnContext>
-    </saml:AuthnStatement>
-  </saml:Assertion>
-</samlp:Response>"##
-    );
-
-    let key = bergshamra::keys::loader::load_pem_auto(key_pem.as_bytes(), None)
-        .expect("load signing key");
-    let mut km = bergshamra::KeysManager::new();
-    km.add_key(key);
-    let dsig_ctx = bergshamra::DsigContext::new_permissive(km);
-    let signed_xml = bergshamra::sign(&dsig_ctx, &template).expect("sign SAML response");
-
-    let verifier =
-        XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("build XmlDsigSamlVerifier");
-    let assertion = SamlParser::parse_signed(&signed_xml, &verifier).expect("verify signed SAML");
-    assert!(assertion.is_signature_verified());
-    assert_eq!(assertion.subject, "alice@rume.test");
-
-    let cfg = SamlValidationConfig {
-        expected_audience: Some("https://sp.rume.test"),
-        expected_issuer: Some("https://idp.rume.test"),
-        expected_destination: Some("https://sp.rume.test/acs"),
-        expected_recipient: Some("https://sp.rume.test/acs"),
-        expected_in_response_to: Some("_req_e2e"),
-        clock_skew_secs: 10,
-        ..Default::default()
-    };
-    let async_cache =
-        SyncReplayCacheAdapter::new(Arc::new(InMemorySamlReplayCache::with_max_clock_skew(30)));
-
-    // First validation succeeds.
-    SamlParser::validate_browser_sso_async(&assertion, 500, &cfg, &async_cache)
-        .await
-        .expect("first SAML browser SSO validation succeeds");
-
-    // Second validation with same assertion ID is rejected as replay.
-    let replay_err = SamlParser::validate_browser_sso_async(&assertion, 501, &cfg, &async_cache)
-        .await
-        .expect_err("replay must be rejected");
-    assert!(
-        matches!(replay_err, SamlError::AssertionReplayed(ref id) if id == assertion_id),
-        "expected AssertionReplayed, got {replay_err:?}"
-    );
 }

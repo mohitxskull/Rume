@@ -1,14 +1,12 @@
 //! Outbound webhook dispatcher, HTTP transport, and Outbox/JobQueue integrations.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
-use rume_foundation::ssrf::{is_forbidden_ip, validate_host};
+use rume_foundation::ssrf::{SsrfSafeDnsResolver, validate_host};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::signer::sign_webhook_payload;
 use super::store::{WebhookDeliveryRecord, WebhookDeliveryStatus, WebhookDeliveryStore};
@@ -48,36 +46,22 @@ fn validate_webhook_url(
     Ok(parsed)
 }
 
+/// `reqwest` glue around the shared [`SsrfSafeDnsResolver`].
+///
+/// Why: the resolver logic lives once in `rume-foundation::ssrf`; this local
+/// newtype exists only because `reqwest::dns::Resolve` is a foreign trait and
+/// the orphan rule requires a type local to this crate.
 #[derive(Debug)]
-struct SsrfSafeDnsResolver;
+struct ReqwestSsrfResolver;
 
-impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+impl reqwest::dns::Resolve for ReqwestSsrfResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs = SsrfSafeDnsResolver
+                .resolve(&host)
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("DNS resolution returned no addresses for '{host}'"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "SSRF protection blocked resolved private/internal IP {} for '{host}'",
-                            addr.ip()
-                        ),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(iter)
         })
@@ -94,7 +78,7 @@ fn build_webhook_client(
         .connect_timeout(connect_timeout)
         .timeout(timeout);
     if !allow_private_networks {
-        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        builder = builder.dns_resolver(Arc::new(ReqwestSsrfResolver));
     }
     builder
         .build()
@@ -104,7 +88,7 @@ fn build_webhook_client(
 /// Hardened builder for [`ReqwestWebhookTransport`].
 ///
 /// Why: exposing an arbitrary `with_client(reqwest::Client)` would allow callers to bypass
-/// `SsrfSafeDnsResolver` and `Policy::none()`. This builder lets callers tune timeouts and
+/// the SSRF DNS resolver and `Policy::none()`. This builder lets callers tune timeouts and
 /// private-network opt-in while always attaching the hardened redirect and DNS policies.
 #[derive(Debug, Clone)]
 pub struct ReqwestWebhookTransportBuilder {
@@ -344,7 +328,7 @@ impl WebhookDispatcher {
                             + chrono::Duration::from_std(DEFAULT_WEBHOOK_CLAIM_LEASE)
                                 .unwrap_or_default();
                         let mut record = WebhookDeliveryRecord {
-                            id: Uuid::new_v4().to_string(),
+                            id: rume_foundation::id::uuid_v4().to_string(),
                             endpoint_id: endpoint.id.clone(),
                             event_type,
                             payload: payload_str,
@@ -892,8 +876,9 @@ mod tests {
                     .await
                     .expect("sqlite memory"),
             );
-            let sql_store = SqlWebhookDeliveryStore::new(backend);
-            sql_store.ensure_schema().await.expect("ensure_schema");
+            let sql_store = SqlWebhookDeliveryStore::from_migrated(backend)
+                .await
+                .expect("ensure_schema");
             assert_stale_worker_fenced_while_reclaimer_in_flight(&sql_store).await;
         }
     }

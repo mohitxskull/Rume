@@ -8,6 +8,8 @@ pub mod coordination;
 #[cfg(feature = "model")]
 pub mod model;
 pub mod persistence;
+#[cfg(feature = "redis")]
+pub mod redis;
 pub mod sql;
 pub mod storage;
 

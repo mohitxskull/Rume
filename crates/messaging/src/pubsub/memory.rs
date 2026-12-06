@@ -72,7 +72,10 @@ impl PubSubSubscription for InMemorySubscription {
             match self.rx.recv().await {
                 Ok(msg) => Ok(Some(msg)),
                 Err(broadcast::error::RecvError::Closed) => Ok(None),
-                Err(broadcast::error::RecvError::Lagged(skipped)) => Err(PubSubError::Closed(
+                // Why: lagging is not a closed connection; the receiver stays
+                // valid for the next message. Reporting `Closed` made the
+                // distributed bridge shut down for good on one slow consumer.
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Err(PubSubError::Transport(
                     format!("in-memory subscription lagged by {skipped} messages"),
                 )),
             }
@@ -157,5 +160,36 @@ mod tests {
             no_cross.is_err(),
             "sub_a1 must not receive messages from another topic"
         );
+    }
+
+    #[tokio::test]
+    async fn lagging_is_a_retryable_transport_error_not_a_closure() {
+        let pubsub = InMemoryPubSub::with_capacity(1);
+        let mut sub = pubsub.subscribe("orders.created").await.unwrap();
+
+        // Overflow the one-slot buffer before the subscriber reads anything.
+        for i in 0..3 {
+            pubsub
+                .publish("orders.created", format!("order-{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let err = sub
+            .recv()
+            .await
+            .expect_err("a lagged receiver must report an error");
+        assert!(
+            matches!(err, PubSubError::Transport(_)),
+            "lagging must be retryable (Transport), got {err:?}"
+        );
+
+        // The subscription is still usable: it resumes at the newest message.
+        let msg = sub
+            .recv()
+            .await
+            .expect("receiver must stay valid after lagging")
+            .expect("newest message");
+        assert_eq!(msg.payload, b"order-2");
     }
 }

@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rume::jobs::{
-    HeartbeatRegistry, IdempotencyStatus, IdempotencyStore, JobQueue, PostgresJobQueue,
-    RedisHeartbeatRegistry, RedisIdempotencyStore,
+    HeartbeatRegistry, JobQueue, PostgresJobQueue, RedisHeartbeatRegistry, RedisIdempotencyStore,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::redis::Redis;
@@ -15,11 +14,11 @@ use crate::common;
 
 async fn start_redis_pool() -> (
     &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    deadpool_redis::Pool,
+    rume::redis::RedisPool,
 ) {
     let node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
-    (node, pool)
+    (node, rume::redis::RedisPool::new(pool))
 }
 
 async fn start_postgres_queue() -> (
@@ -33,142 +32,12 @@ async fn start_postgres_queue() -> (
         .connect(&config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(PostgresJobQueue::new(pool));
-    queue.init_schema().await.expect("schema");
+    let queue = Arc::new(
+        PostgresJobQueue::connect_and_migrate(pool)
+            .await
+            .expect("schema"),
+    );
     (node, queue)
-}
-
-#[tokio::test]
-async fn idempotency_store_lifecycle() {
-    let (_node, pool) = start_redis_pool().await;
-    let store = RedisIdempotencyStore::new(pool);
-
-    // 1. Initial attempt: New
-    let status = store
-        .try_acquire("req_order_123", Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status, IdempotencyStatus::New);
-
-    // 2. Second attempt while in progress: InProgress
-    let status2 = store
-        .try_acquire("req_order_123", Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status2, IdempotencyStatus::InProgress);
-
-    // 3. Complete execution
-    store
-        .complete("req_order_123", Some(b"order_created".to_vec()))
-        .await
-        .unwrap();
-
-    // 4. Third attempt after completion: Completed with saved result
-    let status3 = store
-        .try_acquire("req_order_123", Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(
-        status3,
-        IdempotencyStatus::Completed(Some(b"order_created".to_vec()))
-    );
-
-    // 5. Another key can be released
-    let status_other = store
-        .try_acquire("req_fail_456", Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status_other, IdempotencyStatus::New);
-
-    store.release("req_fail_456").await.unwrap();
-
-    let status_retry = store
-        .try_acquire("req_fail_456", Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status_retry, IdempotencyStatus::New);
-}
-
-#[tokio::test]
-async fn idempotency_store_extend_lock_token_validation() {
-    let (_node, pool) = start_redis_pool().await;
-    let store = RedisIdempotencyStore::new(pool);
-
-    let key = format!("req_ext_{}", uuid::Uuid::new_v4());
-    let token_a = "token-owner-a";
-    let token_b = "token-imposter-b";
-
-    // 1. Acquire with token A
-    let status = store
-        .try_acquire_with_token(&key, token_a, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(status, IdempotencyStatus::New);
-
-    // 2. Imposter cannot extend lock
-    let err_b = store
-        .extend_lock_with_token(&key, token_b, Duration::from_secs(10))
-        .await;
-    assert!(
-        err_b.is_err(),
-        "extending lock with mismatched token must fail"
-    );
-
-    // 3. Genuine owner can extend lock
-    store
-        .extend_lock_with_token(&key, token_a, Duration::from_secs(10))
-        .await
-        .expect("genuine owner must be able to extend lock");
-
-    // 4. Complete with token A
-    store
-        .complete_with_token(&key, token_a, Some(b"done".to_vec()))
-        .await
-        .expect("complete with token A");
-
-    // 5. Extending completed lock must fail
-    let err_completed = store
-        .extend_lock_with_token(&key, token_a, Duration::from_secs(10))
-        .await;
-    assert!(
-        err_completed.is_err(),
-        "extending completed idempotency key must fail"
-    );
-}
-
-#[tokio::test]
-async fn worker_heartbeat_tracking_and_reaping() {
-    let (_node, pool) = start_redis_pool().await;
-    let tracker = RedisHeartbeatRegistry::new(pool)
-        .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4()));
-
-    // Worker 1 alive with 100ms TTL
-    tracker
-        .record_heartbeat("worker_1", Duration::from_millis(100))
-        .await
-        .unwrap();
-
-    // Worker 2 alive with 2000ms TTL
-    tracker
-        .record_heartbeat("worker_2", Duration::from_secs(2))
-        .await
-        .unwrap();
-
-    assert!(tracker.is_alive("worker_1").await.unwrap());
-    assert!(tracker.is_alive("worker_2").await.unwrap());
-
-    // Sleep past Worker 1 TTL
-    sleep(Duration::from_millis(150)).await;
-
-    assert!(!tracker.is_alive("worker_1").await.unwrap());
-    assert!(tracker.is_alive("worker_2").await.unwrap());
-
-    // Reap dead workers
-    let dead = tracker.reap_dead_workers().await.unwrap();
-    assert_eq!(dead, vec!["worker_1"]);
-
-    // Worker 2 is still active
-    assert!(tracker.is_alive("worker_2").await.unwrap());
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -224,7 +93,7 @@ async fn test_worker_idempotency_deduplication() {
     let worker =
         rume::jobs::JobWorker::new(std::sync::Arc::clone(&queue), std::sync::Arc::new(registry))
             .with_idempotency_store(idempotency_store);
-    worker.start();
+    let mut worker_handle = worker.start();
 
     // Enqueue job with same idempotency key twice
     queue
@@ -261,7 +130,7 @@ async fn test_worker_idempotency_deduplication() {
         1
     );
 
-    let _ = worker.drain(Duration::from_millis(100)).await;
+    let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
 }
 
 #[tokio::test]
@@ -269,8 +138,10 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     let (_pg_node, queue) = start_postgres_queue().await;
     let (_redis_node, redis_pool) = start_redis_pool().await;
     let heartbeats: Arc<dyn HeartbeatRegistry> = Arc::new(
-        RedisHeartbeatRegistry::new(redis_pool)
-            .with_set_key(format!("test:heartbeats:{}", uuid::Uuid::new_v4())),
+        RedisHeartbeatRegistry::new(redis_pool).with_namespace(
+            rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
+                .expect("valid heartbeat namespace"),
+        ),
     );
     let mut registry = rume::jobs::JobRegistry::new();
     let executed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -303,8 +174,13 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     );
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    // Wait for crashed-worker-99 heartbeat to expire
-    sleep(Duration::from_millis(60)).await;
+    // Wait for crashed-worker-99's 50ms heartbeat TTL to expire by polling.
+    let heartbeats_ref = &heartbeats;
+    let expired = common::containers::wait_until(Duration::from_secs(2), move || async move {
+        !heartbeats_ref.is_alive("crashed-worker-99").await.unwrap()
+    })
+    .await;
+    assert!(expired, "crashed worker heartbeat must expire");
     assert!(!heartbeats.is_alive("crashed-worker-99").await.unwrap());
 
     // Worker 1 starts with heartbeat and abandoned recovery
@@ -316,7 +192,7 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
             Duration::from_millis(100),
         )
         .with_abandoned_recovery(Duration::from_millis(100));
-    worker1.start();
+    let mut worker1_handle = worker1.start();
 
     // Verify worker 1 registered heartbeat
     let mut alive = false;
@@ -341,5 +217,7 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
     assert_eq!(queue.dead_letter_count().await.unwrap(), 0);
 
-    let _ = worker1.drain(Duration::from_millis(200)).await;
+    let _ = worker1_handle
+        .try_shutdown(Duration::from_millis(200))
+        .await;
 }

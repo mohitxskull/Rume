@@ -3,24 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
-use rume_data::sql;
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore};
-
-fn select_sql(
-    dialect: &str,
-    pg: &'static str,
-    mysql: &'static str,
-    sqlite: &'static str,
-) -> &'static str {
-    match dialect {
-        "postgres" => pg,
-        "mysql" => mysql,
-        _ => sqlite,
-    }
-}
 
 fn current_epoch_secs() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
@@ -84,8 +71,7 @@ impl<B: DatabaseBackend> SqlSessionStore<B> {
 
     /// Deletes all expired sessions as of `now_epoch_sec`, returning the number removed.
     pub async fn prune_expired(&self, now_epoch_sec: u64) -> Result<u64, AuthError> {
-        let stmt = select_sql(
-            self.backend.dialect(),
+        let stmt = self.backend.dialect().select(
             sql::PG_AUTH_SESSION_PRUNE_EXPIRED,
             sql::MYSQL_AUTH_SESSION_PRUNE_EXPIRED,
             sql::SQLITE_AUTH_SESSION_PRUNE_EXPIRED,
@@ -101,8 +87,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
         let id = id.to_owned();
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_SESSION_LOAD,
                 sql::MYSQL_AUTH_SESSION_LOAD,
                 sql::SQLITE_AUTH_SESSION_LOAD,
@@ -126,8 +111,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
         Box::pin(async move {
             let params = upsert_params(&session, current_epoch_secs())?;
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_SESSION_UPSERT,
                 sql::MYSQL_AUTH_SESSION_UPSERT,
                 sql::SQLITE_AUTH_SESSION_UPSERT,
@@ -143,8 +127,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn destroy(&self, id: &str) -> BoxFuture<'_, Result<(), AuthError>> {
         let id = id.to_owned();
         Box::pin(async move {
-            let stmt = select_sql(
-                self.backend.dialect(),
+            let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_SESSION_DELETE,
                 sql::MYSQL_AUTH_SESSION_DELETE,
                 sql::SQLITE_AUTH_SESSION_DELETE,
@@ -167,8 +150,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let load_stmt = select_sql(
-                dialect,
+            let load_stmt = dialect.select(
                 sql::PG_AUTH_SESSION_LOAD,
                 sql::MYSQL_AUTH_SESSION_LOAD,
                 sql::SQLITE_AUTH_SESSION_LOAD,
@@ -188,8 +170,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 return Err(AuthError::InvalidCredentials("session expired".into()));
             }
 
-            let delete_stmt = select_sql(
-                dialect,
+            let delete_stmt = dialect.select(
                 sql::PG_AUTH_SESSION_DELETE,
                 sql::MYSQL_AUTH_SESSION_DELETE,
                 sql::SQLITE_AUTH_SESSION_DELETE,
@@ -206,12 +187,11 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             }
 
             let new_session = Session {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: rume_foundation::id::uuid_v4().to_string(),
                 ..old_session
             };
             let params = upsert_params(&new_session, current_epoch_secs())?;
-            let upsert_stmt = select_sql(
-                dialect,
+            let upsert_stmt = dialect.select(
                 sql::PG_AUTH_SESSION_UPSERT,
                 sql::MYSQL_AUTH_SESSION_UPSERT,
                 sql::SQLITE_AUTH_SESSION_UPSERT,
@@ -239,7 +219,10 @@ mod tests {
 
     async fn setup_sqlite() -> Arc<SqliteBackend> {
         let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
-        let migrator = Migrator::new().with_rume_auth("sqlite");
+        let migrator =
+            Migrator::new().add_migrations(rume_data::persistence::migration::auth_migrations(
+                rume_data::persistence::SqlDialect::Sqlite,
+            ));
         migrator.run_pending(backend.as_ref()).await.unwrap();
         backend
     }

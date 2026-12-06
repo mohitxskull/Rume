@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly advisory gates: Tier 1 mutation testing (`mutants`) and the Tier 2
+    # feature-powerset check (`feature-powerset`) below. Runs after the Sunday
+    # fuzz job in .github/workflows/fuzz.yml.
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -103,46 +109,60 @@ jobs:
         # combinations (Postgres, MySQL, SQLite, Redis) to verify feature-flag isolation and prevent
         # accidental implicit feature coupling.
         include:
-          - package: rume
+          - args: "-p rume"
             name: "rume (all features: postgres, mysql, sqlite, redis)"
             features: "--all-features"
-          - package: rume
+          - args: "-p rume"
             name: "rume (sqlite isolated)"
             features: "--no-default-features --features sqlite,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (postgres isolated)"
             features: "--no-default-features --features postgres,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (mysql isolated)"
             features: "--no-default-features --features mysql,testing"
-          - package: rume
+          - args: "-p rume"
             name: "rume (redis isolated)"
             features: "--no-default-features --features redis,testing"
-          - package: rume-cli
+          - args: "-p rume-cli"
             name: "rume-cli"
             features: ""
-          - package: rume-macros
+          - args: "-p rume-macros"
             name: "rume-macros"
             features: ""
             # trybuild snapshots are compiler-version specific; keep this job
             # on the toolchain the .stderr files were generated with.
             toolchain: "1.99.1"
-          - package: workbench-simple-api
+          - args: "-p workbench-simple-api"
             name: "workbench-simple-api"
             features: ""
-          - package: workbench-modular-monolith
+          - args: "-p workbench-modular-monolith"
             name: "workbench-modular-monolith"
             features: ""
-          - package: workbench
+          - args: "-p workbench"
             name: "workbench (multi-instance cluster tests)"
             features: ""
-          - package: "rume-foundation -p rume-observability -p rume-data -p rume-messaging -p rume-security -p rume-http -p rume-enterprise -p rume-app -p rume-testing -p rume-grpc -p rume-graphql"
-            name: "workspace crates (unit tests, all features)"
+            # Compose qualification has its own job; skip it here.
+            profile: "workbench"
+          # Everything without a dedicated entry above. Expressed as the
+          # workspace minus those packages so a newly added crate is tested
+          # automatically instead of silently drifting out of the matrix.
+          - args: "--workspace --exclude rume --exclude rume-cli --exclude rume-macros --exclude rume-crash --exclude xtask --exclude workbench --exclude workbench-simple-api --exclude workbench-modular-monolith"
+            name: "workspace crates (all features, all targets)"
             features: "--all-features"
-            targets: "--lib"
-          - package: "rume-crash -p xtask"
+          - args: "-p rume-crash -p xtask"
             name: "rume-crash & xtask"
             features: ""
+          # The container-backed suites run serially in their own profile:
+          # nextest executes each test in a separate process, so the shared
+          # `OnceCell` containers are re-created per test and must not compete
+          # for Docker/host resources. All backends are covered here, so the
+          # feature-isolated entries above can skip the containers target.
+          - args: "-p rume"
+            name: "rume containers (serialized, all backends)"
+            features: "--all-features"
+            targets: "--test containers"
+            profile: "containers"
     services:
       postgres:
         image: postgres:16-alpine
@@ -184,10 +204,15 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain || 'stable' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: nextest
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Build and test ${{ matrix.name }}
-        run: cargo test -p ${{ matrix.package }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }}
+      - name: Run ${{ matrix.name }}
+        # `cargo test` treats a target with no tests as success; nextest defaults
+        # to failing in that case, so keep the old behavior but surface a warning.
+        run: cargo nextest run ${{ matrix.args }} ${{ matrix.features }} ${{ matrix.targets || '--all-targets' }} --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/workbench
           REDIS_URL: redis://localhost:6379
@@ -240,6 +265,89 @@ jobs:
       - name: Tear down Docker Compose stack
         if: always()
         run: docker compose -f workbench/multi-instance/docker-compose.yml down --volumes --remove-orphans || true
+
+  mutants:
+    name: mutants (${{ matrix.package }})
+    # Mutation testing is slow and advisory: run it on the weekly schedule or
+    # on demand, never on pull requests, and keep it out of the ci-gate below.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tier 1 crates: the surviving-mutation concerns from the audit were
+          # concentrated in security and data.
+          - package: rume-security
+            features: sqlite
+          - package: rume-data
+            features: sqlite,model
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-mutants
+      - name: Mutate ${{ matrix.package }}
+        # --in-place avoids copying the workspace for every mutant; the CI tree
+        # is disposable. The feature set keeps this run to the SQLite backend
+        # (plus the typed model layer for rume-data).
+        run: cargo mutants -p ${{ matrix.package }} --features ${{ matrix.features }} --in-place
+      - name: Upload mutants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mutants-${{ matrix.package }}
+          path: mutants.out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  feature-powerset:
+    name: feature powerset (cargo-hack)
+    # Tier 2: compile every feature *pair* (depth 2) of the core facade to catch
+    # undeclared feature coupling (a module gated on A that silently needs B).
+    # A full powerset across 20+ crates and 30+ features is very slow, so this
+    # is advisory: scheduled/on-demand only, never on pull requests, and kept
+    # out of the ci-gate `needs` below.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-hack
+      - name: Check every feature pair of the rume facade
+        # Scope: `-p rume` only. The facade re-exports every workspace crate, so
+        # checking the leaf crates separately would repeat the same compilations
+        # for no extra coverage. Library targets only (no --all-targets): the
+        # `test` matrix already compiles tests/benches across backends, and
+        # multiplying targets by every feature pair would blow the time budget.
+        #
+        # --no-default-features: otherwise `default = ["sqlite"]` is baked into
+        # every combination and the empty set is never checked.
+        #
+        # Excluded features are container/network backends (postgres, mysql,
+        # redis, nats, rabbitmq, s3) and heavy optional integrations (grpc,
+        # graphql, workflow, enterprise, saml, scim, acme). Their isolated and
+        # all-features builds are already covered by the `test` matrix; they
+        # mostly forward to dependency features, and including them would
+        # multiply this run's cost by an order of magnitude. The remaining
+        # composition features (sqlite, model, otel, testing, http-client,
+        # dns-srv, tls, static-embed, mailer, schemars, views, ui) are exactly
+        # where cross-feature coupling tends to hide.
+        run: >
+          cargo hack check -p rume
+          --feature-powerset --depth 2 --no-default-features
+          --exclude-features postgres,mysql,redis,nats,rabbitmq,s3,grpc,graphql,workflow,enterprise,saml,scim,acme
 
   ci-gate:
     name: ci-gate

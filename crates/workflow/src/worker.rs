@@ -30,6 +30,13 @@ pub struct AdvanceJob {
     pub run_id: RunId,
     /// Workflow name, used to select the registered handler.
     pub workflow: String,
+    /// Owning tenant, when the run lives in a tenant namespace.
+    ///
+    /// The worker advances the run under this scope; `None` is the
+    /// single-tenant/default namespace. Defaulted on deserialization so jobs
+    /// queued before the field existed stay valid.
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 impl AdvanceJob {
@@ -38,7 +45,15 @@ impl AdvanceJob {
         Self {
             run_id,
             workflow: workflow.into(),
+            tenant: None,
         }
+    }
+
+    /// Advances the run under `tenant` scope.
+    #[must_use]
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
     }
 }
 
@@ -111,19 +126,29 @@ trait ErasedWorkflow<S: Store>: Send + Sync {
     fn advance<'a>(
         &'a self,
         engine: &'a Engine<S>,
+        tenant: Option<&'a str>,
         id: &'a RunId,
     ) -> BoxFuture<'a, Result<AdvanceOutcome, Error>>;
 }
 
 struct TypedWorkflow<W>(PhantomData<W>);
 
-impl<W: crate::workflow::Workflow, S: Store> ErasedWorkflow<S> for TypedWorkflow<W> {
+impl<W: crate::workflow::Workflow, S: Store + Clone> ErasedWorkflow<S> for TypedWorkflow<W> {
     fn advance<'a>(
         &'a self,
         engine: &'a Engine<S>,
+        tenant: Option<&'a str>,
         id: &'a RunId,
     ) -> BoxFuture<'a, Result<AdvanceOutcome, Error>> {
-        Box::pin(async move { engine.advance::<W>(id).await.map(Into::into) })
+        Box::pin(async move {
+            match tenant {
+                Some(tenant) => engine
+                    .advance_for_tenant::<W>(tenant, id)
+                    .await
+                    .map(Into::into),
+                None => engine.advance::<W>(id).await.map(Into::into),
+            }
+        })
     }
 }
 
@@ -140,7 +165,7 @@ impl<S: Store> Default for WorkflowRegistry<S> {
     }
 }
 
-impl<S: Store> WorkflowRegistry<S> {
+impl<S: Store + Clone> WorkflowRegistry<S> {
     /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
@@ -163,15 +188,16 @@ impl<S: Store> WorkflowRegistry<S> {
         self.handlers.keys().copied().collect()
     }
 
-    /// Advances `id` using the handler registered for `name`.
+    /// Advances `id` using the handler registered for `name`, under `tenant`.
     pub fn advance<'a>(
         &'a self,
         engine: &'a Engine<S>,
+        tenant: Option<&'a str>,
         name: &str,
         id: &'a RunId,
     ) -> BoxFuture<'a, Result<AdvanceOutcome, Error>> {
         match self.handlers.get(name) {
-            Some(handler) => handler.advance(engine, id),
+            Some(handler) => handler.advance(engine, tenant, id),
             None => {
                 let name = name.to_string();
                 Box::pin(async move { Err(Error::Failed(format!("unknown workflow '{name}'"))) })
@@ -187,7 +213,7 @@ pub struct WorkflowWorker<S: Store> {
     scheduler: Arc<dyn WorkflowScheduler>,
 }
 
-impl<S: Store> WorkflowWorker<S> {
+impl<S: Store + Clone> WorkflowWorker<S> {
     /// Creates a worker.
     pub fn new(
         engine: Arc<Engine<S>>,
@@ -202,7 +228,7 @@ impl<S: Store> WorkflowWorker<S> {
     }
 }
 
-impl<S: Store> JobHandler<AdvanceJob> for WorkflowWorker<S> {
+impl<S: Store + Clone> JobHandler<AdvanceJob> for WorkflowWorker<S> {
     fn handle<'a>(
         &'a self,
         _ctx: &'a JobContext,
@@ -218,7 +244,12 @@ impl<S: Store> JobHandler<AdvanceJob> for WorkflowWorker<S> {
 
             match self
                 .registry
-                .advance(&self.engine, &job.workflow, &job.run_id)
+                .advance(
+                    &self.engine,
+                    job.tenant.as_deref(),
+                    &job.workflow,
+                    &job.run_id,
+                )
                 .await
             {
                 Ok(AdvanceOutcome::Suspended {
@@ -323,6 +354,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tenant_job_advances_the_tenant_run_and_keeps_the_scope() {
+        let scheduler = Arc::new(RecordingScheduler::default());
+        let (worker, engine) = worker(Arc::clone(&scheduler));
+        let id = engine
+            .start_for_tenant("acme", &Sleeper)
+            .await
+            .expect("start");
+
+        // Why: the unscoped job must not see a tenant-owned run.
+        let err = worker
+            .handle(&ctx(), AdvanceJob::new(id.clone(), "sleeper"))
+            .await
+            .expect_err("unscoped job cannot advance a tenant run");
+        assert!(matches!(err, JobError::Retryable(_)));
+
+        worker
+            .handle(&ctx(), AdvanceJob::new(id, "sleeper").with_tenant("acme"))
+            .await
+            .expect("tenant advance");
+
+        let scheduled = scheduler.scheduled.lock().unwrap();
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(
+            scheduled[0].0.tenant.as_deref(),
+            Some("acme"),
+            "the follow-up advance must keep the tenant scope"
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_workflow_is_fatal() {
         let scheduler = Arc::new(RecordingScheduler::default());
         let (worker, _engine) = worker(scheduler);
@@ -356,13 +417,13 @@ mod tests {
 
         let id = engine.start(&Sleeper).await.expect("start");
         let outcome = registry
-            .advance(&engine, "sleeper", &id)
+            .advance(&engine, None, "sleeper", &id)
             .await
             .expect("advance");
         assert!(matches!(outcome, AdvanceOutcome::Suspended { .. }));
 
         let err = registry
-            .advance(&engine, "missing", &id)
+            .advance(&engine, None, "missing", &id)
             .await
             .expect_err("unknown");
         assert!(err.to_string().contains("unknown workflow"));

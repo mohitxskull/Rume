@@ -651,4 +651,393 @@ mod tests {
         assert!(op.get("operation_id").is_none());
         assert!(op.get("request_body").is_none());
     }
+
+    #[test]
+    fn openapi_schema_builders_serialize_camelcase_constraints() {
+        let schema = OpenApiSchema::object()
+            .with_required_property("id", OpenApiSchema::uuid())
+            .with_property(
+                "tags",
+                OpenApiSchema::array(OpenApiSchema::string().with_min_length(1)),
+            )
+            .with_range(2, 5)
+            .with_minimum(0)
+            .with_maximum(10)
+            .with_pattern("^x")
+            .with_format("custom");
+
+        let json = serde_json::to_value(&schema).unwrap();
+        assert_eq!(json["type"], "object");
+        assert_eq!(json["required"], serde_json::json!(["id"]));
+        assert_eq!(json["properties"]["id"]["format"], "uuid");
+        assert_eq!(json["properties"]["tags"]["items"]["minLength"], 1);
+        assert_eq!(json["minLength"], 2);
+        assert_eq!(json["maxLength"], 5);
+        assert_eq!(json["minimum"], 0);
+        assert_eq!(json["maximum"], 10);
+        assert_eq!(json["pattern"], "^x");
+        assert_eq!(json["format"], "custom");
+    }
+
+    #[test]
+    fn openapi_schema_constructors_cover_every_primitive() {
+        let cases = [
+            (OpenApiSchema::string(), "string"),
+            (OpenApiSchema::integer(), "integer"),
+            (OpenApiSchema::number(), "number"),
+            (OpenApiSchema::boolean(), "boolean"),
+            (OpenApiSchema::object(), "object"),
+            (OpenApiSchema::uuid(), "string"),
+            (OpenApiSchema::array(OpenApiSchema::number()), "array"),
+        ];
+        for (schema, expected_type) in cases {
+            assert_eq!(schema.r#type, expected_type);
+        }
+        assert_eq!(OpenApiSchema::integer().format.as_deref(), Some("int64"));
+        assert_eq!(OpenApiSchema::uuid().format.as_deref(), Some("uuid"));
+        assert_eq!(
+            OpenApiSchema::array(OpenApiSchema::boolean())
+                .items
+                .unwrap()
+                .r#type,
+            "boolean"
+        );
+    }
+
+    #[test]
+    fn openapi_spec_round_trips_and_omits_empty_optional_sections() {
+        let spec = OpenApiSpec {
+            openapi: "3.1.0".to_string(),
+            info: OpenApiInfo::new("Test", "1.0.0"),
+            paths: BTreeMap::new(),
+            components: None,
+        };
+        let json = spec.to_json_value();
+        assert_eq!(json["openapi"], "3.1.0");
+        assert!(json.get("components").is_none());
+        assert!(json["info"].get("description").is_none());
+
+        let rendered = spec.to_json_string().unwrap();
+        let parsed: OpenApiSpec = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed, spec);
+    }
+
+    #[test]
+    fn openapi_parameter_schemas_follow_declared_matchers_and_name_heuristics() {
+        use crate::routing::Matcher;
+
+        let mut reg = RouteRegistry::new();
+        reg.register(
+            RouteSpec::get("/things/:id/:uid/:slug/:uuidish/:countish/:other")
+                .where_param("id", Matcher::Number)
+                .where_param("uid", Matcher::Uuid)
+                .where_param("slug", Matcher::Slug)
+                .into_route_info(),
+        );
+        let spec = generate_openapi(&reg, OpenApiInfo::new("Test", "1.0.0"));
+        let path = &spec.paths["/things/{id}/{uid}/{slug}/{uuidish}/{countish}/{other}"];
+        let params: BTreeMap<_, _> = path
+            .get
+            .as_ref()
+            .unwrap()
+            .parameters
+            .iter()
+            .map(|p| (p.name.as_str(), &p.schema))
+            .collect();
+
+        assert_eq!(params["id"].r#type, "integer");
+        assert_eq!(params["id"].minimum, Some(0));
+        assert_eq!(params["uid"].format.as_deref(), Some("uuid"));
+        assert_eq!(params["slug"].min_length, Some(3));
+        assert!(params["slug"].pattern.is_some());
+        assert_eq!(params["uuidish"].format.as_deref(), Some("uuid"));
+        assert_eq!(params["countish"].r#type, "integer");
+        assert_eq!(params["other"].r#type, "string");
+    }
+
+    #[test]
+    fn openapi_generation_populates_every_http_method_on_a_shared_path() {
+        let mut reg = RouteRegistry::new();
+        reg.register(RouteSpec::get("/multi").into_route_info());
+        reg.register(RouteSpec::post("/multi").into_route_info());
+        reg.register(RouteSpec::put("/multi").into_route_info());
+        reg.register(RouteSpec::delete("/multi").into_route_info());
+        reg.register(RouteSpec::patch("/multi").into_route_info());
+
+        let spec = generate_openapi(&reg, OpenApiInfo::new("Test", "1.0.0"));
+        let item = &spec.paths["/multi"];
+        assert!(item.get.is_some());
+        assert!(item.post.is_some());
+        assert!(item.put.is_some());
+        assert!(item.delete.is_some());
+        assert!(item.patch.is_some());
+    }
+
+    #[test]
+    fn openapi_generation_emits_problem_details_and_security_components() {
+        let mut reg = RouteRegistry::new();
+        let without_routes = generate_openapi(&reg, OpenApiInfo::new("Test", "1.0.0"));
+        assert!(without_routes.paths.is_empty());
+
+        reg.register(
+            RouteSpec::get("/users/:id")
+                .with_request_schema(OpenApiSchema::string())
+                .into_route_info(),
+        );
+        let spec = generate_openapi(&reg, OpenApiInfo::new("Test", "1.0.0"));
+        let components = spec.components.as_ref().unwrap();
+        assert!(components.schemas.contains_key("ProblemDetails"));
+        assert_eq!(components.security_schemes.len(), 3);
+        for scheme in ["bearerAuth", "sessionCookie", "apiKeyAuth"] {
+            assert!(components.security_schemes.contains_key(scheme));
+        }
+
+        let op = spec.paths["/users/{id}"].get.as_ref().unwrap();
+        for status in ["200", "400", "422"] {
+            assert!(op.responses.contains_key(status));
+        }
+        assert!(op.request_body.is_some());
+    }
+
+    #[test]
+    fn openapi_generated_spec_matches_inline_snapshot() {
+        use crate::routing::Matcher;
+
+        let mut reg = RouteRegistry::new();
+        reg.register(
+            RouteSpec::get("/users/:id")
+                .r#as("users.show")
+                .where_param("id", Matcher::Uuid)
+                .into_route_info(),
+        );
+        let create_body = OpenApiSchema::object()
+            .with_required_property("name", OpenApiSchema::string().with_min_length(1))
+            .with_property("age", OpenApiSchema::integer().with_minimum(0));
+        reg.register(
+            RouteSpec::post("/users")
+                .r#as("users.create")
+                .with_request_schema(create_body)
+                .into_route_info(),
+        );
+
+        let spec = generate_openapi(&reg, OpenApiInfo::new("Test API", "1.0.0"));
+        insta::assert_json_snapshot!(spec, @r###"
+        {
+          "openapi": "3.1.0",
+          "info": {
+            "title": "Test API",
+            "version": "1.0.0"
+          },
+          "paths": {
+            "/users": {
+              "post": {
+                "operationId": "users.create",
+                "summary": "users.create",
+                "requestBody": {
+                  "content": {
+                    "application/json": {
+                      "schema": {
+                        "properties": {
+                          "age": {
+                            "format": "int64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "name": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ],
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "description": "Request payload",
+                  "required": true
+                },
+                "responses": {
+                  "200": {
+                    "description": "Successful response"
+                  },
+                  "400": {
+                    "description": "Bad Request (RFC 9457 Problem Details)"
+                  },
+                  "422": {
+                    "description": "Validation Failed (RFC 9457 Problem Details)"
+                  }
+                }
+              }
+            },
+            "/users/{id}": {
+              "get": {
+                "operationId": "users.show",
+                "summary": "users.show",
+                "parameters": [
+                  {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  }
+                ],
+                "responses": {
+                  "200": {
+                    "description": "Successful response"
+                  },
+                  "400": {
+                    "description": "Bad Request (RFC 9457 Problem Details)"
+                  },
+                  "422": {
+                    "description": "Validation Failed (RFC 9457 Problem Details)"
+                  }
+                }
+              }
+            }
+          },
+          "components": {
+            "schemas": {
+              "ProblemDetails": {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "instance": {
+                    "format": "uri-reference",
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "format": "uri",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "status"
+                ],
+                "type": "object"
+              }
+            },
+            "securitySchemes": {
+              "apiKeyAuth": {
+                "in": "header",
+                "name": "X-API-Key",
+                "type": "apiKey"
+              },
+              "bearerAuth": {
+                "bearerFormat": "JWT",
+                "scheme": "bearer",
+                "type": "http"
+              },
+              "sessionCookie": {
+                "in": "cookie",
+                "name": "rume_session",
+                "type": "apiKey"
+              }
+            }
+          }
+        }
+        "###);
+    }
+
+    #[test]
+    fn openapi_schema_builder_matrix_matches_inline_snapshot() {
+        let matrix = vec![
+            OpenApiSchema::string(),
+            OpenApiSchema::integer(),
+            OpenApiSchema::number(),
+            OpenApiSchema::boolean(),
+            OpenApiSchema::object(),
+            OpenApiSchema::uuid(),
+            OpenApiSchema::array(OpenApiSchema::number()),
+            OpenApiSchema::string().with_range(2, 5),
+            OpenApiSchema::integer().with_minimum(0).with_maximum(10),
+            OpenApiSchema::string()
+                .with_pattern("^x")
+                .with_format("custom"),
+            OpenApiSchema::object()
+                .with_required_property("id", OpenApiSchema::uuid())
+                .with_property(
+                    "tags",
+                    OpenApiSchema::array(OpenApiSchema::string().with_min_length(1)),
+                ),
+        ];
+
+        insta::assert_json_snapshot!(matrix, @r###"
+        [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer",
+            "format": "int64"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "object"
+          },
+          {
+            "type": "string",
+            "format": "uuid"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 5
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 10
+          },
+          {
+            "type": "string",
+            "format": "custom",
+            "pattern": "^x"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        ]
+        "###);
+    }
 }
