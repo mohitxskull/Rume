@@ -374,6 +374,13 @@ where
         // Why: config defaults and health-check registration mutate the context
         // that will be bound as state, so run the shared preflight against the
         // caller-provided context rather than the builder's original clone.
+        // Explicit bindings already made on the builder's context are merged in
+        // (caller entries win) instead of being silently discarded.
+        let mut ctx = ctx;
+        ctx.services
+            .merge_from(std::mem::take(&mut self.ctx.services));
+        ctx.health_checks
+            .merge(std::mem::take(&mut self.ctx.health_checks));
         self.ctx = ctx;
         let resolved = self.prepare_application(false)?;
         let ctx = self.ctx.clone();
@@ -710,9 +717,12 @@ where
         .iter()
         .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
     {
-        return Err(BuildError::Ops(format!(
-            "{surface} path '{base}' collides with a registered route"
-        )));
+        let message = format!("{surface} path '{base}' collides with a registered route");
+        return Err(if surface == "dev" {
+            BuildError::Dev(message)
+        } else {
+            BuildError::Ops(message)
+        });
     }
     Ok(())
 }
