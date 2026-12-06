@@ -1,6 +1,6 @@
 //! The `Run` handle passed to workflows, with recorded steps and sleeps.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::{Future, IntoFuture};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -28,7 +28,14 @@ impl Drop for DepthGuard<'_> {
 pub struct Run {
     id: RunId,
     now: DateTime<Utc>,
-    recorded: BTreeMap<String, Entry>,
+    /// Recorded journal in execution order.
+    recorded: Vec<Entry>,
+    /// Next recorded entry expected during replay.
+    cursor: Mutex<usize>,
+    /// Steps already replayed, to reject duplicates in a corrupt journal.
+    replayed_steps: Mutex<BTreeSet<String>>,
+    /// First replay divergence, reported by [`Self::finish_replay`].
+    divergence: Mutex<Option<String>>,
     seen_steps: Mutex<BTreeSet<String>>,
     new_entries: Mutex<Vec<Entry>>,
     step_depth: AtomicUsize,
@@ -43,21 +50,30 @@ impl std::fmt::Debug for Run {
             .field("id", &self.id)
             .field("now", &self.now)
             .field("recorded_entries", &self.recorded.len())
+            .field(
+                "replayed_entries",
+                &*self.cursor.lock().unwrap_or_else(|p| p.into_inner()),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl Run {
-    pub(crate) fn new(id: RunId, now: DateTime<Utc>, recorded: BTreeMap<String, Entry>) -> Self {
+    pub(crate) fn new(id: RunId, now: DateTime<Utc>, recorded: Vec<Entry>) -> Self {
         let seen_steps = recorded
-            .keys()
-            .filter(|key| key.starts_with("step:"))
-            .cloned()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Step { name, .. } => Some(format!("step:{name}")),
+                _ => None,
+            })
             .collect();
         Self {
             id,
             now,
             recorded,
+            cursor: Mutex::new(0),
+            replayed_steps: Mutex::new(BTreeSet::new()),
+            divergence: Mutex::new(None),
             seen_steps: Mutex::new(seen_steps),
             new_entries: Mutex::new(Vec::new()),
             step_depth: AtomicUsize::new(0),
@@ -75,8 +91,117 @@ impl Run {
     /// Fixed current time for this advance.
     ///
     /// Use this instead of `Utc::now()` so replay and tests are deterministic.
+    /// During replay the journaled value is returned, so a workflow's clock
+    /// reading cannot change between the original execution and replay.
     pub fn now(&self) -> DateTime<Utc> {
-        self.now
+        match self.next_kind() {
+            Some("now") => match self.take_recorded("now", "now") {
+                Ok(Some(Entry::Now { timestamp_ms })) => {
+                    DateTime::from_timestamp_millis(timestamp_ms).unwrap_or(self.now)
+                }
+                _ => self.now,
+            },
+            // Legacy journals predate `Now` entries: keep the advance clock
+            // without inserting a new entry in the middle of a replay.
+            Some(_) => self.now,
+            None => {
+                if self.replay_has_diverged() {
+                    return self.now;
+                }
+                self.push_entry(Entry::Now {
+                    timestamp_ms: self.now.timestamp_millis(),
+                });
+                self.now
+            }
+        }
+    }
+
+    /// Returns a random UUID, journaled so replay observes the same value.
+    pub fn uuid(&self) -> String {
+        match self.next_kind() {
+            Some("uuid") => match self.take_recorded("uuid", "uuid") {
+                Ok(Some(Entry::Uuid { value })) => value,
+                _ => rume_foundation::id::uuid_v4().to_string(),
+            },
+            Some(_) => rume_foundation::id::uuid_v4().to_string(),
+            None => {
+                if self.replay_has_diverged() {
+                    return rume_foundation::id::uuid_v4().to_string();
+                }
+                let value = rume_foundation::id::uuid_v4().to_string();
+                self.push_entry(Entry::Uuid {
+                    value: value.clone(),
+                });
+                value
+            }
+        }
+    }
+
+    /// Records a missing journal tail when replay already started.
+    fn replay_has_diverged(&self) -> bool {
+        let cursor = *self.cursor.lock().unwrap_or_else(|p| p.into_inner());
+        if cursor == 0 {
+            return false;
+        }
+        let mut divergence = self.divergence.lock().unwrap_or_else(|p| p.into_inner());
+        if divergence.is_none() {
+            *divergence = Some(format!(
+                "workflow requested a new entry after replaying {cursor} recorded entries"
+            ));
+        }
+        true
+    }
+
+    fn next_kind(&self) -> Option<&'static str> {
+        let cursor = *self.cursor.lock().unwrap_or_else(|p| p.into_inner());
+        self.recorded.get(cursor).map(Entry::kind)
+    }
+
+    /// Consumes the next recorded entry, failing closed on any order or key change.
+    fn take_recorded(&self, kind: &str, key: &str) -> Result<Option<Entry>, Error> {
+        let mut cursor = self.cursor.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = self.recorded.get(*cursor) else {
+            drop(cursor);
+            if self.replay_has_diverged() {
+                return Err(Error::NonDeterministic(
+                    "workflow requested a new entry after the recorded journal ended".to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        if entry.kind() != kind || entry.key() != key {
+            return Err(Error::NonDeterministic(format!(
+                "expected {kind} '{key}' at sequence {}, found {} '{}'",
+                *cursor,
+                entry.kind(),
+                entry.key()
+            )));
+        }
+        let entry = entry.clone();
+        *cursor += 1;
+        Ok(Some(entry))
+    }
+
+    /// Fails when replay stopped before consuming the whole journal (inserted or
+    /// deleted entries, or a branch that no longer executes a recorded step).
+    pub fn finish_replay(&self) -> Result<(), Error> {
+        if let Some(message) = self
+            .divergence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(Error::NonDeterministic(message));
+        }
+        let cursor = *self.cursor.lock().unwrap_or_else(|p| p.into_inner());
+        if cursor == self.recorded.len() {
+            Ok(())
+        } else {
+            Err(Error::NonDeterministic(format!(
+                "{} recorded entries were not replayed",
+                self.recorded.len() - cursor
+            )))
+        }
     }
 
     /// Executes `work` once and records its result under `name`.
@@ -116,14 +241,14 @@ impl Run {
         let index = self.sleep_index.fetch_add(1, Ordering::SeqCst) + 1;
         let key = format!("sleep:{index}");
 
-        match self.recorded.get(&key) {
+        match self.take_recorded("sleep", &key)? {
             Some(Entry::Sleep {
                 wake_at: recorded, ..
             }) => {
-                if self.now >= *recorded {
+                if self.now >= recorded {
                     Ok(())
                 } else {
-                    Err(self.suspend(*recorded))
+                    Err(self.suspend(recorded))
                 }
             }
             Some(other) => Err(Error::NonDeterministic(format!(
@@ -183,8 +308,18 @@ impl Run {
         }
 
         let key = format!("step:{name}");
-        if let Some(entry) = self.recorded.get(&key) {
-            return replay_step(&name, entry);
+        if let Some(entry) = self.take_recorded("step", &key)? {
+            let mut replayed = self
+                .replayed_steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !replayed.insert(name.clone()) {
+                return Err(Error::NonDeterministic(format!(
+                    "duplicate recorded step '{name}'"
+                )));
+            }
+            drop(replayed);
+            return replay_step(&name, &entry);
         }
 
         {
@@ -261,5 +396,89 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         self.future
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(seconds, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    fn completed(name: &str) -> Entry {
+        Entry::completed_step(name, serde_json::to_vec(&1u32).unwrap())
+    }
+
+    #[tokio::test]
+    async fn run_now_returns_identical_timestamp_across_sleep_and_replay() {
+        let id = RunId::from("run-now");
+        let run = Run::new(id.clone(), at(100), Vec::new());
+        let first = run.now();
+        assert!(run.sleep(Duration::from_secs(5)).await.is_err());
+        let journal = run.take_new_entries();
+        assert_eq!(
+            journal.iter().map(Entry::kind).collect::<Vec<_>>(),
+            ["now", "sleep"]
+        );
+
+        // Replay with a wildly different advance clock: the journaled value wins.
+        let replay = Run::new(id, at(10_000), journal);
+        assert_eq!(replay.now(), first);
+        replay.sleep(Duration::from_secs(5)).await.unwrap();
+        assert!(replay.finish_replay().is_ok());
+    }
+
+    #[tokio::test]
+    async fn reordered_recorded_steps_fail_as_non_deterministic() {
+        let run = Run::new(
+            RunId::from("run-reorder"),
+            at(100),
+            vec![completed("a"), completed("b")],
+        );
+        let err = run
+            .step("b", async { Ok::<u32, Error>(1) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NonDeterministic(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn inserted_recorded_step_fails_as_non_deterministic() {
+        let run = Run::new(
+            RunId::from("run-insert"),
+            at(100),
+            vec![completed("a"), completed("x"), completed("b")],
+        );
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        let err = run.step("b", async { Ok(1u32) }).await.unwrap_err();
+        assert!(matches!(err, Error::NonDeterministic(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn deleted_recorded_step_fails_as_non_deterministic() {
+        let run = Run::new(RunId::from("run-delete"), at(100), vec![completed("a")]);
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        let err = run.step("b", async { Ok(1u32) }).await.unwrap_err();
+        assert!(matches!(err, Error::NonDeterministic(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_recorded_step_fails_as_non_deterministic() {
+        let run = Run::new(
+            RunId::from("run-duplicate"),
+            at(100),
+            vec![completed("a"), completed("a")],
+        );
+        run.step("a", async { Ok(1u32) }).await.unwrap();
+        let err = run.step("a", async { Ok(1u32) }).await.unwrap_err();
+        assert!(matches!(err, Error::NonDeterministic(_)), "{err:?}");
     }
 }

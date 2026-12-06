@@ -1,12 +1,10 @@
 //! The replay engine.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use crate::entry::Entry;
 use crate::error::Error;
 use crate::lease::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
 use crate::run::Run;
@@ -210,7 +208,7 @@ impl<S: Store> Engine<S> {
             .ok_or_else(|| Error::Store(format!("claimed run '{id}' has no lease token")))?;
 
         let workflow: W = serde_json::from_slice(&record.input).map_err(Error::from)?;
-        let recorded = index_entries(&record.entries)?;
+        let recorded = record.entries.clone();
         let run = Run::new(id.clone(), now, recorded);
 
         // Why: hold the advance lease with a heartbeat while the workflow runs;
@@ -226,6 +224,7 @@ impl<S: Store> Engine<S> {
         let lost = lease_guard.lost();
 
         let outcome = run_cancellable(workflow.run(&run), Some(&lost)).await;
+        let replay_check = run.finish_replay();
         let entries = run.take_new_entries();
         let Some(outcome) = outcome else {
             drop(lease_guard);
@@ -234,6 +233,7 @@ impl<S: Store> Engine<S> {
             )));
         };
         drop(lease_guard);
+        replay_check?;
 
         match outcome {
             Ok(output) => {
@@ -333,19 +333,6 @@ impl<S: Store> Engine<S> {
         let id = self.start(&workflow).await?;
         self.advance::<W>(&id).await
     }
-}
-
-fn index_entries(entries: &[Entry]) -> Result<BTreeMap<String, Entry>, Error> {
-    let mut map = BTreeMap::new();
-    for entry in entries {
-        let key = entry.key();
-        if map.insert(key.clone(), entry.clone()).is_some() {
-            return Err(Error::NonDeterministic(format!(
-                "duplicate recorded entry '{key}'"
-            )));
-        }
-    }
-    Ok(map)
 }
 
 fn store_error(err: StoreError) -> Error {

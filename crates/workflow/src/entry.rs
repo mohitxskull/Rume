@@ -40,6 +40,16 @@ pub enum Entry {
         /// When the sleep ends.
         wake_at: DateTime<Utc>,
     },
+    /// A recorded clock reading from [`Run::now`](crate::run::Run::now).
+    Now {
+        /// UNIX epoch milliseconds observed by the workflow.
+        timestamp_ms: i64,
+    },
+    /// A recorded random UUID from [`Run::uuid`](crate::run::Run::uuid).
+    Uuid {
+        /// The generated UUID string.
+        value: String,
+    },
 }
 
 impl Entry {
@@ -73,6 +83,18 @@ impl Entry {
         match self {
             Self::Step { name, .. } => format!("step:{name}"),
             Self::Sleep { index, .. } => format!("sleep:{index}"),
+            Self::Now { .. } => "now".to_string(),
+            Self::Uuid { .. } => "uuid".to_string(),
+        }
+    }
+
+    /// Entry family name, used for replay position checks.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Step { .. } => "step",
+            Self::Sleep { .. } => "sleep",
+            Self::Now { .. } => "now",
+            Self::Uuid { .. } => "uuid",
         }
     }
 }
