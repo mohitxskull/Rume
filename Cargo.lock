@@ -5947,6 +5947,7 @@ dependencies = [
  "inquire",
  "proc-macro2",
  "redis",
+ "reqwest",
  "rume",
  "rume-ai",
  "secrecy",

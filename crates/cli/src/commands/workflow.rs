@@ -128,8 +128,11 @@ async fn open_store() -> Box<dyn Store> {
     };
 
     match handle {
+        #[cfg(feature = "postgres")]
         BackendHandle::Postgres(backend) => open(Arc::new(backend)).await,
+        #[cfg(feature = "sqlite")]
         BackendHandle::Sqlite(backend) => open(Arc::new(backend)).await,
+        #[cfg(feature = "mysql")]
         BackendHandle::Mysql(backend) => open(Arc::new(backend)).await,
     }
 }

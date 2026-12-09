@@ -50,6 +50,7 @@ impl ServiceKind {
     }
 
     /// Container-internal port for Docker-backed services.
+    #[cfg(feature = "dev-infra")]
     pub(super) fn container_port(self) -> Option<u16> {
         match self {
             Self::Postgres => Some(5432),

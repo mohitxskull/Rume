@@ -19,7 +19,10 @@ pub fn run(name: &str) {
         std::process::exit(1);
     }
 
-    let content = TEMPLATE.replace("{{Name}}", &struct_name);
+    let table = format!("{module_name}s");
+    let content = TEMPLATE
+        .replace("{{Name}}", &struct_name)
+        .replace("{{table}}", &table);
     if let Err(err) = fs::write(&model_path, content) {
         eprintln!("error: failed to create {model_path}: {err}");
         std::process::exit(1);

@@ -19,8 +19,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::commands::dev_logs::LogBuffer;
@@ -216,29 +215,52 @@ async fn proxy_get(
     token: &str,
     target: &str,
 ) -> Result<(StatusCode, String, Vec<u8>), String> {
-    let mut stream = tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connecting to dev server at {addr} timed out"))?
-        .map_err(|err| format!("failed to connect to dev server at {addr}: {err}"))?;
+    // Why no proxy and no redirects: the dashboard only ever talks to the
+    // local dev server. Honouring `HTTP_PROXY` or a redirect could forward the
+    // bearer token to another host.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(UPSTREAM_TIMEOUT)
+        .build()
+        .map_err(|err| format!("failed to build dev server client: {err}"))?;
 
-    let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
+    let url = format!("http://{addr}{target}");
+    let mut response = client
+        .get(&url)
+        .bearer_auth(token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
         .await
-        .map_err(|err| format!("failed to write dev server request: {err}"))?;
+        .map_err(|err| format!("failed to reach dev server at {addr}: {err}"))?;
 
-    let mut response = Vec::new();
-    let mut limited = stream.take(MAX_UPSTREAM_BYTES as u64);
-    tokio::time::timeout(UPSTREAM_TIMEOUT, limited.read_to_end(&mut response))
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    // Read in chunks so a misbehaving upstream cannot exceed the cap.
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|_| "dev server response timed out".to_string())?
-        .map_err(|err| format!("failed to read dev server response: {err}"))?;
+        .map_err(|err| format!("failed to read dev server response: {err}"))?
+    {
+        if body.len() + chunk.len() > MAX_UPSTREAM_BYTES {
+            return Err(format!(
+                "dev server response exceeded {MAX_UPSTREAM_BYTES} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
 
-    parse_http_response(&response)
+    Ok((status, content_type, body))
 }
 
+#[cfg(test)]
 fn parse_http_response(bytes: &[u8]) -> Result<(StatusCode, String, Vec<u8>), String> {
     let split = bytes
         .windows(4)
@@ -284,6 +306,7 @@ fn parse_http_response(bytes: &[u8]) -> Result<(StatusCode, String, Vec<u8>), St
     Ok((status, content_type, body))
 }
 
+#[cfg(test)]
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
 
@@ -312,6 +335,8 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     fn response(body: &str, extra_headers: &str) -> Vec<u8> {
         format!("HTTP/1.1 200 OK\r\n{extra_headers}Connection: close\r\n\r\n{body}").into_bytes()
@@ -440,7 +465,13 @@ mod tests {
 
         let request = seen.await.expect("upstream join");
         assert!(request.starts_with("GET /_rume/dev/info HTTP/1.1\r\n"));
-        assert!(request.contains("Authorization: Bearer dev-token\r\n"));
+        // Header names are case-insensitive and the client may lowercase them.
+        let authorization = request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.trim());
+        assert_eq!(authorization, Some("Bearer dev-token"));
 
         dashboard.shutdown().await;
     }

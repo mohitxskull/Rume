@@ -11,7 +11,7 @@ name = "rume"
 path = "src/main.rs"
 
 [dependencies]
-rume = { version = "=0.1.0", path = "../../crates/core", features = ["postgres", "sqlite", "mysql", "workflow"] }
+rume = { version = "=0.1.0", path = "../../crates/core", default-features = false, features = ["workflow"] }
 rume-ai.workspace = true
 secrecy.workspace = true
 axum.workspace = true
@@ -28,12 +28,21 @@ sqlparser.workspace = true
 unicode-width = "0.2.3"
 proc-macro2.workspace = true
 chrono = { workspace = true, features = ["clock"] }
-redis.workspace = true
+redis = { workspace = true, optional = true }
+reqwest.workspace = true
 syn.workspace = true
 walkdir.workspace = true
 tempfile.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
-testcontainers-modules = { workspace = true, features = ["nats", "rabbitmq"] }
+testcontainers-modules = { workspace = true, features = ["nats", "rabbitmq"], optional = true }
+
+[features]
+default = ["sqlite"]
+sqlite = ["rume/sqlite"]
+postgres = ["rume/postgres"]
+mysql = ["rume/mysql"]
+redis = ["dep:redis"]
+dev-infra = ["dep:testcontainers-modules"]
 
 [dev-dependencies]
 cargo_metadata = "0.23.1"

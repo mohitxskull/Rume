@@ -51,18 +51,25 @@ pub enum AiFormat {
 /// documented and scripted against; normalizing argv keeps one implementation
 /// of each command instead of duplicating dispatch.
 pub fn normalize_db_shortcuts(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = args.into_iter();
     let mut normalized = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    // argv[0] is the program name and is never rewritten.
+    if let Some(program) = args.next() {
+        normalized.push(program);
+    }
+    // Why: only the subcommand position is rewritten. Positional values such as
+    // `rume task run db:seed` (or prompts and paths containing `db:*`) must
+    // pass through verbatim.
+    if let Some(subcommand) = args.next() {
+        match subcommand.as_str() {
             "db:status" => normalized.extend(["db".to_string(), "status".to_string()]),
             "db:migrate" => normalized.extend(["db".to_string(), "migrate".to_string()]),
             "db:rollback" => normalized.extend(["db".to_string(), "rollback".to_string()]),
             "db:seed" => normalized.extend(["db".to_string(), "seed".to_string()]),
-            // Why: only an exact whole-argument match is rewritten; prompts and
-            // paths containing spaces must pass through verbatim.
-            _ => normalized.push(arg),
+            _ => normalized.push(subcommand),
         }
     }
+    normalized.extend(args);
     normalized
 }
 
@@ -551,10 +558,13 @@ mod tests {
                 "add users endpoint",
                 "--path",
                 "/My Dir/app",
-                "db",
-                "seed",
+                "db:seed",
             ]
         );
+
+        // A `db:*` value in a positional slot is data, not a subcommand.
+        let args = normalize_db_shortcuts(["rume", "task", "run", "db:seed"].map(String::from));
+        assert_eq!(args, ["rume", "task", "run", "db:seed"]);
     }
 
     #[test]

@@ -171,7 +171,7 @@ const SQL: &str = "\
 ## SQL and migrations
 
 - Bind every value as a parameter; never interpolate values into SQL.
-- Match the active dialect's placeholders (PostgreSQL `$1`, SQLite `?1`, MySQL `?`).
+- Match the active dialect's placeholders (PostgreSQL `$1`, SQLite `?`, MySQL `?`).
 - Wrap multi-statement writes in explicit transactions and make every migration reversible.
 - Validate with `rume sql:check --migrations` and `rume sql:check --migrations --production`.
 

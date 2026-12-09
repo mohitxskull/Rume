@@ -62,6 +62,19 @@ pub fn run(bin: Option<&str>, section: Option<&str>, compact: bool) {
 /// Shared by `rume inspect` and `rume mcp` so both speak the exact same
 /// tagged-stdout protocol.
 pub(crate) fn load_manifest(bin: Option<&str>) -> Manifest {
+    match try_load_manifest(bin) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Fallible variant of [`load_manifest`] for callers that can degrade
+/// gracefully (for example `rume doctor` falling back to source parsing when
+/// the application binary is not built yet).
+pub(crate) fn try_load_manifest(bin: Option<&str>) -> Result<Manifest, String> {
     let mut args = vec!["run", "--quiet"];
     if let Some(bin) = bin {
         args.push("--bin");
@@ -69,33 +82,21 @@ pub(crate) fn load_manifest(bin: Option<&str>) -> Manifest {
     }
     args.extend(["--", "--rume-inspect=manifest"]);
 
-    let output = match Command::new("cargo")
+    let output = Command::new("cargo")
         .args(&args)
         .env("RUME_INSPECT", "manifest")
         .output()
-    {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!("error: failed to execute cargo to inspect the application: {err}");
-            std::process::exit(1);
-        }
-    };
+        .map_err(|err| format!("failed to execute cargo to inspect the application: {err}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("error: failed to inspect the application.\n{stderr}\n{stdout}");
-        std::process::exit(output.status.code().unwrap_or(1));
+        return Err(format!(
+            "failed to inspect the application.\n{stderr}\n{stdout}"
+        ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_manifest_json(&stdout) {
-        Ok(manifest) => manifest,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-    }
+    parse_manifest_json(&String::from_utf8_lossy(&output.stdout))
 }
 
 pub(crate) fn parse_manifest_json(stdout: &str) -> Result<Manifest, String> {

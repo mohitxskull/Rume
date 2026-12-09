@@ -248,7 +248,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn render_dev_rume_dependency(rume_dependency: &str) -> String {
+pub(crate) fn render_dev_rume_dependency(rume_dependency: &str) -> String {
     // Why: `rume`'s default features omit `testing` so production binaries never
     // pull `rume-testing` / `reqwest`. Generated projects enable `testing` only
     // in `[dev-dependencies]` for `tests/smoke.rs`.
@@ -269,20 +269,36 @@ fn render_dev_rume_dependency(rume_dependency: &str) -> String {
 /// SQLite keeps the default features; Postgres/MySQL turn defaults off so a
 /// generated project does not pull every backend driver.
 fn render_dialect_rume_dependency(rume_dependency: &str, dialect: NewProjectDialect) -> String {
-    let feature = match dialect {
-        NewProjectDialect::Sqlite => return rume_dependency.to_string(),
-        NewProjectDialect::Postgres => "postgres",
-        NewProjectDialect::Mysql => "mysql",
+    // `model` powers the `#[derive(Model)]` models the model generator emits.
+    let mut features = vec!["model"];
+    let keep_default_features = match dialect {
+        NewProjectDialect::Sqlite => true,
+        NewProjectDialect::Postgres => {
+            features.push("postgres");
+            false
+        }
+        NewProjectDialect::Mysql => {
+            features.push("mysql");
+            false
+        }
+    };
+    let features = features
+        .iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = if keep_default_features {
+        format!("features = [{features}]")
+    } else {
+        format!("default-features = false, features = [{features}]")
     };
     if let Some(prefix) = rume_dependency.strip_suffix(" }") {
-        format!("{prefix}, default-features = false, features = [\"{feature}\"] }}")
+        format!("{prefix}, {extra} }}")
     } else if let Some(ver) = rume_dependency
         .strip_prefix("rume = \"")
         .and_then(|s| s.strip_suffix('"'))
     {
-        format!(
-            "rume = {{ version = \"{ver}\", default-features = false, features = [\"{feature}\"] }}"
-        )
+        format!("rume = {{ version = \"{ver}\", {extra} }}")
     } else {
         rume_dependency.to_string()
     }
@@ -375,7 +391,10 @@ mod tests {
             "name={{name}} dep={{rume_dependency}} d={{dialect}} ({{p1}},{{p2}},{{p3}})",
             &context,
         );
-        assert_eq!(rendered, "name=demo dep=rume = \"0.1.0\" d=sqlite (?,?,?)");
+        assert_eq!(
+            rendered,
+            "name=demo dep=rume = { version = \"0.1.0\", features = [\"model\"] } d=sqlite (?,?,?)"
+        );
 
         let pg_context = TemplateContext {
             name: "demo",

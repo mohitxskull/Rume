@@ -6,3 +6,6 @@ rust-version = "1.96"
 
 [dependencies]
 {{rume_dependency}}
+
+[dev-dependencies]
+{{rume_dev_dependency}}

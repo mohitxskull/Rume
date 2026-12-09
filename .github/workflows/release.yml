@@ -95,7 +95,7 @@ jobs:
       - name: Build auditable release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo auditable build --release --locked -p rume-cli --bin rume --target "${TARGET}"
+        run: cargo auditable build --release --locked -p rume-cli --bin rume --all-features --target "${TARGET}"
       - name: Generate CycloneDX SBOM
         env:
           TARGET: ${{ matrix.target }}
