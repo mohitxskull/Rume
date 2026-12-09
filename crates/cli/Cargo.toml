@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Command-line interface for the Rume framework."
 
 [[bin]]
@@ -33,7 +38,7 @@ reqwest.workspace = true
 syn.workspace = true
 walkdir.workspace = true
 tempfile.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 testcontainers-modules = { workspace = true, features = ["nats", "rabbitmq"], optional = true }
 
 [features]

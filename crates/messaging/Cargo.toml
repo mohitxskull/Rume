@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Domain events, transactional outbox, and background job queues for Rume."
 
 [dependencies]
@@ -16,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
 chrono = { workspace = true, features = ["clock"] }
 croner.workspace = true
 hmac.workspace = true

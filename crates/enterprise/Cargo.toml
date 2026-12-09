@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Enterprise SAML 2.0 and SCIM 2.0 integrations for Rume."
 
 [dependencies]
@@ -17,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 axum = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"], optional = true }
 secrecy = { workspace = true, optional = true }

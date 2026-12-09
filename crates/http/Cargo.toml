@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "HTTP routing, OpenAPI generation, request validation, and resilience middleware for Rume."
 
 [dependencies]
@@ -22,7 +27,7 @@ tracing.workspace = true
 thiserror.workspace = true
 garde.workspace = true
 parking_lot.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 reqwest.workspace = true
 rand.workspace = true
 sha2.workspace = true
@@ -47,9 +52,6 @@ rume-messaging.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
 tempfile.workspace = true
-# Why: the SQL presence store's SQLite round-trip tests need a real backend; the
-# feature is a dev-only addition and does not change the library's default build.
-rume-data = { workspace = true, features = ["sqlite"] }
 
 [features]
 default = []

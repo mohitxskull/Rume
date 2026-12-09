@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "OpenTelemetry tracing, logging, W3C trace context propagation, and metrics for Rume."
 
 [dependencies]
@@ -21,7 +26,7 @@ opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
 opentelemetry-appender-tracing.workspace = true
 opentelemetry-otlp = { workspace = true, optional = true }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 
 [features]
 otel = ["dep:opentelemetry-otlp"]

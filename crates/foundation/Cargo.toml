@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Foundation types, configuration, environment loading, errors, and health contracts for Rume."
 
 [dependencies]
@@ -20,7 +25,7 @@ subtle.workspace = true
 parking_lot.workspace = true
 # `clock` is required for `SystemClock` (`Utc::now`) in the injectable clock.
 chrono = { workspace = true, features = ["clock"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 rand.workspace = true
 schemars = { version = "1.2.3", optional = true, features = ["derive"] }
 

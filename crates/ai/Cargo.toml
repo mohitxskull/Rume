@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "MCP protocol types and a read-only project server for Rume AI tooling."
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "MCP protocol types and a project server for Rume AI tooling."
 
 [dependencies]
 rume-manifest.workspace = true

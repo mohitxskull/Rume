@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "WebSocket/SSE realtime hub, broadcast channels, and presence for Rume."
 
 [dependencies]
@@ -21,7 +26,7 @@ tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 futures-util.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]

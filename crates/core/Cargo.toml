@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Explicit, typed, production-ready application shell for Axum."
 
 [dependencies]
@@ -42,7 +47,7 @@ rume-graphql = { workspace = true, optional = true }
 axum.workspace = true
 # Serialization (used by `rume::prelude`).
 serde.workspace = true
-rume-macros = { path = "../../crates/macro", version = "=0.1.0" }
+rume-macros.workspace = true
 
 [features]
 default = ["sqlite"]
@@ -111,7 +116,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # simulated networks entirely in-process; both are test-only.
 turmoil = "0.7"
 sqlx.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 deadpool-redis.workspace = true
 futures-util.workspace = true
 garde = { workspace = true, features = ["derive", "email", "url"] }

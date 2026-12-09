@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Database persistence, caching, and distributed coordination primitives for Rume."
 
 [dependencies]
@@ -14,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 sha2.workspace = true
 sea-query.workspace = true
 hmac.workspace = true

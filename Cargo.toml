@@ -40,6 +40,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
+repository = "https://github.com/mohitxskull/Rume"
+homepage = "https://rume.dev"
+documentation = "https://docs.rs/rume"
+keywords = ["web", "framework", "axum", "async", "http"]
+categories = [
+    "web-programming::http-server",
+    "web-programming::web-framework",
+    "development-tools",
+]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -48,6 +57,7 @@ unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rume_loom)'] }
 
 [workspace.dependencies]
+rume-macros = { path = "crates/macro", version = "=0.1.0" }
 rume-foundation = { path = "crates/foundation", version = "=0.1.0" }
 rume-observability = { path = "crates/observability", version = "=0.1.0" }
 rume-data = { path = "crates/data", version = "=0.1.0" }
@@ -93,6 +103,7 @@ sqlparser = { version = "0.64.0", features = ["visitor"] }
 # RFC 3339 / ISO 8601 date-time parsing used by SAML assertion condition/instant validation.
 # Default features are disabled so consumers that only parse fixed-offset timestamps do not
 # pull in `clock`; crates that need `Utc::now()` enable `clock` explicitly.
+uuid = { version = "1.29.3", features = ["v4"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 proptest = "1.12.0"
 deadpool-redis = "0.23.1"
@@ -124,7 +135,7 @@ garde = { version = "0.23.0", features = ["derive", "email", "url"] }
 # Constant-time comparison for security-sensitive equality checks (RC-14).
 subtle = "2.6.1"
 # Non-poisoning synchronous RwLock/Mutex for hot-path resilience, routing, and health registries.
-parking_lot = "0.13.0"
+parking_lot = "0.12"
 
 # Milestone D: cron scheduling, DNS SRV discovery, and external message brokers.
 croner = "5.0.1"

@@ -5,6 +5,9 @@ edition = "2024"
 rust-version.workspace = true
 publish = false
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 clap = { workspace = true }
