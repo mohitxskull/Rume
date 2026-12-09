@@ -23,18 +23,45 @@ struct SqlAssetsArgs {
     vis: Visibility,
     mod_name: Ident,
     dir_path: LitStr,
+    /// Root path used for generated items (default `::rume`).
+    crate_path: syn::Path,
+}
+
+/// Parses an optional trailing `crate = <path>` override.
+fn parse_crate_override(input: ParseStream) -> syn::Result<Option<syn::Path>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let _semi: Option<Token![;]> = input.parse()?;
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let keyword: Ident = input.parse()?;
+    if keyword != "crate" {
+        return Err(syn::Error::new(
+            keyword.span(),
+            "expected `crate = <path>` after the directory",
+        ));
+    }
+    let _eq: Token![=] = input.parse()?;
+    let path: syn::Path = input.parse()?;
+    let _semi: Option<Token![;]> = input.parse()?;
+    Ok(Some(path))
 }
 
 impl Parse for SqlAssetsArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         if input.peek(LitStr) {
             let dir_path: LitStr = input.parse()?;
+            let crate_path =
+                parse_crate_override(input)?.unwrap_or_else(|| syn::parse_quote!(::rume));
             let vis = Visibility::Public(syn::token::Pub::default());
             let mod_name = Ident::new("queries", proc_macro2::Span::call_site());
             return Ok(Self {
                 vis,
                 mod_name,
                 dir_path,
+                crate_path,
             });
         }
 
@@ -49,12 +76,13 @@ impl Parse for SqlAssetsArgs {
             ));
         }
         let dir_path: LitStr = input.parse()?;
-        let _semi: Option<Token![;]> = input.parse()?;
+        let crate_path = parse_crate_override(input)?.unwrap_or_else(|| syn::parse_quote!(::rume));
 
         Ok(Self {
             vis,
             mod_name,
             dir_path,
+            crate_path,
         })
     }
 }
@@ -142,11 +170,13 @@ fn ident_from_validated(name: &str, span: proc_macro2::Span) -> Ident {
 }
 
 /// Maps a dialect directory name to the canonical `SqlDialect` variant path.
-fn sql_dialect_tokens(dialect: &str) -> Option<proc_macro2::TokenStream> {
+fn sql_dialect_tokens(dialect: &str, crate_path: &syn::Path) -> Option<proc_macro2::TokenStream> {
     match dialect {
-        "postgres" | "postgresql" => Some(quote! { ::rume::persistence::SqlDialect::Postgres }),
-        "mysql" | "mariadb" => Some(quote! { ::rume::persistence::SqlDialect::MySql }),
-        "sqlite" => Some(quote! { ::rume::persistence::SqlDialect::Sqlite }),
+        "postgres" | "postgresql" => {
+            Some(quote! { #crate_path::persistence::SqlDialect::Postgres })
+        }
+        "mysql" | "mariadb" => Some(quote! { #crate_path::persistence::SqlDialect::MySql }),
+        "sqlite" => Some(quote! { #crate_path::persistence::SqlDialect::Sqlite }),
         _ => None,
     }
 }
@@ -388,6 +418,7 @@ fn verify_file_within_manifest(
 #[proc_macro]
 pub fn sql_assets(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as SqlAssetsArgs);
+    let crate_path = &args.crate_path;
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
     let (canonical_manifest, full_sql_dir, sql_dir_rel) = match resolve_manifest_subdir(
         &manifest_dir,
@@ -430,7 +461,7 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
             );
 
             let (dialect, remaining) = match components[0].as_str() {
-                "postgres" | "sqlite" | "mysql" | "mariadb" => {
+                "postgres" | "postgresql" | "sqlite" | "mysql" | "mariadb" => {
                     (Some(components[0].clone()), &components[1..])
                 }
                 _ => (None, &components[..]),
@@ -489,7 +520,7 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
                 let logical_name = &q.logical_name;
                 let rel_path = &q.relative_path;
                 let dialect_expr = match &q.dialect {
-                    Some(d) => match sql_dialect_tokens(d) {
+                    Some(d) => match sql_dialect_tokens(d, crate_path) {
                         Some(path) => quote! { ::core::option::Option::Some(#path) },
                         None => {
                             let msg = format!("sql_assets!: unsupported SQL dialect '{d}'");
@@ -499,8 +530,8 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
                     None => quote! { ::core::option::Option::None },
                 };
                 quote! {
-                    pub const #const_ident: ::rume::persistence::SqlQuery<'static> =
-                        ::rume::persistence::SqlQuery::new(
+                    pub const #const_ident: #crate_path::persistence::SqlQuery<'static> =
+                        #crate_path::persistence::SqlQuery::new(
                             #logical_name,
                             #rel_path,
                             #dialect_expr,
@@ -529,7 +560,7 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
             let logical_name = &q.logical_name;
             let rel_path = &q.relative_path;
             let dialect_expr = match &q.dialect {
-                Some(d) => match sql_dialect_tokens(d) {
+                Some(d) => match sql_dialect_tokens(d, crate_path) {
                     Some(path) => quote! { ::core::option::Option::Some(#path) },
                     None => {
                         let msg = format!("sql_assets!: unsupported SQL dialect '{d}'");
@@ -539,8 +570,8 @@ pub fn sql_assets(input: TokenStream) -> TokenStream {
                 None => quote! { ::core::option::Option::None },
             };
             quote! {
-                pub const #const_ident: ::rume::persistence::SqlQuery<'static> =
-                    ::rume::persistence::SqlQuery::new(
+                pub const #const_ident: #crate_path::persistence::SqlQuery<'static> =
+                    #crate_path::persistence::SqlQuery::new(
                         #logical_name,
                         #rel_path,
                         #dialect_expr,
@@ -596,15 +627,37 @@ fn extract_migration_version(id: &str) -> &str {
     }
 }
 
+/// Arguments for [`embed_migrations!`]: a directory plus an optional crate path.
+struct EmbedMigrationsArgs {
+    dir: LitStr,
+    crate_path: syn::Path,
+}
+
+impl Parse for EmbedMigrationsArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let dir: LitStr = input.parse()?;
+        Ok(Self {
+            dir,
+            crate_path: parse_crate_override(input)?.unwrap_or_else(|| syn::parse_quote!(::rume)),
+        })
+    }
+}
+
 /// Discovers `.up.sql` and `.down.sql` migrations and embeds them into a `Migrator`.
 ///
 /// # Usage
 /// ```ignore
 /// let migrator = rume::embed_migrations!("migrations").with_rume_core(rume::persistence::SqlDialect::Postgres);
+/// // Outside the facade, point the expansion at another crate:
+/// let migrator = rume::embed_migrations!("migrations", crate = rume_data);
 /// ```
 #[proc_macro]
 pub fn embed_migrations(input: TokenStream) -> TokenStream {
-    let dir_lit = parse_macro_input!(input as LitStr);
+    let EmbedMigrationsArgs {
+        dir: dir_lit,
+        crate_path,
+    } = parse_macro_input!(input as EmbedMigrationsArgs);
+    let crate_path = &crate_path;
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
     let (canonical_manifest, full_dir, dir_rel) = match resolve_manifest_subdir(
         &manifest_dir,
@@ -740,13 +793,28 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
         }
     }
 
+    // Why: a `.down.sql` without its `.up.sql` is dead weight (or a renamed
+    // file) and would silently never be embedded.
+    for id in &down_files {
+        if !up_files.contains_key(id) {
+            return syn::Error::new(
+                dir_lit.span(),
+                format!(
+                    "embed_migrations!: orphan down migration '{id}.down.sql' has no matching '{id}.up.sql'"
+                ),
+            )
+            .to_compile_error()
+            .into();
+        }
+    }
+
     let migration_calls = up_files.iter().map(|(id, up_rel_path)| {
         let desc = id.replace('_', " ");
         if down_files.contains(id) {
             let down_rel_path = format!("{}/{}.down.sql", dir_rel.replace('\\', "/"), id);
             quote! {
                 migrator = migrator.add_migration(
-                    ::rume::persistence::Migration::from_sql(
+                    #crate_path::persistence::Migration::from_sql(
                         #id,
                         #desc,
                         ::core::include_str!(::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/", #up_rel_path)),
@@ -757,7 +825,7 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
         } else {
             quote! {
                 migrator = migrator.add_migration(
-                    ::rume::persistence::Migration::from_sql(
+                    #crate_path::persistence::Migration::from_sql(
                         #id,
                         #desc,
                         ::core::include_str!(::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/", #up_rel_path)),
@@ -769,7 +837,7 @@ pub fn embed_migrations(input: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         {
-            let mut migrator = ::rume::persistence::Migrator::new();
+            let mut migrator = #crate_path::persistence::Migrator::new();
             #(#migration_calls)*
             migrator
         }

@@ -234,8 +234,8 @@ async fn test_simple_api_serves_grpc_items() {
         .await
         .expect("migrations apply");
     workbench_simple_api::Item::create()
-        .id("item-1")
-        .title("Desk Lamp")
+        .id("item-1".to_string())
+        .title("Desk Lamp".to_string())
         .price_cents(2599)
         .created_at(1)
         .execute(pool.backend())

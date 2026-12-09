@@ -130,8 +130,10 @@ fn expand_function(args: LiveArgs, function: ItemFn) -> syn::Result<TokenStream2
     }
 
     validate_identifier(&room, "room")?;
-    let target =
-        target.unwrap_or_else(|| LitStr::new(&function.sig.ident.to_string(), Span::call_site()));
+    // Why: `r#box`.to_string() is "r#box", which is not a valid live target;
+    // `unraw()` gives the underlying name "box".
+    let target = target
+        .unwrap_or_else(|| LitStr::new(&function.sig.ident.unraw().to_string(), Span::call_site()));
     validate_identifier(&target, "target")?;
 
     let attrs = &function.attrs;
@@ -209,6 +211,20 @@ mod tests {
         expand(args, item)
             .expect_err("expansion must fail")
             .to_string()
+    }
+
+    #[test]
+    fn raw_identifier_function_uses_its_unraw_target() {
+        let out = expand_ok(
+            quote!(room = "orders"),
+            quote! {
+                async fn r#box(ctx: rume_views::ViewContext) -> rume_views::Html {
+                    rume_views::html! { <div></div> }
+                }
+            },
+        );
+        assert!(out.contains("\"box\""), "{out}");
+        assert!(!out.contains("r#box\""), "{out}");
     }
 
     #[test]

@@ -65,7 +65,9 @@ impl Parse for HtmlInput {
 impl HtmlInput {
     fn expand(self) -> syn::Result<TokenStream2> {
         let crate_path = &self.crate_path;
-        let out = Ident::new("__rume_views_html", Span::call_site());
+        // Why: mixed-site hygiene keeps the internal binding from colliding with
+        // a user identifier of the same name inside the html! block.
+        let out = Ident::new("__rume_views_html", Span::mixed_site());
         let mut body = TokenStream2::new();
         for node in &self.nodes {
             expand_node(node, &out, crate_path, &mut body);
@@ -178,7 +180,8 @@ fn parse_element(input: ParseStream) -> syn::Result<Element> {
 
         let attr = parse_attribute(input)?;
         if let Some(name) = attr.plain_name()
-            && !seen.insert(name.to_string())
+            // Why: HTML attribute names are ASCII case-insensitive.
+            && !seen.insert(name.to_ascii_lowercase())
         {
             return Err(syn::Error::new(
                 attr.span,
@@ -189,7 +192,7 @@ fn parse_element(input: ParseStream) -> syn::Result<Element> {
     };
 
     let void = is_void(&tag);
-    if self_closing && !void {
+    if self_closing && !void && !allows_self_closing_svg(&tag) {
         return Err(syn::Error::new(
             tag_span,
             format!(
@@ -341,7 +344,7 @@ fn parse_attribute_group(input: ParseStream) -> syn::Result<Vec<Attribute>> {
     while !content.is_empty() {
         let attr = parse_attribute(&content)?;
         if let Some(name) = attr.plain_name()
-            && !seen.insert(name.to_string())
+            && !seen.insert(name.to_ascii_lowercase())
         {
             return Err(syn::Error::new(
                 attr.span,
@@ -423,6 +426,20 @@ fn is_void(tag: &str) -> bool {
     VOID_ELEMENTS
         .iter()
         .any(|void| tag.eq_ignore_ascii_case(void))
+}
+
+/// SVG elements commonly written self-closing (`<path d=".."/>`).
+///
+/// Unlike HTML void elements they may also have children, so this only
+/// permits the self-closing form; it never forces it.
+const SVG_SELF_CLOSING_ELEMENTS: [&str; 10] = [
+    "path", "circle", "rect", "line", "polygon", "polyline", "ellipse", "use", "stop", "g",
+];
+
+fn allows_self_closing_svg(tag: &str) -> bool {
+    SVG_SELF_CLOSING_ELEMENTS
+        .iter()
+        .any(|element| tag.eq_ignore_ascii_case(element))
 }
 
 fn expand_node(node: &Node, out: &Ident, crate_path: &Path, body: &mut TokenStream2) {
@@ -557,6 +574,16 @@ mod tests {
     #[test]
     fn rejects_duplicate_attributes() {
         assert!(parse_error(r#"<div class="a" class="b"></div>"#).contains("duplicate attribute"));
+        // Attribute names are ASCII case-insensitive.
+        assert!(parse_error(r#"<div Class="a" class="b"></div>"#).contains("duplicate attribute"));
+    }
+
+    #[test]
+    fn accepts_self_closing_svg_elements() {
+        syn::parse_str::<HtmlInput>(r#"<svg><path d="M0 0" /><circle cx="1" /></svg>"#)
+            .expect("SVG elements may self-close");
+        // Non-SVG, non-void elements still require a closing tag.
+        assert!(parse_error("<g2 />").contains("self-closing"));
     }
 
     #[test]

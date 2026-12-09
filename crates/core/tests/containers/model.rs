@@ -47,7 +47,7 @@ where
     for (id, name) in [(1_i64, "ada"), (2, "grace")] {
         Author::create()
             .id(id)
-            .name(name)
+            .name(name.to_string())
             .execute(backend)
             .await
             .expect("insert author");
@@ -59,7 +59,7 @@ where
     ] {
         Post::create()
             .id(id)
-            .title(title)
+            .title(title.to_string())
             .views(views)
             .set_column("author_id", author_id)
             .execute(backend)
@@ -125,7 +125,7 @@ where
 
     let updated = authors[0]
         .update()
-        .name("ADA")
+        .name("ADA".to_string())
         .execute(backend)
         .await
         .expect("update author");

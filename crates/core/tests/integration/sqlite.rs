@@ -651,7 +651,7 @@ async fn model_job_and_workflow_roll_back_or_commit_together() {
         let mut tx = backend.begin_transaction().await.expect("tx");
         ExecutorRow::create()
             .id(1_i64)
-            .label("rolled-back")
+            .label("rolled-back".to_string())
             .execute(&mut tx)
             .await
             .expect("model create");
@@ -671,7 +671,7 @@ async fn model_job_and_workflow_roll_back_or_commit_together() {
         let mut tx = backend.begin_transaction().await.expect("tx");
         ExecutorRow::create()
             .id(2_i64)
-            .label("committed")
+            .label("committed".to_string())
             .execute(&mut tx)
             .await
             .expect("model create");

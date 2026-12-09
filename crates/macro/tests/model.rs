@@ -15,7 +15,7 @@ struct Post {
 }
 
 #[derive(Fill)]
-#[fills(Post)]
+#[fills(Post, crate = rume_data::model)]
 struct NewPost {
     title: String,
     #[fill(column = "is_admin")]
@@ -132,7 +132,7 @@ fn model_derive_hydrates_rows_and_defaults_missing_columns() {
 
 #[test]
 fn model_derive_generates_typed_insert_and_update_builders() {
-    let create = Post::create().id(1).title("Hello").admin(true);
+    let create = Post::create().id(1).title("Hello".to_string()).admin(true);
     assert!(create.missing().is_empty());
     let insert = create.build_insert(SqlDialect::Postgres).expect("insert");
     assert_eq!(
@@ -148,7 +148,7 @@ fn model_derive_generates_typed_insert_and_update_builders() {
         ]
     );
 
-    let missing = Post::create().title("only title").missing();
+    let missing = Post::create().title("only title".to_string()).missing();
     assert_eq!(missing, ["id", "is_admin"]);
 
     let post = Post {
@@ -160,7 +160,7 @@ fn model_derive_generates_typed_insert_and_update_builders() {
     };
     let update = post
         .update()
-        .title("new")
+        .title("new".to_string())
         .build_update(SqlDialect::Sqlite)
         .expect("update");
     assert_eq!(
@@ -170,6 +170,53 @@ fn model_derive_generates_typed_insert_and_update_builders() {
     assert_eq!(
         update.params,
         vec![DbValue::Text("new".into()), DbValue::Int(7)]
+    );
+}
+
+mod nested_fill {
+    use rume_data::model::FillFrom;
+    use rume_macros::Fill;
+
+    pub mod models {
+        use rume_macros::Model;
+
+        #[derive(Debug, PartialEq, Model)]
+        #[model(table = "nested_items", crate = "rume_data::model")]
+        pub struct NestedItem {
+            #[key]
+            pub id: i64,
+            pub name: String,
+        }
+    }
+
+    // The model lives in a submodule: the `models::` prefix must be kept.
+    #[derive(Fill)]
+    #[fills(models::NestedItem, crate = rume_data::model)]
+    pub struct NewNestedItem {
+        pub name: String,
+    }
+
+    pub fn apply(
+        create: models::NestedItemCreate,
+        input: NewNestedItem,
+    ) -> models::NestedItemCreate {
+        // The generated trait impl is usable through FillFrom.
+        FillFrom::fill_from(create, input)
+    }
+}
+
+#[test]
+fn fill_derive_preserves_path_prefix_and_implements_fill_from() {
+    let create = nested_fill::apply(
+        nested_fill::models::NestedItem::create().id(1),
+        nested_fill::NewNestedItem {
+            name: "Nested".into(),
+        },
+    );
+    let insert = create.build_insert(SqlDialect::Sqlite).expect("insert");
+    assert_eq!(
+        insert.params,
+        vec![DbValue::Int(1), DbValue::Text("Nested".into())]
     );
 }
 
@@ -225,7 +272,7 @@ fn tenant_models_require_and_apply_scope() {
 
     let insert = TenantPost::create()
         .id(1)
-        .title("x")
+        .title("x".to_string())
         .for_tenant(&scope)
         .build_insert(SqlDialect::Sqlite)
         .expect("insert");
