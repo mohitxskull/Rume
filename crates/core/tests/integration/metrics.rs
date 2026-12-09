@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::routing::post;
 use rume::metrics::{MetricsLayer, MetricsRegistry};
-use rume::prelude::*;
+use rume::testing::TestApp;
 
 #[tokio::test]
 async fn metrics_middleware_and_otel_registry() {

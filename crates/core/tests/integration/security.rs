@@ -5,6 +5,7 @@ use axum::routing::{get, post};
 use rume::persistence::{DatabaseBackend, SqliteBackend};
 use rume::prelude::*;
 use rume::security::*;
+use rume::testing::TestApp;
 
 #[tokio::test]
 async fn test_default_security_headers() {

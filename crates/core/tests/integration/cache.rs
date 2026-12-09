@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rume::cache::{Cache, CacheConfig, InMemoryCacheBackend};
-use rume::prelude::*;
+use rume::routing::{HealthCheck, HealthStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

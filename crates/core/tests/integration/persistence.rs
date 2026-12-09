@@ -8,6 +8,9 @@ use rume::persistence::{
     PersistenceError, SqlDialect, SqliteBackend,
 };
 use rume::prelude::*;
+use rume::routing::HealthCheck;
+use rume::routing::HealthStatus;
+use rume::testing::{RumeTestingExt, TestApp};
 
 /// Builds a migrator containing the core and audit subsystem migrations for `dialect`.
 fn core_migrator(dialect: SqlDialect) -> Migrator {

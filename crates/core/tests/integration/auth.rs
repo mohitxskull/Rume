@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use rume::auth::*;
 use rume::error::AppError;
-use rume::prelude::*;
+use rume::testing::TestApp;
 
 async fn start_session_store() -> InMemorySessionStore {
     InMemorySessionStore::new()

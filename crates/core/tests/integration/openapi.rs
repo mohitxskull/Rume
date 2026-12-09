@@ -1,6 +1,9 @@
 use axum::http::StatusCode;
 use rume::openapi::{OpenApiInfo, generate_openapi};
-use rume::prelude::*;
+use rume::routing::RouteRegistry;
+use rume::routing::RouteSpec;
+use rume::routing::{Matcher, RouteInfo};
+use rume::testing::TestApp;
 
 #[tokio::test]
 async fn openapi_generation_from_route_registry() {

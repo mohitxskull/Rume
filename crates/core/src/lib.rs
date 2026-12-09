@@ -108,6 +108,23 @@ pub use rume_views as views;
 #[cfg(feature = "workflow")]
 pub use rume_workflow as workflow;
 
+/// Injectable clock and monotonic time.
+pub mod time {
+    pub use rume_foundation::time::{Clock, MonotonicInstant, SystemClock, monotonic_now, now};
+    #[cfg(feature = "testing")]
+    pub use rume_foundation::time::{TestClock, scope, try_clock};
+}
+
+/// Typed module service bindings.
+pub mod service {
+    pub use rume_app::service::*;
+}
+
+/// Telemetry, tracing, and metrics setup.
+pub mod observability {
+    pub use rume_observability::*;
+}
+
 pub mod prelude;
 
 /// Optional typed model/query layer with the `Model` derive.
@@ -137,12 +154,15 @@ pub mod webhooks {
     pub use rume_messaging::webhooks::*;
 }
 
-/// Routing re-exports from `rume-http` with `AppContext`-typed `health_routes`.
+/// Routing re-exports from `rume-http` plus an `AppContext`-typed health router.
 pub mod routing {
     pub use rume_http::routing::*;
 
     /// Routes for health checks (`/health/live` and `/health/ready`) bound to [`crate::app::AppContext`].
-    pub fn health_routes<E, C, S>() -> Router<crate::app::AppContext<E, C, S>>
+    ///
+    /// This is the `AppContext`-specialised variant; [`rume_http::routing::health_routes`]
+    /// remains available as `routing::health_routes` for other state types.
+    pub fn app_health_routes<E, C, S>() -> Router<crate::app::AppContext<E, C, S>>
     where
         E: Clone + Send + Sync + 'static,
         C: Clone + Send + Sync + 'static,
@@ -162,9 +182,11 @@ pub use error::AppError;
 pub use events::{DistributedEventBus, Event, EventBus};
 pub use module::{Module, ModuleContext};
 pub use routing::Router;
+#[cfg(feature = "model")]
+pub use rume_data::model::FillFrom;
 pub use rume_data::{MetricsRegistryPoolExt, params};
 #[cfg(feature = "model")]
-pub use rume_macros::Model;
+pub use rume_macros::{Fill, Model};
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};
 
 #[cfg(test)]

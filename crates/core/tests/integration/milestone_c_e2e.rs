@@ -21,6 +21,8 @@ use rume::error::AppError;
 use rume::pagination::{
     CursorPageQuery, CursorPaginatedResponse, OffsetPageQuery, PaginatedResponse,
 };
+use rume::persistence::OptimisticLock;
+use rume::persistence::SoftDeletable;
 use rume::persistence::{
     BoxFuture, CursorCodec, DatabaseConfig, DatabasePool, DatabaseTransaction, DynamicInsert,
     DynamicSelect, DynamicUpdate, PersistenceError, ReadWriteConfig, ReadWritePool, SeedRegistry,

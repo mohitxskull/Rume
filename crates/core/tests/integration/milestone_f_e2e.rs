@@ -10,9 +10,14 @@
 use std::sync::{Arc, Mutex};
 
 use garde::Validate;
+use rume::app::ApplicationMode;
+use rume::app::AvailabilityState;
 use rume::module::{BoxFuture, ModuleContext, ModuleHookResult};
 use rume::openapi::OpenApiInfo;
 use rume::prelude::*;
+use rume::routing::Matcher;
+use rume::routing::RouteSpec;
+use rume::testing::TestApp;
 use serde::Deserialize;
 
 struct LifecycleTrackerModule {

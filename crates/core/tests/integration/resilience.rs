@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use rume::prelude::*;
 use rume::resilience::*;
+use rume::testing::TestApp;
 
 #[tokio::test]
 async fn circuit_breaker_state_transitions_and_trip() {

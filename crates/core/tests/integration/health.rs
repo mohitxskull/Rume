@@ -1,10 +1,12 @@
-//! Integration tests for real `health_routes` with `AppContext` state.
-//! T-T8: exercises `health_routes`, availability transitions, and
+//! Integration tests for real `app_health_routes` with `AppContext` state.
+//! T-T8: exercises `app_health_routes`, availability transitions, and
 //! `HealthChecks::run` against an actual router (not a bare handler).
 
 use axum::http::StatusCode;
 use rume::app::{AppContext, Availability, AvailabilityState, ProjectPaths};
-use rume::routing::{HealthCheck, HealthCheckResult, HealthChecks, HealthStatus, health_routes};
+use rume::routing::{
+    HealthCheck, HealthCheckResult, HealthChecks, HealthStatus, app_health_routes,
+};
 use rume::testing::{TestApp, TestAppBuilder};
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -94,7 +96,7 @@ async fn health_live_returns_ok_when_not_broken() {
     let ctx = build_ctx();
     ctx.availability.set(AvailabilityState::Live);
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 
@@ -109,7 +111,7 @@ async fn health_live_returns_503_when_unknown_or_broken() {
     let ctx = build_ctx();
     // Default build_ctx availability is Unknown
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 
@@ -138,7 +140,7 @@ async fn health_ready_returns_ok_when_all_checks_ok() {
     ctx.availability.set(AvailabilityState::Ready);
 
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 
@@ -170,7 +172,7 @@ async fn health_ready_returns_503_on_warning() {
     ctx.availability.set(AvailabilityState::Ready);
 
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 
@@ -198,7 +200,7 @@ async fn health_ready_returns_503_on_failed() {
     ctx.availability.set(AvailabilityState::Ready);
 
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 
@@ -227,7 +229,7 @@ async fn health_ready_excludes_debug_info() {
     ctx.availability.set(AvailabilityState::Ready);
 
     let app = TestAppBuilder::new(ctx.clone())
-        .router(health_routes())
+        .router(app_health_routes())
         .build()
         .await;
 

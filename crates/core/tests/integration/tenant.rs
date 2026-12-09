@@ -4,6 +4,7 @@ use axum::routing::get;
 use rume::cache::{Cache, CacheConfig, InMemoryCacheBackend};
 use rume::prelude::*;
 use rume::tenant::*;
+use rume::testing::TestApp;
 use std::sync::Arc;
 
 #[tokio::test]

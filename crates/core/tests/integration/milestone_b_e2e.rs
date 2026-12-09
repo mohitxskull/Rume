@@ -34,11 +34,11 @@ use rume::auth::{
 use rume::cache::InMemoryCacheBackend;
 use rume::error::AppError;
 use rume::persistence::{BoxFuture, Migrator, RUME_AUTH_MIGRATION_ID, SqliteBackend};
-use rume::prelude::*;
 use rume::tenant::{
     CachedDbTenantResolver, HeaderTenantResolver, PathPrefixTenantResolver, SqlTenantStore, Tenant,
     TenantContext, TenantKeyExtractor, TenantLayer, TenantMembershipLayer, TenantStore,
 };
+use rume::testing::TestApp;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 

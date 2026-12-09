@@ -6,6 +6,7 @@ use rume::module::{
     ArchitectureRules, BoxFuture, Module, ModuleContext, ModuleHarness, ModuleHookResult,
 };
 use rume::prelude::*;
+use rume::testing::{RumeTestingExt, TestApp};
 
 struct UsersModule {
     started: Arc<AtomicBool>,

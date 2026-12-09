@@ -11,7 +11,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use rume::module::{Module, ModuleContext};
 use rume::prelude::*;
-use rume::routing::{HealthCheckResult, health_routes};
+use rume::routing::HealthCheck;
+use rume::routing::HealthChecks;
+use rume::routing::HealthStatus;
+use rume::routing::{HealthCheckResult, app_health_routes};
+use rume::testing::{RumeTestingExt, TestApp};
 
 async fn body_string(response: axum::response::Response) -> String {
     let bytes = TestApp::body_bytes(response).await;
@@ -549,7 +553,7 @@ impl Module for MonitoredModule {
 #[tokio::test]
 async fn module_specific_middleware_and_health_checks() {
     let app = Rume::new()
-        .merge(health_routes())
+        .merge(app_health_routes())
         .module(MonitoredModule)
         .test_app()
         .expect("monitored module app should build");
