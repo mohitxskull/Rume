@@ -106,14 +106,33 @@ pub(crate) async fn enqueue_raw_in_tx<T: DatabaseTransaction + ?Sized>(
             }
         }
         SqlDialect::MySql => {
-            let affected = tx
-                .execute_params(sql.insert, &params)
+            // Why not key off affected rows: MySQL reports the no-op
+            // `ON DUPLICATE KEY UPDATE id = id` as a found row, so a duplicate
+            // idempotency key would look like a fresh insert. The check below
+            // resolves the authoritative id in both cases.
+            tx.execute_params(sql.insert, &params)
                 .await
                 .map_err(fatal)?;
-            if affected > 0 {
-                Ok(id)
-            } else {
-                Err(fatal("job insert affected no rows"))
+            match raw.idempotency_key {
+                None => Ok(id),
+                Some(ref ikey) => {
+                    let existing = tx
+                        .fetch_optional(
+                            sql.idempotency_check,
+                            &[
+                                DbValue::from(raw.tenant_id.as_deref()),
+                                DbValue::from(ikey.as_str()),
+                            ],
+                        )
+                        .await
+                        .map_err(fatal)?;
+                    match existing {
+                        Some(row) => Ok(row.get_by_index::<String>(0).unwrap_or(id)),
+                        None => Err(fatal(
+                            "idempotency conflict race: conflicting row is no longer active",
+                        )),
+                    }
+                }
             }
         }
     }
@@ -184,7 +203,16 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
                 .transpose()
             }
             SqlDialect::MySql => {
-                let tx = backend.begin_transaction().await.map_err(fatal)?;
+                // Why READ COMMITTED: under MySQL's default REPEATABLE READ the
+                // claim's `SELECT ... FOR UPDATE SKIP LOCKED` takes gap locks,
+                // so concurrent workers skip each other's gaps and can both
+                // observe an empty queue even when jobs remain.
+                let tx = backend
+                    .begin_transaction_with_isolation(
+                        rume_data::persistence::TransactionIsolation::ReadCommitted,
+                    )
+                    .await
+                    .map_err(fatal)?;
                 let row = match queues {
                     Some(names) => {
                         let template = if exclude {
@@ -320,11 +348,13 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
                     }
                 }
                 SqlDialect::MySql => {
-                    let affected = backend
+                    // See `enqueue_raw_in_tx`: affected rows cannot distinguish
+                    // an insert from a no-op duplicate on MySQL.
+                    backend
                         .execute_params(sql.insert, &params)
                         .await
                         .map_err(fatal)?;
-                    if affected > 0 {
+                    if job.idempotency_key.is_none() {
                         return Ok(id);
                     }
                 }

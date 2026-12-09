@@ -138,6 +138,43 @@ mod nats {
         assert_eq!(message.topic, topic);
         consumer.ack().await.expect("ack");
     }
+
+    #[tokio::test]
+    async fn jetstream_nak_redelivers_until_ack() {
+        use rume::broker::{BrokerPublisher, JetStreamBroker, MessageBroker};
+
+        let url = common::containers::nats_base_url().await;
+        let stream = format!("rume{}", uuid::Uuid::new_v4().simple());
+        let broker = JetStreamBroker::connect(&url, stream)
+            .await
+            .expect("connect to jetstream");
+        let topic = unique_name("rume.test.jetstream.nak");
+
+        broker
+            .publish(BrokerMessage {
+                topic: topic.clone(),
+                payload: b"redeliver-me".to_vec(),
+                headers: BTreeMap::new(),
+            })
+            .await
+            .expect("publish");
+        let mut consumer = broker.subscribe(&topic).await.expect("subscribe");
+
+        let first = within("first jetstream delivery", consumer.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        assert_eq!(first.payload, b"redeliver-me");
+        // Negative-ack with requeue: JetStream must redeliver the same message.
+        consumer.nack(true).await.expect("nak");
+
+        let second = within("redelivered jetstream message", consumer.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        assert_eq!(second.payload, b"redeliver-me");
+        consumer.ack().await.expect("ack");
+    }
 }
 
 // ─── RabbitMQ ───────────────────────────────────────────────────────────────
@@ -264,5 +301,150 @@ mod rabbitmq {
             .expect("message present");
         assert_eq!(second.payload, b"after-reconnect");
         consumer.ack().await.expect("ack after reconnect");
+    }
+
+    #[tokio::test]
+    async fn rabbitmq_nack_requeues_the_delivery() {
+        let uri = common::containers::rabbitmq_base_url().await;
+        let broker = RabbitMqBroker::connect(&uri)
+            .await
+            .expect("connect to rabbitmq");
+        let queue = unique_name("rume_test_rabbitmq_requeue");
+        let mut consumer = broker.subscribe(&queue).await.expect("subscribe");
+
+        broker
+            .publish(BrokerMessage {
+                topic: queue.clone(),
+                payload: b"requeue-me".to_vec(),
+                headers: BTreeMap::new(),
+            })
+            .await
+            .expect("publish");
+
+        let first = within("first delivery", consumer.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        assert_eq!(first.payload, b"requeue-me");
+        consumer.nack(true).await.expect("nack with requeue");
+
+        let second = within("requeued delivery", consumer.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        assert_eq!(second.payload, b"requeue-me");
+        consumer.ack().await.expect("ack");
+    }
+
+    #[tokio::test]
+    async fn rabbitmq_competing_consumers_each_get_a_distinct_message() {
+        let uri = common::containers::rabbitmq_base_url().await;
+        // Prefetch 1 keeps each consumer holding at most one unacked delivery,
+        // so two published messages must land on two different consumers.
+        let broker = RabbitMqBroker::connect(&uri)
+            .await
+            .expect("connect to rabbitmq")
+            .with_prefetch_count(1);
+        let queue = unique_name("rume_test_rabbitmq_competing");
+
+        let mut consumer_a = broker.subscribe(&queue).await.expect("subscribe a");
+        let mut consumer_b = broker.subscribe(&queue).await.expect("subscribe b");
+        for payload in [b"one".to_vec(), b"two".to_vec()] {
+            broker
+                .publish(BrokerMessage {
+                    topic: queue.clone(),
+                    payload,
+                    headers: BTreeMap::new(),
+                })
+                .await
+                .expect("publish");
+        }
+
+        let first = within("consumer A delivery", consumer_a.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        let second = within("consumer B delivery", consumer_b.next_message())
+            .await
+            .expect("next_message")
+            .expect("message");
+        let mut received = vec![first.payload, second.payload];
+        received.sort();
+        assert_eq!(
+            received,
+            vec![b"one".to_vec(), b"two".to_vec()],
+            "each message must be delivered exactly once across consumers"
+        );
+        consumer_a.ack().await.expect("ack a");
+        consumer_b.ack().await.expect("ack b");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn rabbitmq_outbox_relay_publishes_to_the_broker() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use rume::events::Event;
+        use rume::outbox::{OutboxMessage, OutboxRelay, OutboxRepository};
+
+        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+        struct OutboxProbe {
+            id: String,
+        }
+
+        impl Event for OutboxProbe {
+            const TYPE: &'static str = "rume.test.rabbitmq.outbox_probe";
+        }
+
+        let uri = common::containers::rabbitmq_base_url().await;
+        let broker = Arc::new(
+            RabbitMqBroker::connect(&uri)
+                .await
+                .expect("connect to rabbitmq"),
+        );
+        let mut consumer = broker
+            .subscribe(OutboxProbe::TYPE)
+            .await
+            .expect("subscribe");
+
+        let (_db, pool) = common::containers::create_isolated_postgres_pool(4).await;
+        let backend = pool.backend().clone();
+        backend
+            .init_outbox_table()
+            .await
+            .expect("init outbox table");
+        backend
+            .save(
+                OutboxMessage::from_event(&OutboxProbe {
+                    id: "outbox-1".into(),
+                })
+                .expect("outbox message"),
+            )
+            .await
+            .expect("save outbox message");
+
+        let relay = OutboxRelay::with_broker(Arc::new(backend.clone()), Arc::clone(&broker));
+        let poll = relay
+            .poll_and_dispatch(10)
+            .await
+            .expect("poll and dispatch");
+        assert_eq!(poll.published, 1);
+
+        let delivered = within("outbox broker delivery", async {
+            tokio::time::timeout(Duration::from_secs(10), consumer.next_message())
+                .await
+                .expect("broker receive timeout")
+                .expect("broker recv ok")
+                .expect("broker message present")
+        })
+        .await;
+        assert_eq!(delivered.topic, OutboxProbe::TYPE);
+        let decoded: OutboxProbe =
+            serde_json::from_slice(&delivered.payload).expect("decode broker payload");
+        assert_eq!(decoded.id, "outbox-1");
+        consumer.ack().await.expect("ack");
+
+        pool.close_async().await;
     }
 }

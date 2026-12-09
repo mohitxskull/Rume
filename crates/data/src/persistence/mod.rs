@@ -24,7 +24,7 @@ pub mod sqlite;
 pub mod tenancy;
 
 pub use backend::{
-    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, QueryExecutor,
+    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, QueryExecutor, TransactionIsolation,
     validate_sql_identifier, validate_tenant_id,
 };
 pub use builder::{

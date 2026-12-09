@@ -8,4 +8,4 @@ INSERT INTO rume_sagas (
         ELSE NULL
     END,
     ?
-) ON DUPLICATE KEY UPDATE saga_id = saga_id;
+);

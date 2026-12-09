@@ -42,7 +42,10 @@ pub mod crash_recovery;
 pub mod brokers;
 
 #[path = "containers/saga_conformance.rs"]
-#[cfg(all(feature = "postgres", feature = "workflow"))]
+#[cfg(all(
+    feature = "workflow",
+    any(feature = "postgres", feature = "mysql", feature = "redis")
+))]
 pub mod saga_conformance;
 
 #[path = "containers/tenant_isolation.rs"]

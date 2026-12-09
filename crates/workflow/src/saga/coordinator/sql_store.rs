@@ -343,6 +343,9 @@ impl SqlSagaStore {
                 DbValue::from(values.expected_version),
                 DbValue::from(values.claim_token),
                 DbValue::from(values.claim_token),
+                // Why three: MySQL binds `?` once per textual occurrence
+                // (`IS NOT NULL`, `claim_token = ?`, `IS NULL`).
+                DbValue::from(values.claim_token),
                 DbValue::from(values.record.tenant_id.as_deref()),
             ],
         }

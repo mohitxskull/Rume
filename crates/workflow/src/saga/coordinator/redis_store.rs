@@ -27,9 +27,22 @@ fn clamp_ttl_ms(ttl: Duration) -> i64 {
 }
 
 static CAS_SAVE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(CAS_SAVE_LUA));
+static ACQUIRE_CLAIM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ACQUIRE_CLAIM_LUA));
 static RENEW_CLAIM: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RENEW_CLAIM_LUA));
 static RELEASE_CLAIM: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(RELEASE_CLAIM_LUA));
+
+/// Why check the record first: a claim on a non-existent saga must fail, like
+/// the SQL store's `UPDATE ... WHERE saga_id` (which affects zero rows) and the
+/// in-memory store. Otherwise a typo'd or foreign-tenant id silently mints a
+/// claim key.
+const ACQUIRE_CLAIM_LUA: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return nil
+end
+return redis.call('SET', KEYS[2], ARGV[1], 'NX', 'PX', ARGV[2])
+"#;
 
 const CAS_SAVE_LUA: &str = r#"
 local raw = redis.call('GET', KEYS[1])
@@ -360,13 +373,12 @@ impl SagaStore for RedisSagaStore {
             let token = rume_foundation::id::uuid_v4().to_string();
             let ttl_ms = clamp_ttl_ms(self.claim_ttl);
 
-            let acquired: Option<String> = redis::cmd("SET")
-                .arg(self.claim_key(&saga_id))
+            let acquired: Option<String> = ACQUIRE_CLAIM
+                .key(self.record_key(&saga_id))
+                .key(self.claim_key(&saga_id))
                 .arg(&token)
-                .arg("NX")
-                .arg("PX")
                 .arg(ttl_ms)
-                .query_async(&mut conn)
+                .invoke_async(&mut conn)
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 

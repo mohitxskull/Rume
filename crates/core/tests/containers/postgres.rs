@@ -2692,6 +2692,13 @@ async fn test_postgres_security_sql_stores_conformance() {
 }
 
 #[tokio::test]
+async fn test_postgres_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_isolation() {
+    let pool = setup_postgres_pool(4).await;
+    crate::common::webhooks::run_webhook_delivery_store_conformance(pool.backend_arc()).await;
+    pool.close_async().await;
+}
+
+#[tokio::test]
 async fn test_postgres_sql_batch_store_conformance() {
     let pool = setup_postgres_pool(4).await;
     crate::common::batches::sql_batch_store_round_trip(pool.backend().clone()).await;

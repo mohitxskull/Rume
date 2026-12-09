@@ -23,6 +23,16 @@ async fn test_sqlite_unified_database_conformance_suite() {
 }
 
 #[tokio::test]
+async fn sqlite_security_sql_stores_conformance() {
+    let fixture = rume::testing::SqliteTestFixture::create()
+        .await
+        .expect("create sqlite fixture");
+    crate::common::security_stores::run_security_store_conformance(fixture.pool().backend_arc())
+        .await;
+    fixture.close().await.expect("close sqlite fixture");
+}
+
+#[tokio::test]
 async fn sqlite_pool_lifecycle_and_ping() {
     let backend = SqliteBackend::in_memory()
         .await

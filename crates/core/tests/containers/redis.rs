@@ -1252,11 +1252,20 @@ async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() 
                 redis.clear_prefix(key).await.unwrap();
                 memory.clear_prefix(key).await.unwrap();
             }
-            _ => {
+            7 => {
                 assert_eq!(
                     redis.invalidate_tag(tag).await.unwrap(),
                     memory.invalidate_tag(tag).await.unwrap()
                 );
+            }
+            _ => {
+                // A zero TTL expires immediately in both backends, so the
+                // per-step comparison below never races a real clock.
+                redis
+                    .set(key, value.clone(), Some(Duration::ZERO))
+                    .await
+                    .unwrap();
+                memory.set(key, value, Some(Duration::ZERO)).await.unwrap();
             }
         }
 
@@ -1268,4 +1277,24 @@ async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() 
             );
         }
     }
+
+    // Real TTL expiry transition: poll until both backends have dropped the
+    // key, then confirm it never becomes visible again.
+    let ttl_key = "ttl-transition";
+    let ttl = Duration::from_millis(250);
+    redis
+        .set(ttl_key, b"expiring".to_vec(), Some(ttl))
+        .await
+        .unwrap();
+    memory
+        .set(ttl_key, b"expiring".to_vec(), Some(ttl))
+        .await
+        .unwrap();
+    let expired = common::containers::wait_until(Duration::from_secs(5), || async {
+        redis.get(ttl_key).await.unwrap().is_none() && memory.get(ttl_key).await.unwrap().is_none()
+    })
+    .await;
+    assert!(expired, "both backends must expire the key");
+    assert_eq!(redis.get(ttl_key).await.unwrap(), None);
+    assert_eq!(memory.get(ttl_key).await.unwrap(), None);
 }
