@@ -14,6 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use rume::app::Rume;
 use rume::app::builder::RumeBuilder;
+use rume::error::AppError;
 use rume::events::{Event, EventBus};
 use rume::module::{BoxFuture, Module, ModuleContext, ModuleHookResult};
 use rume::routing::Router;
@@ -118,7 +119,7 @@ impl Module for CatalogModule {
                         if let Some(p) = lock.get_mut(&pid) {
                             if p.stock < qty {
                                 return Err(rume::events::EventError::ListenerError {
-                                    event_type: "OrderPlacedEvent",
+                                    event_type: OrderPlacedEvent::TYPE,
                                     message: format!(
                                         "insufficient stock for product {pid}: requested {qty}, available {}",
                                         p.stock
@@ -128,7 +129,7 @@ impl Module for CatalogModule {
                             p.stock -= qty;
                         } else {
                             return Err(rume::events::EventError::ListenerError {
-                                event_type: "OrderPlacedEvent",
+                                event_type: OrderPlacedEvent::TYPE,
                                 message: format!("unknown product {pid}"),
                             });
                         }
@@ -166,13 +167,13 @@ async fn list_products(State(state): State<CatalogState>) -> Json<Vec<Product>> 
 async fn get_product(
     State(state): State<CatalogState>,
     Path(id): Path<String>,
-) -> Result<Json<Product>, StatusCode> {
+) -> Result<Json<Product>, AppError> {
     let prods = state.products.read().await;
     prods
         .get(&id)
         .cloned()
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| AppError::not_found(format!("product {id} not found")))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -253,9 +254,9 @@ impl Module for OrdersModule {
 async fn create_order(
     State(state): State<OrdersState>,
     Json(payload): Json<CreateOrderPayload>,
-) -> Result<(StatusCode, Json<Order>), StatusCode> {
+) -> Result<(StatusCode, Json<Order>), AppError> {
     if payload.quantity == 0 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError::bad_request("quantity must be greater than zero"));
     }
 
     let order_id = format!("ord_{}", uuid::Uuid::new_v4().simple());
@@ -284,7 +285,7 @@ async fn create_order(
         .is_err()
     {
         state.orders.write().await.remove(&order_id);
-        return Err(StatusCode::CONFLICT);
+        return Err(AppError::conflict("order could not be placed"));
     }
 
     Ok((StatusCode::CREATED, Json(order)))

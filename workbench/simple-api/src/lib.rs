@@ -252,11 +252,13 @@ async fn index_page(
         <h1>"Simple API"</h1>
         { Alert::new("Rendered with rume-views and rume-ui.").tone(Tone::Info).render() }
         { table.empty("No items yet.").render() }
-        { Field::new("title", "Title")
-            .input(|input| input.kind(InputKind::Text))
-            .hint("At least 3 characters.")
-            .render() }
-        { Button::new("Create item").kind(ButtonKind::Submit).render() }
+        <form method="post" action="/items">
+            { Field::new("title", "Title")
+                .input(|input| input.kind(InputKind::Text))
+                .hint("At least 3 characters.")
+                .render() }
+            { Button::new("Create item").kind(ButtonKind::Submit).render() }
+        </form>
     };
     let page = View::page("Simple API")
         .body(body)

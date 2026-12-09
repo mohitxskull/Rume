@@ -11,7 +11,7 @@ name = "workbench-simple-api"
 path = "src/main.rs"
 
 [dependencies]
-rume = { path = "../../crates/core", features = ["sqlite", "testing", "views", "ui", "model", "workflow", "graphql", "grpc"] }
+rume = { path = "../../crates/core", features = ["sqlite", "views", "ui", "model", "workflow", "graphql", "grpc"] }
 axum = { workspace = true }
 async-graphql = { workspace = true }
 prost = { workspace = true }
@@ -25,6 +25,8 @@ garde = { version = "0.23.0", features = ["derive"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
+# `testing` is a test-only capability: production builds must not pull it in.
+rume = { path = "../../crates/core", features = ["sqlite", "testing"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 tower = { workspace = true }
 
