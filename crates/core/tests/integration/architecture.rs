@@ -300,8 +300,9 @@ async fn test_app_from_builder_executes_module_lifecycle() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(TestApp::body_text(res).await, "current_user");
 
-    // Teardown executes on_shutdown hook cleanly
-    app.teardown();
+    // Teardown executes on_shutdown hook cleanly. Await it: a synchronous
+    // teardown inside a current_thread runtime cannot drive async hooks.
+    app.shutdown().await;
     assert!(shutdown.load(Ordering::SeqCst));
 }
 

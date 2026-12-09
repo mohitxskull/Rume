@@ -1285,27 +1285,42 @@ async fn test_outbox_relay_heartbeat_failure_during_active_dispatch_propagates_c
         ..Default::default()
     };
 
-    let observed_cancellation = Arc::new(AtomicBool::new(false));
-    let observed_clone = Arc::clone(&observed_cancellation);
+    // Why track the drop: the engine cancels a lost-lease dispatch through a watch
+    // channel, so the in-flight future may be dropped at an await point before it
+    // can re-check the cooperative flag. Dropping mid-flight *is* the cancellation.
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler_completed = Arc::new(AtomicBool::new(false));
+    let dropped_clone = Arc::clone(&handler_dropped);
+    let completed_clone = Arc::clone(&handler_completed);
     let fail_renew_clone = Arc::clone(&fail_renew);
 
     let relay = OutboxRelay::new_cancellable(Arc::clone(&faulty), move |_msg, cancel_signal| {
-        let observed = Arc::clone(&observed_clone);
+        let dropped = Arc::clone(&dropped_clone);
+        let completed = Arc::clone(&completed_clone);
         let fail_renew = Arc::clone(&fail_renew_clone);
         async move {
+            struct MarkOnDrop(Arc<AtomicBool>);
+            impl Drop for MarkOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = MarkOnDrop(dropped);
+
             // Once dispatch starts, simulate database failure for subsequent lease renewal heartbeats
             fail_renew.store(true, Ordering::SeqCst);
 
-            // Wait until cancel_signal is observed or timeout
+            // Cooperative check, then keep the dispatch in flight well past the
+            // heartbeat interval so the lease-loss cancellation must drop it.
             let start = tokio::time::Instant::now();
-            while start.elapsed() < Duration::from_millis(800) {
+            while start.elapsed() < Duration::from_secs(5) {
                 if cancel_signal.load(Ordering::SeqCst) {
-                    observed.store(true, Ordering::SeqCst);
                     break;
                 }
                 tokio::task::yield_now().await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            completed.store(true, Ordering::SeqCst);
             Ok(())
         }
     })
@@ -1322,8 +1337,12 @@ async fn test_outbox_relay_heartbeat_failure_during_active_dispatch_propagates_c
     );
     assert!(!res.is_success());
     assert!(
-        observed_cancellation.load(Ordering::SeqCst),
-        "dispatcher must observe cancellation signal when heartbeat fails"
+        handler_dropped.load(Ordering::SeqCst),
+        "the in-flight dispatcher must be cancelled when the heartbeat fails"
+    );
+    assert!(
+        !handler_completed.load(Ordering::SeqCst),
+        "cancellation must interrupt the dispatcher instead of letting it finish"
     );
 }
 

@@ -322,7 +322,7 @@ async fn e2e_metrics_endpoint_exposes_prometheus_and_openmetrics_from_live_reque
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "GET"), ("status", "200")]
+            &[("method", "GET"), ("status", "200"), ("route", "/hello")]
         ),
         Some(2),
         "/metrics scrapes must be bypassed by MetricsLayer"

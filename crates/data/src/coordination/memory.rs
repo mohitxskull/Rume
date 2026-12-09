@@ -59,7 +59,10 @@ impl LeaderElector for InMemoryLeaderElector {
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let now = monotonic_now();
-            let mut roles = self.roles.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut roles = self
+                .roles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let state = roles.entry(role.to_string()).or_default();
             if state
                 .leader
@@ -85,7 +88,10 @@ impl LeaderElector for InMemoryLeaderElector {
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let now = monotonic_now();
-            let mut roles = self.roles.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut roles = self
+                .roles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let Some(state) = roles.get_mut(role) else {
                 return Ok(None);
             };
@@ -112,7 +118,10 @@ impl LeaderElector for InMemoryLeaderElector {
     fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let now = monotonic_now();
-            let roles = self.roles.lock().unwrap_or_else(|poison| poison.into_inner());
+            let roles = self
+                .roles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             Ok(roles
                 .get(role)
                 .and_then(|state| state.leader.as_ref())
@@ -129,7 +138,10 @@ impl LeaderElector for InMemoryLeaderElector {
     ) -> CoordinationFuture<'a, bool> {
         Box::pin(async move {
             let now = monotonic_now();
-            let mut roles = self.roles.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut roles = self
+                .roles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let Some(state) = roles.get_mut(role) else {
                 return Ok(false);
             };
@@ -174,7 +186,12 @@ mod tests {
                 .expect("acquire")
                 .expect("first leader");
             assert_eq!(first.term, 1);
-            assert!(elector.resign("role", "a", first.term).await.expect("resign"));
+            assert!(
+                elector
+                    .resign("role", "a", first.term)
+                    .await
+                    .expect("resign")
+            );
 
             // A fresh election after a voluntary resignation must not reuse term 1.
             let second = elector
@@ -185,7 +202,12 @@ mod tests {
             assert_eq!(second.term, 2);
 
             // A stale resign for the old term must not evict the new leader.
-            assert!(!elector.resign("role", "a", first.term).await.expect("stale resign"));
+            assert!(
+                !elector
+                    .resign("role", "a", first.term)
+                    .await
+                    .expect("stale resign")
+            );
             let current = elector
                 .get_leader("role")
                 .await

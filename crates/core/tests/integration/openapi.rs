@@ -68,8 +68,7 @@ async fn openapi_generation_from_route_registry() {
                 "in": "path",
                 "required": true,
                 "schema": {
-                  "type": "integer",
-                  "format": "int64"
+                  "type": "string"
                 }
               }
             ],
@@ -91,11 +90,31 @@ async fn openapi_generation_from_route_registry() {
         "schemas": {
           "ProblemDetails": {
             "properties": {
+              "code": {
+                "type": "string"
+              },
               "detail": {
                 "type": "string"
               },
+              "details": {
+                "items": {
+                  "properties": {
+                    "field": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "instance": {
                 "format": "uri-reference",
+                "type": "string"
+              },
+              "request_id": {
                 "type": "string"
               },
               "status": {
@@ -111,7 +130,8 @@ async fn openapi_generation_from_route_registry() {
             },
             "required": [
               "title",
-              "status"
+              "status",
+              "code"
             ],
             "type": "object"
           }

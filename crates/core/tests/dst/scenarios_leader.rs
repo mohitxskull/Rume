@@ -110,8 +110,7 @@ impl Harness {
                              term {} is lower",
                             current.term
                         );
-                        let after =
-                            self.elector.get_leader("dst-leader").await.expect("leader");
+                        let after = self.elector.get_leader("dst-leader").await.expect("leader");
                         assert_eq!(
                             after.map(|lease| lease.term),
                             Some(current.term),
@@ -147,7 +146,9 @@ pub fn run(seed: u64) {
         let clocks = (0..NODES)
             .map(|_| {
                 let skew = faults.clock_skew_ms();
-                Arc::new(TestClock::frozen_at(base + chrono::Duration::milliseconds(skew)))
+                Arc::new(TestClock::frozen_at(
+                    base + chrono::Duration::milliseconds(skew),
+                ))
             })
             .collect();
         let mut harness = Harness {
@@ -199,7 +200,11 @@ pub fn run(seed: u64) {
             let held = harness.held[node].clone();
             let candidate = Harness::candidate(node);
             let max_term = harness.max_term;
-            let leader = harness.elector.get_leader("dst-leader").await.expect("leader");
+            let leader = harness
+                .elector
+                .get_leader("dst-leader")
+                .await
+                .expect("leader");
             assert!(
                 leader.as_ref().is_none_or(|lease| lease.term == max_term),
                 "seed {seed}: leader term regressed below the highest issued {max_term}"

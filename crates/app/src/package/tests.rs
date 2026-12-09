@@ -109,8 +109,11 @@ impl RumePackage for TestPackage {
         // registrar from separate calls. Registering each id separately lets
         // the test exercise the registrar's own duplicate check.
         for id in self.migration_ids {
-            let migrator =
-                Migrator::new().add_migration(Migration::from_sql(*id, "test migration", "SELECT 1"));
+            let migrator = Migrator::new().add_migration(Migration::from_sql(
+                *id,
+                "test migration",
+                "SELECT 1",
+            ));
             registrar.migration(migrator)?;
         }
         registrar.config_default::<BTreeMap<String, String>, _>(|config| {

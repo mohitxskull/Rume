@@ -804,6 +804,13 @@ where
 
         let registry = self.registry.clone();
         let method = req.method().to_string();
+        // Why: the matched template (never the raw URI) keeps the route label
+        // bounded by the number of registered routes. It lives in the
+        // *request* extensions (set by the router), not the response.
+        let route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|matched| matched.as_str().to_string());
         let start = rume_foundation::time::monotonic_now();
 
         registry.inc_in_flight();
@@ -814,13 +821,6 @@ where
             let response = inner.call(req).await;
             let duration = rume_foundation::time::monotonic_now().saturating_duration_since(start);
 
-            // Why: the matched template (never the raw URI) keeps the route
-            // label bounded by the number of registered routes.
-            let route = response
-                .as_ref()
-                .ok()
-                .and_then(|res| res.extensions().get::<axum::extract::MatchedPath>())
-                .map(|matched| matched.as_str().to_string());
             match response {
                 Ok(res) => {
                     let status = res.status().as_u16();

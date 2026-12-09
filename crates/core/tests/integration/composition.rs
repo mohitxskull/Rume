@@ -66,7 +66,11 @@ async fn builder_mounts_openapi_and_records_metrics() {
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "GET"), ("status", "200")]
+            &[
+                ("method", "GET"),
+                ("status", "200"),
+                ("route", "<unmatched>")
+            ]
         ),
         Some(1)
     );
