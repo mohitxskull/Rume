@@ -301,7 +301,6 @@ impl View {
     /// Suspense boundaries record their errors on the returned
     /// [`ViewStream`] instead of failing the page. Timeouts need a Tokio
     /// runtime with time enabled.
-    /// Renders the page as a stream.
     ///
     /// ```
     /// use rume_views::{View, ViewContext};

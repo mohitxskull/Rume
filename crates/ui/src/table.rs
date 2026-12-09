@@ -71,9 +71,14 @@ impl Table {
         let mut body = Html::empty();
         if self.rows.is_empty() {
             if let Some(empty) = &self.empty {
+                // Why: `colspan="0"` is invalid HTML; omit it when there are
+                // no header cells to span.
+                let span = self.headers.len();
                 body.push(html! {
                     crate = rume_views;
-                    <tr><td colspan=(self.headers.len())>{ empty }</td></tr>
+                    <tr>
+                        <td @if (span > 0) { colspan=(span) }>{ empty }</td>
+                    </tr>
                 });
             }
         } else {
@@ -126,5 +131,15 @@ mod tests {
                 .as_str()
                 .contains("<tbody><tr><td colspan=\"2\">Nothing yet</td></tr></tbody>")
         );
+    }
+
+    #[test]
+    fn empty_table_without_headers_omits_colspan() {
+        let table = Table::new(std::iter::empty::<&str>())
+            .empty("Nothing yet")
+            .render();
+        let html = table.as_str();
+        assert!(html.contains("<td>Nothing yet</td>"), "{html}");
+        assert!(!html.contains("colspan"), "{html}");
     }
 }

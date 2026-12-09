@@ -602,3 +602,30 @@ async fn ui_showcase_renders_the_component_primitives() {
     assert!(body.contains("<th scope=\"col\">Title</th>"));
     assert!(body.contains("aria-labelledby=\"example-title\""));
 }
+
+#[tokio::test]
+async fn every_top_nav_link_is_served() {
+    let (_, _, landing) = get(router(site()), "/").await;
+    let nav = landing
+        .split("<nav aria-label=\"Site\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</nav>").next())
+        .expect("site nav");
+    let hrefs: Vec<&str> = nav
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(
+        hrefs.contains(&"/ui"),
+        "top nav should link the UI showcase: {hrefs:?}"
+    );
+    for href in hrefs {
+        let (status, _, _) = get(router(site()), href).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "top-nav link {href} must return 200"
+        );
+    }
+}

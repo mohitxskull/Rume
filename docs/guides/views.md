@@ -83,6 +83,12 @@ fixed: internal details stay in server logs, never in rendered HTML.
 `View::render_stream(&ctx)` returns a `ViewStream`. The document shell (doctype,
 head, opening body) is the first chunk, body fragments follow in declaration
 order even when a later fragment resolves first, and closing tags are last.
+
+A custom `Layout` is synchronous (`fn(&ViewContext, Page) -> Html`), so it
+cannot split the document around the streamed body: a view with a custom layout
+streams as a single chunk with deferred fragments rendered as their fallbacks.
+Use the default layout (or `View::render_stream` directly) when true streaming
+matters.
 Suspense errors are recorded on the stream (`errors`, `into_errors`) and the
 boundary's fallback is emitted instead. `StreamingView::new(view, ctx)` implements
 `IntoResponse` as chunked `text/html; charset=utf-8`; `View::into_response(&ctx)`

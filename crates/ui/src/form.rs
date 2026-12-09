@@ -164,6 +164,7 @@ pub struct Input {
     described_by: Option<String>,
     required: bool,
     invalid: bool,
+    checked: Option<bool>,
     disabled: bool,
 }
 
@@ -218,6 +219,12 @@ impl Input {
         self
     }
 
+    /// Sets the `checked` state for checkbox and radio inputs.
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+
     /// Marks the input as invalid (`aria-invalid="true"`).
     pub fn invalid(mut self, invalid: bool) -> Self {
         self.invalid = invalid;
@@ -243,6 +250,7 @@ impl Input {
                 @if (let Some(autocomplete) = self.autocomplete.as_deref()) { autocomplete=(autocomplete) }
                 @if (let Some(described_by) = self.described_by.as_deref()) { aria-describedby=(described_by) }
                 @if (self.invalid) { aria-invalid="true" }
+                @if (self.checked == Some(true)) { checked }
                 @if (self.required) { required }
                 @if (self.disabled) { disabled }
             />
@@ -358,14 +366,20 @@ impl Field {
             (false, true) => Some(error_id.clone()),
             (false, false) => None,
         };
-        let mut input = self
-            .input
-            .clone()
-            .id(self.id.clone())
-            .required(self.required)
-            .invalid(self.error.is_some());
+        // Why merge instead of overwrite: callers configure the inner input
+        // through `Field::input`, and the field must not silently discard
+        // required/invalid/id/described_by they set there.
+        let mut input = self.input.clone();
+        if input.id.is_none() {
+            input.id = Some(self.id.clone());
+        }
+        input.required = self.required || input.required;
+        input.invalid = self.error.is_some() || input.invalid;
         if let Some(described_by) = described_by {
-            input = input.described_by(described_by);
+            input.described_by = Some(match input.described_by.take() {
+                Some(existing) => format!("{existing} {described_by}"),
+                None => described_by,
+            });
         }
         let input = input.render();
         let required = if self.required {
@@ -533,5 +547,41 @@ mod tests {
         let error = Field::new("b", "B").error("e").render();
         assert!(error.as_str().contains("aria-describedby=\"b-error\""));
         assert!(error.as_str().contains("aria-invalid=\"true\""));
+    }
+
+    #[test]
+    fn field_preserves_configuration_set_on_the_inner_input() {
+        let field = Field::new("email", "Email")
+            .input(|input| {
+                input
+                    .id("custom-id")
+                    .required(true)
+                    .invalid(true)
+                    .described_by("extra-help")
+            })
+            .hint("We never share it.");
+        let rendered = field.render();
+        let html = rendered.as_str();
+        assert!(html.contains("id=\"custom-id\""), "{html}");
+        assert!(html.contains("required"), "{html}");
+        assert!(html.contains("aria-invalid=\"true\""), "{html}");
+        assert!(
+            html.contains("aria-describedby=\"extra-help email-hint\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn checkbox_and_radio_inputs_render_checked() {
+        let checked = Input::new("remember")
+            .kind(InputKind::Checkbox)
+            .checked(true)
+            .render();
+        assert!(checked.as_str().contains("checked"), "{checked}");
+        let unchecked = Input::new("remember")
+            .kind(InputKind::Checkbox)
+            .checked(false)
+            .render();
+        assert!(!unchecked.as_str().contains("checked"), "{unchecked}");
     }
 }

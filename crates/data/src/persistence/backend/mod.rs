@@ -607,6 +607,7 @@ impl<B: DatabaseBackend + ?Sized> QueryExecutor for &B {
     }
 }
 
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 macro_rules! impl_query_executor_for_transaction {
     ($ty:ty) => {
         impl QueryExecutor for &$ty {

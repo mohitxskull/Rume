@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::html;
 use crate::html::{Html, escape_attribute};
 
 /// Maximum island name length.
@@ -91,7 +92,6 @@ pub struct Island {
 
 impl Island {
     /// Serializes `props` and creates a mount point for `name`.
-    /// Creates an island mount point with serialized props.
     ///
     /// ```
     /// use rume_views::Island;
@@ -130,17 +130,15 @@ impl Island {
 
     /// Renders the mount element.
     pub fn render(&self) -> Html {
-        let mut out = String::new();
-        out.push_str("<div data-island=\"");
-        out.push_str(&escape_attribute(&self.name));
-        out.push_str("\" data-props=\"");
-        out.push_str(&escape_attribute(&self.props));
-        out.push_str("\">");
-        if let Some(markup) = &self.markup {
-            out.push_str(markup.as_str());
+        let name = &self.name;
+        let props = &self.props;
+        let markup = self.markup.clone().unwrap_or_default();
+        html! {
+            crate = crate;
+            <div data-island=(name) data-props=(props)>
+                { markup }
+            </div>
         }
-        out.push_str("</div>");
-        Html::raw(out)
     }
 }
 
