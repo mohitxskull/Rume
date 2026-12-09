@@ -10,18 +10,19 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rume::jobs::{JobQueue, PostgresJobQueue};
+use rume::jobs::{JobContext, JobQueue, PostgresJobQueue};
 use rume::outbox::{
     OutboxMessage, OutboxRelay, OutboxRelayConfig, OutboxRepository, TransactionalOutbox,
 };
-use rume::persistence::DatabaseTransaction;
 use rume::persistence::DbValue;
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::pool::DatabasePool;
 use rume::persistence::postgres::PostgresBackend;
+use rume::persistence::{DatabaseBackend, DatabaseTransaction};
 use rume::workflow::saga::{Saga, SagaError, SagaStore, SqlSagaStore};
 use rume::workflow::{
-    Advance, Engine, Error as WorkflowError, Run, RunId, SqlWorkflowStore, Workflow,
+    Advance, AdvanceJob, Engine, Error as WorkflowError, QueueScheduler, Run, RunId,
+    SqlWorkflowStore, Store, Workflow, WorkflowRecovery, WorkflowRegistry, WorkflowWorker,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -48,6 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "leader" => handle_leader(action, &args[3..]).await?,
         "workflow" => handle_workflow(action, &args[3..]).await?,
         "saga" => handle_saga(action, &args[3..]).await?,
+        "sqlite" => handle_sqlite(action, &args[3..]).await?,
+        "mysql" => handle_mysql(action, &args[3..]).await?,
+        "http" => handle_http(action).await?,
+        "batch" => handle_batch(action, &args[3..]).await?,
         other => {
             eprintln!("Unknown mode: {other}");
             std::process::exit(1);
@@ -169,6 +174,184 @@ async fn handle_worker(
         }
         other => {
             eprintln!("Unknown worker action: {other}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_batch(
+    action: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let db_url = get_arg(args, "--db-url").expect("--db-url required");
+    let batch_id = get_arg(args, "--batch-id").expect("--batch-id required");
+    let config = DatabaseConfig::new(&db_url).with_max_connections(5);
+    let backend = PostgresBackend::connect(&config).await?;
+    let queue = PostgresJobQueue::connect_and_migrate(backend.pool().clone()).await?;
+    let store = rume::jobs::SqlBatchStore::from_migrated(backend).await?;
+    use rume::jobs::BatchStore as _;
+
+    match action {
+        // Records one job's success (the last one finishes the batch and
+        // enqueues its callbacks in the same transaction), then holds until
+        // the parent SIGKILLs this process.
+        "record-and-hold" => {
+            let job = queue
+                .dequeue_for("batch-crash-worker")
+                .await?
+                .expect("a batch job must be queued");
+            store
+                .record_job_success(&rume::jobs::BatchId(batch_id), &job.id)
+                .await?;
+            println!("BATCH_RECORDED:{}", job.id);
+            std::io::stdout().flush()?;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+        other => {
+            eprintln!("Unknown batch action: {other}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_http(action: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match action {
+        // Serves a real Rume HTTP app on an ephemeral port and shuts down on
+        // SIGTERM, so the parent can race a slow in-flight request against the
+        // graceful drain.
+        "serve-and-wait-sigterm" => {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let app = rume::Rume::new()
+                // The pre-drain window keeps the listener open after SIGTERM,
+                // so the parent can observe readiness flip to 503.
+                .shutdown_pre_drain_delay(Duration::from_secs(2))
+                .router(rume::routing::app_health_routes())
+                .get("/slow", || async {
+                    println!("SLOW_HANDLER_STARTED");
+                    let _ = std::io::stdout().flush();
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    "slow-done"
+                })
+                .get("/fast", || async { "fast-done" });
+            println!("HTTP_LISTENING:{addr}");
+            std::io::stdout().flush()?;
+            app.run_with_listener_and_signal(listener, async {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("install SIGTERM handler");
+                terminate.recv().await;
+            })
+            .await?;
+            println!("HTTP_SHUTDOWN_CLEAN");
+            std::io::stdout().flush()?;
+        }
+        other => {
+            eprintln!("Unknown http action: {other}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_mysql(
+    action: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let db_url = get_arg(args, "--db-url").expect("--db-url required");
+    let config = DatabaseConfig::new(&db_url).with_max_connections(5);
+    let backend = rume::persistence::MysqlBackend::new(&config)?;
+    let queue = rume::jobs::MysqlJobQueue::from_migrated(backend).await?;
+
+    match action {
+        "claim-and-hold" => {
+            let worker_id = get_arg(args, "--worker-id").unwrap_or_else(|| "mysql-worker-a".into());
+            let job = queue.dequeue_for(&worker_id).await?;
+            if let Some(job) = job {
+                println!("MYSQL_CLAIM_ACQUIRED:{}", job.id);
+                std::io::stdout().flush()?;
+                // Hold the lease until the parent SIGKILLs this process.
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            } else {
+                eprintln!("No pending MySQL job found to claim");
+                std::process::exit(2);
+            }
+        }
+        "recover-worker" => {
+            let worker_id = get_arg(args, "--worker-id").unwrap_or_else(|| "mysql-worker-b".into());
+            let job = queue.dequeue_for(&worker_id).await?;
+            if let Some(job) = job {
+                let token = job
+                    .lease_token
+                    .clone()
+                    .expect("claimed job must have lease token");
+                queue.ack(&job.id, &token).await?;
+                println!("MYSQL_JOB_ACKED:{}", job.id);
+                std::io::stdout().flush()?;
+            } else {
+                eprintln!("Recovery worker found no expired/pending MySQL jobs");
+                std::process::exit(3);
+            }
+        }
+        other => {
+            eprintln!("Unknown mysql action: {other}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_sqlite(
+    action: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let db_path = get_arg(args, "--db-path").expect("--db-path required");
+    let backend = rume::persistence::SqliteBackend::open(&db_path).await?;
+    backend.init_outbox_table().await?;
+    // Schema outside the transaction: after a crash rollback the table must
+    // still exist (empty) so the parent can prove the row never committed.
+    backend
+        .execute("CREATE TABLE IF NOT EXISTS crash_wal (id TEXT PRIMARY KEY)")
+        .await?;
+
+    match action {
+        // Opens a WAL write transaction, enlists an outbox row and a business
+        // row, then holds it open until the parent SIGKILLs this process.
+        "wal-hold" => {
+            let tx = backend.begin_immediate_transaction().await?;
+            tx.execute("INSERT INTO crash_wal (id) VALUES ('uncommitted')")
+                .await?;
+            let message = OutboxMessage::new("wal-crash", "OrderCreated", b"{}".to_vec());
+            backend
+                .save_tx(&tx, message)
+                .await
+                .map_err(|err| format!("save_tx: {err}"))?;
+            println!("SQLITE_TX_OPEN");
+            std::io::stdout().flush()?;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            tx.commit().await?;
+            println!("SQLITE_TX_COMMITTED");
+        }
+        // Commits the same work and then holds, so the parent can prove a
+        // committed WAL survives SIGKILL while the connection is still open.
+        "wal-commit-and-hold" => {
+            let tx = backend.begin_immediate_transaction().await?;
+            tx.execute("INSERT INTO crash_wal (id) VALUES ('committed')")
+                .await?;
+            let message = OutboxMessage::new("wal-crash", "OrderCreated", b"{}".to_vec());
+            backend
+                .save_tx(&tx, message)
+                .await
+                .map_err(|err| format!("save_tx: {err}"))?;
+            tx.commit().await?;
+            println!("SQLITE_TX_COMMITTED");
+            std::io::stdout().flush()?;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+        other => {
+            eprintln!("Unknown sqlite action: {other}");
             std::process::exit(1);
         }
     }
@@ -441,9 +624,9 @@ async fn handle_workflow(
         .max_connections(5)
         .connect(&db_url)
         .await?;
-    let backend = PostgresBackend::from_pool(pool);
+    let backend = PostgresBackend::from_pool(pool.clone());
     let store = SqlWorkflowStore::from_migrated(Arc::new(backend)).await?;
-    let engine = Engine::new(store);
+    let engine = Arc::new(Engine::new(store));
 
     match action {
         "start" | "start-no-sleep" => {
@@ -474,6 +657,68 @@ async fn handle_workflow(
                     println!("WORKFLOW_FINISHED:{}", status.as_str())
                 }
             }
+            std::io::stdout().flush()?;
+        }
+        "crash-pending" => {
+            // Simulates a process dying after the run row was created but
+            // before its AdvanceJob was enqueued: the run is left Pending with
+            // no wake time. `updated_at` is backdated past the recovery grace.
+            let marker_path = get_arg(args, "--marker-path").expect("--marker-path required");
+            let id = engine
+                .start(&CrashWorkflow {
+                    marker_path,
+                    no_sleep: true,
+                })
+                .await?;
+            sqlx::query(
+                "UPDATE rume_workflow_runs \
+                 SET status = 'pending', wake_at = NULL, updated_at = updated_at - 60000 \
+                 WHERE id = $1",
+            )
+            .bind(id.as_str())
+            .execute(&pool)
+            .await?;
+            println!("WORKFLOW_PENDING:{id}");
+            std::io::stdout().flush()?;
+            std::process::exit(137);
+        }
+        "recover" => {
+            // The real recovery path: claim the stranded pending run, enqueue
+            // its AdvanceJob, then execute it through the workflow worker.
+            let queue = Arc::new(PostgresJobQueue::connect_and_migrate(pool.clone()).await?);
+            let scheduler: Arc<dyn rume::workflow::WorkflowScheduler> =
+                Arc::new(QueueScheduler::new(Arc::clone(&queue)));
+            let mut registry = WorkflowRegistry::new();
+            registry.register::<CrashWorkflow>();
+            let registry = Arc::new(registry);
+
+            let recovery = WorkflowRecovery::new(Arc::clone(&engine), Arc::clone(&scheduler));
+            let report = recovery.run_once(rume::time::now()).await?;
+            println!(
+                "RECOVERY_CLAIMED:{}:SCHEDULED:{}",
+                report.claimed, report.scheduled
+            );
+            std::io::stdout().flush()?;
+
+            let queued = queue
+                .dequeue_for("crash-recovery-worker")
+                .await?
+                .expect("recovery must enqueue an advance job");
+            let job: AdvanceJob = serde_json::from_slice(&queued.payload)?;
+            let run_id = job.run_id.clone();
+            let worker = WorkflowWorker::new(Arc::clone(&engine), registry, scheduler);
+            let ctx = JobContext::new(queued.id.clone(), queued.attempt.max(1), 3);
+            rume::jobs::JobHandler::handle(&worker, &ctx, job)
+                .await
+                .map_err(|err| format!("advance job failed: {err:?}"))?;
+            queue
+                .ack(
+                    &queued.id,
+                    queued.lease_token.as_deref().expect("lease token"),
+                )
+                .await?;
+            let record = engine.store().load(&run_id).await?.expect("run record");
+            println!("WORKFLOW_RECOVERED:{}", record.status.as_str());
             std::io::stdout().flush()?;
         }
         other => {

@@ -660,64 +660,6 @@ async fn test_process_crash_distributed_leader_takeover() {
     );
 }
 
-#[tokio::test]
-async fn test_raw_redis_ttl_lock_recovery() {
-    let redis_url = common::containers::redis_base_url().await;
-    let client = redis::Client::open(redis_url).expect("redis client");
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .expect("connection");
-
-    let key = format!("test:crash:raw_lock:{}", uuid::Uuid::new_v4());
-
-    // Acquire lock with 300ms TTL
-    let acquired: bool = redis::cmd("SET")
-        .arg(&key)
-        .arg("node-1")
-        .arg("NX")
-        .arg("PX")
-        .arg(300)
-        .query_async(&mut conn)
-        .await
-        .unwrap_or(false);
-    assert!(acquired, "initial lock acquisition succeeds");
-
-    // Another node fails immediately
-    let failed: bool = redis::cmd("SET")
-        .arg(&key)
-        .arg("node-2")
-        .arg("NX")
-        .arg("PX")
-        .arg(300)
-        .query_async(&mut conn)
-        .await
-        .unwrap_or(false);
-    assert!(!failed, "competing lock acquisition is rejected");
-
-    // Poll until the 300ms TTL expires and node 2 can take the lock, instead of
-    // sleeping a fixed 400ms.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut recovered = false;
-    while tokio::time::Instant::now() < deadline {
-        // Node 2 acquires after node 1's simulated crash / TTL expiration.
-        recovered = redis::cmd("SET")
-            .arg(&key)
-            .arg("node-2")
-            .arg("NX")
-            .arg("PX")
-            .arg(300)
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(false);
-        if recovered {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(recovered, "lock recovery after TTL expiration succeeds");
-}
-
 fn marker_count(path: &std::path::Path, needle: &str) -> usize {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -1312,4 +1254,455 @@ async fn test_process_crash_mid_saga_step_and_compensation_recovery() {
     );
     assert_eq!(completed, r#"["reserve"]"#);
     assert_eq!(compensated, r#"["reserve"]"#);
+}
+
+#[tokio::test]
+async fn test_workflow_pending_run_is_recovered() {
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+    let bin = crash_harness_binary();
+    let marker = marker_file("workflow-pending");
+    let marker_arg = marker.path().to_string_lossy().to_string();
+
+    // Child dies after creating the run but before enqueueing its AdvanceJob,
+    // leaving a Pending run with no wake time.
+    let output = Command::new(&bin)
+        .arg("workflow")
+        .arg("crash-pending")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--marker-path")
+        .arg(&marker_arg)
+        .output()
+        .await
+        .expect("run workflow crash-pending");
+    assert_eq!(
+        output.status.code(),
+        Some(137),
+        "crash-pending must die abruptly: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let run_id = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("WORKFLOW_PENDING:"))
+        .unwrap_or_else(|| panic!("expected WORKFLOW_PENDING, got: {stdout}"))
+        .to_string();
+
+    // Recovery claims the stranded run, enqueues the advance job, and the
+    // workflow worker executes it to completion.
+    let output = Command::new(&bin)
+        .arg("workflow")
+        .arg("recover")
+        .arg("--db-url")
+        .arg(&config.url)
+        .env("RUME_CRASH_STEP_HOLD_MS", "0")
+        .output()
+        .await
+        .expect("run workflow recover");
+    assert!(
+        output.status.success(),
+        "recovery must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("RECOVERY_CLAIMED:1:SCHEDULED:1"),
+        "recovery must claim and schedule the stranded run: {stdout}"
+    );
+    assert!(
+        stdout.contains("WORKFLOW_RECOVERED:completed"),
+        "the recovered run must reach Completed: {stdout}"
+    );
+    assert_eq!(marker_count(marker.path(), "workflow-forward:reserve"), 1);
+    assert_eq!(
+        marker_count(marker.path(), "workflow-forward:charge-started:reserved-42"),
+        1
+    );
+
+    // The run is terminal and its journal is intact.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let (status, output): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, output FROM rume_workflow_runs WHERE id = $1")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query recovered run");
+    assert_eq!(status, "completed");
+    let output: String = serde_json::from_slice(output.as_deref().expect("output")).expect("json");
+    assert_eq!(output, "charged:reserved-42");
+}
+
+#[tokio::test]
+async fn test_sqlite_wal_crash_recovery_leaves_no_corruption() {
+    use rume::outbox::OutboxRepository;
+    use rume::persistence::DatabaseBackend;
+    use rume::persistence::SqliteBackend;
+
+    let bin = crash_harness_binary();
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("crash.db");
+    let db_arg = db_path.to_string_lossy().to_string();
+
+    // Child opens a WAL write transaction, enlists an outbox row and a business
+    // row, then is SIGKILLed while still holding the transaction open.
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("sqlite")
+            .arg("wal-hold")
+            .arg("--db-path")
+            .arg(&db_arg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn sqlite wal holder"),
+    );
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for the open transaction")
+        .expect("read child line");
+    assert_eq!(line.trim(), "SQLITE_TX_OPEN");
+    child.kill_and_wait().await;
+
+    // Reopen: the WAL recovers cleanly, the uncommitted transaction is rolled
+    // back (no business row, no outbox row), and the database still accepts writes.
+    let backend = SqliteBackend::open(&db_arg).await.expect("reopen sqlite");
+    let integrity = backend
+        .query_scalar("PRAGMA integrity_check")
+        .await
+        .expect("integrity check")
+        .expect("integrity row");
+    assert_eq!(integrity, "ok", "reopened WAL must be uncorrupted");
+    assert_eq!(
+        backend
+            .query_scalar("SELECT COUNT(*) FROM crash_wal")
+            .await
+            .expect("count crash_wal")
+            .as_deref(),
+        Some("0"),
+        "the uncommitted business row must be rolled back"
+    );
+    assert_eq!(
+        backend.pending_count().await.expect("outbox count"),
+        0,
+        "the uncommitted outbox row must be rolled back"
+    );
+
+    backend
+        .execute("INSERT INTO crash_wal (id) VALUES ('after-recovery')")
+        .await
+        .expect("write after recovery");
+    assert_eq!(
+        backend
+            .query_scalar("SELECT COUNT(*) FROM crash_wal")
+            .await
+            .expect("count after write")
+            .as_deref(),
+        Some("1")
+    );
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn test_mysql_worker_crash_is_reclaimed() {
+    use rume::jobs::{Job, JobQueue, MysqlJobQueue};
+    use rume::persistence::{DatabaseBackend, MysqlBackend};
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct CrashMysqlJob {
+        id: String,
+    }
+
+    impl Job for CrashMysqlJob {
+        const NAME: &'static str = "crash_mysql_job";
+    }
+
+    let (_db, mut config) = common::containers::create_isolated_mysql_db().await;
+    config.max_connections = 5;
+    let backend = MysqlBackend::new(&config).expect("mysql backend");
+    let queue = MysqlJobQueue::from_migrated(backend)
+        .await
+        .expect("mysql jobs schema");
+    let job_id = queue
+        .enqueue(CrashMysqlJob {
+            id: "mysql-crash-1".into(),
+        })
+        .await
+        .expect("enqueue mysql job");
+
+    let bin = crash_harness_binary();
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("mysql")
+            .arg("claim-and-hold")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--worker-id")
+            .arg("mysql-worker-a")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mysql claimer"),
+    );
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for the mysql claim")
+        .expect("read child line");
+    assert!(
+        line.starts_with("MYSQL_CLAIM_ACQUIRED:"),
+        "expected MYSQL_CLAIM_ACQUIRED, got: {line}"
+    );
+    child.kill_and_wait().await;
+
+    // Expire the crashed worker's lease deterministically.
+    queue
+        .backend()
+        .execute_params(
+            "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = ?",
+            &[rume::persistence::DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("expire crashed mysql lease");
+
+    let output = Command::new(&bin)
+        .arg("mysql")
+        .arg("recover-worker")
+        .arg("--db-url")
+        .arg(&config.url)
+        .arg("--worker-id")
+        .arg("mysql-worker-b")
+        .output()
+        .await
+        .expect("run mysql recovery worker");
+    assert!(
+        output.status.success(),
+        "mysql recovery must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("MYSQL_JOB_ACKED:{job_id}")),
+        "recovery worker must ack the reclaimed job: {stdout}"
+    );
+    assert_eq!(
+        queue.pending_count().await.expect("pending count"),
+        0,
+        "no job may remain pending after recovery"
+    );
+}
+
+#[tokio::test]
+async fn test_http_graceful_sigterm_drains_in_flight_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_get(addr: &str, path: &str) -> (u16, String) {
+        // Retry: the child prints the bound address before `run()` starts
+        // accepting, so the first connect can race the server.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(stream) => break stream,
+                Err(err) if tokio::time::Instant::now() < deadline => {
+                    let _ = err;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("connect to child server: {err}"),
+            }
+        };
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("write request");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read response");
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status line in response: {text}"));
+        (status, text)
+    }
+
+    let bin = crash_harness_binary();
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("http")
+            .arg("serve-and-wait-sigterm")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn http server"),
+    );
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for the listener")
+        .expect("read listener line");
+    let addr = line
+        .trim()
+        .strip_prefix("HTTP_LISTENING:")
+        .unwrap_or_else(|| panic!("expected HTTP_LISTENING, got: {line}"))
+        .to_string();
+
+    // Start the slow in-flight request and wait until its handler is running.
+    let slow_addr = addr.clone();
+    let slow = tokio::spawn(async move { http_get(&slow_addr, "/slow").await });
+    let mut started = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut started))
+        .await
+        .expect("timed out waiting for the slow handler")
+        .expect("read handler line");
+    assert!(
+        started.contains("SLOW_HANDLER_STARTED"),
+        "expected SLOW_HANDLER_STARTED, got: {started}"
+    );
+
+    // SIGTERM the child (tokio's kill() would be SIGKILL).
+    let pid = child.id().expect("child pid");
+    let killed = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .await
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+
+    // Readiness flips to 503 immediately while liveness stays 200.
+    let ready_addr = addr.clone();
+    assert!(
+        common::containers::wait_until(Duration::from_secs(5), move || {
+            let addr = ready_addr.clone();
+            async move { http_get(&addr, "/health/ready").await.0 == 503 }
+        })
+        .await,
+        "readiness must flip to 503 as soon as shutdown starts"
+    );
+    assert_eq!(http_get(&addr, "/health/live").await.0, 200);
+
+    // The in-flight request is drained, not aborted.
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), slow)
+        .await
+        .expect("in-flight request must finish during drain")
+        .expect("slow request task");
+    assert_eq!(status, 200, "in-flight request must finish 200");
+    assert!(body.ends_with("slow-done"), "unexpected body: {body}");
+
+    let exit = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("child must exit after draining")
+        .expect("child wait");
+    assert!(exit.success(), "graceful SIGTERM shutdown must exit 0");
+}
+
+#[tokio::test]
+async fn test_batch_callback_survives_crash_after_last_job() {
+    use rume::jobs::{BatchBuilder, BatchStore, Job, JobQueue, PostgresJobQueue, SqlBatchStore};
+    use rume::persistence::PostgresBackend;
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct BatchWorkJob {
+        item: u32,
+    }
+    impl Job for BatchWorkJob {
+        const NAME: &'static str = "crash_batch_work";
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct BatchThenJob;
+    impl Job for BatchThenJob {
+        const NAME: &'static str = "crash_batch_then";
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct BatchFinallyJob;
+    impl Job for BatchFinallyJob {
+        const NAME: &'static str = "crash_batch_finally";
+    }
+
+    let (_db, config) = common::containers::create_isolated_postgres_db().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&config.url)
+        .await
+        .expect("connect to pg");
+    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+        .await
+        .expect("jobs schema");
+    let store = SqlBatchStore::from_migrated(PostgresBackend::from_pool(pool.clone()))
+        .await
+        .expect("batch schema");
+
+    let batch = BatchBuilder::new("crash-batch")
+        .add_job(BatchWorkJob { item: 1 })
+        .then(BatchThenJob)
+        .finally(BatchFinallyJob)
+        .dispatch(&queue, &store)
+        .await
+        .expect("dispatch batch");
+
+    // Child records the only job's success (finishing the batch and enqueueing
+    // then/finally in the same transaction), then is SIGKILLed before running them.
+    let bin = crash_harness_binary();
+    let mut child = ChildGuard::new(
+        Command::new(&bin)
+            .arg("batch")
+            .arg("record-and-hold")
+            .arg("--db-url")
+            .arg(&config.url)
+            .arg("--batch-id")
+            .arg(&batch.id.0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn batch recorder"),
+    );
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for the batch record")
+        .expect("read child line");
+    assert!(
+        line.starts_with("BATCH_RECORDED:"),
+        "expected BATCH_RECORDED, got: {line}"
+    );
+    child.kill_and_wait().await;
+
+    let completed = store
+        .load_batch(&batch.id)
+        .await
+        .expect("load batch")
+        .expect("batch exists");
+    assert_eq!(completed.status, rume::jobs::BatchStatus::Completed);
+
+    // The crash committed the callbacks with the completion: both are queued
+    // and runnable, exactly once each.
+    let mut callbacks = Vec::new();
+    while let Some(job) = queue.dequeue_for("callback-worker").await.expect("dequeue") {
+        callbacks.push(job.name.clone());
+        queue
+            .ack(&job.id, job.lease_token.as_deref().expect("lease token"))
+            .await
+            .expect("ack callback");
+    }
+    callbacks.sort();
+    assert_eq!(callbacks, vec!["crash_batch_finally", "crash_batch_then"]);
+    assert_eq!(queue.pending_count().await.expect("pending"), 0);
 }
