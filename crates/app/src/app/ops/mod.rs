@@ -13,12 +13,17 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! use rume_app::app::{OpsAuth, OpsConfig, Rume};
+//!
 //! Rume::new()
 //!     .ops(
 //!         OpsConfig::at("/_ops")
 //!             .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?)),
-//!     )
+//!     );
+//! # Ok(())
+//! # }
 //! ```
 
 use rume_foundation::time::MonotonicInstant;

@@ -202,6 +202,7 @@ where
     }
 }
 
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 impl<B> RumeTestHarness<B, TestOutbox<B>>
 where
     B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,

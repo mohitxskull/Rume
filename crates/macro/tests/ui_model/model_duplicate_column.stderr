@@ -1,0 +1,5 @@
+error: duplicate Model column 'title'
+  --> tests/ui_model/model_duplicate_column.rs:11:5
+   |
+11 |     subtitle: String,
+   |     ^^^^^^^^

@@ -205,6 +205,58 @@ fn bench_singleflight_cache_contention(c: &mut Criterion) {
     });
 }
 
+fn bench_full_stack_pipeline(c: &mut Criterion) {
+    #[cfg(feature = "testing")]
+    {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::get;
+        use rume::Rume;
+        use rume::testing::RumeTestingExt;
+        use tower::ServiceExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let raw = axum::Router::new().route("/orders/{id}", get(|| async { "ok" }));
+        let app = Rume::new()
+            .get("/orders/{id}", || async { "ok" })
+            .test_app()
+            .expect("test app");
+        let request = || {
+            Request::builder()
+                .uri("/orders/42")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .expect("valid request")
+        };
+
+        let mut group = c.benchmark_group("full_stack");
+        group.bench_function("raw_axum_router", |b| {
+            b.to_async(&rt).iter(|| {
+                let raw = raw.clone();
+                let request = request();
+                async move {
+                    black_box(raw.oneshot(request).await.expect("response").status());
+                }
+            });
+        });
+        group.bench_function("rume_pipeline", |b| {
+            b.to_async(&rt).iter(|| {
+                let app = &app;
+                let request = request();
+                async move {
+                    black_box(app.request(request).await.status());
+                }
+            });
+        });
+        group.finish();
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = c;
+}
+
 criterion_group!(
     hot_path_benches,
     bench_router_observability_dispatch,
@@ -212,5 +264,6 @@ criterion_group!(
     bench_circuit_breaker_closed_fast_path,
     bench_tenant_scoped_cache,
     bench_singleflight_cache_contention,
+    bench_full_stack_pipeline,
 );
 criterion_main!(hot_path_benches);

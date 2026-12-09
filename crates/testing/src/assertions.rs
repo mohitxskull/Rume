@@ -6,12 +6,15 @@
 //!
 //! Assertions consume and return the response, so they chain:
 //!
-//! ```ignore
+//! ```no_run
+//! # use rume_testing::TestApp;
+//! # async fn example(app: TestApp) {
 //! app.get_res("/users/1")
 //!     .await
 //!     .assert_ok()
 //!     .assert_header_contains("content-type", "application/json")
 //!     .assert_json(serde_json::json!({ "data": { "name": "Taylor" } }));
+//! # }
 //! ```
 
 use axum::http::{StatusCode, header};

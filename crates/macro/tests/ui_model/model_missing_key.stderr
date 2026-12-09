@@ -1,0 +1,5 @@
+error: Model requires exactly one #[key] field
+ --> tests/ui_model/model_missing_key.rs:5:8
+  |
+5 | struct Post {
+  |        ^^^^

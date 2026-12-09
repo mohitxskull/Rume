@@ -1185,6 +1185,301 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) -> bool {
     all_ok
 }
 
+/// A synthetic suite result that meets every acceptance gate.
+///
+/// Why: the wall-clock load run is opt-in (it needs a dedicated machine and
+/// Docker), but the gate logic itself must never be silently skipped. The test
+/// evaluates this result deterministically when `RUME_PERF_BASELINE` is unset.
+pub fn passing_sample_suite() -> BenchmarkSuiteResult {
+    fn stats(throughput: f64, p50_ms: u64, p95_ms: u64, p99_ms: u64) -> LatencyStats {
+        LatencyStats {
+            concurrency: 1,
+            count: 100,
+            elapsed: Duration::from_secs(1),
+            throughput,
+            p50: Duration::from_millis(p50_ms),
+            p95: Duration::from_millis(p95_ms),
+            p99: Duration::from_millis(p99_ms),
+            min: Duration::from_micros(1),
+            max: Duration::from_millis(p99_ms),
+            mean: Duration::from_millis(p50_ms),
+            errors: 0,
+        }
+    }
+
+    BenchmarkSuiteResult {
+        environment: BenchmarkEnvironment {
+            os: "test",
+            arch: "test",
+            logical_cores: 1,
+            profile: "test",
+            postgres_image: "postgres:16-alpine",
+        },
+        // One entry per tier the production runner is normally invoked with.
+        concurrency_results: vec![
+            (1, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 3, 4)),
+            (8, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 6, 7)),
+            (32, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 12, 14)),
+            (64, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 24, 28)),
+            (128, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 50, 60)),
+        ],
+        sqlite_db_stats: stats(1_000.0, 1, 2, 3),
+        postgres_db_stats: Some(stats(1_000.0, 1, 2, 3)),
+        outbox_stats: stats(1_000.0, 1, 2, 3),
+        job_stats: stats(1_000.0, 1, 2, 3),
+        worker_runtime_stats: stats(1_000.0, 1, 2, 3),
+    }
+}
+
+/// Evaluates every production acceptance gate, returning one message per
+/// violation. An empty vector means the suite conforms.
+pub fn acceptance_violations(results: &BenchmarkSuiteResult) -> Vec<String> {
+    fn errors(label: &str, actual: usize, violations: &mut Vec<String>) {
+        if actual != 0 {
+            violations.push(format!("{label} error rate must be 0.0%, got {actual}"));
+        }
+    }
+
+    fn throughput(label: &str, actual: f64, minimum: f64, violations: &mut Vec<String>) {
+        if actual < minimum {
+            violations.push(format!(
+                "{label} throughput ({actual:.0}/s) must be at least {minimum:.0}/s"
+            ));
+        }
+    }
+
+    fn latency(label: &str, actual: Duration, maximum: Duration, violations: &mut Vec<String>) {
+        if actual > maximum {
+            violations.push(format!("{label} ({actual:?}) must be <= {maximum:?}"));
+        }
+    }
+
+    let mut violations = Vec::new();
+
+    // 0. Environment Recording & Integrity Validation
+    if results.environment.os.is_empty() {
+        violations.push("OS must be recorded".to_string());
+    }
+    if results.environment.arch.is_empty() {
+        violations.push("Arch must be recorded".to_string());
+    }
+    if results.environment.logical_cores < 1 {
+        violations.push("Logical cores must be detected".to_string());
+    }
+    if results.environment.postgres_image != "postgres:16-alpine" {
+        violations.push(format!(
+            "postgres image must be postgres:16-alpine, got {}",
+            results.environment.postgres_image
+        ));
+    }
+
+    // 1. HTTP Network Concurrency Acceptance Criteria & Latency Gates
+    for (c, raw, rume) in &results.concurrency_results {
+        errors(
+            &format!("raw axum at concurrency {c}"),
+            raw.errors,
+            &mut violations,
+        );
+        errors(
+            &format!("rume pipeline at concurrency {c}"),
+            rume.errors,
+            &mut violations,
+        );
+        throughput(
+            &format!("rume at concurrency {c}"),
+            rume.throughput,
+            100.0,
+            &mut violations,
+        );
+
+        // Latency gates per concurrency tier (calibrated for the unoptimized dev/debug test profile).
+        let (max_p50, max_p95, max_p99) = match *c {
+            1 => (
+                Duration::from_millis(5),
+                Duration::from_millis(15),
+                Duration::from_millis(25),
+            ),
+            8 => (
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+                Duration::from_millis(45),
+            ),
+            32 => (
+                Duration::from_millis(35),
+                Duration::from_millis(60),
+                Duration::from_millis(80),
+            ),
+            _ => (
+                Duration::from_millis(75),
+                Duration::from_millis(120),
+                Duration::from_millis(150),
+            ),
+        };
+        latency(
+            &format!("rume P50 at concurrency {c}"),
+            rume.p50,
+            max_p50,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P95 at concurrency {c}"),
+            rume.p95,
+            max_p95,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P99 at concurrency {c}"),
+            rume.p99,
+            max_p99,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P50 overhead at concurrency {c}"),
+            rume.p50,
+            raw.p50 + Duration::from_millis(6),
+            &mut violations,
+        );
+    }
+
+    // 2. Physical Database Checkout Acceptance Criteria & Latency Gates
+    errors(
+        "sqlite checkout",
+        results.sqlite_db_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "sqlite checkout",
+        results.sqlite_db_stats.throughput,
+        500.0,
+        &mut violations,
+    );
+    latency(
+        "sqlite P50",
+        results.sqlite_db_stats.p50,
+        Duration::from_millis(5),
+        &mut violations,
+    );
+    latency(
+        "sqlite P95",
+        results.sqlite_db_stats.p95,
+        Duration::from_millis(20),
+        &mut violations,
+    );
+    if let Some(pg) = &results.postgres_db_stats {
+        errors("postgresql checkout", pg.errors, &mut violations);
+        throughput("postgresql checkout", pg.throughput, 200.0, &mut violations);
+        latency(
+            "postgresql P50",
+            pg.p50,
+            Duration::from_millis(25),
+            &mut violations,
+        );
+        latency(
+            "postgresql P95",
+            pg.p95,
+            Duration::from_millis(60),
+            &mut violations,
+        );
+        latency(
+            "postgresql P99",
+            pg.p99,
+            Duration::from_millis(200),
+            &mut violations,
+        );
+    }
+
+    // 3. Competing Outbox Relays Acceptance Criteria & Latency Gates
+    errors(
+        "competing outbox relay",
+        results.outbox_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "competing outbox relay",
+        results.outbox_stats.throughput,
+        50.0,
+        &mut violations,
+    );
+    latency(
+        "outbox P50",
+        results.outbox_stats.p50,
+        Duration::from_millis(25),
+        &mut violations,
+    );
+    latency(
+        "outbox P95",
+        results.outbox_stats.p95,
+        Duration::from_millis(65),
+        &mut violations,
+    );
+    latency(
+        "outbox P99",
+        results.outbox_stats.p99,
+        Duration::from_millis(100),
+        &mut violations,
+    );
+
+    // 4. Durable Job Queue Concurrent Claim & Ack Acceptance Criteria & Latency Gates
+    errors("durable queue", results.job_stats.errors, &mut violations);
+    throughput(
+        "durable queue claim/ack",
+        results.job_stats.throughput,
+        30.0,
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P50",
+        results.job_stats.p50,
+        Duration::from_millis(30),
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P95",
+        results.job_stats.p95,
+        Duration::from_millis(70),
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P99",
+        results.job_stats.p99,
+        Duration::from_millis(150),
+        &mut violations,
+    );
+
+    // 5. Full JobWorker Runtime Acceptance Criteria & Latency Gates
+    errors(
+        "full JobWorker runtime",
+        results.worker_runtime_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "full JobWorker runtime",
+        results.worker_runtime_stats.throughput,
+        30.0,
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P50",
+        results.worker_runtime_stats.p50,
+        Duration::from_millis(250),
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P95",
+        results.worker_runtime_stats.p95,
+        Duration::from_millis(350),
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P99",
+        results.worker_runtime_stats.p99,
+        Duration::from_millis(450),
+        &mut violations,
+    );
+
+    violations
+}
+
 #[allow(dead_code)]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {

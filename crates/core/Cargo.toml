@@ -129,6 +129,7 @@ wiremock = "0.6.5"
 ureq = "3.5.2"
 proptest.workspace = true
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+gungraun = "0.20.1"
 base64.workspace = true
 bergshamra.workspace = true
 rand.workspace = true
@@ -157,6 +158,12 @@ required-features = ["testing"]
 name = "hot_path"
 path = "benches/hot_path.rs"
 harness = false
+
+[[bench]]
+name = "full_stack_gungraun"
+path = "benches/full_stack_gungraun.rs"
+harness = false
+required-features = ["testing"]
 
 [lints]
 workspace = true

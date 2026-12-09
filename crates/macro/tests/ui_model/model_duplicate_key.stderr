@@ -1,0 +1,5 @@
+error: Model allows exactly one #[key] field
+ --> tests/ui_model/model_duplicate_key.rs:9:5
+  |
+9 |     slug: String,
+  |     ^^^^
