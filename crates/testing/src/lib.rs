@@ -14,8 +14,10 @@ pub mod harness;
 pub mod jobs;
 pub mod mailer;
 pub mod module_harness;
+pub mod observability;
 pub mod protocol;
 pub mod server;
+pub mod snapshots;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
 pub use auth::TestJwtIssuer;
@@ -30,6 +32,7 @@ pub use fixtures::TestTransactionFixture;
 pub use jobs::TestJobQueue;
 pub use mailer::TestMailer;
 pub use module_harness::ModuleHarness;
+pub use observability::{MetricsRegistryAssertions, capture_logs};
 pub use server::TestServer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]

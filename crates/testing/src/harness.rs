@@ -9,22 +9,30 @@ use axum::http::Response;
 
 /// Declarative, fluent test harness coordinating database pools, lifecycle hooks, outbox relays, and test app routing.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub struct RumeTestHarness<B: rume_data::persistence::DatabaseBackend> {
+pub struct RumeTestHarness<B: rume_data::persistence::DatabaseBackend, O = ()> {
     /// Active database pool configured for testing.
     pub pool: rume_data::persistence::DatabasePool<B>,
     /// Optional test app for issuing simulated HTTP requests.
     pub app: Option<TestApp>,
-    outbox: Option<Box<dyn std::any::Any + Send + Sync>>,
+    outbox: O,
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 impl<B: rume_data::persistence::DatabaseBackend> RumeTestHarness<B> {
     /// Creates a test harness around an existing database pool.
     pub fn new(pool: rume_data::persistence::DatabasePool<B>) -> Self {
+        Self::new_with_outbox(pool, ())
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+impl<B: rume_data::persistence::DatabaseBackend, O> RumeTestHarness<B, O> {
+    /// Creates a test harness around an existing database pool.
+    pub fn new_with_outbox(pool: rume_data::persistence::DatabasePool<B>, outbox: O) -> Self {
         Self {
             pool,
             app: None,
-            outbox: None,
+            outbox,
         }
     }
 
@@ -103,36 +111,109 @@ impl<B> RumeTestHarness<B>
 where
     B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,
 {
-    /// Attaches an outbox relay to the test harness.
-    pub fn with_outbox<F, Fut>(mut self, dispatcher: F) -> Self
+    /// Attaches a capturing outbox relay to the test harness.
+    pub fn with_outbox<F, Fut>(self, dispatcher: F) -> RumeTestHarness<B, TestOutbox<B>>
     where
         F: Fn(&rume_messaging::outbox::OutboxMessage) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), rume_messaging::outbox::OutboxError>>
             + Send
             + 'static,
     {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = std::sync::Arc::clone(&captured);
         let relay = rume_messaging::outbox::OutboxRelay::new(
             std::sync::Arc::new(self.pool.clone()),
-            dispatcher,
+            move |message: &rume_messaging::outbox::OutboxMessage| {
+                capture
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(message.clone());
+                dispatcher(message)
+            },
         );
-        self.outbox = Some(Box::new(std::sync::Arc::new(relay)));
-        self
+        RumeTestHarness {
+            pool: self.pool,
+            app: self.app,
+            outbox: TestOutbox {
+                relay: std::sync::Arc::new(relay),
+                captured,
+            },
+        }
     }
+}
 
-    /// Returns whether an outbox relay is configured.
-    pub fn has_outbox(&self) -> bool {
-        self.outbox.is_some()
+/// Capturing outbox relay attached to a [`RumeTestHarness`].
+pub struct TestOutbox<B>
+where
+    B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,
+{
+    relay: std::sync::Arc<
+        rume_messaging::outbox::OutboxRelay<rume_data::persistence::DatabasePool<B>>,
+    >,
+    captured: std::sync::Arc<std::sync::Mutex<Vec<rume_messaging::outbox::OutboxMessage>>>,
+}
+
+impl<B> std::fmt::Debug for TestOutbox<B>
+where
+    B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestOutbox")
+            .field(
+                "captured",
+                &self.captured.lock().map(|c| c.len()).unwrap_or(0),
+            )
+            .finish()
     }
+}
 
-    /// Returns a reference to the active outbox relay, panicking if no outbox was configured.
-    pub fn outbox(
+impl<B> TestOutbox<B>
+where
+    B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,
+{
+    /// Returns the underlying relay.
+    pub fn relay(
         &self,
     ) -> &std::sync::Arc<rume_messaging::outbox::OutboxRelay<rume_data::persistence::DatabasePool<B>>>
     {
-        self.outbox
-            .as_ref()
-            .and_then(|o| o.downcast_ref())
-            .expect("no outbox configured on test harness")
+        &self.relay
+    }
+
+    /// Polls the outbox until empty and returns the dispatched messages.
+    pub async fn drain_and_capture(
+        &self,
+    ) -> Result<Vec<rume_messaging::outbox::OutboxMessage>, rume_messaging::outbox::OutboxError>
+    {
+        self.captured
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        loop {
+            let result = self.relay.poll_and_dispatch(100).await?;
+            if result.total_processed() == 0 {
+                break;
+            }
+        }
+        Ok(self
+            .captured
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone())
+    }
+}
+
+impl<B> RumeTestHarness<B, TestOutbox<B>>
+where
+    B: rume_data::persistence::DatabaseBackend + rume_messaging::outbox::OutboxRepository,
+{
+    /// Returns whether an outbox relay is configured (always true).
+    pub fn has_outbox(&self) -> bool {
+        true
+    }
+
+    /// Returns the attached outbox.
+    pub fn outbox(&self) -> &TestOutbox<B> {
+        &self.outbox
     }
 }
 
@@ -198,5 +279,17 @@ mod tests {
         assert!(res.is_ok());
 
         assert!(harness.has_outbox());
+
+        use rume_messaging::outbox::{OutboxMessage, OutboxRepository};
+        harness.auto_migrate().await.expect("core migrations");
+        harness
+            .pool
+            .backend()
+            .save(OutboxMessage::new("m-1", "test.event", vec![1, 2]))
+            .await
+            .expect("save outbox message");
+        let captured = harness.outbox().drain_and_capture().await.expect("drain");
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].id, "m-1");
     }
 }
