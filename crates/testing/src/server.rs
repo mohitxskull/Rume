@@ -247,6 +247,28 @@ impl Drop for TestServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        // Why: the server task borrows the router and may still be serving when the
+        // app's lifecycle guard is torn down. Stop it (bounded) before teardown so
+        // module shutdown hooks never race in-flight requests.
+        if let Some(mut task) = self.server_task.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async {
+                            if tokio::time::timeout(Duration::from_secs(5), &mut task)
+                                .await
+                                .is_err()
+                            {
+                                task.abort();
+                            }
+                        });
+                    });
+                }
+                _ => task.abort(),
+            }
+        }
         if let Some(app) = self.app.take() {
             app.teardown();
         }

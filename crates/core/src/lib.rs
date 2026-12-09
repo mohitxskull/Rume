@@ -145,7 +145,7 @@ pub mod openapi {
 pub mod module {
     pub use rume_app::module::*;
     #[cfg(feature = "testing")]
-    pub use rume_testing::{ModuleHarness, ModuleTestHarness};
+    pub use rume_testing::ModuleHarness;
 }
 
 /// Outbound webhook dispatching/signing and inbound HMAC-SHA256 verification.

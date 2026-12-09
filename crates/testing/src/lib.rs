@@ -27,7 +27,7 @@ pub use fixtures::SqliteTestFixture;
 pub use fixtures::TestTransactionFixture;
 pub use jobs::TestJobQueue;
 pub use mailer::TestMailer;
-pub use module_harness::{ModuleHarness, ModuleTestHarness};
+pub use module_harness::ModuleHarness;
 #[cfg(feature = "testing")]
 pub use server::TestServer;
 

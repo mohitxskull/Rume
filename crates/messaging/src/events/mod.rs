@@ -9,7 +9,7 @@ pub mod distributed;
 pub mod error;
 pub mod event;
 
-pub use bus::EventBus;
+pub use bus::{EventBus, EventObserver};
 pub use distributed::{BridgeHandle, DistributedEventBus, DistributedEventEnvelope};
 pub use error::EventError;
 pub use event::{BoxFuture, Event, EventHandler};

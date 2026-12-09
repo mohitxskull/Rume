@@ -15,15 +15,12 @@ use std::sync::Arc;
 
 use rume::events::EventBus;
 use tokio::sync::RwLock;
-use workbench_modular_monolith::build_modular_monolith_instrumented;
+use workbench_modular_monolith::build_modular_monolith;
 
 #[test]
 fn manifest_matches_golden() {
-    let builder = build_modular_monolith_instrumented(
-        Arc::new(EventBus::new()),
-        Arc::new(RwLock::new(Vec::new())),
-        None,
-    );
+    let builder =
+        build_modular_monolith(Arc::new(EventBus::new()), Arc::new(RwLock::new(Vec::new())));
 
     let mut manifest = builder.build_manifest().expect("manifest builds");
 

@@ -72,6 +72,30 @@ impl<B: rume_data::persistence::DatabaseBackend> RumeTestHarness<B> {
         self.pool.apply_auto_migrations_core().await?;
         Ok(())
     }
+
+    /// Applies the core Rume migrations unconditionally (outbox, jobs, locks,
+    /// leader election, and audit tables), regardless of `auto_migrate`.
+    pub async fn migrate_core(
+        &self,
+    ) -> Result<rume_data::persistence::MigrationSummary, rume_data::persistence::PersistenceError>
+    {
+        use rume_data::persistence::migration::{Migrator, audit_migrations, core_migrations};
+
+        let dialect = self.pool.backend().dialect();
+        let migrator = Migrator::new()
+            .add_migrations(core_migrations(dialect))
+            .add_migrations(audit_migrations(dialect));
+        self.migrate(&migrator).await
+    }
+
+    /// Applies every pending migration in `migrator` unconditionally.
+    pub async fn migrate(
+        &self,
+        migrator: &rume_data::persistence::Migrator,
+    ) -> Result<rume_data::persistence::MigrationSummary, rume_data::persistence::PersistenceError>
+    {
+        migrator.run_pending(self.pool.backend()).await
+    }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -117,7 +141,8 @@ impl RumeTestHarness<rume_data::persistence::SqliteBackend> {
     /// Builds an in-memory SQLite test harness with an initialized pool.
     pub async fn in_memory() -> Result<Self, rume_data::persistence::PersistenceError> {
         let backend = rume_data::persistence::SqliteBackend::in_memory().await?;
-        let config = rume_data::persistence::DatabaseConfig::new("memory://test");
+        let config =
+            rume_data::persistence::DatabaseConfig::new("memory://test").with_auto_migrate(true);
         let pool = rume_data::persistence::DatabasePool::new(backend, config);
         Ok(Self::new(pool))
     }
@@ -138,6 +163,22 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::routing::get;
+
+    #[tokio::test]
+    async fn in_memory_auto_migrate_creates_core_tables() {
+        let harness = RumeTestHarness::in_memory()
+            .await
+            .expect("in-memory harness init");
+        harness.auto_migrate().await.expect("core migrations apply");
+
+        // `rume_outbox` is created by the core migration set; querying it proves
+        // the schema exists rather than silently returning `None`.
+        let count = harness
+            .query_scalar("SELECT COUNT(*) FROM rume_outbox")
+            .await
+            .expect("rume_outbox exists");
+        assert_eq!(count.as_deref(), Some("0"));
+    }
 
     #[tokio::test]
     async fn test_rume_test_harness_in_memory_lifecycle() {

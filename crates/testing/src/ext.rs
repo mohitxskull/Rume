@@ -9,6 +9,24 @@ use rume_app::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
 
 use crate::app::TestApp;
 
+thread_local! {
+    // Why: `spawn_blocking` threads still see the caller's runtime through
+    // `Handle::try_current()`. Explicit teardown runs on such a thread while the
+    // caller's runtime keeps driving I/O, so it must use a fresh runtime instead
+    // of treating itself as the outer runtime.
+    static DETACHED_TEARDOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` so that teardown hooks execute on a fresh runtime.
+pub(crate) fn detached_teardown<T>(f: impl FnOnce() -> T) -> T {
+    DETACHED_TEARDOWN.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
 /// Extension trait adding test application builders to [`RumeBuilder`].
 ///
 /// Implemented in `rume-testing` so `rume-app` does not depend on `rume-testing`.
@@ -65,13 +83,12 @@ where
             )
             .await?;
 
-            // Attach teardown closure that runs synchronous-drop cleanup on a dedicated
-            // current-thread runtime so `Drop for TestApp` works even inside an active
-            // Tokio runtime without panicking.
+            // Attach teardown closure for `Drop for TestApp`.
             let cleanup_ctx = ctx.clone();
             let shutdown_modules = resolved.shutdown;
             let cleanup = Box::new(move || {
-                let _ = std::thread::spawn(move || {
+                let detached = DETACHED_TEARDOWN.with(std::cell::Cell::get);
+                if detached {
                     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -83,8 +100,51 @@ where
                             shutdown_timeout,
                         ));
                     }
-                })
-                .join();
+                    return;
+                }
+                match tokio::runtime::Handle::try_current() {
+                    // Why: on a multi-thread runtime `block_in_place` frees this worker
+                    // while other workers keep driving the I/O reactor, so shutdown hooks
+                    // that touch connections owned by the outer runtime still progress.
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(|| {
+                            handle.block_on(lifecycle::run_shutdown(
+                                &cleanup_ctx,
+                                on_shutdown,
+                                shutdown_modules,
+                                shutdown_timeout,
+                            ));
+                        });
+                    }
+                    // Why: joining a helper thread from a current_thread runtime halts
+                    // `epoll_wait` on the only thread while the helper may need it. Warn
+                    // instead of deadlocking; callers can await `TestApp::shutdown()`.
+                    Ok(_) => {
+                        tracing::warn!(
+                            "TestApp dropped without shutdown on a current_thread runtime; \
+                             module on_shutdown hooks were skipped. Await \
+                             `TestApp::shutdown()` or `teardown_async()` before dropping."
+                        );
+                    }
+                    // Outside a runtime there is no outer reactor to starve: drive the
+                    // hooks to completion on a fresh current-thread runtime.
+                    Err(_) => {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            rt.block_on(lifecycle::run_shutdown(
+                                &cleanup_ctx,
+                                on_shutdown,
+                                shutdown_modules,
+                                shutdown_timeout,
+                            ));
+                        }
+                    }
+                }
             });
 
             Ok(TestApp::with_cleanup(parts.router, cleanup))
@@ -157,7 +217,9 @@ mod tests {
             .expect("build_test_app should succeed");
 
         assert_eq!(*events.lock().unwrap(), vec!["start:alpha"]);
-        drop(app);
+        // `#[tokio::test]` uses a current_thread runtime, where drop cannot await
+        // teardown; shut down explicitly.
+        app.shutdown().await;
         assert_eq!(
             *events.lock().unwrap(),
             vec!["start:alpha", "shutdown:alpha"]

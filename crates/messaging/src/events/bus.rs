@@ -14,12 +14,28 @@ use crate::events::event::{BoxFuture, ErasedEventListener, Event, EventHandler};
 /// Default cap on concurrently running asynchronous event deliveries.
 pub const DEFAULT_MAX_INFLIGHT_ASYNC_EVENTS: usize = 1024;
 
+/// Observer notified for every event published through an [`EventBus`].
+///
+/// Installed with [`EventBus::set_event_observer`]. Production buses leave it
+/// unset, so recording costs one read lock returning `None`; test doubles such
+/// as `rume_testing::TestEventBus` install an observer to capture events.
+pub trait EventObserver: Send + Sync + 'static {
+    /// Records one published event.
+    fn record(
+        &self,
+        event_type: TypeId,
+        type_name: &'static str,
+        event: Arc<dyn Any + Send + Sync>,
+    );
+}
+
 /// An in-process event bus enabling decoupled inter-module communication.
 #[derive(Clone)]
 pub struct EventBus {
     subscribers: Arc<RwLock<BTreeMap<TypeId, Vec<ErasedEventListener>>>>,
     async_tasks: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
     async_permits: Arc<tokio::sync::Semaphore>,
+    observer: Arc<RwLock<Option<Arc<dyn EventObserver>>>>,
 }
 
 impl Default for EventBus {
@@ -55,6 +71,27 @@ impl EventBus {
             subscribers: Arc::new(RwLock::new(BTreeMap::new())),
             async_tasks: Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
             async_permits: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
+            observer: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Installs (or clears) the observer notified for every published event.
+    ///
+    /// The observer is shared by all clones of this bus.
+    pub fn set_event_observer(&self, observer: Option<Arc<dyn EventObserver>>) {
+        if let Ok(mut slot) = self.observer.write() {
+            *slot = observer;
+        }
+    }
+
+    /// Notifies the installed observer, if any, about `event`.
+    pub fn record<E: Event>(&self, event: &E) {
+        // Why: single read returning `None` in production keeps the hot path
+        // effectively free; clone the Arc before dropping the guard so the
+        // observer callback never runs under the lock.
+        let observer = self.observer.read().ok().and_then(|slot| slot.clone());
+        if let Some(observer) = observer {
+            observer.record(TypeId::of::<E>(), E::TYPE, Arc::new(event.clone()));
         }
     }
 
@@ -134,6 +171,7 @@ impl EventBus {
     ///
     /// If any listener fails, returns [`EventError`].
     pub async fn publish_sync<E: Event>(&self, event: &E) -> Result<usize, EventError> {
+        self.record(event);
         let listeners = {
             let subs = self
                 .subscribers
@@ -200,6 +238,7 @@ impl EventBus {
     ///
     /// Returns the number of listeners that will be notified.
     pub fn publish_async<E: Event>(&self, event: E) -> usize {
+        self.record(&event);
         let listeners = {
             if let Ok(subs) = self.subscribers.read() {
                 subs.get(&TypeId::of::<E>()).cloned().unwrap_or_default()

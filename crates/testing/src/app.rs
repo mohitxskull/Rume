@@ -147,7 +147,17 @@ impl TestApp {
 
     /// Run teardown asynchronously without blocking the active Tokio runtime worker thread.
     pub async fn teardown_async(self) {
-        let _ = tokio::task::spawn_blocking(move || self.teardown()).await;
+        let _ =
+            tokio::task::spawn_blocking(move || crate::ext::detached_teardown(|| self.teardown()))
+                .await;
+    }
+
+    /// Explicitly shuts the test application down, awaiting its lifecycle hooks.
+    ///
+    /// Prefer this over dropping the app on a `current_thread` runtime: drop
+    /// cannot await and therefore skips module `on_shutdown` hooks there.
+    pub async fn shutdown(self) {
+        self.teardown_async().await;
     }
 }
 
