@@ -264,6 +264,14 @@ pub(crate) fn doctor_schema() -> Value {
     })
 }
 
+pub(crate) fn refresh_snapshot_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
 pub(crate) fn run_task_schema() -> Value {
     json!({
         "type": "object",

@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use crate::app::builder::middleware::{AppliedStep, validate_middleware_config};
-use crate::app::builder::router::{collect_and_validate_routes, merge_module_router};
+use crate::app::builder::router::{
+    ModuleRouteOwners, collect_and_validate_routes, merge_module_router,
+};
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
@@ -256,7 +258,11 @@ impl ProcessOverrides {
         let inspect = env("RUME_INSPECT").filter(|value| !value.is_empty());
         let mode = if inspect.as_deref() == Some("openapi") || has_arg("--rume-inspect-openapi") {
             Some(ApplicationMode::OpenApi)
-        } else if inspect.is_some() || has_arg("--inspect") || has_arg("--rume-inspect-routes") {
+        } else if inspect.is_some()
+            || has_arg("--inspect")
+            || has_arg("--rume-inspect-routes")
+            || has_arg("--rume-inspect-bundle")
+        {
             Some(ApplicationMode::Inspect)
         } else if env("RUME_TASK").is_some_and(|value| !value.is_empty())
             || env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
@@ -557,6 +563,7 @@ where
     package_state: PackageState<E, C, S>,
     surface: SurfaceConfig,
     runtime: RuntimeConfig<E, C, S>,
+    manifest_extras: inspect::ManifestExtras,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -626,6 +633,7 @@ where
                 process: None,
                 environment: None,
             },
+            manifest_extras: inspect::ManifestExtras::default(),
         }
     }
 
@@ -966,13 +974,15 @@ where
     /// tooling and golden tests.
     pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
         let paths = self.ctx.paths.clone();
-        let modules = inspect::module_entries(&self.modules);
+        let all_modules = self.modules.clone();
         let packages = self.package_state.packages.clone();
         let tasks = inspect::task_entries(&self.runtime.tasks.list());
+        let extras = self.manifest_extras.clone();
 
-        let registry = self
+        let (registry, owners) = self
             .inspect_routes_preflight()
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
+        let modules = inspect::module_entries(&all_modules, &owners);
 
         inspect::assemble(
             &paths,
@@ -980,9 +990,35 @@ where
             &packages,
             &tasks,
             registry.routes(),
+            &owners,
+            &extras,
             &|key| std::env::var(key).ok(),
         )
         .map_err(|err| BuildError::Manifest(err.to_string()))
+    }
+
+    /// Contributes a background job to the manifest.
+    pub fn manifest_job(mut self, job: rume_manifest::JobEntry) -> Self {
+        self.manifest_extras.jobs.push(job);
+        self
+    }
+
+    /// Contributes a domain event type to the manifest.
+    pub fn manifest_event(mut self, event: rume_manifest::EventEntry) -> Self {
+        self.manifest_extras.events.push(event);
+        self
+    }
+
+    /// Contributes a durable workflow to the manifest.
+    pub fn manifest_workflow(mut self, workflow: rume_manifest::WorkflowEntry) -> Self {
+        self.manifest_extras.workflows.push(workflow);
+        self
+    }
+
+    /// Contributes a realtime channel to the manifest.
+    pub fn manifest_channel(mut self, channel: rume_manifest::ChannelEntry) -> Self {
+        self.manifest_extras.channels.push(channel);
+        self
     }
 
     /// Replaces the router under test together with its route registry.
@@ -1301,7 +1337,9 @@ where
         Ok(resolved)
     }
 
-    fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
+    fn inspect_routes_preflight(
+        mut self,
+    ) -> Result<(RouteRegistry, ModuleRouteOwners), std::io::Error> {
         // Why: `Inspect` and `OpenApi` modes run `ModuleRegistry` DAG validation,
         // middleware validation, CORS config validation, `collect_and_validate_routes`,
         // and the actual Axum router merge so module cycles, misconfigured
@@ -1328,7 +1366,7 @@ where
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
-        let (module_axum, module_routes) =
+        let (module_axum, module_routes, owners) =
             collect_and_validate_routes(&resolved.startup, &app_routes)?;
         let _merged = merge_module_router(self.router, module_axum)?;
 
@@ -1345,7 +1383,7 @@ where
         self.ctx.lifecycle.set(LifecycleState::Booted);
         self.ctx.availability.set(AvailabilityState::Live);
 
-        Ok(final_registry)
+        Ok((final_registry, owners))
     }
 
     pub(crate) fn run_inspect_mode(self) -> Result<(), std::io::Error> {
@@ -1357,11 +1395,14 @@ where
         // Why: capture metadata before `inspect_routes_preflight` consumes the
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
-        let modules = inspect::module_entries(&self.modules);
+        let all_modules = self.modules.clone();
         let packages = self.package_state.packages.clone();
         let tasks = inspect::task_entries(&self.runtime.tasks.list());
+        let extras = self.manifest_extras.clone();
+        let openapi_info = self.surface.openapi_info.clone();
 
-        let registry = self.inspect_routes_preflight()?;
+        let (registry, owners) = self.inspect_routes_preflight()?;
+        let modules = inspect::module_entries(&all_modules, &owners);
 
         match target {
             Some(inspect::InspectTarget::Routes) => {
@@ -1369,13 +1410,17 @@ where
                     serde_json::to_string(registry.routes()).unwrap_or_else(|_| "[]".to_string());
                 println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
             }
-            Some(inspect::InspectTarget::Manifest) | None => {
+            Some(inspect::InspectTarget::Manifest)
+            | Some(inspect::InspectTarget::Bundle)
+            | None => {
                 let manifest = inspect::assemble(
                     &paths,
                     &modules,
                     &packages,
                     &tasks,
                     registry.routes(),
+                    &owners,
+                    &extras,
                     &|key| std::env::var(key).ok(),
                 )
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -1387,6 +1432,15 @@ where
                     inspect::MANIFEST_START_TAG,
                     inspect::MANIFEST_END_TAG
                 );
+
+                if target == Some(inspect::InspectTarget::Bundle) {
+                    let info = openapi_info.unwrap_or_else(|| {
+                        rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0")
+                    });
+                    let spec = registry.to_openapi(info);
+                    let json = spec.to_json_string().map_err(std::io::Error::other)?;
+                    println!("__RUME_OPENAPI_JSON_START__\n{json}\n__RUME_OPENAPI_JSON_END__");
+                }
             }
         }
 
@@ -1399,7 +1453,7 @@ where
             .openapi_info
             .take()
             .unwrap_or_else(|| rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0"));
-        let registry = self.inspect_routes_preflight()?;
+        let (registry, _owners) = self.inspect_routes_preflight()?;
         let spec = registry.to_openapi(info);
         let json = spec.to_json_string().map_err(std::io::Error::other)?;
         println!("__RUME_OPENAPI_JSON_START__\n{json}\n__RUME_OPENAPI_JSON_END__");

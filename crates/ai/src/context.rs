@@ -112,6 +112,45 @@ pub fn render_context(manifest: &Manifest) -> String {
         out.push('\n');
     }
 
+    if !manifest.packages.is_empty() {
+        out.push_str("## Packages\n\n");
+        for package in &manifest.packages {
+            let _ = writeln!(out, "- `{}` {}", package.name, package.version);
+        }
+        out.push('\n');
+    }
+
+    if !manifest.workflows.is_empty() {
+        out.push_str("## Workflows\n\n");
+        for workflow in &manifest.workflows {
+            let _ = write!(out, "- `{}`", workflow.name);
+            if !workflow.steps.is_empty() {
+                let _ = write!(out, " steps: {}", code_list(&workflow.steps));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !manifest.channels.is_empty() {
+        out.push_str("## Channels\n\n");
+        for channel in &manifest.channels {
+            let _ = writeln!(out, "- `{}` ({:?})", channel.name, channel.visibility);
+        }
+        out.push('\n');
+    }
+
+    if let Some(migrations) = &manifest.migrations {
+        out.push_str("## Migrations\n\n");
+        let embedded = if migrations.embedded {
+            "embedded"
+        } else {
+            "not embedded"
+        };
+        let _ = writeln!(out, "- {} migration(s), {embedded}", migrations.count);
+        out.push('\n');
+    }
+
     out.push_str("## Capabilities\n\n");
     if manifest.capabilities.is_empty() {
         out.push_str("_None compiled._\n");
@@ -140,9 +179,15 @@ pub fn context_json(manifest: &Manifest) -> Value {
     if !config.is_empty() {
         map.insert("config".to_string(), Value::Array(config));
     }
+    insert_section(&mut map, "packages", &manifest.packages);
     insert_section(&mut map, "tasks", &manifest.tasks);
     insert_section(&mut map, "jobs", &manifest.jobs);
     insert_section(&mut map, "events", &manifest.events);
+    insert_section(&mut map, "workflows", &manifest.workflows);
+    insert_section(&mut map, "channels", &manifest.channels);
+    if let Some(migrations) = &manifest.migrations {
+        map.insert("migrations".to_string(), json!(migrations));
+    }
     insert_section(&mut map, "capabilities", &manifest.capabilities);
     Value::Object(map)
 }

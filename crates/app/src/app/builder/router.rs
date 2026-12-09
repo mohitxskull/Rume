@@ -430,6 +430,7 @@ where
                     layers,
                     http_cache,
                 },
+            manifest_extras,
             package_state:
                 PackageState {
                     packages,
@@ -461,7 +462,7 @@ where
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
-        let (module_axum, module_routes) =
+        let (module_axum, module_routes, owners) =
             collect_and_validate_routes(startup_modules, &app_routes)?;
 
         let router = merge_module_router(router, module_axum)?;
@@ -551,7 +552,7 @@ where
         // inside the framework transport layers. Both have their own authentication and
         // must not be gated by tenant/auth middleware.
         if ops.is_some() || dev.is_some() {
-            let modules = super::inspect::module_entries(startup_modules);
+            let modules = super::inspect::module_entries(startup_modules, &owners);
             let tasks = super::inspect::task_entries(&tasks.list());
             let manifest = super::inspect::assemble(
                 &ctx.paths,
@@ -559,6 +560,8 @@ where
                 &packages,
                 &tasks,
                 ctx.route_registry.routes(),
+                &owners,
+                &manifest_extras,
                 &|key| std::env::var(key).ok(),
             )
             .map_err(|err| BuildError::Ops(err.to_string()))?;
@@ -740,13 +743,18 @@ where
     Ok(())
 }
 
+/// Route ownership keyed by module name: each entry lists the
+/// `(method, path)` pairs the module registered.
+pub(crate) type ModuleRouteOwners = std::collections::BTreeMap<String, Vec<(String, String)>>;
+
 pub(crate) fn collect_and_validate_routes(
     startup_modules: &[Arc<dyn crate::module::Module>],
     app_routes: &RouteRegistry,
-) -> Result<(axum::Router<()>, RouteRegistry), BuildError> {
+) -> Result<(axum::Router<()>, RouteRegistry, ModuleRouteOwners), BuildError> {
     let mut module_axum = axum::Router::new();
     let mut module_routes = RouteRegistry::new();
     let mut seen_routes: Vec<(String, String)> = Vec::new();
+    let mut owners: ModuleRouteOwners = std::collections::BTreeMap::new();
 
     // Register module routes FIRST: they must occupy `seen_routes` before
     // app routes are read from `route_registry`, so that module routes
@@ -755,8 +763,10 @@ pub(crate) fn collect_and_validate_routes(
     for m in startup_modules {
         let single_mod_router = m.register_routes(rume_http::routing::Router::new());
         let (axum_r, routes) = single_mod_router.into_parts();
+        let owned = owners.entry(m.name().to_string()).or_default();
         for r in routes.routes() {
             check_and_record_route(&mut seen_routes, r)?;
+            owned.push((r.method.as_str().to_string(), r.path.clone()));
         }
         module_axum = merge_module_router(module_axum, axum_r)?;
         module_routes.extend(routes);
@@ -769,7 +779,7 @@ pub(crate) fn collect_and_validate_routes(
         check_and_record_route(&mut seen_routes, r)?;
     }
 
-    Ok((module_axum, module_routes))
+    Ok((module_axum, module_routes, owners))
 }
 
 /// Merge a module router onto a target router, catching Axum's overlapping-route

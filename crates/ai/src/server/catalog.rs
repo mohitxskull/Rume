@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::prompts::{self, PromptDef};
 use crate::tools::{
     doctor_schema, get_route_schema, list_routes_schema, module_graph_schema,
-    openapi_export_schema, run_task_schema, sql_check_schema,
+    openapi_export_schema, refresh_snapshot_schema, run_task_schema, sql_check_schema,
 };
 
 use super::mutation::{Mutation, MutationPolicy};
@@ -75,11 +75,16 @@ pub struct Catalog {
 impl Catalog {
     /// Builds the read-only catalog for the given capabilities.
     pub fn new(openapi: bool, host_tools: bool) -> Self {
-        Self::with_mutations(openapi, host_tools, &MutationPolicy::read_only())
+        Self::with_mutations(openapi, host_tools, false, &MutationPolicy::read_only())
     }
 
     /// Builds the catalog for the given capabilities and mutation policy.
-    pub fn with_mutations(openapi: bool, host_tools: bool, mutations: &MutationPolicy) -> Self {
+    pub fn with_mutations(
+        openapi: bool,
+        host_tools: bool,
+        refresh_snapshot: bool,
+        mutations: &MutationPolicy,
+    ) -> Self {
         let mut resources = vec![
             ResourceDef::new(
                 "rume://manifest",
@@ -150,6 +155,13 @@ impl Catalog {
                 "Run the same project diagnostics as `rume doctor` and return the structured report.",
                 doctor_schema(),
             ));
+            if refresh_snapshot {
+                tools.push(ToolDef::new(
+                    "refresh_snapshot",
+                    "Reload the project manifest, OpenAPI spec, and configuration from the application without restarting the MCP server.",
+                    refresh_snapshot_schema(),
+                ));
+            }
             if mutations.allows(Mutation::RunTask) {
                 tools.push(ToolDef::new(
                     "run_task",

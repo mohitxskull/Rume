@@ -187,6 +187,9 @@ pub enum Commands {
         /// Write one file per format under this directory instead of printing.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// Name of the binary to run if the project has multiple binaries.
+        #[arg(long)]
+        bin: Option<String>,
     },
     /// Print compact project context for an AI prompt.
     #[command(name = "ai:context", alias = "ai-context")]
@@ -194,6 +197,9 @@ pub enum Commands {
         /// Emit the raw manifest slice as JSON.
         #[arg(long)]
         json: bool,
+        /// Name of the binary to run if the project has multiple binaries.
+        #[arg(long)]
+        bin: Option<String>,
     },
     /// Assemble a prompt from a request, project context, conventions, and docs.
     #[command(name = "ai:prompt", alias = "ai-prompt")]
@@ -206,11 +212,19 @@ pub enum Commands {
         /// Documentation page to include (repeatable, must stay under docs/).
         #[arg(long = "include", value_name = "DOC")]
         include: Vec<std::path::PathBuf>,
+        /// Name of the binary to run if the project has multiple binaries.
+        #[arg(long)]
+        bin: Option<String>,
     },
     /// Generate shell completions.
     Completions {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+    /// Install agent/IDE integration files.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
     },
     /// Regenerate barrel and registration files.
     Codegen {
@@ -822,7 +836,7 @@ mod tests {
         ])
         .expect("ai:rules parses");
         match cli.command {
-            Some(Commands::AiRules { format, out }) => {
+            Some(Commands::AiRules { format, out, .. }) => {
                 assert_eq!(format, AiFormat::Cursor);
                 assert_eq!(out, Some(std::path::PathBuf::from("agent-rules")));
             }
@@ -834,7 +848,7 @@ mod tests {
     fn ai_rules_defaults_to_agents_on_stdout() {
         let cli = Cli::try_parse_from(["rume", "ai:rules"]).expect("ai:rules parses");
         match cli.command {
-            Some(Commands::AiRules { format, out }) => {
+            Some(Commands::AiRules { format, out, .. }) => {
                 assert_eq!(format, AiFormat::Agents);
                 assert!(out.is_none());
             }
@@ -854,13 +868,13 @@ mod tests {
     fn parses_ai_context_json() {
         let cli = Cli::try_parse_from(["rume", "ai:context", "--json"]).expect("ai:context parses");
         match cli.command {
-            Some(Commands::AiContext { json }) => assert!(json),
+            Some(Commands::AiContext { json, .. }) => assert!(json),
             _ => panic!("expected the ai:context command"),
         }
 
         let cli = Cli::try_parse_from(["rume", "ai:context"]).expect("ai:context parses");
         match cli.command {
-            Some(Commands::AiContext { json }) => assert!(!json),
+            Some(Commands::AiContext { json, .. }) => assert!(!json),
             _ => panic!("expected the ai:context command"),
         }
     }
@@ -884,6 +898,7 @@ mod tests {
                 request,
                 format,
                 include,
+                ..
             }) => {
                 assert_eq!(request, "add an endpoint");
                 assert_eq!(format, AiFormat::Claude);
@@ -963,4 +978,31 @@ mod tests {
         assert!(Cli::try_parse_from(["rume", "dev", "--stale-after", "7w"]).is_err());
         assert!(Cli::try_parse_from(["rume", "dev", "--stale-after", "soon"]).is_err());
     }
+}
+
+/// `rume skill` subcommands.
+#[derive(Subcommand)]
+pub enum SkillCommands {
+    /// Write MCP client configuration snippets for common IDEs and agents.
+    Install {
+        /// Target IDE/agent (defaults to all).
+        #[arg(long, value_enum, default_value_t = SkillTarget::All)]
+        target: SkillTarget,
+        /// Overwrite existing configuration files.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// MCP client configurations written by `rume skill install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SkillTarget {
+    /// Claude Code / Cursor (`.mcp.json`).
+    Claude,
+    /// VS Code (`.vscode/mcp.json`).
+    Vscode,
+    /// Codex/OpenAI-style agents (`~/.codex/config.toml` snippet).
+    Codex,
+    /// Every supported target.
+    All,
 }

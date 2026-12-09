@@ -34,6 +34,21 @@ fn manifest_matches_golden() {
     manifest.project.dialect = None;
     manifest.config.clear();
 
+    // Every module that owns routes must be attributable from the route list,
+    // so `list_routes(module = "<name>")` is never empty for such a module.
+    for module in &manifest.modules {
+        if !module.routes.is_empty() {
+            assert!(
+                manifest
+                    .routes
+                    .iter()
+                    .any(|route| route.module.as_deref() == Some(module.name.as_str())),
+                "module `{}` lists routes that are not attributed to it",
+                module.name
+            );
+        }
+    }
+
     let actual = manifest.to_json_pretty().expect("manifest serializes");
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

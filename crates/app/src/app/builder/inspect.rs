@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use rume_http::routing::{Matcher, RouteInfo};
 use rume_manifest::{
-    ConfigEntry, Manifest, ManifestBuilder, ManifestError, MigrationsInfo, ModuleEntry,
-    PackageEntry, ProjectInfo, RouteEntry, RouteParam, TaskEntry,
+    ChannelEntry, ConfigEntry, EventEntry, JobEntry, Manifest, ManifestBuilder, ManifestError,
+    MigrationsInfo, ModuleEntry, PackageEntry, ProjectInfo, RouteEntry, RouteParam, TaskEntry,
+    WorkflowEntry,
 };
 
 use crate::app::ProjectPaths;
+use crate::app::builder::router::ModuleRouteOwners;
 use crate::app::task::TaskInfo;
 use crate::module::Module;
 
@@ -30,6 +32,8 @@ pub(crate) enum InspectTarget {
     Routes,
     /// The full application manifest.
     Manifest,
+    /// The manifest and the OpenAPI spec from a single application boot.
+    Bundle,
 }
 
 /// Resolves the requested inspect target from supplied env/argv.
@@ -42,10 +46,10 @@ pub(crate) fn parse_target(
     args: &[String],
 ) -> Option<InspectTarget> {
     if let Some(value) = env("RUME_INSPECT").filter(|value| !value.is_empty()) {
-        return Some(if value == "routes" {
-            InspectTarget::Routes
-        } else {
-            InspectTarget::Manifest
+        return Some(match value.as_str() {
+            "routes" => InspectTarget::Routes,
+            "bundle" => InspectTarget::Bundle,
+            _ => InspectTarget::Manifest,
         });
     }
 
@@ -56,11 +60,14 @@ pub(crate) fn parse_target(
         if arg == "--rume-inspect-manifest" || arg == "--inspect" {
             return Some(InspectTarget::Manifest);
         }
+        if arg == "--rume-inspect-bundle" {
+            return Some(InspectTarget::Bundle);
+        }
         if let Some(value) = arg.strip_prefix("--rume-inspect=") {
-            return Some(if value == "routes" {
-                InspectTarget::Routes
-            } else {
-                InspectTarget::Manifest
+            return Some(match value {
+                "routes" => InspectTarget::Routes,
+                "bundle" => InspectTarget::Bundle,
+                _ => InspectTarget::Manifest,
             });
         }
     }
@@ -68,20 +75,40 @@ pub(crate) fn parse_target(
     None
 }
 
-/// Builds module entries from the registered module list.
-pub(crate) fn module_entries(modules: &[Arc<dyn Module>]) -> Vec<ModuleEntry> {
+/// Builds module entries from the registered module list, attaching the
+/// routes each module registered.
+pub(crate) fn module_entries(
+    modules: &[Arc<dyn Module>],
+    owners: &ModuleRouteOwners,
+) -> Vec<ModuleEntry> {
     modules
         .iter()
-        .map(|module| ModuleEntry::new(module.name()).with_dependencies(module.dependencies()))
+        .map(|module| {
+            let mut entry =
+                ModuleEntry::new(module.name()).with_dependencies(module.dependencies());
+            if let Some(routes) = owners.get(module.name()) {
+                entry.routes = routes.iter().map(|(_, path)| path.clone()).collect();
+            }
+            entry
+        })
         .collect()
 }
 
-/// Builds route entries from the canonical route registry.
-pub(crate) fn route_entries(routes: &[RouteInfo]) -> Vec<RouteEntry> {
+/// Builds route entries from the canonical route registry, attributing each
+/// route to the module that registered it.
+pub(crate) fn route_entries(routes: &[RouteInfo], owners: &ModuleRouteOwners) -> Vec<RouteEntry> {
     routes
         .iter()
         .map(|route| {
             let mut entry = RouteEntry::new(route.method.as_str(), &route.path);
+            let method = route.method.as_str();
+            if let Some((module, _)) = owners.iter().find(|(_, owned)| {
+                owned
+                    .iter()
+                    .any(|(owned_method, path)| owned_method == method && path == &route.path)
+            }) {
+                entry = entry.in_module(module.clone());
+            }
 
             if let Some(name) = &route.name {
                 entry = entry.named(name);
@@ -122,6 +149,23 @@ pub(crate) fn task_entries(tasks: &[TaskInfo]) -> Vec<TaskEntry> {
         .collect()
 }
 
+/// Manifest entries contributed by modules or application code.
+///
+/// Jobs, events, workflows, and realtime channels are registered inside the
+/// application's own runtime objects instead of the builder, so they reach the
+/// manifest through explicit contributions (`RumeBuilder::manifest_job`, ...).
+#[derive(Debug, Clone, Default)]
+pub struct ManifestExtras {
+    /// Registered background jobs.
+    pub jobs: Vec<JobEntry>,
+    /// Domain event types and subscriber counts.
+    pub events: Vec<EventEntry>,
+    /// Durable workflows.
+    pub workflows: Vec<WorkflowEntry>,
+    /// Realtime channel patterns.
+    pub channels: Vec<ChannelEntry>,
+}
+
 /// Environment lookup supplied by the caller.
 ///
 /// Manifest assembly never reads the process environment itself: the run
@@ -129,12 +173,15 @@ pub(crate) fn task_entries(tasks: &[TaskInfo]) -> Vec<TaskEntry> {
 pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Assembles a validated manifest from already-collected parts.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     paths: &ProjectPaths,
     modules: &[ModuleEntry],
     packages: &[PackageEntry],
     tasks: &[TaskEntry],
     routes: &[RouteInfo],
+    owners: &ModuleRouteOwners,
+    extras: &ManifestExtras,
     env: EnvLookup<'_>,
 ) -> Result<Manifest, ManifestError> {
     let mut builder = ManifestBuilder::new(project_info(paths, env));
@@ -145,7 +192,7 @@ pub(crate) fn assemble(
     for package in packages {
         builder = builder.package(package.clone());
     }
-    for route in route_entries(routes) {
+    for route in route_entries(routes, owners) {
         builder = builder.route(route);
     }
     for entry in config_entries(paths, env) {
@@ -154,10 +201,22 @@ pub(crate) fn assemble(
     for task in tasks {
         builder = builder.task(task.clone());
     }
+    for job in &extras.jobs {
+        builder = builder.job(job.clone());
+    }
+    for event in &extras.events {
+        builder = builder.event(event.clone());
+    }
+    for workflow in &extras.workflows {
+        builder = builder.workflow(workflow.clone());
+    }
+    for channel in &extras.channels {
+        builder = builder.channel(channel.clone());
+    }
     if let Some(migrations) = migrations_info(paths) {
         builder = builder.migrations(migrations.embedded, migrations.count);
     }
-    for capability in capabilities() {
+    for capability in capabilities(env) {
         builder = builder.capability(capability);
     }
 
@@ -216,6 +275,7 @@ fn config_entries(paths: &ProjectPaths, env: EnvLookup<'_>) -> Vec<ConfigEntry> 
 
     for key in [
         "DATABASE_URL",
+        "MYSQL_URL",
         "REDIS_URL",
         "NATS_URL",
         "RABBITMQ_URL",
@@ -249,7 +309,7 @@ fn migrations_info(paths: &ProjectPaths) -> Option<MigrationsInfo> {
     })
 }
 
-fn capabilities() -> Vec<String> {
+fn capabilities(env: EnvLookup<'_>) -> Vec<String> {
     let mut caps = vec![
         "http".to_string(),
         "manifest".to_string(),
@@ -257,14 +317,33 @@ fn capabilities() -> Vec<String> {
         "openapi".to_string(),
         "realtime".to_string(),
     ];
-    if cfg!(feature = "tls") {
-        caps.push("tls".to_string());
+    for (enabled, name) in [
+        (cfg!(feature = "tls"), "tls"),
+        (cfg!(feature = "acme"), "acme"),
+        (cfg!(feature = "static-embed"), "static-embed"),
+    ] {
+        if enabled {
+            caps.push(name.to_string());
+        }
     }
-    if cfg!(feature = "acme") {
-        caps.push("acme".to_string());
+
+    // Why: the backend/broker/mailer crates are linked by the `rume` facade,
+    // whose features this crate cannot observe. What the running application
+    // actually configured is visible in the environment, so report that.
+    if let Some(dialect) = detect_dialect(env) {
+        caps.push(dialect.as_str().to_string());
     }
-    if cfg!(feature = "static-embed") {
-        caps.push("static-embed".to_string());
+    for (key, name) in [
+        ("REDIS_URL", "redis"),
+        ("NATS_URL", "nats"),
+        ("RABBITMQ_URL", "rabbitmq"),
+        ("S3_ENDPOINT", "s3"),
+        ("SMTP_ADDR", "mailer"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "otel"),
+    ] {
+        if env(key).is_some() {
+            caps.push(name.to_string());
+        }
     }
     caps
 }
@@ -346,8 +425,22 @@ mod tests {
         ];
 
         let packages = vec![PackageEntry::new("billing", "1.2.3").with_rume_version_req("^0.1.0")];
-        let manifest = assemble(&paths, &modules, &packages, &tasks, &routes, &|_| None)
-            .expect("valid manifest");
+        let mut owners = ModuleRouteOwners::new();
+        owners.insert(
+            "orders".to_string(),
+            vec![("GET".to_string(), "/orders/{id}".to_string())],
+        );
+        let manifest = assemble(
+            &paths,
+            &modules,
+            &packages,
+            &tasks,
+            &routes,
+            &owners,
+            &ManifestExtras::default(),
+            &|_| None,
+        )
+        .expect("valid manifest");
 
         assert_eq!(manifest.project.name, "rume-manifest-assemble-test");
         assert_eq!(
@@ -363,6 +456,7 @@ mod tests {
         assert_eq!(manifest.tasks, tasks);
         assert_eq!(manifest.routes.len(), 1);
         assert_eq!(manifest.routes[0].name.as_deref(), Some("orders.show"));
+        assert_eq!(manifest.routes[0].module.as_deref(), Some("orders"));
         assert_eq!(manifest.routes[0].params[0].name, "id");
         assert_eq!(
             manifest.routes[0].params[0].matcher.as_deref(),

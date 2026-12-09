@@ -56,6 +56,7 @@ pub use error::McpError;
 pub use http::{
     HttpTransportConfig, MAX_HTTP_REQUEST_BYTES, McpToken, SSE_KEEP_ALIVE, cross_origin_rejected,
 };
+pub use prompt::embedded_docs;
 pub use prompt::{MAX_AUTO_DOCS, rank_docs, render_prompt};
 pub use prompts::{PromptArgument, PromptDef};
 pub use protocol::{
@@ -63,8 +64,8 @@ pub use protocol::{
 };
 pub use rules::{RuleFormat, render_rules};
 pub use server::{
-    Catalog, HostFuture, HostTools, McpServer, ModuleEdge, ModuleGraph, ModuleNode, Mutation,
-    MutationPolicy, ResourceDef, ToolDef,
+    Catalog, HostFuture, HostTools, MAX_REQUEST_BYTES, McpServer, ModuleEdge, ModuleGraph,
+    ModuleNode, Mutation, MutationPolicy, ResourceDef, ToolDef,
 };
 pub use snapshot::{ProjectSnapshot, redact_secrets};
 pub use tools::{

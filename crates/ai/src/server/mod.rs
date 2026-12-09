@@ -13,5 +13,5 @@ mod tests;
 pub use catalog::{Catalog, ResourceDef, ToolDef};
 pub use graph::{ModuleEdge, ModuleGraph, ModuleNode};
 pub use host::{HostFuture, HostTools};
-pub use mcp::McpServer;
+pub use mcp::{MAX_REQUEST_BYTES, McpServer};
 pub use mutation::{Mutation, MutationPolicy};

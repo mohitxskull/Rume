@@ -20,8 +20,8 @@ use super::inspect;
 const MAX_DOC_BYTES: usize = 32 * 1024;
 
 /// Renders rule files from the project manifest.
-pub fn run_rules(format: AiFormat, out: Option<PathBuf>) {
-    let manifest = inspect::load_manifest(None);
+pub fn run_rules(format: AiFormat, out: Option<PathBuf>, bin: Option<&str>) {
+    let manifest = inspect::load_manifest(bin);
     let rendered: Vec<(RuleFormat, String)> = selected_formats(format)
         .into_iter()
         .map(|format| (format, render_rules(&manifest, format)))
@@ -44,8 +44,8 @@ pub fn run_rules(format: AiFormat, out: Option<PathBuf>) {
 }
 
 /// Prints compact project context (or its JSON slice).
-pub fn run_context(json: bool) {
-    let manifest = inspect::load_manifest(None);
+pub fn run_context(json: bool, bin: Option<&str>) {
+    let manifest = inspect::load_manifest(bin);
     if json {
         match serde_json::to_string_pretty(&context_json(&manifest)) {
             Ok(rendered) => println!("{rendered}"),
@@ -60,7 +60,7 @@ pub fn run_context(json: bool) {
 }
 
 /// Assembles a prompt from the request, context, conventions, and docs.
-pub fn run_prompt(request: &str, format: AiFormat, include: &[PathBuf]) {
+pub fn run_prompt(request: &str, format: AiFormat, include: &[PathBuf], bin: Option<&str>) {
     let request = request.trim();
     if request.is_empty() {
         eprintln!("error: the prompt request must not be empty");
@@ -71,7 +71,7 @@ pub fn run_prompt(request: &str, format: AiFormat, include: &[PathBuf]) {
         std::process::exit(2);
     };
 
-    let manifest = inspect::load_manifest(None);
+    let manifest = inspect::load_manifest(bin);
     let docs_root = PathBuf::from("docs");
     let docs = if include.is_empty() {
         auto_docs(&docs_root, request)
@@ -208,7 +208,9 @@ fn resolve_include(docs_root: &Path, raw: &Path) -> Result<(PathBuf, String), St
 /// [`rume_ai::MAX_AUTO_DOCS`].
 fn auto_docs(docs_root: &Path, request: &str) -> Vec<(String, String)> {
     if !docs_root.is_dir() {
-        return Vec::new();
+        // Why: downstream projects do not ship the framework docs tree, but
+        // the prompt should still select relevant framework guidance.
+        return rank_embedded_docs(request);
     }
 
     let mut pages = Vec::new();
@@ -233,6 +235,20 @@ fn auto_docs(docs_root: &Path, request: &str) -> Vec<(String, String)> {
         }
     }
 
+    rank_docs(request, &pages)
+        .into_iter()
+        .filter_map(|label| {
+            pages
+                .iter()
+                .find(|(path, _)| path == &label)
+                .map(|(path, content)| (path.clone(), content.clone()))
+        })
+        .collect()
+}
+
+/// Ranks the embedded docs catalog when no local `docs/` tree exists.
+fn rank_embedded_docs(request: &str) -> Vec<(String, String)> {
+    let pages = rume_ai::embedded_docs();
     rank_docs(request, &pages)
         .into_iter()
         .filter_map(|label| {
@@ -396,7 +412,16 @@ mod tests {
         assert!(selected[0].1.contains("Add a route."));
 
         assert!(auto_docs(&docs, "quantum chromodynamics").is_empty());
-        assert!(auto_docs(&dir.path().join("missing"), "route").is_empty());
+
+        // Without a local docs tree the embedded catalog still answers.
+        let embedded = auto_docs(&dir.path().join("missing"), "route");
+        assert!(
+            embedded
+                .iter()
+                .any(|(path, _)| path == "docs/guides/routing.md"),
+            "embedded catalog should match `route`: {embedded:?}"
+        );
+        assert!(auto_docs(&dir.path().join("missing"), "quantum chromodynamics").is_empty());
     }
 
     #[test]

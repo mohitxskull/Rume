@@ -17,6 +17,12 @@ use super::host::HostTools;
 use super::mutation::{Mutation, MutationPolicy};
 use super::util::{expect_object, to_pretty, to_value, tool_text, unknown_tool};
 
+/// Maximum bytes accepted for one JSON-RPC request line.
+///
+/// Requests may embed SQL, file paths, and task payloads, but an unbounded
+/// line is a cheap memory-exhaustion vector for a stdio server.
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
 /// Maximum number of requests accepted in a single JSON-RPC batch.
 ///
 /// Every item is handled in sequence and may touch the filesystem or run a
@@ -25,7 +31,7 @@ pub(crate) const MAX_BATCH_SIZE: usize = 100;
 
 /// A read-only-by-default MCP server over one project snapshot.
 pub struct McpServer {
-    snapshot: ProjectSnapshot,
+    snapshot: std::sync::RwLock<ProjectSnapshot>,
     host: Option<Box<dyn HostTools>>,
     mutations: MutationPolicy,
 }
@@ -34,7 +40,7 @@ impl McpServer {
     /// Creates a server with only snapshot-backed tools.
     pub fn new(snapshot: ProjectSnapshot) -> Self {
         Self {
-            snapshot,
+            snapshot: std::sync::RwLock::new(snapshot),
             host: None,
             mutations: MutationPolicy::read_only(),
         }
@@ -43,7 +49,7 @@ impl McpServer {
     /// Creates a server that also exposes host-provided tools.
     pub fn with_host(snapshot: ProjectSnapshot, host: Box<dyn HostTools>) -> Self {
         Self {
-            snapshot,
+            snapshot: std::sync::RwLock::new(snapshot),
             host: Some(host),
             mutations: MutationPolicy::read_only(),
         }
@@ -63,10 +69,20 @@ impl McpServer {
     /// The resources, prompts, and tools this instance exposes.
     pub fn catalog(&self) -> Catalog {
         Catalog::with_mutations(
-            self.snapshot.has_openapi(),
+            self.snapshot().has_openapi(),
             self.host.is_some(),
+            self.host
+                .as_ref()
+                .is_some_and(|host| host.supports_refresh_snapshot()),
             &self.mutations,
         )
+    }
+
+    /// The current project snapshot.
+    fn snapshot(&self) -> std::sync::RwLockReadGuard<'_, ProjectSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Handles one newline-delimited JSON-RPC message.
@@ -74,6 +90,19 @@ impl McpServer {
     /// Returns `None` for notifications and for batches made only of
     /// notifications.
     pub async fn handle_line(&self, line: &str) -> Option<String> {
+        if line.len() > MAX_REQUEST_BYTES {
+            return Some(
+                Response::failure(
+                    Id::Null,
+                    &McpError::InvalidRequest(format!(
+                        "request too large: {} bytes (max {MAX_REQUEST_BYTES})",
+                        line.len()
+                    )),
+                )
+                .into_value()
+                .to_string(),
+            );
+        }
         let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
@@ -217,17 +246,20 @@ impl McpServer {
         };
 
         let (mime_type, text) = match uri.as_str() {
-            "rume://manifest" => ("application/json", to_pretty(&self.snapshot.manifest())?),
+            "rume://manifest" => ("application/json", to_pretty(&self.snapshot().manifest())?),
             "rume://modules" => (
                 "application/json",
-                to_pretty(&ModuleGraph::from_manifest(self.snapshot.manifest(), None)?)?,
+                to_pretty(&ModuleGraph::from_manifest(
+                    self.snapshot().manifest(),
+                    None,
+                )?)?,
             ),
             "rume://routes" => (
                 "application/json",
-                to_pretty(&self.snapshot.manifest().routes)?,
+                to_pretty(&self.snapshot().manifest().routes)?,
             ),
             "rume://config" => ("application/json", to_pretty(&self.config_resource())?),
-            "rume://openapi" => match self.snapshot.openapi() {
+            "rume://openapi" => match self.snapshot().openapi() {
                 Some(openapi) => ("application/json", to_pretty(openapi)?),
                 None => {
                     return Err(McpError::ResourceNotFound(uri));
@@ -247,10 +279,10 @@ impl McpServer {
 
     fn config_resource(&self) -> Value {
         let mut resource = json!({
-            "entries": self.snapshot.manifest().config,
+            "entries": self.snapshot().manifest().config,
             "resolved": Value::Null,
         });
-        if let Some(config) = self.snapshot.config() {
+        if let Some(config) = self.snapshot().config() {
             resource["resolved"] = config.clone();
         }
         resource
@@ -279,7 +311,7 @@ impl McpServer {
                 ));
             }
         };
-        prompts::get(&name, &arguments, &self.snapshot)
+        prompts::get(&name, &arguments, &self.snapshot())
     }
 
     async fn call_tool(&self, params: Option<&Value>) -> Result<Value, McpError> {
@@ -318,12 +350,12 @@ impl McpServer {
             "module_graph" => {
                 let args = ModuleGraphArgs::parse(&arguments)?;
                 let graph =
-                    ModuleGraph::from_manifest(self.snapshot.manifest(), args.module.as_deref())?;
+                    ModuleGraph::from_manifest(self.snapshot().manifest(), args.module.as_deref())?;
                 Ok(tool_text(to_value(&graph)?, false))
             }
             "openapi_export" => {
                 OpenApiExportArgs::parse(&arguments)?;
-                match self.snapshot.openapi() {
+                match self.snapshot().openapi() {
                     Some(openapi) => Ok(tool_text(openapi.clone(), false)),
                     None => Err(McpError::InvalidParams(
                         "openapi_export is unavailable: no OpenAPI spec was loaded".to_string(),
@@ -339,6 +371,27 @@ impl McpServer {
                     })
                 }
                 None => Err(unknown_tool(&name)),
+            },
+            "refresh_snapshot" => match self.host.as_ref() {
+                Some(host) if host.supports_refresh_snapshot() => {
+                    deny_unknown(&arguments, &[])?;
+                    match host.refresh_snapshot().await {
+                        Ok(snapshot) => {
+                            let project = snapshot.manifest().project.name.clone();
+                            let openapi = snapshot.has_openapi();
+                            *self
+                                .snapshot
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+                            Ok(tool_text(
+                                json!({ "refreshed": true, "project": project, "openapi": openapi }),
+                                false,
+                            ))
+                        }
+                        Err(error) => Ok(tool_text(Value::String(error), true)),
+                    }
+                }
+                _ => Err(unknown_tool(&name)),
             },
             "doctor" => match self.host.as_ref() {
                 Some(host) => {
@@ -373,8 +426,8 @@ impl McpServer {
     }
 
     fn list_routes(&self, args: &ListRoutesArgs) -> Value {
-        let routes: Vec<_> = self
-            .snapshot
+        let snapshot = self.snapshot();
+        let routes: Vec<_> = snapshot
             .manifest()
             .routes
             .iter()
@@ -397,8 +450,8 @@ impl McpServer {
     }
 
     fn get_route(&self, args: &GetRouteArgs) -> Result<Value, McpError> {
-        let route = self
-            .snapshot
+        let snapshot = self.snapshot();
+        let route = snapshot
             .manifest()
             .routes
             .iter()
@@ -412,7 +465,7 @@ impl McpServer {
             .ok_or_else(|| McpError::InvalidParams("route not found".to_string()))?;
 
         let module = route.module.as_deref().and_then(|name| {
-            self.snapshot
+            snapshot
                 .manifest()
                 .modules
                 .iter()
