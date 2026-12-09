@@ -366,20 +366,22 @@ async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
 
     let node_a = RedisDistributedLock::new(pool.clone());
     let node_b = RedisDistributedLock::new(pool.clone());
+    // Why unique: one shared Redis server, and fencing tokens must start at 1.
+    let resource = format!("report-generator-{}", uuid::Uuid::new_v4().simple());
 
-    // 1. Node A acquires lock on "report-generator"
+    // 1. Node A acquires lock
     let mut guard_a = node_a
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_a")
         .expect("should acquire guard");
 
-    assert_eq!(guard_a.resource, "report-generator");
+    assert_eq!(guard_a.resource, resource);
     assert_eq!(guard_a.fencing_token, 1);
 
     // 2. Node B attempts acquisition on same resource -> returns None
     let guard_b = node_b
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_b");
     assert!(guard_b.is_none());
@@ -396,7 +398,7 @@ async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
 
     // 5. Node B can now acquire, receiving monotonically increased fencing token
     let guard_b_new = node_b
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_b after release")
         .expect("guard present");
@@ -412,28 +414,30 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     let elector_a = RedisLeaderElector::new(pool.clone());
     let elector_b = RedisLeaderElector::new(pool.clone());
+    // Why unique: one shared Redis server, and terms must start at 1.
+    let role = format!("scheduler-{}", uuid::Uuid::new_v4().simple());
 
-    // 1. Elector A acquires leadership for "scheduler"
+    // 1. Elector A acquires leadership
     let lease_a = elector_a
-        .try_acquire("scheduler", "worker-1", Duration::from_secs(5))
+        .try_acquire(&role, "worker-1", Duration::from_secs(5))
         .await
         .expect("acquire a")
         .expect("lease present");
 
-    assert_eq!(lease_a.role, "scheduler");
+    assert_eq!(lease_a.role, role);
     assert_eq!(lease_a.candidate_id, "worker-1");
     assert_eq!(lease_a.term, 1);
 
     // 2. Elector B fails to acquire active leadership
     let lease_b = elector_b
-        .try_acquire("scheduler", "worker-2", Duration::from_secs(5))
+        .try_acquire(&role, "worker-2", Duration::from_secs(5))
         .await
         .expect("acquire b");
     assert!(lease_b.is_none());
 
     // 3. Query active leader returns Elector A
     let leader = elector_b
-        .get_leader("scheduler")
+        .get_leader(&role)
         .await
         .expect("get leader")
         .expect("leader present");
@@ -442,7 +446,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 4. Elector A renews
     let renewed = elector_a
-        .renew("scheduler", "worker-1", leader.term, Duration::from_secs(5))
+        .renew(&role, "worker-1", leader.term, Duration::from_secs(5))
         .await
         .expect("renew")
         .expect("renewed lease");
@@ -450,14 +454,14 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 5. Elector A resigns
     let resigned = elector_a
-        .resign("scheduler", "worker-1", leader.term)
+        .resign(&role, "worker-1", leader.term)
         .await
         .expect("resign");
     assert!(resigned);
 
     // 6. Elector B acquires with next term
     let lease_b_new = elector_b
-        .try_acquire("scheduler", "worker-2", Duration::from_secs(5))
+        .try_acquire(&role, "worker-2", Duration::from_secs(5))
         .await
         .expect("acquire b new")
         .expect("lease b present");
@@ -481,17 +485,35 @@ async fn test_redis_leader_election_failover_and_terms() {
     );
 
     // 7. Leadership auto-fails over on crash (TTL expiry), not just on resign
+    let expiring_role = format!("expiring-role-{}", uuid::Uuid::new_v4().simple());
     let expiring = elector_a
-        .try_acquire("expiring-role", "worker-a", Duration::from_millis(200))
+        .try_acquire(&expiring_role, "worker-a", Duration::from_secs(5))
         .await
         .expect("acquire expiring")
         .expect("expiring lease");
     assert_eq!(expiring.term, 1);
 
+    // Simulate the crash by expiring the leader key instead of waiting out a
+    // short wall-clock lease.
+    let leader_key = rume::redis::RedisNamespace::new("rume:leader")
+        .expect("default leader namespace")
+        .key(
+            rume::redis::HashTagMode::EntityScoped,
+            &expiring_role,
+            "leader",
+        );
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&leader_key)
+        .arg(1)
+        .query_async(&mut *conn)
+        .await
+        .expect("expire leader key");
+
     let mut successor = None;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if let Ok(Some(lease)) = elector_b
-            .try_acquire("expiring-role", "worker-b", Duration::from_millis(200))
+            .try_acquire(&expiring_role, "worker-b", Duration::from_secs(5))
             .await
         {
             successor = Some(lease);
@@ -551,7 +573,10 @@ async fn test_redis_idempotency_store() {
     let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
-    let store = RedisIdempotencyStore::new(pool);
+    let store = RedisIdempotencyStore::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:idemp:{}", uuid::Uuid::new_v4().simple()))
+            .expect("valid namespace"),
+    );
 
     // 1. Initial attempt -> New
     let s1 = store
@@ -596,7 +621,10 @@ async fn test_redis_idempotency_store() {
 async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
     let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
-    let store = RedisIdempotencyStore::new(pool);
+    let store = RedisIdempotencyStore::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:idemp:{}", uuid::Uuid::new_v4().simple()))
+            .expect("valid namespace"),
+    );
     let key = "fencing-test-key-42";
 
     // 1. Worker A acquires key with token-A

@@ -242,7 +242,11 @@ async fn realistic_enterprise_pipeline_end_to_end() {
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "POST"), ("status", "201")]
+            &[
+                ("method", "POST"),
+                ("status", "201"),
+                ("route", "<unmatched>"),
+            ]
         ),
         Some(1)
     );
@@ -469,6 +473,7 @@ impl Job for SlowDrainJob {
 struct SlowDrainHandler {
     completed: Arc<AtomicBool>,
     started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Barrier>,
 }
 
 impl rume::jobs::JobHandler<SlowDrainJob> for SlowDrainHandler {
@@ -479,11 +484,12 @@ impl rume::jobs::JobHandler<SlowDrainJob> for SlowDrainHandler {
     ) -> rume::jobs::BoxFuture<'a, Result<(), JobError>> {
         let completed = Arc::clone(&self.completed);
         let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
         Box::pin(async move {
             started.notify_one();
-            // Intentional slow handler: the test proves graceful drain waits for
-            // genuinely in-flight work, so the delay is the behavior under test.
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Why a barrier: the test proves drain waits for genuinely in-flight
+            // work, and releases it explicitly instead of racing a sleep.
+            release.wait().await;
             completed.store(true, Ordering::SeqCst);
             Ok(())
         })
@@ -838,11 +844,13 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
 
     let drain_completed = Arc::new(AtomicBool::new(false));
     let drain_started = Arc::new(tokio::sync::Notify::new());
+    let drain_release = Arc::new(tokio::sync::Barrier::new(2));
 
     let mut drain_registry = JobRegistry::new();
     drain_registry.register(SlowDrainHandler {
         completed: Arc::clone(&drain_completed),
         started: Arc::clone(&drain_started),
+        release: Arc::clone(&drain_release),
     });
 
     let drain_worker = JobWorker::new(Arc::clone(&queue), Arc::new(drain_registry));
@@ -851,10 +859,19 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     // Wait until handler has begun executing in-flight
     drain_started.notified().await;
 
-    // Initiate graceful worker drain while job is in-flight
-    let worker_drained = drain_worker_handle
-        .try_shutdown(Duration::from_secs(3))
-        .await;
+    // Initiate graceful worker drain while job is in-flight.
+    let drain = tokio::spawn(async move {
+        drain_worker_handle
+            .try_shutdown(Duration::from_secs(3))
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !drain_completed.load(Ordering::SeqCst),
+        "drain must not finish before the in-flight job is released"
+    );
+    drain_release.wait().await;
+    let worker_drained = drain.await.expect("drain task");
     assert!(
         worker_drained,
         "worker must gracefully drain active in-flight jobs"
@@ -1074,16 +1091,10 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
             .with_lease_duration(Duration::from_millis(1500)),
     );
 
-    // Enqueue 2 slow background jobs
+    // Enqueue one slow background job: drain must wait for genuinely in-flight work.
     recovered_queue
         .enqueue(SlowDrainJob {
             job_id: "coord_shutdown_job_1".into(),
-        })
-        .await
-        .unwrap();
-    recovered_queue
-        .enqueue(SlowDrainJob {
-            job_id: "coord_shutdown_job_2".into(),
         })
         .await
         .unwrap();
@@ -1091,9 +1102,12 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     let mut shutdown_registry = JobRegistry::new();
     let handler_completed = Arc::new(AtomicBool::new(false));
     let handler_started = Arc::new(tokio::sync::Notify::new());
+    // The in-flight handler plus the test thread.
+    let shutdown_release = Arc::new(tokio::sync::Barrier::new(2));
     shutdown_registry.register(SlowDrainHandler {
         completed: Arc::clone(&handler_completed),
         started: Arc::clone(&handler_started),
+        release: Arc::clone(&shutdown_release),
     });
 
     let shutdown_worker = JobWorker::new(Arc::clone(&recovered_queue), Arc::new(shutdown_registry));
@@ -1102,12 +1116,25 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     // Start background relay with observable join handle
     let relay_handle = relay_2.start();
 
-    // Initiate concurrent graceful drain of worker, relay, and database pool
-    let (worker_ok, relay_ok, pool_ok) = tokio::join!(
-        worker_handle.try_shutdown(Duration::from_secs(4)),
-        relay_handle.shutdown(Duration::from_secs(4)),
-        recovered_pool.close_and_drain(Duration::from_secs(4)),
+    // Wait until the handler is running so shutdown provably races in-flight work.
+    handler_started.notified().await;
+
+    // Initiate concurrent graceful drain of worker, relay, and database pool.
+    // The barrier releases the in-flight handler once shutdown is underway.
+    let shutdown = tokio::spawn(async move {
+        tokio::join!(
+            worker_handle.try_shutdown(Duration::from_secs(4)),
+            relay_handle.shutdown(Duration::from_secs(4)),
+            recovered_pool.close_and_drain(Duration::from_secs(4)),
+        )
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !handler_completed.load(Ordering::SeqCst),
+        "drain must not finish before the in-flight job is released"
     );
+    shutdown_release.wait().await;
+    let (worker_ok, relay_ok, pool_ok) = shutdown.await.expect("shutdown task");
 
     assert!(
         worker_ok,

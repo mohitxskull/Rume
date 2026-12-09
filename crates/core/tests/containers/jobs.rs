@@ -582,13 +582,15 @@ async fn postgres_job_timeout_is_enforced() {
 
     queue.enqueue(TimeoutJob).await.unwrap();
 
-    // Wait for timeout (30ms) to trigger and job to be moved to DLQ
-    for _ in 0..100 {
-        if queue.dead_letter_count().await.unwrap() >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // Wait for the 30ms job timeout to trigger and the job to move to the DLQ.
+    let queue_ref = &queue;
+    assert!(
+        common::containers::wait_until(Duration::from_secs(5), move || async move {
+            queue_ref.dead_letter_count().await.unwrap() >= 1
+        })
+        .await,
+        "timed-out job must be dead-lettered"
+    );
 
     assert_eq!(queue.dead_letter_count().await.unwrap(), 1);
     let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;
@@ -607,13 +609,15 @@ async fn mysql_job_timeout_is_enforced() {
 
     queue.enqueue(TimeoutJob).await.unwrap();
 
-    // Wait for timeout (30ms) to trigger and job to be moved to DLQ
-    for _ in 0..100 {
-        if queue.dead_letter_count().await.unwrap() >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // Wait for the 30ms job timeout to trigger and the job to move to the DLQ.
+    let queue_ref = &queue;
+    assert!(
+        common::containers::wait_until(Duration::from_secs(5), move || async move {
+            queue_ref.dead_letter_count().await.unwrap() >= 1
+        })
+        .await,
+        "timed-out job must be dead-lettered"
+    );
 
     assert_eq!(queue.dead_letter_count().await.unwrap(), 1);
     let _ = worker_handle.try_shutdown(Duration::from_millis(100)).await;

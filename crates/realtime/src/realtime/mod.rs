@@ -268,34 +268,41 @@ mod tests {
             .expect("sse tenant-a");
         assert_eq!(sse_a.status(), reqwest::StatusCode::OK);
 
-        // Give subscriptions a moment to register.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        hub.publish(
-            "tenant-a",
-            "lobby",
-            RealtimeEvent::new("chat", serde_json::json!({"msg": "hello-a"})),
-        )
-        .await
-        .expect("publish tenant-a");
-
-        // WS tenant-a receives the message.
-        let frame_a = tokio::time::timeout(Duration::from_secs(2), ws_a.read_frame())
+        // Republish until both transports observe the event: receiving it is
+        // the proof that their subscriptions registered, so no sleep is needed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ws_a_text = String::new();
+        let mut sse_body = String::new();
+        while ws_a_text.is_empty() || !sse_body.contains("hello-a") {
+            hub.publish(
+                "tenant-a",
+                "lobby",
+                RealtimeEvent::new("chat", serde_json::json!({"msg": "hello-a"})),
+            )
             .await
-            .expect("ws_a timeout")
-            .expect("ws_a frame");
-        match frame_a {
-            WsFrame::Text(txt) => assert!(txt.contains("hello-a"), "unexpected ws_a text: {txt}"),
-            other => panic!("expected Text frame for ws_a, got {other:?}"),
+            .expect("publish tenant-a");
+
+            if ws_a_text.is_empty()
+                && let Ok(Some(WsFrame::Text(txt))) =
+                    tokio::time::timeout(Duration::from_millis(100), ws_a.read_frame()).await
+            {
+                ws_a_text.push_str(&txt);
+            }
+            if !sse_body.contains("hello-a")
+                && let Ok(Ok(Some(chunk))) =
+                    tokio::time::timeout(Duration::from_millis(100), sse_a.chunk()).await
+            {
+                sse_body.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "WS/SSE subscriptions never registered"
+            );
         }
-
-        // SSE tenant-a receives the message.
-        let chunk = tokio::time::timeout(Duration::from_secs(2), sse_a.chunk())
-            .await
-            .expect("sse_a timeout")
-            .expect("sse_a chunk ok")
-            .expect("sse_a chunk some");
-        let sse_body = String::from_utf8_lossy(&chunk);
+        assert!(
+            ws_a_text.contains("hello-a"),
+            "unexpected ws_a text: {ws_a_text}"
+        );
         assert!(
             sse_body.contains("hello-a"),
             "unexpected sse_a body: {sse_body}"
@@ -601,8 +608,6 @@ mod tests {
         let mut sub1 = hub1.subscribe("acme", "updates").await.expect("sub1");
         let mut sub2 = hub2.subscribe("acme", "updates").await.expect("sub2");
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
         hub1.publish(
             "acme",
             "updates",
@@ -686,7 +691,29 @@ mod tests {
             .expect("sse connect");
         assert_eq!(sse.status(), reqwest::StatusCode::OK);
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Warm-up round trip proves both transports have registered their
+        // subscriptions before shutdown; no sleep needed.
+        hub.publish(
+            "acme",
+            "drain",
+            RealtimeEvent::new("warmup", serde_json::json!({})),
+        )
+        .await
+        .expect("warmup publish");
+        let warm = tokio::time::timeout(Duration::from_secs(2), ws.read_frame())
+            .await
+            .expect("ws warmup timeout")
+            .expect("ws warmup frame");
+        assert!(matches!(warm, WsFrame::Text(ref txt) if txt.contains("warmup")));
+        let mut sse_warm = String::new();
+        while !sse_warm.contains("warmup") {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), sse.chunk())
+                .await
+                .expect("sse warmup timeout")
+                .expect("sse warmup chunk")
+                .expect("sse warmup body");
+            sse_warm.push_str(&String::from_utf8_lossy(&chunk));
+        }
         hub.shutdown().await;
 
         let frame = tokio::time::timeout(Duration::from_secs(2), ws.read_frame())
@@ -1100,12 +1127,22 @@ mod tests {
         let mut ws = TestWsClient::connect(addr, &format!("/ws/revoke?ticket={ticket}"))
             .await
             .expect("ws connect");
-        // Let the upgraded connection subscribe to the control channel.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        let receivers = hub
-            .disconnect_subject("acme", "user-1")
-            .expect("disconnect signal");
+        // Retry instead of sleeping: a signal with zero receivers is a no-op,
+        // so repeating it is safe until the upgraded connection subscribes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let receivers = loop {
+            let receivers = hub
+                .disconnect_subject("acme", "user-1")
+                .expect("disconnect signal");
+            if receivers >= 1 {
+                break receivers;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection never subscribed to controls"
+            );
+            tokio::task::yield_now().await;
+        };
         assert!(receivers >= 1, "connection must be subscribed to controls");
 
         let frame = tokio::time::timeout(Duration::from_secs(2), ws.read_frame())

@@ -383,14 +383,14 @@ async fn test_postgres_outbox_concurrency_skip_locked() {
 
     let task1 = tokio::spawn(async move {
         backend1
-            .claim_pending_with_lease(5, 30)
+            .claim_pending_with_lease(5, 30_000)
             .await
             .expect("worker 1 claim failed")
     });
 
     let task2 = tokio::spawn(async move {
         backend2
-            .claim_pending_with_lease(5, 30)
+            .claim_pending_with_lease(5, 30_000)
             .await
             .expect("worker 2 claim failed")
     });
@@ -928,7 +928,15 @@ async fn test_postgres_job_queue_abandoned_worker_reclaim_and_dlq() {
     assert_eq!(claimed.id, job_id);
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    // Reclaim dead worker's jobs
+    // Reclaim dead worker's jobs: the lease must be expired first.
+    queue
+        .backend()
+        .execute_params(
+            "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = $1",
+            &[DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("expire crashed worker lease");
     let dead_workers = vec!["crashed-worker-node".to_string()];
     let reclaimed = queue
         .reclaim_abandoned_jobs(&dead_workers)
@@ -1599,7 +1607,10 @@ async fn postgres_job_queue_purge_completed_respects_retention_window() {
         )
         .await
         .expect("query new status");
-    assert_eq!(old_status.as_deref(), Some("purged"));
+    assert_eq!(
+        old_status, None,
+        "purge_completed deletes rows past retention instead of retaining a marker"
+    );
     assert_eq!(new_status.as_deref(), Some("completed"));
 }
 
@@ -1689,20 +1700,30 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
         .await
         .expect("backdate job lease");
 
-    // A heartbeat extends the lease by at least 60s, so crossing a 30s horizon
-    // proves a renewal happened rather than the original claim surviving.
+    // Why read the value back: renewal extends by the configured 3s lease, so
+    // crossing the *backdated* value proves a renewal happened rather than the
+    // original claim surviving.
+    let backdated: i64 = pool
+        .backend()
+        .query_scalar("SELECT MAX(lease_expires_at) FROM rume_jobs WHERE status = 'in_flight'")
+        .await
+        .expect("read backdated lease")
+        .expect("in-flight row")
+        .parse()
+        .expect("integer lease");
+    let pool_ref = &pool;
     assert!(
-        common::containers::wait_until(Duration::from_secs(10), || async {
-            pool.backend()
+        common::containers::wait_until(Duration::from_secs(10), move || async move {
+            pool_ref
+                .backend()
                 .query_scalar(
-                    "SELECT COUNT(*) FROM rume_jobs WHERE status = 'in_flight' AND \
-                     lease_expires_at > \
-                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 30000",
+                    "SELECT MAX(lease_expires_at) FROM rume_jobs WHERE status = 'in_flight'",
                 )
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|count| count != "0")
+                .and_then(|value| value.parse::<i64>().ok())
+                .is_some_and(|lease| lease > backdated)
         })
         .await,
         "the heartbeat must renew the lease past the original horizon"
@@ -1794,7 +1815,7 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
         backend
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await
@@ -1915,7 +1936,7 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
         backend
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await
@@ -2019,7 +2040,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
             .backend()
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await

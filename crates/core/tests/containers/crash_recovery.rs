@@ -827,13 +827,20 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         1,
         "charge must have started exactly once in the crashed child"
     );
-    let (status, entries): (String, String) =
-        sqlx::query_as("SELECT status, entries FROM rume_workflow_runs WHERE id = $1")
-            .bind(&run_id)
-            .fetch_one(&pool)
-            .await
-            .expect("query workflow run");
+    let status: String = sqlx::query_scalar("SELECT status FROM rume_workflow_runs WHERE id = $1")
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query workflow run");
     assert_eq!(status, "sleeping", "crashed advance must not commit");
+    let journal: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM rume_workflow_entries WHERE run_id = $1 ORDER BY seq",
+    )
+    .bind(&run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("query workflow journal");
+    let entries = journal.join("\n");
     assert!(
         entries.contains("reserve"),
         "reserve entry must survive the crash: {entries}"
@@ -880,13 +887,21 @@ async fn test_process_crash_mid_workflow_step_and_replay_recovery() {
         "reserve must still have executed exactly once across the crash"
     );
 
-    let (status, entries, output): (String, String, Option<Vec<u8>>) =
-        sqlx::query_as("SELECT status, entries, output FROM rume_workflow_runs WHERE id = $1")
+    let (status, output): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, output FROM rume_workflow_runs WHERE id = $1")
             .bind(&run_id)
             .fetch_one(&pool)
             .await
             .expect("query recovered workflow run");
     assert_eq!(status, "completed");
+    let journal: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM rume_workflow_entries WHERE run_id = $1 ORDER BY seq",
+    )
+    .bind(&run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("query recovered journal");
+    let entries = journal.join("\n");
     assert!(entries.contains("reserve") && entries.contains("charge"));
     let output: String =
         serde_json::from_slice(output.as_deref().expect("completed run has output"))
@@ -949,18 +964,27 @@ async fn test_process_crash_mid_step_without_artificial_sleep() {
             .fetch_one(&pool)
             .await
             .expect("run id");
-    let (status, entries): (String, String) =
-        sqlx::query_as("SELECT status, entries FROM rume_workflow_runs WHERE id = $1")
-            .bind(&run_id)
-            .fetch_one(&pool)
-            .await
-            .expect("query workflow run");
-    assert_eq!(status, "running", "crash mid-step must not commit");
+    let status: String = sqlx::query_scalar("SELECT status FROM rume_workflow_runs WHERE id = $1")
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query workflow run");
+    // A crashed advance commits nothing; the run stays pending for recovery.
+    assert_eq!(status, "pending", "crash mid-step must not commit a status");
+    // Per-step entries live in the durable journal, not the run's entries column.
+    let journal: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM rume_workflow_entries WHERE run_id = $1 ORDER BY seq",
+    )
+    .bind(&run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("query workflow journal");
+    let entries = journal.join("\n");
     assert!(entries.contains("reserve"), "{entries}");
     assert!(!entries.contains("charge"), "{entries}");
     // The journal must contain reserve exactly once (no per-step + commit duplication).
     assert_eq!(
-        entries.matches("\"reserve\"").count(),
+        entries.matches("\"name\":\"reserve\"").count(),
         1,
         "reserve entry duplicated in the journal: {entries}"
     );

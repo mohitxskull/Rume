@@ -1011,10 +1011,9 @@ mod tests {
         let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect sqlite::memory:");
-        let store = SqlSagaStore::sqlite_migrated(pool)
+        let store = SqlSagaStore::sqlite_migrated(pool.clone())
             .await
-            .expect("init_schema")
-            .with_claim_ttl(Duration::from_millis(20));
+            .expect("init_schema");
 
         let rec1 = SagaRecord {
             saga_id: "saga-expire".into(),
@@ -1033,8 +1032,13 @@ mod tests {
             .await
             .expect("acquire claim");
 
-        // Wait past the 20ms claim TTL without any second worker taking over.
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        // Why backdate: renew/CAS compare against the database clock, so
+        // expiring the persisted claim is exact and needs no wall-clock sleep.
+        sqlx::query("UPDATE rume_sagas SET claim_expires_at = 0 WHERE saga_id = ?")
+            .bind("saga-expire")
+            .execute(&pool)
+            .await
+            .expect("expire claim");
 
         let renew_res = store
             .renew_execution("saga-expire", &token)

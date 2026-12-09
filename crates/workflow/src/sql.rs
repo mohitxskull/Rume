@@ -76,6 +76,12 @@ const MYSQL_WORKFLOW_ENTRIES_APPEND: &str =
     include_str!("../sql/mysql/workflow_entries_append.sql");
 const SQLITE_WORKFLOW_ENTRIES_APPEND: &str =
     include_str!("../sql/sqlite/workflow_entries_append.sql");
+const PG_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/postgres/workflow_entries_select.sql");
+const MYSQL_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/mysql/workflow_entries_select.sql");
+const SQLITE_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/sqlite/workflow_entries_select.sql");
 const PG_WORKFLOW_TENANT_SCHEMA: &str =
     include_str!("../sql/postgres/workflow_runs_tenant_schema.sql");
 const MYSQL_WORKFLOW_TENANT_SCHEMA: &str =
@@ -494,6 +500,14 @@ fn entries_append_sql(dialect: SqlDialect) -> &'static str {
         SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_APPEND,
         SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_APPEND,
         SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_APPEND,
+    }
+}
+
+fn entries_select_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_SELECT,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_SELECT,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_SELECT,
     }
 }
 
@@ -1132,13 +1146,49 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             let _ = tx.rollback().await;
             return Ok(None);
         };
-        let record = match row_to_record(row) {
+        let mut record = match row_to_record(row) {
             Ok(record) => record,
             Err(err) => {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
         };
+
+        // Why: per-step entries are journaled to `rume_workflow_entries`
+        // instead of the run's `entries` column, so replay after a crash must
+        // merge them back in recorded order or every completed step would
+        // re-execute.
+        let journal_rows = match tx
+            .fetch_all(
+                entries_select_sql(dialect),
+                &[DbValue::Text(id.as_str().to_string())],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        for row in journal_rows {
+            let payload = match row.get_by_index::<String>(0) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+            match serde_json::from_str::<Entry>(&payload) {
+                Ok(entry) => record.entries.push(entry),
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::Backend(format!(
+                        "corrupt workflow journal entry: {err}"
+                    )));
+                }
+            }
+        }
 
         tx.commit().await.map_err(persistence_error)?;
         Ok(Some(record))
