@@ -34,6 +34,12 @@ documents may change. Paths below are relative to the docs/ directory.
 - [MCP servers](guides/mcp.md): The project MCP (rume mcp, stdio or Streamable HTTP), the docs MCP (rume-docs mcp and /docs/mcp), AI rule/context/prompt commands, installable skill, and shipped vs planned tools.
 - [Testing](guides/testing.md): TestApp, TestServer, fluent TestClient, assertion suite, lifecycle-aware tests, and deterministic practices.
 - [Observability](guides/observability.md): Tracing, OpenTelemetry export, Prometheus metrics, and health probes.
+- [Auth and security](guides/auth-and-security.md): Authentication schemes, authorization policies, CSRF, headers, flags, and metering.
+- [Multi-tenancy](guides/multi-tenancy.md): Tenant resolution, isolation strategies, membership, quotas, and scoped caches.
+- [Outbox and jobs](guides/outbox-and-jobs.md): Transactional outbox, durable job worker, retries, batches, and cron.
+- [Workflows and sagas](guides/workflows-and-sagas.md): Durable replayable workflows, leased runs, recovery, and Saga coordination.
+- [Realtime](guides/realtime.md): WebSocket/SSE transport, channels, presence, tickets, and distributed fan-out.
+- [Enterprise and RPC](guides/enterprise-and-rpc.md): SAML 2.0, SCIM 2.0, gRPC, and GraphQL integration.
 
 ## Reference
 

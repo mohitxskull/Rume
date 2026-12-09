@@ -18,6 +18,13 @@ releases.
 - Rust `1.96` or newer (Edition 2024, Cargo resolver 3).
 - A database driver only if you enable a database feature: SQLite
   (default), PostgreSQL, or MySQL/MariaDB.
+- `protoc` (`protobuf-compiler`) only for the gRPC crates or `--all-features`.
+
+Facade features include the backend/toolkit flags (`sqlite`, `postgres`,
+`mysql`, `redis`, `nats`, `rabbitmq`, `s3`, `mailer`, `tls`, `acme`,
+`static-embed`, `http-client`, `dns-srv`, `otel`, `schemars`) plus the
+application layers `model`, `views`, `ui`, and `workflow`. `testing` is for
+test builds only, and `full` enables everything except `testing`.
 
 ## Add Rume to a project
 

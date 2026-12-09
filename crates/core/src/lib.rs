@@ -25,7 +25,7 @@
 //! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, routing, typed configuration,
 //!   RFC 9457 error contracts, and module composition
 //!   (`app`, `config`, `env`, `error`, `module`, `routing`, `transport`, `util`, `time`).
-//!   *Contract:* Frozen API contracts. Breaking changes require major or exceptional minor transitions with explicit migration pathways.
+//!   *Contract:* Backwards-compatible within a minor series. Breaking changes are called out in `CHANGELOG.md` with migration notes.
 //! - **Evolving (Tier 2)**: Persistence, caching, resilience, realtime transport, background jobs,
 //!   messaging, observability, and web security
 //!   (`persistence`, `cache`, `sql`, `redis`, `storage`, `coordination`, `resilience`, `client`,

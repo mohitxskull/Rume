@@ -20,8 +20,11 @@ serves a dashboard.
 rume dev [--bin <name>] [--watch <path>]... [--no-migrate] \
   [--debounce-ms 300] [--role server,worker,scheduler,relay] \
   [--infra auto|docker|none] [--keep] [--fresh] [--stale-after 7d] \
-  [--no-ui] [--ui-addr 127.0.0.1:9400] [--app-addr 127.0.0.1:3000]
+  [--no-ui] [--ui-addr 127.0.0.1:9400] [--app-addr <addr>]
 ```
+
+`--app-addr` defaults to `HOST`/`PORT` from the project's `.env`, else
+`127.0.0.1:3333` (the same default as `rume new`).
 
 By default it watches `src`, `config`, `migrations`, `sql`, and `Cargo.toml`
 using a debounced polling watcher (no OS notification dependency). A change
@@ -59,6 +62,8 @@ The application-side surface is opt-in via `RumeBuilder::dev` and lives at
 | `/_rume/dev/info` | Service, Rume version, environment, role, build, PID, uptime, availability, lifecycle. |
 | `/_rume/dev/health` | Availability, lifecycle, and the health-check report. |
 | `/_rume/dev/traces?limit=N` | Bounded ring of recent request traces, newest first. |
+| `/_rume/dev/probes` | Index of registered diagnostic probes. |
+| `/_rume/dev/probes/{name}` | One probe's redacted snapshot. |
 
 `DevConfig` refuses to mount when the environment is production, requires a
 token, and rejects a path that is not absolute, is `/`, or contains `..` or `:`.

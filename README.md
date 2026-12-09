@@ -18,7 +18,7 @@ Rume is an application shell, not a magic runtime container:
 - **Security & multi-tenancy** — session/API-key/bearer/OIDC auth, CSRF & security headers, tenant-scoped caching/quotas, feature flags, and usage metering
 - **Observability** — OpenTelemetry tracing/metrics/logs (`tracing-opentelemetry`, W3C trace propagation, Prometheus/OTLP), PII redaction, and structured health/readiness probes
 - **Enterprise & RPC** — optional SAML 2.0, SCIM 2.0, Saga workflows, gRPC (`rume-grpc`), and GraphQL (`rume-graphql`)
-- **CLI & developer experience** — `rume` CLI for scaffolding (`new`), diagnostics (`doctor`), live reload (`dev`), one-off app tasks (`task`), OpenAPI export & TypeScript SDK codegen (`openapi`), migrations (`db`, `make:migration`), SQL checks (`sql:check`), route inspection (`list:routes`), codegen (`codegen`, `generate`), and config/env inspection (`config`, `env`, `completions`)
+- **CLI & developer experience** — `rume` CLI for scaffolding (`new`), diagnostics (`doctor`), live reload (`dev`), one-off app tasks (`task`), OpenAPI export & TypeScript SDK codegen (`openapi`), migrations (`db`, `make:migration`), SQL checks (`sql:check`), route inspection (`list:routes`), manifest inspection (`inspect`), MCP server (`mcp`), AI rules/context/prompts (`ai:rules`, `ai:context`, `ai:prompt`), package scaffolding/testing (`package`), durable workflow operations (`workflow`), IDE integration (`skill install`), codegen (`codegen`, `generate`), and config/env inspection (`config`, `env`, `completions`)
 
 ## Quick start
 
@@ -67,36 +67,77 @@ Default features: `sqlite`.
 | `grpc` | Optional gRPC server/interceptor integration (`rume-grpc`) |
 | `graphql` | Optional GraphQL schema/route integration (`rume-graphql`) |
 | `schemars` | JSON Schema generation support in `rume-foundation` |
+| `model` | Typed model/query layer and the `#[derive(Model)]`/`Fill` derives |
+| `views` | HTML view layer (`rume-views`): trusted markup, layouts, streaming |
+| `ui` | Accessible UI primitives (`rume-ui`, implies `views`) |
+| `workflow` | Durable, replayable workflows, tenant-scoped runs, and the Saga coordinator (`rume-workflow`) |
+| `enterprise` | *(Experimental)* `saml` + enterprise SCIM models |
+
+Enable several at once with `full` (everything except `testing`). A minimal
+stateless app can opt out of all backends:
+
+```toml
+rume = { version = "0.1", default-features = false }
+```
 
 ## Workspace layout
 
+The framework is a 22-crate acyclic DAG under `crates/`, from low-level
+foundation crates up to the `rume` facade.
+
 | Path | Crate / Purpose |
 |---|---|
-| `crates/core/` | `rume` — umbrella facade crate and integration/container test suites |
-| `crates/foundation/` | `rume-foundation` — errors, config, env, secrets, health, helpers |
-| `crates/observability/` | `rume-observability` — OpenTelemetry traces, W3C context, Prometheus/OpenMetrics exposition, PII redaction |
-| `crates/data/` | `rume-data` — persistence backends, migrations, typed/singleflight cache, locks & leader election, object storage |
-| `crates/messaging/` | `rume-messaging` — event bus, transactional outbox, job queue & worker, cron, NATS/RabbitMQ, webhooks, mailer |
-| `crates/security/` | `rume-security` — auth, CSRF, headers, multi-tenancy, tenant-scoped cache/quotas, feature flags, usage metering |
-| `crates/http/` | `rume-http` — routing, route registry, transport middleware (CORS/compression/body limits), OpenAPI & Docs UI, validation, circuit breaker, rate limiter, realtime WS/SSE, static files, HTTP cache, SCIM |
-| `crates/enterprise/` | `rume-enterprise` — SAML, SCIM, and Saga workflows |
-| `crates/app/` | `rume-app` — `Rume` builder, lifecycle, task runner, OpenAPI inspection, TLS/ACME, and module composition |
-| `crates/grpc/` | `rume-grpc` — Tonic gRPC server, trace/context propagation, and `AppError` status mapping |
-| `crates/graphql/` | `rume-graphql` — `async-graphql` Axum integration, trace extension, and `AppError` mapping |
-| `crates/testing/` | `rume-testing` — test harnesses and fixtures |
-| `crates/macro/` | `rume-macros` — procedural macros (`embed_migrations!`, `sql_assets!`, `#[derive(HasOpenApiSchema)]`) |
-| `crates/cli/` | `rume-cli` — `rume` CLI (`new`, `doctor`, `dev`, `task`, `openapi`, `db`, `sql:check`, `list:routes`, `codegen`, `generate`, `make:migration`, `config`, `env`, `completions`) |
-| `crates/crash/` | `rume-crash` — internal crash-recovery test harness (`publish = false`) |
-| `crates/xtask/` | `xtask` — workspace automation tasks |
-| `fuzz/` | `rume-fuzz` — standalone `cargo-fuzz` targets for untrusted-input parsers (`publish = false`) |
-| `benchmarks/load/` | `rume-load-bench` — standalone Goose 80/20 load harness for `workbench/multi-instance` (`publish = false`) |
-| `workbench/simple-api/` | Simple API reference app |
-| `workbench/modular-monolith/` | Modular monolith reference app |
-| `workbench/multi-instance/` | Multi-instance reference app + Docker Compose qualification suite |
+| `crates/foundation/` | `rume-foundation` — errors, config, env/secrets, health state, time, utilities |
+| `crates/observability/` | `rume-observability` — W3C trace context, OTel layer, metrics registry, Prometheus, redaction |
+| `crates/data/` | `rume-data` — SQL backends, migrations, typed models, cache, locks/leader election, object storage |
+| `crates/security/` | `rume-security` — auth schemes, RBAC/ABAC, multi-tenancy, CSRF, headers, flags, metering |
+| `crates/messaging/` | `rume-messaging` — event bus, outbox, job queue/worker, cron, NATS/RabbitMQ, mailer, webhooks |
+| `crates/enterprise/` | `rume-enterprise` — SAML 2.0 and SCIM 2.0 (experimental) |
+| `crates/http/` | `rume-http` — routing, extractors, OpenAPI, validation, resilience, caching, static files, TLS |
+| `crates/grpc/` | `rume-grpc` — Tonic gRPC mounting and trace propagation |
+| `crates/graphql/` | `rume-graphql` — `async-graphql` Axum integration and `AppError` mapping |
+| `crates/workflow/` | `rume-workflow` — durable workflows, tenant-scoped runs, and the Saga coordinator |
+| `crates/app/` | `rume-app` — `Rume` builder, modules, lifecycle, tasks, inspect/manifest, TLS/ACME |
+| `crates/manifest/` | `rume-manifest` — versioned, redacted application manifest consumed by tooling |
+| `crates/ai/` | `rume-ai` — MCP protocol types/server and `ai:*` rule/context/prompt renderers |
+| `crates/realtime/` | `rume-realtime` — WebSocket/SSE hub, presence, distributed fan-out |
+| `crates/views/` | `rume-views` — `html!` markup, layouts, streaming/suspense, live fragments |
+| `crates/ui/` | `rume-ui` — accessible, unstyled form/table/dialog primitives on `rume-views` |
+| `crates/testing/` | `rume-testing` — `TestApp`/`TestServer`, DB and container harnesses |
+| `crates/core/` | `rume` — public facade, feature wiring, integration/container suites |
+| `crates/macro/` | `rume-macros` — `html!`, `#[live]`, `FromRow`, `Model`, `Fill`, `HasOpenApiSchema`, `sql_assets!`, `embed_migrations!` |
+| `crates/cli/` | `rume-cli` — the `rume` binary |
+| `crates/crash/` | `rume-crash` — internal crash-recovery harness (`publish = false`) |
+| `crates/xtask/` | `xtask` — workspace automation |
+| `apps/docs/` | `rume-docs-site` + docs MCP server |
+| `extensions/` | First-party add-ons built on the facade (none ship yet) |
+| `skills/rume/` | Agent skill describing the framework conventions |
+| `workbench/{simple-api,modular-monolith,multi-instance}/` | Reference applications |
+| `fuzz/`, `benchmarks/load/` | Excluded workspaces: fuzz targets and the Goose load harness |
+
+Full documentation lives in [docs/index.md](docs/index.md).
+
+## Why Rume?
+
+| | Raw Axum | Rume | Loco.rs | Pavex |
+|---|---|---|---|---|
+| Core model | Minimal router + extractors | Axum-compatible shell with explicit modules | Rails-inspired full-stack framework | Compile-time dependency injection |
+| Structure | You choose everything | First-class `Module` DAG with fail-closed preflight | Convention-driven MVC | Blueprint-driven wiring |
+| Persistence | Bring your own | SQL-first backends + migrations, typed models opt-in | SeaORM by default | Bring your own |
+| Background work | Bring your own | Outbox, job queue/worker, cron, brokers | Background workers | Bring your own |
+| Production concerns | Compose crates yourself | Auth, tenancy, resilience, observability, ops/dev surfaces | Batteries included | Focused on DI/build |
+| Extension style | Crate ecosystem | Facade features + one-way `extensions/` tree | Plugins/generators | Blueprints |
+
+Rume keeps Axum's explicitness (no runtime IoC container, no hidden callbacks)
+while adding the operational pieces a production service needs, each opt-in
+through Cargo features. Its stateful engines are covered by deterministic
+simulation tests and a `SIGKILL` crash-recovery suite, and hot-path overhead is
+tracked in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Verification & testing
 
-Requires **Rust 1.96+** (Edition 2024).
+Requires **Rust 1.96+** (Edition 2024). Building the gRPC crates or
+`--all-features` also needs `protoc` (`protobuf-compiler`) on `PATH`.
 
 ```bash
 # Format + strict Clippy across all workspace targets and features
@@ -114,7 +155,7 @@ for feat in "sqlite,testing" "postgres,testing" "mysql,testing" "redis,testing";
 done
 
 # Hot-path Criterion micro-benchmarks
-cargo bench -p rume --bench hot_path
+cargo bench -p rume --all-features --bench hot_path
 
 # Continuous fuzzing (requires nightly + cargo-fuzz)
 cargo +nightly fuzz run saml_parser -- -max_total_time=30

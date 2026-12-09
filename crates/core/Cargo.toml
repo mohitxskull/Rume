@@ -105,6 +105,33 @@ graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
 ui = ["views", "dep:rume-ui"]
 workflow = ["dep:rume-workflow"]
+# Everything except `testing` (which is test-only by design).
+full = [
+    "model",
+    "otel",
+    "postgres",
+    "mysql",
+    "sqlite",
+    "redis",
+    "http-client",
+    "dns-srv",
+    "nats",
+    "rabbitmq",
+    "saml",
+    "enterprise",
+    "scim",
+    "schemars",
+    "s3",
+    "tls",
+    "acme",
+    "static-embed",
+    "mailer",
+    "grpc",
+    "graphql",
+    "views",
+    "ui",
+    "workflow",
+]
 
 [dev-dependencies]
 # Why: `tokio`, `sqlx`, and `uuid` belong in `[dev-dependencies]` rather than runtime

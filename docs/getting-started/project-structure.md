@@ -17,6 +17,8 @@ summary: A Rume project keeps configuration in config/, migrations and SQL asset
 ```text
 my-app/
 ├── Cargo.toml
+├── README.md            # generated quick start
+├── .gitignore           # ignores .env, target, .rume and SQLite WAL files
 ├── .env                 # local environment (git-ignored)
 ├── .env.example         # documented variable template
 ├── config/
@@ -29,7 +31,8 @@ my-app/
 │       ├── create.sql
 │       ├── find.sql
 │       └── list.sql
-├── seeds/               # default directory for `rume db seed`
+├── tests/
+│   └── smoke.rs         # TestClient health/404 and SQLite repository checks
 └── src/
     ├── main.rs          # binary entry point
     ├── lib.rs
@@ -65,25 +68,35 @@ The active environment comes from `RUME_ENV`, then `RAILS_ENV`, then
 
 ## Workspace layout
 
-The framework repository is an acyclic 16-crate DAG:
+The framework repository is an acyclic 22-crate DAG:
 
 | Path | Crate / purpose |
 |---|---|
-| `crates/core` | `rume` facade and integration tests |
 | `crates/foundation` | errors, config, env, secrets, health, paths |
 | `crates/observability` | tracing, metrics, Prometheus, redaction |
-| `crates/data` | persistence, migrations, cache, locks, storage |
-| `crates/messaging` | events, outbox, jobs, cron, brokers, mailer |
+| `crates/data` | persistence, migrations, models, cache, locks, storage |
 | `crates/security` | auth, tenancy, CSRF, headers, flags, metering |
-| `crates/http` | routing, middleware, OpenAPI, realtime, validation |
-| `crates/enterprise` | SAML, SCIM, sagas |
-| `crates/app` | `Rume` builder, modules, lifecycle |
-| `crates/testing` | `TestApp`, `TestServer`, harnesses |
-| `crates/macro` | `embed_migrations!`, `sql_assets!`, derives |
-| `crates/cli` | the `rume` CLI |
+| `crates/messaging` | events, outbox, jobs, cron, brokers, mailer |
+| `crates/enterprise` | SAML, SCIM (experimental) |
+| `crates/http` | routing, middleware, OpenAPI, validation, resilience |
+| `crates/grpc` | Tonic gRPC integration |
+| `crates/graphql` | `async-graphql` integration |
+| `crates/workflow` | durable workflows, tenant-scoped runs, Saga |
+| `crates/app` | `Rume` builder, modules, lifecycle, inspect |
 | `crates/manifest` | versioned application manifest |
-| `crates/grpc`, `crates/graphql` | optional RPC integrations |
-| `crates/crash`, `crates/xtask`, `fuzz/` | internal tooling |
+| `crates/ai` | MCP server and `ai:*` renderers |
+| `crates/realtime` | WebSocket/SSE hub, presence, fan-out |
+| `crates/views` | `html!`, layouts, streaming, live fragments |
+| `crates/ui` | accessible form/table/dialog primitives |
+| `crates/testing` | `TestApp`, `TestServer`, harnesses |
+| `crates/core` | `rume` facade and integration tests |
+| `crates/macro` | `html!`, derives, `embed_migrations!`, `sql_assets!` |
+| `crates/cli` | the `rume` CLI |
+| `crates/crash`, `crates/xtask` | internal crash harness and automation |
+| `apps/docs` | documentation site and its MCP server |
+| `extensions/` | first-party add-ons built on the facade (none ship yet) |
+| `skills/rume/` | agent skill with framework conventions |
+| `fuzz/`, `benchmarks/load/` | excluded fuzz and load-test workspaces |
 
 Reference applications live under `workbench/`.
 

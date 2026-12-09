@@ -35,9 +35,13 @@ guarantees yet.
 
 In scope:
 
-- The `rume`, `rume-cli`, and `rume-macros` crates
-- Generated project templates
-- Workbench reference applications
+- Every publishable crate in the workspace: `rume` and all `rume-*` crates
+  (foundation, observability, data, security, messaging, enterprise, http,
+  grpc, graphql, workflow, app, manifest, ai, testing, views, ui, realtime,
+  macro) plus `rume-cli`
+- `apps/docs` (the documentation site and its MCP server)
+- Generated project and package templates
+- Workbench reference applications and the agent skill in `skills/rume`
 
 Out of scope:
 

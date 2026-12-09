@@ -34,6 +34,7 @@ rume new --path ../rume --version 0.1.0
 
 ```bash
 rume package new <name> [--path <dir>] [--rume-version <ver>]
+rume package test
 ```
 
 Scaffolds a Rume package library crate (`Cargo.toml`, `src/lib.rs`,
@@ -41,6 +42,8 @@ Scaffolds a Rume package library crate (`Cargo.toml`, `src/lib.rs`,
 `default-features = false`. `--path` depends on a local Rume crate;
 `--rume-version` selects a released version (defaults to the CLI version).
 Invalid names are rejected and an existing directory is never overwritten.
+`package test` checks the package's declared `rume` dependency and runs its
+tests.
 
 ## `env`
 
@@ -89,6 +92,14 @@ rume inspect [--section <section>] [--bin <name>] [--compact]
 Prints the application manifest (project, modules, routes, config, tasks, and
 more) as JSON. `--compact` emits single-line JSON.
 
+## `skill`
+
+```bash
+rume skill install [--target claude|vscode|codex|all] [--force]
+```
+
+Writes MCP client configuration for the current project.
+
 ## `completions`
 
 ```bash
@@ -112,9 +123,12 @@ rume generate model user
 rume generate service billing
 rume generate resource order
 rume generate middleware auth
+rume generate module billing
 ```
 
-Kinds include handler, model, service, resource, and middleware.
+Kinds include handler, model, service, resource, middleware, and module. A
+module generator emits a `Module` implementation with its own router and a
+matching integration test.
 
 ## `make:migration`
 
