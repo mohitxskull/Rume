@@ -287,6 +287,13 @@ jobs:
       # a nested `cargo build` inside every nextest process.
       - name: Build crash harness binary
         run: cargo build --locked -p rume-crash --bin rume-crash
+      # Why Compose for these four: GitHub service containers cannot bootstrap a
+      # Redis Cluster or run the one-shot MinIO bucket initializer. Only the
+      # named services start, so they do not collide with the `services:` above.
+      - name: Start extra container services
+        run: >-
+          docker compose -f docker-compose.test.yml up -d
+          s3 s3-init mailpit mariadb redis-cluster
       - name: Run container suites
         # nextest runs each test in its own process, so the `containers` profile
         # balances concurrency (test-threads = 4) and serializes MySQL migrations.
@@ -297,7 +304,18 @@ jobs:
           TEST_REDIS_URL: redis://localhost:6379
           TEST_NATS_URL: nats://localhost:4222
           TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672
+          TEST_S3_ENDPOINT: http://localhost:9000
+          TEST_S3_ACCESS_KEY: minioadmin
+          TEST_S3_SECRET_KEY: minioadmin
+          TEST_S3_BUCKET: rume-test
+          TEST_SMTP_ADDR: localhost:1025
+          TEST_MAILPIT_API_URL: http://localhost:8025
+          TEST_MARIADB_URL: mysql://root@localhost:3307/workbench
+          TEST_REDIS_CLUSTER_URLS: redis://localhost:7000,redis://localhost:7001,redis://localhost:7002
           CARGO_BIN_EXE_rume-crash: ${{ github.workspace }}/target/debug/rume-crash
+      - name: Tear down extra container services
+        if: always()
+        run: docker compose -f docker-compose.test.yml down --volumes --remove-orphans
 
   compose-qualification:
     name: compose qualification (Phase 7.2)

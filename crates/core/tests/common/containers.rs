@@ -2,8 +2,10 @@
 //!
 //! Single path (`LD-12`): the backing servers are provided by GitHub Actions
 //! `services:` in CI or by `docker-compose.test.yml` locally, and addressed by
-//! `TEST_POSTGRES_URL`, `TEST_MYSQL_URL`, `TEST_REDIS_URL`, `TEST_NATS_URL`, and
-//! `TEST_RABBITMQ_URL` (kept separate from ambient `DATABASE_URL` so unrelated
+//! `TEST_POSTGRES_URL`, `TEST_MYSQL_URL`, `TEST_REDIS_URL`, `TEST_NATS_URL`,
+//! `TEST_RABBITMQ_URL`, `TEST_S3_ENDPOINT`, `TEST_SMTP_ADDR`,
+//! `TEST_MAILPIT_API_URL`, `TEST_MARIADB_URL`, and `TEST_REDIS_CLUSTER_URLS`
+//! (kept separate from ambient `DATABASE_URL` so unrelated
 //! tests never observe a leaked URL). There is no `testcontainers` fallback:
 //! a missing variable fails fast with the command that starts the services.
 
@@ -208,6 +210,167 @@ pub async fn rabbitmq_base_url() -> String {
     require_env_url("TEST_RABBITMQ_URL")
 }
 
+/// Live S3-compatible (MinIO) connection settings.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone)]
+pub struct S3TestConfig {
+    /// S3-compatible endpoint, e.g. `http://localhost:9000`.
+    pub endpoint: String,
+    /// AWS region (MinIO accepts any value; defaults to `us-east-1`).
+    pub region: String,
+    /// Bucket created by the Compose `minio-init` service.
+    pub bucket: String,
+    /// Access key id.
+    pub access_key_id: String,
+    /// Secret access key.
+    pub secret_access_key: String,
+}
+
+/// Reads the live MinIO settings from `TEST_S3_*`, failing fast when unset.
+#[cfg(feature = "s3")]
+pub fn s3_test_config() -> S3TestConfig {
+    S3TestConfig {
+        endpoint: require_env_url("TEST_S3_ENDPOINT"),
+        region: non_empty(std::env::var("TEST_S3_REGION").ok())
+            .unwrap_or_else(|| "us-east-1".to_string()),
+        bucket: non_empty(std::env::var("TEST_S3_BUCKET").ok())
+            .unwrap_or_else(|| "rume-test".to_string()),
+        access_key_id: require_env_url("TEST_S3_ACCESS_KEY"),
+        secret_access_key: require_env_url("TEST_S3_SECRET_KEY"),
+    }
+}
+
+/// Parses `TEST_SMTP_ADDR` (`host:port`) into its components.
+#[cfg(feature = "mailer")]
+pub fn smtp_addr() -> (String, u16) {
+    let raw = require_env_url("TEST_SMTP_ADDR");
+    let (host, port) = raw
+        .rsplit_once(':')
+        .unwrap_or_else(|| panic!("TEST_SMTP_ADDR must be `host:port`, got '{raw}'"));
+    let port = port
+        .parse::<u16>()
+        .unwrap_or_else(|_| panic!("TEST_SMTP_ADDR has an invalid port: '{raw}'"));
+    (host.to_string(), port)
+}
+
+/// Mailpit HTTP API base URL: `TEST_MAILPIT_API_URL`.
+#[cfg(feature = "mailer")]
+pub fn mailpit_api_url() -> String {
+    require_env_url("TEST_MAILPIT_API_URL")
+}
+
+/// Base MariaDB URL: `TEST_MARIADB_URL` from CI services or Compose.
+#[cfg(feature = "mysql")]
+pub async fn mariadb_base_url() -> String {
+    require_env_url("TEST_MARIADB_URL")
+}
+
+/// Creates an isolated database on the live MariaDB service.
+#[cfg(feature = "mysql")]
+pub async fn create_isolated_mariadb_db() -> (String, rume::persistence::config::DatabaseConfig) {
+    create_isolated_mysql_db_from(mariadb_base_url().await).await
+}
+
+// ─── Redis Cluster routing ───────────────────────────────────────────────────
+
+/// Returns the Redis Cluster node URLs (`TEST_REDIS_CLUSTER_URLS`, comma separated).
+#[cfg(feature = "redis")]
+pub fn redis_cluster_urls() -> Vec<String> {
+    let raw = require_env_url("TEST_REDIS_CLUSTER_URLS");
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !urls.is_empty(),
+        "TEST_REDIS_CLUSTER_URLS must contain at least one redis:// URL"
+    );
+    urls
+}
+
+/// CRC16/XMODEM, the checksum Redis Cluster uses for key slots.
+#[cfg(feature = "redis")]
+fn redis_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for byte in data {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Computes the Redis Cluster slot of `key`, honouring `{...}` hash tags.
+#[cfg(feature = "redis")]
+pub fn redis_key_slot(key: &str) -> u16 {
+    let tag = match (key.find('{'), key.find('}')) {
+        (Some(open), Some(close)) if close > open + 1 => &key[open + 1..close],
+        _ => key,
+    };
+    redis_crc16(tag.as_bytes()) % 16384
+}
+
+/// Picks the cluster node that owns `tag`'s hash slot.
+///
+/// Why: the framework's pools are single-node `deadpool-redis` pools, so a test
+/// must aim each namespace at the node owning its slot; otherwise a correct
+/// hash-tagged script still gets a `MOVED` redirect. Keys that disagree on the
+/// slot would surface as `CROSSSLOT` instead, which is exactly what these tests
+/// assert never happens.
+#[cfg(feature = "redis")]
+pub async fn redis_cluster_url_for_key(key: &str) -> String {
+    let urls = redis_cluster_urls();
+    let slot = redis_key_slot(key);
+    let client = redis::Client::open(urls[0].clone()).expect("valid first cluster URL");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to Redis Cluster bootstrap node");
+    let slots: redis::Value = redis::cmd("CLUSTER")
+        .arg("SLOTS")
+        .query_async(&mut conn)
+        .await
+        .expect("CLUSTER SLOTS");
+
+    let redis::Value::Array(ranges) = slots else {
+        panic!("CLUSTER SLOTS returned an unexpected reply");
+    };
+    for range in ranges {
+        let redis::Value::Array(parts) = range else {
+            continue;
+        };
+        let (Some(redis::Value::Int(start)), Some(redis::Value::Int(end))) =
+            (parts.first(), parts.get(1))
+        else {
+            continue;
+        };
+        if !(*start..=*end).contains(&i64::from(slot)) {
+            continue;
+        }
+        let Some(redis::Value::Array(master)) = parts.get(2) else {
+            continue;
+        };
+        let (Some(redis::Value::BulkString(host)), Some(redis::Value::Int(port))) =
+            (master.first(), master.get(1))
+        else {
+            continue;
+        };
+        return format!(
+            "redis://{}:{}",
+            String::from_utf8_lossy(host),
+            u16::try_from(*port).expect("valid port")
+        );
+    }
+    panic!("no Redis Cluster node owns slot {slot} for key '{key}'");
+}
+
 // ─── PostgreSQL Isolation ────────────────────────────────────────────────────
 
 #[cfg(feature = "postgres")]
@@ -254,12 +417,33 @@ pub async fn create_isolated_postgres_pool(
 
 #[cfg(feature = "mysql")]
 pub async fn create_isolated_mysql_db() -> (String, rume::persistence::config::DatabaseConfig) {
-    let base_url = mysql_base_url().await;
+    create_isolated_mysql_db_from(mysql_base_url().await).await
+}
+
+/// Creates an isolated database on an arbitrary MySQL-compatible server.
+///
+/// Why: MariaDB speaks the MySQL wire protocol but is a distinct server, so its
+/// conformance tests get their own isolated database instead of sharing the
+/// MySQL service's `workbench` database (and its migration lock).
+#[cfg(feature = "mysql")]
+pub async fn create_isolated_mysql_db_from(
+    base_url: String,
+) -> (String, rume::persistence::config::DatabaseConfig) {
     let db_name = format!("test_{}", uuid::Uuid::new_v4().simple());
 
-    let admin_pool = sqlx::MySqlPool::connect(&base_url)
-        .await
-        .expect("connect root mysql");
+    // Why retry: MariaDB/MySQL started through Compose may still be initializing
+    // when the first test process connects (CI starts Compose without --wait).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let admin_pool = loop {
+        match sqlx::MySqlPool::connect(&base_url).await {
+            Ok(pool) => break pool,
+            Err(err) if tokio::time::Instant::now() < deadline => {
+                let _ = err;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("connect root mysql: {err}"),
+        }
+    };
     sqlx::query(AssertSqlSafe(format!("CREATE DATABASE `{db_name}`;")))
         .execute(&admin_pool)
         .await
@@ -352,6 +536,27 @@ mod tests {
         assert_eq!(
             with_database("mysql://root@localhost:3306/workbench", "test_abc"),
             "mysql://root@localhost:3306/test_abc"
+        );
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_slots_match_the_documented_crc16_examples() {
+        // Reference values from the Redis Cluster specification (`CLUSTER KEYSLOT`).
+        assert_eq!(super::redis_key_slot("foo"), 12182);
+        assert_eq!(super::redis_key_slot("bar"), 5061);
+        assert_eq!(
+            super::redis_key_slot("{user1000}.following"),
+            super::redis_key_slot("{user1000}.followers")
+        );
+        // An empty `{}` is not a hash tag: the whole key is hashed.
+        assert_eq!(
+            super::redis_key_slot("{}foo"),
+            super::redis_crc16(b"{}foo") % 16384
+        );
+        assert_ne!(
+            super::redis_key_slot("user1000.following"),
+            super::redis_key_slot("user1000.followers")
         );
     }
 
