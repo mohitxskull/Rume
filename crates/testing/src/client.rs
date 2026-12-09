@@ -99,6 +99,11 @@ impl TestClient {
         self.request(Method::POST, uri)
     }
 
+    /// Begins a `POST` request with a JSON body.
+    pub fn post_json<T: Serialize>(&self, uri: impl Into<String>, value: &T) -> TestRequest<'_> {
+        self.post(uri).json(value)
+    }
+
     /// Begins a `PUT` request.
     pub fn put(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::PUT, uri)

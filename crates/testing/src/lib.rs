@@ -14,6 +14,7 @@ pub mod harness;
 pub mod jobs;
 pub mod mailer;
 pub mod module_harness;
+pub mod protocol;
 pub mod server;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};

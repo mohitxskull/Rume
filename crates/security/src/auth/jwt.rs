@@ -1111,6 +1111,67 @@ pub fn hs256_jwk_for_tests(secret: &[u8], kid: &str) -> Jwk {
     }
 }
 
+/// An ephemeral ES256 signing key with its JWK for tests.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone)]
+pub struct Es256TestKey {
+    signing: p256::ecdsa::SigningKey,
+    jwk: Jwk,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Es256TestKey {
+    /// Generates a random P-256 key with `kid`.
+    pub fn generate(kid: &str) -> Self {
+        let mut bytes = [0u8; 32];
+        rume_foundation::id::fill_bytes(&mut bytes);
+        let signing =
+            p256::ecdsa::SigningKey::from_bytes(&bytes.into()).expect("valid P-256 scalar");
+        let sec1 = signing.verifying_key().to_sec1_point(false);
+        let sec1 = sec1.as_bytes();
+        let jwk = Jwk {
+            kty: "EC".to_owned(),
+            kid: Some(kid.to_owned()),
+            key_use: Some("sig".to_owned()),
+            key_ops: Some(vec!["verify".to_owned()]),
+            alg: Some("ES256".to_owned()),
+            n: None,
+            e: None,
+            crv: Some("P-256".to_owned()),
+            x: Some(URL_SAFE_NO_PAD.encode(&sec1[1..33])),
+            y: Some(URL_SAFE_NO_PAD.encode(&sec1[33..65])),
+            k: None,
+        };
+        Self { signing, jwk }
+    }
+
+    /// Returns the public JWK.
+    pub fn jwk(&self) -> Jwk {
+        self.jwk.clone()
+    }
+
+    /// Signs `claims` with ES256.
+    pub fn sign(&self, claims: &Value) -> Result<String, AuthError> {
+        let header = serde_json::json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": self.jwk.kid,
+        });
+        let encode = |value: &Value| {
+            serde_json::to_vec(value)
+                .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+                .map_err(|e| AuthError::ProviderError(format!("JWT serialization failed: {e}")))
+        };
+        let input = format!("{}.{}", encode(&header)?, encode(claims)?);
+        let signature: p256::ecdsa::Signature =
+            signature::Signer::sign(&self.signing, input.as_bytes());
+        Ok(format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        ))
+    }
+}
+
 /// Signs `claims` with HS256 for tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn sign_hs256_for_tests(

@@ -4,14 +4,22 @@ use std::sync::Arc;
 
 use rume_security::auth::api_key::ApiKeyStore;
 use rume_security::auth::identity::AuthUser;
-use rume_security::auth::jwt::{JwkSet, JwksFetcher, hs256_jwk_for_tests, sign_hs256_for_tests};
+use rume_security::auth::jwt::{
+    Es256TestKey, JwkSet, JwksFetcher, hs256_jwk_for_tests, sign_hs256_for_tests,
+};
 use rume_security::auth::session::{BoxFuture, Session, SessionStore};
 
-/// An ephemeral HS256 JWT issuer with an in-process JWKS.
+/// An ephemeral HS256/ES256 JWT issuer with an in-process JWKS.
 #[derive(Clone)]
 pub struct TestJwtIssuer {
-    secret: Vec<u8>,
+    key: IssuerKey,
     kid: String,
+}
+
+#[derive(Clone)]
+enum IssuerKey {
+    Hs256(Vec<u8>),
+    Es256(Box<Es256TestKey>),
 }
 
 impl Default for TestJwtIssuer {
@@ -26,22 +34,36 @@ impl TestJwtIssuer {
         let mut secret = vec![0u8; 32];
         rume_foundation::id::fill_bytes(&mut secret);
         Self {
-            secret,
+            key: IssuerKey::Hs256(secret),
             kid: "rume-test-hs256".to_owned(),
+        }
+    }
+
+    /// Creates an issuer with a fresh random ES256 (P-256) key.
+    pub fn es256() -> Self {
+        let kid = "rume-test-es256".to_owned();
+        Self {
+            key: IssuerKey::Es256(Box::new(Es256TestKey::generate(&kid))),
+            kid,
         }
     }
 
     /// Sets the JWKS key id.
     pub fn with_kid(mut self, kid: impl Into<String>) -> Self {
         self.kid = kid.into();
+        if matches!(self.key, IssuerKey::Es256(_)) {
+            self.key = IssuerKey::Es256(Box::new(Es256TestKey::generate(&self.kid)));
+        }
         self
     }
 
     /// Returns the public JWKS for verification.
     pub fn jwks(&self) -> JwkSet {
-        JwkSet {
-            keys: vec![hs256_jwk_for_tests(&self.secret, &self.kid)],
-        }
+        let key = match &self.key {
+            IssuerKey::Hs256(secret) => hs256_jwk_for_tests(secret, &self.kid),
+            IssuerKey::Es256(key) => key.jwk(),
+        };
+        JwkSet { keys: vec![key] }
     }
 
     /// Returns an in-process [`JwksFetcher`] serving [`Self::jwks`].
@@ -51,8 +73,11 @@ impl TestJwtIssuer {
 
     /// Signs arbitrary claims.
     pub fn issue(&self, claims: serde_json::Value) -> String {
-        sign_hs256_for_tests(&self.secret, Some(&self.kid), &claims)
-            .expect("HS256 test token should sign")
+        match &self.key {
+            IssuerKey::Hs256(secret) => sign_hs256_for_tests(secret, Some(&self.kid), &claims)
+                .expect("HS256 test token should sign"),
+            IssuerKey::Es256(key) => key.sign(&claims).expect("ES256 test token should sign"),
+        }
     }
 
     /// Signs standard claims for `subject` (`sub`, `iat`, `exp`, `scope`).
@@ -143,6 +168,20 @@ mod tests {
         let jwks = issuer.jwks_fetcher().fetch_jwks().await.expect("jwks");
         assert_eq!(jwks.keys.len(), 1);
         assert_eq!(jwks.keys[0].kid.as_deref(), Some("rume-test-hs256"));
+    }
+
+    #[tokio::test]
+    async fn es256_issuer_roundtrips_through_a_static_jwk_set() {
+        use rume_security::auth::jwt::{JwtAlgorithm, JwtValidationConfig, JwtVerifier};
+
+        let issuer = TestJwtIssuer::es256();
+        let token = issuer.issue_for("user-2", &["orders:write"]);
+        let mut config = JwtValidationConfig::default();
+        config.allowed_algorithms.insert(JwtAlgorithm::Es256);
+        let verifier = JwtVerifier::from_jwk_set(issuer.jwks(), config).expect("verifier");
+        let now = rume_foundation::time::now().timestamp().max(0) as u64;
+        let claims = verifier.verify(&token, now).await.expect("verify token");
+        assert_eq!(claims.sub.as_deref(), Some("user-2"));
     }
 
     #[tokio::test]
