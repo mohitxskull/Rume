@@ -5,21 +5,54 @@
 //! - Explicit module dependency declaration (`orders` depends on `catalog`).
 //! - Decoupled inter-module communication via asynchronous events (`OrderPlacedEvent`).
 //! - Topological startup order and reverse-order shutdown hooks.
+//! - SQLite persistence with embedded migrations shared by both domains.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use rume::FromRow;
 use rume::app::Rume;
 use rume::app::builder::RumeBuilder;
 use rume::error::AppError;
 use rume::events::{Event, EventBus};
 use rume::module::{BoxFuture, Module, ModuleContext, ModuleHookResult};
+use rume::persistence::config::DatabaseConfig;
+use rume::persistence::migration::Migrator;
+use rume::persistence::pool::DatabasePool;
+use rume::persistence::sqlite::SqliteBackend;
 use rume::routing::Router;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+
+// ------------------------------------------------------------------------------------------------
+// Persistence
+// ------------------------------------------------------------------------------------------------
+
+/// Embedded schema migrations for the catalog and orders domains.
+pub fn migrator() -> Migrator {
+    rume::embed_migrations!("migrations").with_rume_core(rume::persistence::SqlDialect::Sqlite)
+}
+
+/// Opens the workbench database and applies pending migrations.
+///
+/// In-memory SQLite databases are per-connection, so the pool is capped at one
+/// connection for them; file-backed databases use the normal pool size.
+pub async fn connect_and_migrate(
+    database_url: &str,
+) -> Result<DatabasePool<SqliteBackend>, rume::persistence::PersistenceError> {
+    let max_connections = if database_url.contains(":memory:") {
+        1
+    } else {
+        5
+    };
+    let config = DatabaseConfig::new(database_url).with_max_connections(max_connections);
+    let backend = SqliteBackend::new(&config).await?;
+    let pool = DatabasePool::new(backend, config);
+    migrator().run_pending(pool.backend()).await?;
+    Ok(pool)
+}
 
 // ------------------------------------------------------------------------------------------------
 // Inter-Module Domain Events
@@ -40,7 +73,7 @@ impl Event for OrderPlacedEvent {
 // Domain 1: Catalog Module
 // ------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
 pub struct Product {
     pub id: String,
     pub name: String,
@@ -50,7 +83,7 @@ pub struct Product {
 
 #[derive(Clone)]
 pub struct CatalogState {
-    pub products: Arc<RwLock<BTreeMap<String, Product>>>,
+    pub pool: DatabasePool<SqliteBackend>,
     pub boot_log: Arc<RwLock<Vec<String>>>,
 }
 
@@ -60,32 +93,13 @@ pub struct CatalogModule {
 }
 
 impl CatalogModule {
-    pub fn new(event_bus: Arc<EventBus>, boot_log: Arc<RwLock<Vec<String>>>) -> Self {
-        let mut initial = BTreeMap::new();
-        initial.insert(
-            "prod_laptop".to_string(),
-            Product {
-                id: "prod_laptop".into(),
-                name: "Workstation Pro".into(),
-                stock: 10,
-                price_cents: 199900,
-            },
-        );
-        initial.insert(
-            "prod_mouse".to_string(),
-            Product {
-                id: "prod_mouse".into(),
-                name: "Wireless Precision Mouse".into(),
-                stock: 50,
-                price_cents: 4900,
-            },
-        );
-
+    pub fn new(
+        pool: DatabasePool<SqliteBackend>,
+        event_bus: Arc<EventBus>,
+        boot_log: Arc<RwLock<Vec<String>>>,
+    ) -> Self {
         Self {
-            state: CatalogState {
-                products: Arc::new(RwLock::new(initial)),
-                boot_log,
-            },
+            state: CatalogState { pool, boot_log },
             event_bus,
         }
     }
@@ -102,37 +116,52 @@ impl Module for CatalogModule {
 
     fn on_start<'a>(&'a self, _ctx: &'a ModuleContext) -> BoxFuture<'a, ModuleHookResult> {
         let boot_log = Arc::clone(&self.state.boot_log);
-        let products = Arc::clone(&self.state.products);
+        let pool = self.state.pool.clone();
         let event_bus = Arc::clone(&self.event_bus);
 
         Box::pin(async move {
             boot_log.write().await.push("catalog:started".to_string());
 
-            // Decoupled listener: subscribe to OrderPlacedEvent to automatically decrement inventory
+            // Decoupled listener: reserve inventory when an order is placed.
             event_bus.subscribe_fn::<OrderPlacedEvent, _, _>(move |event: &OrderPlacedEvent| {
-                let products_clone = Arc::clone(&products);
+                let pool = pool.clone();
                 let pid = event.product_id.clone();
                 let qty = event.quantity;
                 async move {
-                    {
-                        let mut lock = products_clone.write().await;
-                        if let Some(p) = lock.get_mut(&pid) {
-                            if p.stock < qty {
-                                return Err(rume::events::EventError::ListenerError {
-                                    event_type: OrderPlacedEvent::TYPE,
-                                    message: format!(
-                                        "insufficient stock for product {pid}: requested {qty}, available {}",
-                                        p.stock
-                                    ),
-                                });
-                            }
-                            p.stock -= qty;
-                        } else {
-                            return Err(rume::events::EventError::ListenerError {
+                    // Conditional update keeps the check and the decrement atomic.
+                    let updated = pool
+                        .execute_params(
+                            "UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $3",
+                            &rume::params![qty as i64, &pid, qty as i64],
+                        )
+                        .await
+                        .map_err(|err| rume::events::EventError::ListenerError {
+                            event_type: OrderPlacedEvent::TYPE,
+                            message: format!("failed to reserve stock for product {pid}: {err}"),
+                        })?;
+
+                    if updated == 0 {
+                        let product = pool
+                            .fetch_optional_as::<Product>(
+                                "SELECT id, name, stock, price_cents FROM products WHERE id = $1",
+                                &rume::params![&pid],
+                            )
+                            .await
+                            .map_err(|err| rume::events::EventError::ListenerError {
                                 event_type: OrderPlacedEvent::TYPE,
-                                message: format!("unknown product {pid}"),
-                            });
-                        }
+                                message: format!("failed to load product {pid}: {err}"),
+                            })?;
+                        let message = match product {
+                            None => format!("unknown product {pid}"),
+                            Some(product) => format!(
+                                "insufficient stock for product {pid}: requested {qty}, available {}",
+                                product.stock
+                            ),
+                        };
+                        return Err(rume::events::EventError::ListenerError {
+                            event_type: OrderPlacedEvent::TYPE,
+                            message,
+                        });
                     }
                     Ok(())
                 }
@@ -159,19 +188,30 @@ impl Module for CatalogModule {
     }
 }
 
-async fn list_products(State(state): State<CatalogState>) -> Json<Vec<Product>> {
-    let prods = state.products.read().await;
-    Json(prods.values().cloned().collect())
+async fn list_products(State(state): State<CatalogState>) -> Result<Json<Vec<Product>>, AppError> {
+    state
+        .pool
+        .fetch_all_as::<Product>(
+            "SELECT id, name, stock, price_cents FROM products ORDER BY id",
+            &[],
+        )
+        .await
+        .map(Json)
+        .map_err(|_| AppError::internal("failed to list products"))
 }
 
 async fn get_product(
     State(state): State<CatalogState>,
     Path(id): Path<String>,
 ) -> Result<Json<Product>, AppError> {
-    let prods = state.products.read().await;
-    prods
-        .get(&id)
-        .cloned()
+    state
+        .pool
+        .fetch_optional_as::<Product>(
+            "SELECT id, name, stock, price_cents FROM products WHERE id = $1",
+            &rume::params![&id],
+        )
+        .await
+        .map_err(|_| AppError::internal("failed to load product"))?
         .map(Json)
         .ok_or_else(|| AppError::not_found(format!("product {id} not found")))
 }
@@ -180,7 +220,7 @@ async fn get_product(
 // Domain 2: Orders Module
 // ------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
 pub struct Order {
     pub id: String,
     pub product_id: String,
@@ -196,7 +236,7 @@ pub struct CreateOrderPayload {
 
 #[derive(Clone)]
 pub struct OrdersState {
-    pub orders: Arc<RwLock<BTreeMap<String, Order>>>,
+    pub pool: DatabasePool<SqliteBackend>,
     pub event_bus: Arc<EventBus>,
     pub boot_log: Arc<RwLock<Vec<String>>>,
 }
@@ -206,10 +246,14 @@ pub struct OrdersModule {
 }
 
 impl OrdersModule {
-    pub fn new(event_bus: Arc<EventBus>, boot_log: Arc<RwLock<Vec<String>>>) -> Self {
+    pub fn new(
+        pool: DatabasePool<SqliteBackend>,
+        event_bus: Arc<EventBus>,
+        boot_log: Arc<RwLock<Vec<String>>>,
+    ) -> Self {
         Self {
             state: OrdersState {
-                orders: Arc::new(RwLock::new(BTreeMap::new())),
+                pool,
                 event_bus,
                 boot_log,
             },
@@ -259,41 +303,61 @@ async fn create_order(
         return Err(AppError::bad_request("quantity must be greater than zero"));
     }
 
-    let order_id = format!("ord_{}", uuid::Uuid::new_v4().simple());
     let order = Order {
-        id: order_id.clone(),
+        id: format!("ord_{}", uuid::Uuid::new_v4().simple()),
         product_id: payload.product_id.clone(),
         quantity: payload.quantity,
         status: "confirmed".into(),
     };
 
     state
-        .orders
-        .write()
+        .pool
+        .execute_params(
+            "INSERT INTO orders (id, product_id, quantity, status) VALUES ($1, $2, $3, $4)",
+            &rume::params![
+                &order.id,
+                &order.product_id,
+                order.quantity as i64,
+                &order.status,
+            ],
+        )
         .await
-        .insert(order_id.clone(), order.clone());
+        .map_err(|_| AppError::internal("failed to create order"))?;
 
-    // Publish inter-module decoupled domain event synchronously; roll back order on failure
+    // Publish inter-module decoupled domain event synchronously; roll back order on failure.
     if state
         .event_bus
         .publish_sync(&OrderPlacedEvent {
-            order_id: order_id.clone(),
+            order_id: order.id.clone(),
             product_id: payload.product_id,
             quantity: payload.quantity,
         })
         .await
         .is_err()
     {
-        state.orders.write().await.remove(&order_id);
+        let _ = state
+            .pool
+            .execute_params(
+                "DELETE FROM orders WHERE id = $1",
+                &rume::params![&order.id],
+            )
+            .await;
         return Err(AppError::conflict("order could not be placed"));
     }
 
     Ok((StatusCode::CREATED, Json(order)))
 }
 
-async fn list_orders(State(state): State<OrdersState>) -> Json<Vec<Order>> {
-    let orders = state.orders.read().await;
-    Json(orders.values().cloned().collect())
+async fn list_orders(State(state): State<OrdersState>) -> Result<Json<Vec<Order>>, AppError> {
+    state
+        .pool
+        .fetch_all_as::<Order>(
+            "SELECT id, product_id, quantity, status FROM orders ORDER BY id",
+            &[],
+        )
+        .await
+        .map(Json)
+        .map_err(|_| AppError::internal("failed to list orders"))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -301,13 +365,15 @@ async fn list_orders(State(state): State<OrdersState>) -> Json<Vec<Order>> {
 // ------------------------------------------------------------------------------------------------
 
 pub fn build_modular_monolith(
+    pool: DatabasePool<SqliteBackend>,
     event_bus: Arc<EventBus>,
     boot_log: Arc<RwLock<Vec<String>>>,
 ) -> RumeBuilder<(), (), ()> {
     Rume::new()
         .register_module(CatalogModule::new(
+            pool.clone(),
             Arc::clone(&event_bus),
             Arc::clone(&boot_log),
         ))
-        .register_module(OrdersModule::new(event_bus, boot_log))
+        .register_module(OrdersModule::new(pool, event_bus, boot_log))
 }

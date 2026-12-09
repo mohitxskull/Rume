@@ -15,12 +15,18 @@ use std::sync::Arc;
 
 use rume::events::EventBus;
 use tokio::sync::RwLock;
-use workbench_modular_monolith::build_modular_monolith;
+use workbench_modular_monolith::{build_modular_monolith, connect_and_migrate};
 
-#[test]
-fn manifest_matches_golden() {
-    let builder =
-        build_modular_monolith(Arc::new(EventBus::new()), Arc::new(RwLock::new(Vec::new())));
+#[tokio::test]
+async fn manifest_matches_golden() {
+    let pool = connect_and_migrate("sqlite::memory:")
+        .await
+        .expect("in-memory database");
+    let builder = build_modular_monolith(
+        pool,
+        Arc::new(EventBus::new()),
+        Arc::new(RwLock::new(Vec::new())),
+    );
 
     let mut manifest = builder.build_manifest().expect("manifest builds");
 

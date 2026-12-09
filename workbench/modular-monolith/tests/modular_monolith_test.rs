@@ -6,7 +6,9 @@ use rume::testing::{TestEventBus, TestServer};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use workbench_modular_monolith::{Order, OrderPlacedEvent, Product, build_modular_monolith};
+use workbench_modular_monolith::{
+    Order, OrderPlacedEvent, Product, build_modular_monolith, connect_and_migrate,
+};
 
 #[tokio::test]
 async fn test_modular_monolith_domain_isolation_and_events() {
@@ -15,7 +17,10 @@ async fn test_modular_monolith_domain_isolation_and_events() {
     let test_events = TestEventBus::new();
     test_events.attach(&event_bus);
 
-    let builder = build_modular_monolith(Arc::clone(&event_bus), Arc::clone(&boot_log));
+    let pool = connect_and_migrate("sqlite::memory:")
+        .await
+        .expect("in-memory database");
+    let builder = build_modular_monolith(pool, Arc::clone(&event_bus), Arc::clone(&boot_log));
     let server = TestServer::from_builder(builder)
         .await
         .expect("modular monolith server starts");
