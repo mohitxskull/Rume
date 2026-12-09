@@ -3,6 +3,7 @@
 pub mod fault_injector;
 pub mod scenarios_cache;
 pub mod scenarios_jobs;
+pub mod scenarios_leader;
 pub mod scenarios_outbox;
 pub mod scenarios_saga;
 pub mod scenarios_turmoil;
@@ -84,6 +85,14 @@ fn fault_injector_is_deterministic_and_bounded() {
     }
     assert!((0..=250).contains(&a.latency().as_millis()));
     assert!((-300_000..=300_000).contains(&a.clock_skew_ms()));
+}
+
+#[test]
+fn dst_leader_election_fencing_monotonicity() {
+    run_seeded(
+        "dst_leader_election_fencing_monotonicity",
+        scenarios_leader::run,
+    );
 }
 
 #[test]
