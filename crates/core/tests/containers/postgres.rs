@@ -56,9 +56,12 @@ async fn migrate_core(backend: &PostgresBackend) {
 #[tokio::test]
 async fn test_postgres_unified_database_conformance_suite() {
     let pool = setup_postgres_pool(16).await;
-    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::Postgres)
-        .await
-        .expect("postgres database conformance suite must pass");
+    crate::common::db_conformance::verify_database_conformance(
+        &pool,
+        rume::persistence::SqlDialect::Postgres,
+    )
+    .await
+    .expect("postgres database conformance suite must pass");
     pool.close_async().await;
 }
 

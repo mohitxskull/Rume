@@ -13,7 +13,7 @@ async fn test_sqlite_unified_database_conformance_suite() {
     let fixture = rume::testing::SqliteTestFixture::create()
         .await
         .expect("create sqlite fixture");
-    rume::testing::verify_database_conformance(
+    crate::common::db_conformance::verify_database_conformance(
         fixture.pool(),
         rume::persistence::SqlDialect::Sqlite,
     )

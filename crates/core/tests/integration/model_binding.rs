@@ -54,7 +54,7 @@ async fn model_path_loads_rows_and_rejects_missing_or_invalid_keys() {
             .with_state(AppState { backend }),
     );
 
-    let post: Post = app.get_res("/posts/1").await.assert_ok().json();
+    let post: Post = app.client().get("/posts/1").await.assert_ok().json();
     assert_eq!(
         post,
         Post {
@@ -63,8 +63,9 @@ async fn model_path_loads_rows_and_rejects_missing_or_invalid_keys() {
         }
     );
 
-    app.get_res("/posts/2").await.assert_not_found();
-    app.get_res("/posts/not-a-number")
+    app.client().get("/posts/2").await.assert_not_found();
+    app.client()
+        .get("/posts/not-a-number")
         .await
         .assert_bad_request();
 }

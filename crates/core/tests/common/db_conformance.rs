@@ -8,17 +8,16 @@ use rume_data::persistence::row::{DbRow, FromRow};
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, SqlDialect};
 use rume_http::routing::health::{HealthCheck, HealthStatus};
 
-const CONFORMANCE_TABLE_DDL: &str = include_str!("../sql/common/conformance_table.sql");
-const SQLITE_CONFORMANCE_TABLE_DDL: &str = include_str!("../sql/sqlite/conformance_table.sql");
+const CONFORMANCE_TABLE_DDL: &str = include_str!("sql/common/conformance_table.sql");
+const SQLITE_CONFORMANCE_TABLE_DDL: &str = include_str!("sql/sqlite/conformance_table.sql");
 const MIGRATION_CHECKSUM_LOOKUP_SQL: &str =
-    include_str!("../sql/common/migration_checksum_lookup.sql");
-const CONFORMANCE_CLEAR_SQL: &str = include_str!("../sql/common/conformance_clear.sql");
-const CONFORMANCE_INSERT_SQL: &str = include_str!("../sql/common/conformance_insert.sql");
-const CONFORMANCE_SELECT_BY_ID_SQL: &str =
-    include_str!("../sql/common/conformance_select_by_id.sql");
+    include_str!("sql/common/migration_checksum_lookup.sql");
+const CONFORMANCE_CLEAR_SQL: &str = include_str!("sql/common/conformance_clear.sql");
+const CONFORMANCE_INSERT_SQL: &str = include_str!("sql/common/conformance_insert.sql");
+const CONFORMANCE_SELECT_BY_ID_SQL: &str = include_str!("sql/common/conformance_select_by_id.sql");
 const CONFORMANCE_SELECT_TITLE_BY_ID_SQL: &str =
-    include_str!("../sql/common/conformance_select_title_by_id.sql");
-const CONFORMANCE_COUNT_SQL: &str = include_str!("../sql/common/conformance_count.sql");
+    include_str!("sql/common/conformance_select_title_by_id.sql");
+const CONFORMANCE_COUNT_SQL: &str = include_str!("sql/common/conformance_count.sql");
 
 /// Typed row representation used in database conformance verification.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +81,23 @@ fn format_query(sql: &str, dialect: SqlDialect) -> String {
 /// 6. Pool lease lifecycle, timeouts, and health check integration
 /// 7. Constraint violation error handling without silent swallowing or panics
 pub async fn verify_database_conformance<B>(
+    pool: &DatabasePool<B>,
+    dialect: SqlDialect,
+) -> Result<(), PersistenceError>
+where
+    B: DatabaseBackend + Send + Sync + 'static,
+{
+    let result = run_database_conformance(pool, dialect).await;
+    // Why: leave no conformance rows/table behind on success or failure, so a
+    // later test sharing the backend starts from a clean state.
+    let _ = pool
+        .backend()
+        .execute("DROP TABLE IF EXISTS rume_conformance")
+        .await;
+    result
+}
+
+async fn run_database_conformance<B>(
     pool: &DatabasePool<B>,
     dialect: SqlDialect,
 ) -> Result<(), PersistenceError>

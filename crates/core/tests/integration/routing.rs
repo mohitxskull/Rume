@@ -51,28 +51,24 @@ fn uuid_route_router() -> axum::Router<()> {
 async fn route_valid_number_passes_validation() {
     let app = TestApp::new(number_route_router());
 
-    let response = app.get("/users/42").await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = TestApp::body_text(response).await;
-    assert!(body.contains("\"id\":\"42\""));
+    app.client()
+        .get("/users/42")
+        .await
+        .assert_ok()
+        .assert_see("\"id\":\"42\"");
 }
 
 #[tokio::test]
 async fn route_invalid_number_returns_400() {
     let app = TestApp::new(number_route_router());
 
-    let response = app.get("/users/abc").await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let content_type = response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    assert_eq!(content_type, Some("application/problem+json"));
-
-    let body = TestApp::body_text(response).await;
-    assert!(body.contains("INVALID_PARAM"));
+    app.client()
+        .get("/users/abc")
+        .await
+        .assert_bad_request()
+        .assert_problem_details()
+        .assert_no_internal_leak()
+        .assert_see("INVALID_PARAM");
 }
 
 #[rstest::rstest]

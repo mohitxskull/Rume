@@ -100,10 +100,11 @@ async fn health_live_returns_ok_when_not_broken() {
         .build()
         .await;
 
-    let response = app.get("/health/live").await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = TestApp::body_text(response).await;
-    assert!(body.contains("\"status\":\"alive\""));
+    app.client()
+        .get("/health/live")
+        .await
+        .assert_ok()
+        .assert_see("\"status\":\"alive\"");
 }
 
 #[tokio::test]
@@ -115,14 +116,17 @@ async fn health_live_returns_503_when_unknown_or_broken() {
         .build()
         .await;
 
-    let response = app.get("/health/live").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = TestApp::body_text(response).await;
-    assert!(body.contains("\"status\":\"broken\""));
+    app.client()
+        .get("/health/live")
+        .await
+        .assert_service_unavailable()
+        .assert_see("\"status\":\"broken\"");
 
     ctx.availability.set(AvailabilityState::Broken);
-    let response = app.get("/health/live").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    app.client()
+        .get("/health/live")
+        .await
+        .assert_service_unavailable();
 }
 
 #[tokio::test]
@@ -233,8 +237,9 @@ async fn health_ready_excludes_debug_info() {
         .build()
         .await;
 
-    let response = app.get("/health/ready").await;
-    let body = TestApp::body_text(response).await;
-    assert!(!body.contains("pid"));
-    assert!(!body.contains("platform"));
+    app.client()
+        .get("/health/ready")
+        .await
+        .assert_dont_see("pid")
+        .assert_dont_see("platform");
 }

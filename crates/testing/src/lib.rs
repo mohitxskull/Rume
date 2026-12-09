@@ -37,8 +37,3 @@ pub use server::TestServer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub use harness::RumeTestHarness;
-
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub mod conformance;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub use conformance::{ConformanceRecord, verify_database_conformance};

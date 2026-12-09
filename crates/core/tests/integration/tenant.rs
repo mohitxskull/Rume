@@ -25,15 +25,13 @@ async fn test_header_tenant_resolver_success_and_context_extractor() {
 
     let test_app = TestApp::new(app);
 
-    let req = Request::builder()
-        .uri("/tenant/info")
-        .header("x-tenant-id", "tenant-123")
-        .body(axum::body::Body::empty())
-        .unwrap();
-
-    let res = test_app.request(req).await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    let body: serde_json::Value = test_app
+        .client()
+        .get("/tenant/info")
+        .tenant("tenant-123")
+        .await
+        .assert_ok()
+        .json();
     assert_eq!(body["id"], "tenant-123");
     assert_eq!(body["slug"], "acme");
 }
@@ -52,26 +50,22 @@ async fn test_tenant_missing_and_unknown_rejections() {
     let test_app = TestApp::new(app);
 
     // Missing tenant
-    let req = Request::builder()
-        .uri("/tenant/info")
-        .body(axum::body::Body::empty())
-        .unwrap();
-
-    let res = test_app.request(req).await;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    let body: serde_json::Value = test_app
+        .client()
+        .get("/tenant/info")
+        .await
+        .assert_bad_request()
+        .json();
     assert_eq!(body["code"], "MISSING_TENANT");
 
     // Unknown tenant
-    let req = Request::builder()
-        .uri("/tenant/info")
-        .header("x-tenant-id", "non-existent")
-        .body(axum::body::Body::empty())
-        .unwrap();
-
-    let res = test_app.request(req).await;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    let body: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    let body: serde_json::Value = test_app
+        .client()
+        .get("/tenant/info")
+        .tenant("non-existent")
+        .await
+        .assert_not_found()
+        .json();
     assert_eq!(body["code"], "TENANT_NOT_FOUND");
 }
 

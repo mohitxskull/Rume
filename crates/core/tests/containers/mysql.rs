@@ -36,9 +36,12 @@ async fn test_mysql_unified_database_conformance_suite() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     let (backend, config) = start_mysql_node().await;
     let pool = DatabasePool::new(backend, config.with_max_connections(16));
-    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::MySql)
-        .await
-        .expect("mysql database conformance suite must pass");
+    crate::common::db_conformance::verify_database_conformance(
+        &pool,
+        rume::persistence::SqlDialect::MySql,
+    )
+    .await
+    .expect("mysql database conformance suite must pass");
     pool.close_async().await;
 }
 

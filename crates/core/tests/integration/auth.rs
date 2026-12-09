@@ -60,31 +60,42 @@ async fn bearer_token_authentication_flow() {
     let app = TestApp::new(router);
 
     // 1. Missing Authorization header -> 401
-    let res = app.get("/me").await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    let val: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
-    assert_eq!(val["status"], 401);
+    app.client().get("/me").await.assert_unauthorized();
 
     // 2. Invalid Bearer token -> 401
-    let req = axum::http::Request::builder()
-        .uri("/me")
-        .header(axum::http::header::AUTHORIZATION, "Bearer wrong_token")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let res = app.request(req).await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    app.client()
+        .get("/me")
+        .token("wrong_token")
+        .await
+        .assert_unauthorized();
 
     // 3. Valid Bearer token -> 200 OK
-    let req = axum::http::Request::builder()
-        .uri("/me")
-        .header(axum::http::header::AUTHORIZATION, "Bearer secret_token_123")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let res = app.request(req).await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let val: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    let val: serde_json::Value = app
+        .client()
+        .get("/me")
+        .token("secret_token_123")
+        .await
+        .assert_ok()
+        .json();
     assert_eq!(val["id"], "user_alice");
     assert_eq!(val["roles"][0], "admin");
+}
+
+async fn whoami(axum::Extension(user): axum::Extension<AuthUser>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "id": user.id, "roles": user.roles }))
+}
+
+#[tokio::test]
+async fn acting_as_injects_an_authenticated_user() {
+    let app = TestApp::new(axum::Router::new().route("/whoami", get(whoami)));
+
+    app.client()
+        .get("/whoami")
+        .acting_as(AuthUser::new("u-1").with_role("admin"))
+        .await
+        .assert_ok()
+        .assert_json_pointer("/id", "u-1")
+        .assert_json_pointer("/roles/0", "admin");
 }
 
 #[tokio::test]
