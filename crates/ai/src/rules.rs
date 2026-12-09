@@ -161,7 +161,7 @@ const ERRORS: &str = "\
 const TESTING: &str = "\
 ## Testing
 
-- Use `rume-testing::TestServer` for integration tests and keep unit tests beside the code.
+- Use `rume_testing::TestServer` for integration tests and keep unit tests beside the code.
 - Deterministic tests only: no `sleep`, no `#[ignore]`, no wall-clock races. Use `Notify` barriers, poll-until helpers, or paused time.
 - Isolate state per test (fresh schema or namespace) so tests run in parallel, and assert status, body, and side effects.
 

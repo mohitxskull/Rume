@@ -13,6 +13,7 @@ rume-data.workspace = true
 rume-messaging.workspace = true
 rume-http.workspace = true
 rume-app.workspace = true
+rume-security.workspace = true
 axum.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
@@ -21,11 +22,10 @@ serde_json.workspace = true
 serde_urlencoded = "0.7.1"
 tracing.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
 
 [features]
 default = []
-testing = ["dep:reqwest"]
 sqlite = ["rume-data/sqlite", "rume-messaging/sqlite"]
 postgres = ["rume-data/postgres", "rume-messaging/postgres"]
 mysql = ["rume-data/mysql", "rume-messaging/mysql"]

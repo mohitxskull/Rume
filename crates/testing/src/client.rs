@@ -3,13 +3,19 @@
 //! [`TestClient`] is a zero-cost handle over a [`TestApp`]. Each method returns a
 //! [`TestRequest`] that implements [`IntoFuture`], so a request reads like:
 //!
-//! ```ignore
+//! ```
+//! use axum::{Router, routing::post};
+//! use rume_testing::TestApp;
+//! use serde_json::json;
+//!
+//! # async fn example() {
+//! let app = TestApp::new(Router::new().route("/users", post(|| async { "created" })));
 //! app.client()
 //!     .post("/users")
-//!     .json(&payload)
-//!     .acting_as(&user)
+//!     .json(&json!({ "name": "Taylor" }))
 //!     .await
-//!     .assert_created();
+//!     .assert_ok();
+//! # }
 //! ```
 
 use std::future::{Future, IntoFuture};
@@ -22,12 +28,15 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, REFERER}
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use serde::Serialize;
 
+use rume_foundation::time::TestClock;
+use rume_security::auth::identity::AuthUser;
+
 use crate::app::{TestApp, TestResponse};
 
 const MAX_REDIRECTS: usize = 5;
 
 /// A reusable request factory bound to a [`TestApp`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TestClient<'a> {
     app: &'a TestApp,
 }
@@ -82,6 +91,8 @@ impl<'a> TestClient<'a> {
             body: Vec::new(),
             peer_addr: None,
             follow_redirects: false,
+            auth_user: None,
+            clock: None,
         }
     }
 }
@@ -102,6 +113,8 @@ pub struct TestRequest<'a> {
     body: Vec<u8>,
     peer_addr: Option<SocketAddr>,
     follow_redirects: bool,
+    auth_user: Option<AuthUser>,
+    clock: Option<TestClock>,
 }
 
 impl std::fmt::Debug for TestRequest<'_> {
@@ -113,6 +126,8 @@ impl std::fmt::Debug for TestRequest<'_> {
             .field("body_len", &self.body.len())
             .field("peer_addr", &self.peer_addr)
             .field("follow_redirects", &self.follow_redirects)
+            .field("auth_user", &self.auth_user)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -129,9 +144,31 @@ impl<'a> TestRequest<'a> {
         self
     }
 
+    /// Appends one header value, preserving existing values for the same name.
+    pub fn append_header(mut self, name: &str, value: impl AsRef<str>) -> Self {
+        let name =
+            HeaderName::try_from(name).unwrap_or_else(|_| panic!("invalid header name '{name}'"));
+        let value = value.as_ref();
+        let value = HeaderValue::try_from(value)
+            .unwrap_or_else(|_| panic!("invalid header value for '{name}': {value:?}"));
+        self.headers.append(name, value);
+        self
+    }
+
     /// Replaces all headers.
     pub fn headers(mut self, headers: HeaderMap) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Appends `value` as a URL-encoded query string to the request URI.
+    pub fn query<T: Serialize>(mut self, value: &T) -> Self {
+        let encoded = serde_urlencoded::to_string(value).expect("serialize query string");
+        if encoded.is_empty() {
+            return self;
+        }
+        let separator = if self.uri.contains('?') { '&' } else { '?' };
+        self.uri = format!("{}{separator}{encoded}", self.uri);
         self
     }
 
@@ -185,6 +222,34 @@ impl<'a> TestRequest<'a> {
         self.header(REFERER.as_str(), referer)
     }
 
+    /// Injects an authenticated user into the request extensions.
+    ///
+    /// This mirrors what the authentication middleware does for an in-memory
+    /// request; TCP transports cannot carry extensions and need real
+    /// credentials instead.
+    pub fn acting_as(mut self, user: AuthUser) -> Self {
+        self.auth_user = Some(user);
+        self
+    }
+
+    /// Sets the `x-tenant-id` header.
+    pub fn tenant(self, id: impl Into<String>) -> Self {
+        self.header("x-tenant-id", id.into())
+    }
+
+    /// Attaches a matching double-submit CSRF cookie and header.
+    pub fn with_csrf(self) -> Self {
+        const TOKEN: &str = "test-csrf-token";
+        self.cookie("csrf_token", TOKEN)
+            .header("x-csrf-token", TOKEN)
+    }
+
+    /// Runs the request with `clock` scoped as the task-local clock.
+    pub fn at(mut self, clock: TestClock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Attaches a simulated peer address as `ConnectInfo`.
     pub fn with_ip(self, ip: impl Into<IpAddr>) -> Self {
         self.with_peer_addr(SocketAddr::new(ip.into(), 0))
@@ -204,8 +269,22 @@ impl<'a> TestRequest<'a> {
 
     /// Sends the request and returns the response.
     pub async fn send(self) -> TestResponse {
+        let clock = self.clock.clone();
+        match clock {
+            Some(clock) => {
+                rume_foundation::time::scope(std::sync::Arc::new(clock), self.send_inner()).await
+            }
+            None => self.send_inner().await,
+        }
+    }
+
+    async fn send_inner(self) -> TestResponse {
+        let mut method = self.method.clone();
+        let mut uri = self.uri.clone();
+        let mut headers = self.headers.clone();
+        let mut body = self.body.clone();
         let mut response = self
-            .send_once(self.method.clone(), self.uri.clone(), self.body.clone())
+            .send_once(method.clone(), uri.clone(), headers.clone(), body.clone())
             .await;
 
         if self.follow_redirects {
@@ -220,14 +299,30 @@ impl<'a> TestRequest<'a> {
                     break;
                 };
 
-                let (method, body) = match response.status() {
-                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
-                        (Method::GET, Vec::new())
-                    }
-                    _ => (self.method.clone(), self.body.clone()),
-                };
+                if is_cross_origin(&uri, &location) {
+                    // Why: credentials scoped to the previous origin must never
+                    // follow a redirect to another one.
+                    headers.remove(AUTHORIZATION);
+                    headers.remove(COOKIE);
+                }
 
-                response = self.send_once(method, location, body).await;
+                if matches!(
+                    response.status(),
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                ) && method != Method::HEAD
+                {
+                    // Why: 301/302/303 downgrade to GET; a GET with the original
+                    // body and content-type is malformed.
+                    method = Method::GET;
+                    body.clear();
+                    headers.remove(CONTENT_TYPE);
+                    headers.remove(axum::http::header::CONTENT_LENGTH);
+                }
+
+                uri = location;
+                response = self
+                    .send_once(method.clone(), uri.clone(), headers.clone(), body.clone())
+                    .await;
                 redirects += 1;
             }
         }
@@ -235,9 +330,15 @@ impl<'a> TestRequest<'a> {
         response
     }
 
-    async fn send_once(&self, method: Method, uri: String, body: Vec<u8>) -> TestResponse {
+    async fn send_once(
+        &self,
+        method: Method,
+        uri: String,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> TestResponse {
         let mut builder = Request::builder().method(method).uri(&uri);
-        for (name, value) in &self.headers {
+        for (name, value) in &headers {
             builder = builder.header(name.clone(), value.clone());
         }
 
@@ -248,8 +349,27 @@ impl<'a> TestRequest<'a> {
         if let Some(addr) = self.peer_addr {
             request.extensions_mut().insert(ConnectInfo(addr));
         }
+        if let Some(user) = &self.auth_user {
+            request.extensions_mut().insert(user.clone());
+        }
 
         TestResponse::from_response(self.app.request(request).await).await
+    }
+}
+
+/// Returns the `scheme://authority` origin of an absolute URI, if any.
+fn origin(uri: &str) -> Option<&str> {
+    uri.split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+}
+
+/// True when a redirect leaves the current origin (or when the current URI is
+/// relative and the target is absolute, which cannot be proven same-origin).
+fn is_cross_origin(current: &str, next: &str) -> bool {
+    match (origin(current), origin(next)) {
+        (Some(current), Some(next)) => current != next,
+        (None, Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -357,5 +477,35 @@ mod tests {
             .await
             .assert_ok()
             .assert_text_equals("203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn redirect_downgrade_drops_body_and_cross_origin_credentials() {
+        let app = TestApp::new(
+            axum::Router::new()
+                .route(
+                    "/start",
+                    post(|| async {
+                        (StatusCode::FOUND, [(LOCATION, "http://other.example/echo")])
+                    }),
+                )
+                .route("/echo", get(echo).post(echo)),
+        );
+
+        app.client()
+            .post("/start")
+            .json(json!({ "a": 1 }))
+            .token("tok")
+            .cookie("sid", "1")
+            .follow_redirects()
+            .await
+            .assert_ok()
+            .assert_json(json!({
+                "method": "GET",
+                "authorization": "",
+                "cookie": "",
+                "content_type": "",
+                "body": "",
+            }));
     }
 }

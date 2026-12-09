@@ -6187,6 +6187,7 @@ dependencies = [
  "rume-http",
  "rume-messaging",
  "rume-observability",
+ "rume-security",
  "serde",
  "serde_json",
  "serde_urlencoded",

@@ -50,7 +50,7 @@ impl TestResponse {
             self.status().is_success(),
             "expected a 2xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -61,7 +61,7 @@ impl TestResponse {
             self.status().is_client_error(),
             "expected a 4xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -72,7 +72,7 @@ impl TestResponse {
             self.status().is_server_error(),
             "expected a 5xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -83,7 +83,7 @@ impl TestResponse {
             self.status().is_redirection(),
             "expected a redirect, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -176,9 +176,9 @@ impl TestResponse {
     /// Asserts the body contains `needle`.
     pub fn assert_see(self, needle: &str) -> Self {
         assert!(
-            self.text().contains(needle),
+            self.text_lossy().contains(needle),
             "expected body to contain {needle:?}, got: {}",
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -186,17 +186,17 @@ impl TestResponse {
     /// Asserts the body does not contain `needle`.
     pub fn assert_dont_see(self, needle: &str) -> Self {
         assert!(
-            !self.text().contains(needle),
+            !self.text_lossy().contains(needle),
             "expected body not to contain {needle:?}, got: {}",
-            self.text()
+            self.text_lossy()
         );
         self
     }
 
     /// Asserts each string appears in order in the body.
     pub fn assert_see_in_order(self, needles: &[&str]) -> Self {
-        let body = self.text();
-        let mut rest = body;
+        let body = self.text_lossy();
+        let mut rest: &str = &body;
         for needle in needles {
             let Some(index) = rest.find(needle) else {
                 panic!("expected body to contain {needle:?} in order; body: {body}");
@@ -380,17 +380,30 @@ impl TestResponse {
             "internalsource",
             "sqlx::error",
             "postgres://",
+            "postgresql://",
             "mysql://",
             "redis://",
+            "rediss://",
+            "amqp://",
+            "amqps://",
+            "nats://",
+            "sqlite://",
+            "thread '",
+            ".rs:",
+            "tokio::",
+            "hyper::",
+            "tonic::",
+            "password=",
+            "secret=",
             "-----begin",
         ];
 
-        let body = self.text().to_ascii_lowercase();
+        let body = self.text_lossy().to_ascii_lowercase();
         for marker in MARKERS {
             assert!(
                 !body.contains(marker),
                 "response leaks internal diagnostic marker {marker:?}: {}",
-                self.text()
+                self.text_lossy()
             );
         }
         self
@@ -400,7 +413,7 @@ impl TestResponse {
         serde_json::from_slice(self.bytes()).unwrap_or_else(|err| {
             panic!(
                 "response body is not valid JSON: {err}\nbody was: {}",
-                self.text()
+                self.text_lossy()
             )
         })
     }

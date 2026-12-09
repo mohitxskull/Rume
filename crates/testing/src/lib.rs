@@ -13,7 +13,6 @@ pub mod harness;
 pub mod jobs;
 pub mod mailer;
 pub mod module_harness;
-#[cfg(feature = "testing")]
 pub mod server;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
@@ -28,7 +27,6 @@ pub use fixtures::TestTransactionFixture;
 pub use jobs::TestJobQueue;
 pub use mailer::TestMailer;
 pub use module_harness::ModuleHarness;
-#[cfg(feature = "testing")]
 pub use server::TestServer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
