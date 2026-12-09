@@ -53,7 +53,12 @@ rume-macros.workspace = true
 default = ["sqlite"]
 model = ["rume-data/model", "rume-http/model"]
 otel = ["rume-observability/otel"]
-testing = ["dep:rume-testing", "rume-security/test-utils"]
+testing = [
+    "dep:rume-testing",
+    "rume-security/test-utils",
+    "rume-http/http-client",
+    "webhooks",
+]
 postgres = [
     "rume-data/postgres",
     "rume-messaging/postgres",
@@ -72,8 +77,15 @@ redis = [
     "rume-enterprise/redis",
     "rume-workflow?/redis",
 ]
-http-client = ["rume-security/http-client"]
+http-client = [
+    "rume-security/http-client",
+    "rume-http/http-client",
+    "webhooks",
+    "rume-app/http-client",
+]
 dns-srv = ["rume-http/dns-srv"]
+# Outbound webhook delivery (requires an HTTP transport).
+webhooks = ["rume-messaging/webhooks"]
 nats = ["rume-messaging/nats"]
 rabbitmq = ["rume-messaging/rabbitmq"]
 sqlite = [

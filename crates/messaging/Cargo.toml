@@ -28,7 +28,7 @@ hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
 secrecy.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 async-nats = { workspace = true, optional = true }
@@ -54,6 +54,8 @@ redis = ["rume-data/redis", "dep:redis"]
 nats = ["dep:async-nats"]
 rabbitmq = ["dep:lapin"]
 mailer = ["dep:lettre", "dep:minijinja"]
+# Outbound webhook HTTP delivery (`webhooks::dispatcher`).
+webhooks = ["dep:reqwest"]
 
 [lints]
 workspace = true

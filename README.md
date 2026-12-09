@@ -52,7 +52,8 @@ Default features: `sqlite`.
 | `redis` | Redis caching, distributed locks/leader election, rate limiting, sessions, and quotas |
 | `otel` | OpenTelemetry OTLP/metrics integration in `rume-observability` |
 | `testing` | `rume-testing` (`TestApp`, `TestServer`, database/container harnesses) |
-| `http-client` | Outbound HTTP client support in `rume-security` (OIDC/JWKS) |
+| `http-client` | Outbound HTTP client (`rume-http::client`) plus OIDC/JWKS support in `rume-security`; implies `webhooks` |
+| `webhooks` | Outbound webhook delivery transport in `rume-messaging` |
 | `dns-srv` | DNS SRV service discovery in `rume-http` |
 | `nats` | NATS messaging transport in `rume-messaging` |
 | `rabbitmq` | RabbitMQ (AMQP) messaging transport in `rume-messaging` |

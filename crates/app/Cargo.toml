@@ -32,8 +32,11 @@ default = []
 tls = ["rume-http/tls"]
 acme = ["tls", "rume-http/acme"]
 static-embed = ["rume-http/static-embed"]
+# Remote HTTP service transport config (`service::ServiceConfig`).
+http-client = ["rume-http/http-client"]
 
 [dev-dependencies]
+rume-http = { workspace = true, features = ["http-client"] }
 rume-security.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rust-embed.workspace = true

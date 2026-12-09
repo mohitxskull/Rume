@@ -694,10 +694,13 @@ where
 
     /// Builds and binds a service from a typed [`crate::service::ServiceConfig`].
     ///
+    /// Requires the `http-client` feature.
+    ///
     /// The caller's [`crate::service::ServiceFactory`] chooses the concrete
     /// implementation for the configured transport (`inproc`, `http`, or
     /// `grpc`). Parsing errors are the caller's; binding errors are deferred to
     /// preflight like [`Self::bind_service`].
+    #[cfg(feature = "http-client")]
     pub fn bind_service_from_config<A, F>(
         mut self,
         config: crate::service::ServiceConfig,

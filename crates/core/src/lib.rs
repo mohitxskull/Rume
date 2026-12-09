@@ -62,6 +62,7 @@ pub use rume_foundation::util;
 pub use rume_graphql as graphql;
 #[cfg(feature = "grpc")]
 pub use rume_grpc as grpc;
+#[cfg(feature = "http-client")]
 pub use rume_http::client;
 pub use rume_http::http_cache;
 pub use rume_http::pagination;
@@ -151,6 +152,7 @@ pub mod module {
 /// Outbound webhook dispatching/signing and inbound HMAC-SHA256 verification.
 pub mod webhooks {
     pub use rume_http::webhooks::*;
+    #[cfg(feature = "webhooks")]
     pub use rume_messaging::webhooks::*;
 }
 

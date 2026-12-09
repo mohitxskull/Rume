@@ -22,7 +22,7 @@ releases.
 
 Facade features include the backend/toolkit flags (`sqlite`, `postgres`,
 `mysql`, `redis`, `nats`, `rabbitmq`, `s3`, `mailer`, `tls`, `acme`,
-`static-embed`, `http-client`, `dns-srv`, `otel`, `schemars`) plus the
+`static-embed`, `http-client`, `webhooks`, `dns-srv`, `otel`, `schemars`) plus the
 application layers `model`, `views`, `ui`, and `workflow`. `testing` is for
 test builds only, and `full` enables everything except `testing`.
 
@@ -60,7 +60,7 @@ rume = { git = "https://github.com/mohitxskull/Rume", default-features = false, 
 
 Common features: `sqlite`, `postgres`, `mysql`, `redis`, `otel`, `testing`,
 `tls`, `acme`, `static-embed`, `mailer`, `nats`, `rabbitmq`, `s3`, `grpc`,
-`graphql`, `saml`, `scim`, `enterprise`, `http-client`, `dns-srv`, `schemars`.
+`graphql`, `saml`, `scim`, `enterprise`, `http-client`, `webhooks`, `dns-srv`, `schemars`.
 
 ## Install the CLI
 

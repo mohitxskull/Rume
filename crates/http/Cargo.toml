@@ -28,7 +28,7 @@ thiserror.workspace = true
 garde.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 rand.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -48,7 +48,7 @@ futures-util.workspace = true
 
 [dev-dependencies]
 insta = { version = "1.49.0", features = ["json"] }
-rume-messaging.workspace = true
+rume-messaging = { workspace = true, features = ["webhooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
 tempfile.workspace = true
@@ -57,6 +57,8 @@ tempfile.workspace = true
 default = []
 # Typed model binding extractor (`routing::model_binding`).
 model = ["rume-data/model"]
+# Outbound HTTP client (`client`) backed by reqwest.
+http-client = ["dep:reqwest"]
 redis = ["rume-security/redis", "rume-data/redis", "dep:redis"]
 postgres = ["rume-data/postgres"]
 dns-srv = ["dep:hickory-resolver"]

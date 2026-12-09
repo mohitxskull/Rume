@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "http-client")]
 pub mod client;
 pub mod http_cache;
 pub mod openapi;

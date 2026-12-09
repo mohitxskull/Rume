@@ -346,7 +346,9 @@ where
     }
 }
 
+#[cfg(any(test, feature = "http-client"))]
 mod config;
+#[cfg(any(test, feature = "http-client"))]
 pub use config::{
     GrpcServiceConfig, ServiceConfig, ServiceConfigError, ServiceFactory, ServiceTransport,
 };
