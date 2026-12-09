@@ -18,9 +18,11 @@
 //! # }
 //! ```
 
+use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -29,62 +31,116 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use serde::Serialize;
 
 use rume_foundation::time::TestClock;
+use rume_security::auth::api_key::ApiKeyStore;
 use rume_security::auth::identity::AuthUser;
+use rume_security::auth::session::SessionStore;
 
 use crate::app::{TestApp, TestResponse};
 
 const MAX_REDIRECTS: usize = 5;
 
-/// A reusable request factory bound to a [`TestApp`].
+/// Cookie name/value pairs persisted by a [`TestClient`].
+type CookieJar = BTreeMap<String, String>;
+
+/// A reusable request factory over an in-memory or TCP transport.
+///
+/// [`TestApp::client`](crate::TestApp::client) and
+/// [`TestServer::client`](crate::TestServer::client) both return this type, so
+/// the same request builder works against either transport.
 #[derive(Clone, Debug)]
-pub struct TestClient<'a> {
-    app: &'a TestApp,
+pub struct TestClient {
+    transport: Transport,
+    cookies: Arc<Mutex<CookieJar>>,
+    save_cookies: bool,
 }
 
-impl<'a> TestClient<'a> {
-    pub(crate) fn new(app: &'a TestApp) -> Self {
-        Self { app }
+#[derive(Clone, Debug)]
+enum Transport {
+    InMemory(Arc<TestApp>),
+    Tcp(TcpTransport),
+}
+
+#[derive(Clone, Debug)]
+struct TcpTransport {
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl TestClient {
+    pub(crate) fn in_memory(app: TestApp) -> Self {
+        Self {
+            transport: Transport::InMemory(Arc::new(app)),
+            cookies: Arc::new(Mutex::new(CookieJar::new())),
+            save_cookies: false,
+        }
+    }
+
+    pub(crate) fn tcp(base_url: String, client: reqwest::Client) -> Self {
+        Self {
+            transport: Transport::Tcp(TcpTransport { base_url, client }),
+            cookies: Arc::new(Mutex::new(CookieJar::new())),
+            save_cookies: false,
+        }
+    }
+
+    /// Persists cookies set by responses and sends them on later requests.
+    pub fn save_cookies(mut self, enabled: bool) -> Self {
+        self.save_cookies = enabled;
+        self
     }
 
     /// Begins a `GET` request.
-    pub fn get(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn get(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::GET, uri)
     }
 
     /// Begins a `POST` request.
-    pub fn post(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn post(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::POST, uri)
     }
 
     /// Begins a `PUT` request.
-    pub fn put(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn put(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::PUT, uri)
     }
 
     /// Begins a `PATCH` request.
-    pub fn patch(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn patch(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::PATCH, uri)
     }
 
     /// Begins a `DELETE` request.
-    pub fn delete(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn delete(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::DELETE, uri)
     }
 
     /// Begins a `HEAD` request.
-    pub fn head(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn head(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::HEAD, uri)
     }
 
     /// Begins an `OPTIONS` request.
-    pub fn options(&self, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn options(&self, uri: impl Into<String>) -> TestRequest<'_> {
         self.request(Method::OPTIONS, uri)
     }
 
+    /// Sends a GraphQL query (or mutation) with optional variables to `/graphql`.
+    pub async fn graphql(
+        &self,
+        query: impl Into<String>,
+        variables: serde_json::Value,
+    ) -> TestResponse {
+        let body = serde_json::json!({
+            "query": query.into(),
+            "variables": variables,
+        });
+        self.post("/graphql").json(body).await
+    }
+
     /// Begins a request with an arbitrary method.
-    pub fn request(&self, method: Method, uri: impl Into<String>) -> TestRequest<'a> {
+    pub fn request(&self, method: Method, uri: impl Into<String>) -> TestRequest<'_> {
         TestRequest {
-            app: self.app,
+            client: self,
             method,
             uri: uri.into(),
             headers: HeaderMap::new(),
@@ -93,20 +149,21 @@ impl<'a> TestClient<'a> {
             follow_redirects: false,
             auth_user: None,
             clock: None,
+            save_cookies: self.save_cookies,
         }
     }
 }
 
 impl TestApp {
     /// Returns a reusable [`TestClient`] for fluent requests.
-    pub fn client(&self) -> TestClient<'_> {
-        TestClient::new(self)
+    pub fn client(&self) -> TestClient {
+        TestClient::in_memory(TestApp::new(self.router().clone()))
     }
 }
 
 /// A request under construction. Await it to send it.
 pub struct TestRequest<'a> {
-    app: &'a TestApp,
+    client: &'a TestClient,
     method: Method,
     uri: String,
     headers: HeaderMap,
@@ -115,6 +172,7 @@ pub struct TestRequest<'a> {
     follow_redirects: bool,
     auth_user: Option<AuthUser>,
     clock: Option<TestClock>,
+    save_cookies: bool,
 }
 
 impl std::fmt::Debug for TestRequest<'_> {
@@ -128,7 +186,73 @@ impl std::fmt::Debug for TestRequest<'_> {
             .field("follow_redirects", &self.follow_redirects)
             .field("auth_user", &self.auth_user)
             .field("clock", &self.clock)
+            .field("save_cookies", &self.save_cookies)
             .finish()
+    }
+}
+
+/// Builder for a `multipart/form-data` request body.
+#[derive(Debug, Clone)]
+pub struct MultipartForm {
+    boundary: String,
+    body: Vec<u8>,
+}
+
+impl Default for MultipartForm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultipartForm {
+    /// Creates an empty form with a unique boundary.
+    pub fn new() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            boundary: format!("----rume-test-{}-{n}", std::process::id()),
+            body: Vec::new(),
+        }
+    }
+
+    /// Appends a text field.
+    pub fn field(mut self, name: &str, value: impl AsRef<str>) -> Self {
+        let part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n",
+            boundary = self.boundary,
+        );
+        self.body.extend_from_slice(part.as_bytes());
+        self.body.extend_from_slice(value.as_ref().as_bytes());
+        self.body.extend_from_slice(b"\r\n");
+        self
+    }
+
+    /// Appends a file field.
+    pub fn file(
+        mut self,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        data: impl Into<Vec<u8>>,
+    ) -> Self {
+        let part = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n",
+            boundary = self.boundary,
+        );
+        self.body.extend_from_slice(part.as_bytes());
+        self.body.extend_from_slice(&data.into());
+        self.body.extend_from_slice(b"\r\n");
+        self
+    }
+
+    /// Terminates the form, returning `(content-type, body)`.
+    pub fn finish(mut self) -> (String, Vec<u8>) {
+        self.body
+            .extend_from_slice(format!("--{}--\r\n", self.boundary).as_bytes());
+        (
+            format!("multipart/form-data; boundary={}", self.boundary),
+            self.body,
+        )
     }
 }
 
@@ -192,6 +316,23 @@ impl<'a> TestRequest<'a> {
         self
     }
 
+    /// Sets a `multipart/form-data` body.
+    pub fn multipart(mut self, form: MultipartForm) -> Self {
+        let (content_type, body) = form.finish();
+        self.body = body;
+        self.headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(&content_type).expect("valid multipart content type"),
+        );
+        self
+    }
+
+    /// Persists cookies from this request/response exchange for later requests.
+    pub fn save_cookies(mut self, enabled: bool) -> Self {
+        self.save_cookies = enabled;
+        self
+    }
+
     /// Sets a raw body.
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
@@ -230,6 +371,19 @@ impl<'a> TestRequest<'a> {
     pub fn acting_as(mut self, user: AuthUser) -> Self {
         self.auth_user = Some(user);
         self
+    }
+
+    /// Saves a session for `user` in `store` and attaches its cookie.
+    pub async fn acting_with_session(self, store: &dyn SessionStore, user: AuthUser) -> Self {
+        let cookie = crate::auth::session_cookie(store, &user, 3600).await;
+        self.acting_as(user).cookie("rume_session", &cookie)
+    }
+
+    /// Issues an API key with `scopes` in `store` and attaches it as `x-api-key`.
+    pub async fn acting_with_api_key(self, store: &dyn ApiKeyStore, scopes: &[&str]) -> Self {
+        let user = AuthUser::new("test-user");
+        let key = crate::auth::api_key(store, &user, scopes).await;
+        self.acting_as(user).header("x-api-key", key)
     }
 
     /// Sets the `x-tenant-id` header.
@@ -283,9 +437,18 @@ impl<'a> TestRequest<'a> {
         let mut uri = self.uri.clone();
         let mut headers = self.headers.clone();
         let mut body = self.body.clone();
+        let mut send_cookies = true;
+
+        let mut hop_headers = headers.clone();
+        if send_cookies {
+            self.merge_cookies(&mut hop_headers);
+        }
         let mut response = self
-            .send_once(method.clone(), uri.clone(), headers.clone(), body.clone())
+            .send_once(method.clone(), uri.clone(), hop_headers, body.clone())
             .await;
+        if send_cookies {
+            self.store_cookies(&response);
+        }
 
         if self.follow_redirects {
             let mut redirects = 0;
@@ -304,6 +467,7 @@ impl<'a> TestRequest<'a> {
                     // follow a redirect to another one.
                     headers.remove(AUTHORIZATION);
                     headers.remove(COOKIE);
+                    send_cookies = false;
                 }
 
                 if matches!(
@@ -320,9 +484,16 @@ impl<'a> TestRequest<'a> {
                 }
 
                 uri = location;
+                let mut hop_headers = headers.clone();
+                if send_cookies {
+                    self.merge_cookies(&mut hop_headers);
+                }
                 response = self
-                    .send_once(method.clone(), uri.clone(), headers.clone(), body.clone())
+                    .send_once(method.clone(), uri.clone(), hop_headers, body.clone())
                     .await;
+                if send_cookies {
+                    self.store_cookies(&response);
+                }
                 redirects += 1;
             }
         }
@@ -337,23 +508,99 @@ impl<'a> TestRequest<'a> {
         headers: HeaderMap,
         body: Vec<u8>,
     ) -> TestResponse {
-        let mut builder = Request::builder().method(method).uri(&uri);
-        for (name, value) in &headers {
-            builder = builder.header(name.clone(), value.clone());
-        }
+        match &self.client.transport {
+            Transport::InMemory(app) => {
+                let mut builder = Request::builder().method(method).uri(&uri);
+                for (name, value) in &headers {
+                    builder = builder.header(name.clone(), value.clone());
+                }
 
-        let mut request = builder
-            .body(Body::from(body))
-            .unwrap_or_else(|err| panic!("failed to build request for {uri}: {err}"));
+                let mut request = builder
+                    .body(Body::from(body))
+                    .unwrap_or_else(|err| panic!("failed to build request for {uri}: {err}"));
 
-        if let Some(addr) = self.peer_addr {
-            request.extensions_mut().insert(ConnectInfo(addr));
-        }
-        if let Some(user) = &self.auth_user {
-            request.extensions_mut().insert(user.clone());
-        }
+                if let Some(addr) = self.peer_addr {
+                    request.extensions_mut().insert(ConnectInfo(addr));
+                }
+                if let Some(user) = &self.auth_user {
+                    request.extensions_mut().insert(user.clone());
+                }
 
-        TestResponse::from_response(self.app.request(request).await).await
+                TestResponse::from_response(app.request(request).await).await
+            }
+            Transport::Tcp(tcp) => {
+                let url = if uri.starts_with("http://") || uri.starts_with("https://") {
+                    uri
+                } else if uri.starts_with('/') {
+                    format!("{}{uri}", tcp.base_url)
+                } else {
+                    format!("{}/{}", tcp.base_url, uri)
+                };
+                let mut builder = tcp.client.request(method, &url);
+                for (name, value) in &headers {
+                    builder = builder.header(name.clone(), value.clone());
+                }
+                let request = if body.is_empty() {
+                    builder.build()
+                } else {
+                    builder.body(reqwest::Body::from(body)).build()
+                }
+                .unwrap_or_else(|err| panic!("failed to build TCP request for {url}: {err}"));
+                let response = tcp
+                    .client
+                    .execute(request)
+                    .await
+                    .unwrap_or_else(|err| panic!("TCP request to {url} failed: {err}"));
+                crate::server::TestServer::from_reqwest_response(response)
+                    .await
+                    .unwrap_or_else(|err| panic!("failed to read TCP response from {url}: {err}"))
+            }
+        }
+    }
+
+    fn merge_cookies(&self, headers: &mut HeaderMap) {
+        let jar = self
+            .client
+            .cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if jar.is_empty() {
+            return;
+        }
+        let stored = jar
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let combined = match headers.get(COOKIE).and_then(|value| value.to_str().ok()) {
+            Some(existing) if !existing.is_empty() => format!("{existing}; {stored}"),
+            _ => stored,
+        };
+        if let Ok(value) = HeaderValue::from_str(&combined) {
+            headers.insert(COOKIE, value);
+        }
+    }
+
+    fn store_cookies(&self, response: &TestResponse) {
+        if !self.save_cookies {
+            return;
+        }
+        let mut jar = self
+            .client
+            .cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for cookie in response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+        {
+            let pair = cookie.split(';').next().unwrap_or_default();
+            if let Some((name, value)) = pair.split_once('=') {
+                jar.insert(name.trim().to_owned(), value.trim().to_owned());
+            }
+        }
     }
 }
 
@@ -371,6 +618,99 @@ fn is_cross_origin(current: &str, next: &str) -> bool {
         (None, Some(_)) => true,
         _ => false,
     }
+}
+
+/// One parsed `text/event-stream` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseEvent {
+    /// `event:` name.
+    pub event: Option<String>,
+    /// `id:` value.
+    pub id: Option<String>,
+    /// Joined `data:` lines.
+    pub data: String,
+    /// `retry:` hint in milliseconds.
+    pub retry: Option<u64>,
+}
+
+/// Incremental `text/event-stream` parser for SSE tests.
+#[derive(Debug, Clone, Default)]
+pub struct TestEventStream {
+    buffer: String,
+}
+
+impl TestEventStream {
+    /// Creates an empty parser.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds a chunk and returns every event completed by it.
+    pub fn feed(&mut self, chunk: impl AsRef<[u8]>) -> Vec<SseEvent> {
+        self.buffer
+            .push_str(&String::from_utf8_lossy(chunk.as_ref()));
+        let mut events = Vec::new();
+        while let Some(end) = event_boundary(&self.buffer) {
+            let block: String = self.buffer.drain(..end).collect();
+            // Drop the blank separator line.
+            let rest = self.buffer.trim_start_matches(['\r', '\n']);
+            let skipped = self.buffer.len() - rest.len();
+            self.buffer.drain(..skipped);
+            if let Some(event) = parse_sse_block(&block) {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    /// Returns any final event when the stream ends without a trailing blank line.
+    pub fn finish(mut self) -> Vec<SseEvent> {
+        if self.buffer.trim().is_empty() {
+            return Vec::new();
+        }
+        let block = std::mem::take(&mut self.buffer);
+        parse_sse_block(&block).into_iter().collect()
+    }
+}
+
+fn event_boundary(buffer: &str) -> Option<usize> {
+    buffer.find("\n\n").or_else(|| buffer.find("\r\n\r\n"))
+}
+
+fn parse_sse_block(block: &str) -> Option<SseEvent> {
+    let mut event = SseEvent::default();
+    let mut has_field = false;
+    for line in block.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "data" => {
+                if !event.data.is_empty() {
+                    event.data.push('\n');
+                }
+                event.data.push_str(value);
+                has_field = true;
+            }
+            "event" => {
+                event.event = Some(value.to_owned());
+                has_field = true;
+            }
+            "id" => {
+                event.id = Some(value.to_owned());
+                has_field = true;
+            }
+            "retry" => {
+                event.retry = value.parse().ok();
+                has_field = true;
+            }
+            _ => {}
+        }
+    }
+    has_field.then_some(event)
 }
 
 impl<'a> IntoFuture for TestRequest<'a> {
@@ -477,6 +817,78 @@ mod tests {
             .await
             .assert_ok()
             .assert_text_equals("203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn multipart_and_cookie_jar_round_trip() {
+        let app = TestApp::new(
+            axum::Router::new()
+                .route(
+                    "/set",
+                    get(|| async {
+                        (
+                            [(axum::http::header::SET_COOKIE, "sid=abc; Path=/; HttpOnly")],
+                            "ok",
+                        )
+                    }),
+                )
+                .route("/echo", get(echo).post(echo)),
+        );
+
+        let client = app.client().save_cookies(true);
+        client.get("/set").await.assert_ok();
+
+        client
+            .post("/echo")
+            .multipart(MultipartForm::new().field("name", "Taylor").file(
+                "avatar",
+                "a.txt",
+                "text/plain",
+                b"hi".to_vec(),
+            ))
+            .await
+            .assert_ok()
+            .assert_see("Taylor")
+            .assert_see("a.txt")
+            // The cookie set by the previous request is replayed.
+            .assert_see("sid=abc");
+    }
+
+    #[test]
+    fn sse_parser_handles_chunking_and_multiline_data() {
+        let mut stream = TestEventStream::new();
+        let events = stream.feed("event: tick\ndata: 1\ndata: 2\n\nid: 7\ndata: par");
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: Some("tick".into()),
+                id: None,
+                data: "1\n2".into(),
+                retry: None,
+            }]
+        );
+
+        let events = stream.feed("tial\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id.as_deref(), Some("7"));
+        assert_eq!(events[0].data, "partial");
+    }
+
+    #[tokio::test]
+    async fn graphql_helper_posts_query_and_asserts_no_errors() {
+        let app = TestApp::new(axum::Router::new().route(
+            "/graphql",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                Json(json!({ "data": { "echo": body["query"] } }))
+            }),
+        ));
+
+        app.client()
+            .graphql("{ ping }", json!({ "x": 1 }))
+            .await
+            .assert_ok()
+            .assert_graphql_no_errors()
+            .assert_json_pointer("/data/echo", "{ ping }");
     }
 
     #[tokio::test]

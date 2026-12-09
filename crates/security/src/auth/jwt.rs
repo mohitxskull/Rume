@@ -1093,6 +1093,51 @@ impl JwksFetcher for ReqwestJwksFetcher {
     }
 }
 
+/// Builds an HS256 JWK for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn hs256_jwk_for_tests(secret: &[u8], kid: &str) -> Jwk {
+    Jwk {
+        kty: "oct".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: Some(vec!["verify".to_owned()]),
+        alg: Some("HS256".to_owned()),
+        n: None,
+        e: None,
+        crv: None,
+        x: None,
+        y: None,
+        k: Some(URL_SAFE_NO_PAD.encode(secret)),
+    }
+}
+
+/// Signs `claims` with HS256 for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn sign_hs256_for_tests(
+    secret: &[u8],
+    kid: Option<&str>,
+    claims: &Value,
+) -> Result<String, AuthError> {
+    let header = serde_json::json!({
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": kid,
+    });
+    let encode = |value: &Value| {
+        serde_json::to_vec(value)
+            .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+            .map_err(|e| AuthError::ProviderError(format!("JWT serialization failed: {e}")))
+    };
+    let input = format!("{}.{}", encode(&header)?, encode(claims)?);
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
+        .map_err(|e| AuthError::ProviderError(format!("invalid HMAC key: {e}")))?;
+    mac.update(input.as_bytes());
+    Ok(format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
+}
+
 #[cfg(test)]
 #[path = "jwt_tests.rs"]
 mod tests;

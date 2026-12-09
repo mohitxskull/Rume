@@ -13,7 +13,7 @@ rume-data.workspace = true
 rume-messaging.workspace = true
 rume-http.workspace = true
 rume-app.workspace = true
-rume-security.workspace = true
+rume-security = { workspace = true, features = ["test-utils"] }
 axum.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

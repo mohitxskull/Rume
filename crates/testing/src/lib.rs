@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod assertions;
+pub mod auth;
 pub mod client;
 pub mod events;
 pub mod ext;
@@ -16,6 +17,7 @@ pub mod module_harness;
 pub mod server;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
+pub use auth::TestJwtIssuer;
 pub use client::{TestClient, TestRequest};
 pub use events::TestEventBus;
 pub use ext::RumeTestingExt;

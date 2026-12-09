@@ -372,6 +372,17 @@ impl TestResponse {
         self
     }
 
+    /// Asserts a GraphQL response has no `errors` (absent or an empty array).
+    pub fn assert_graphql_no_errors(self) -> Self {
+        let body = self.json_body();
+        let errors = body.get("errors");
+        assert!(
+            errors.is_none_or(|errors| errors.as_array().is_some_and(Vec::is_empty)),
+            "GraphQL response contains errors: {body}"
+        );
+        self
+    }
+
     /// Asserts the response does not leak internal diagnostics.
     pub fn assert_no_internal_leak(self) -> Self {
         const MARKERS: &[&str] = &[

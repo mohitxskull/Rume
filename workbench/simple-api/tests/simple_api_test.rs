@@ -100,8 +100,7 @@ async fn test_simple_api_lifecycle_validation_and_crud() {
     let delete_res = client
         .delete(server.url(&format!("/items/{}", created.id)))
         .send()
-        .await
-        .expect("delete item");
+        .await;
     assert_eq!(delete_res.status(), StatusCode::NO_CONTENT);
 
     // 8. Fetch deleted item returns 404

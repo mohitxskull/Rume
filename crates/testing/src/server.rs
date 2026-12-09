@@ -64,6 +64,9 @@ impl TestServer {
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(10)
             .tcp_nodelay(true)
+            // Why: the unified `TestClient` owns redirect handling so it can
+            // strip credentials and downgrade methods deterministically.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -123,8 +126,13 @@ impl TestServer {
         format!("http://{}{}", self.addr, path)
     }
 
-    /// Returns a reference to the shared, connection-pooled HTTP [`reqwest::Client`].
-    pub fn client(&self) -> &reqwest::Client {
+    /// Returns a unified [`TestClient`](crate::TestClient) over this server's TCP transport.
+    pub fn client(&self) -> crate::TestClient {
+        crate::TestClient::tcp(format!("http://{}", self.addr), self.client.clone())
+    }
+
+    /// Returns the underlying [`reqwest::Client`] for streaming or protocol-level tests.
+    pub fn raw_client(&self) -> &reqwest::Client {
         &self.client
     }
 
