@@ -145,7 +145,6 @@ jobs:
           - args: "-p workbench-simple-api"
             name: "workbench-simple-api"
             features: ""
-            needs_protoc: true
           - args: "-p workbench-modular-monolith"
             name: "workbench-modular-monolith"
             features: ""
