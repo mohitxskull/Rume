@@ -10,6 +10,7 @@ mod common;
 
 use crate::common::framework_path;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -22,6 +23,26 @@ fn rume_binary() -> String {
 fn run_command(cmd: &mut Command) -> bool {
     let status = cmd.status().expect("failed to spawn command");
     status.success()
+}
+
+/// Shared build directory for generated projects.
+///
+/// Each generated project builds the whole framework dependency tree while
+/// the project itself lives under `TMPDIR`, which is often a small tmpfs: two
+/// tests building in parallel can exhaust it mid-link. Keep the artifacts next
+/// to the workspace target directory instead, where parallel projects also
+/// reuse each other's compiled dependencies.
+fn generated_target_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/generated-projects")
+}
+
+fn cargo_run(dir: &Path, args: &[&str]) -> bool {
+    run_command(
+        Command::new("cargo")
+            .args(args)
+            .env("CARGO_TARGET_DIR", generated_target_dir())
+            .current_dir(dir),
+    )
 }
 
 #[test]
@@ -90,15 +111,11 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
     );
 
     // 3. Run `cargo check` in the generated project
-    let check_ok = run_command(
-        Command::new("cargo")
-            .arg("check")
-            .current_dir(&project_path),
-    );
+    let check_ok = cargo_run(&project_path, &["check"]);
     assert!(check_ok, "`cargo check` should pass in generated project");
 
     // 4. Run `cargo test` in the generated project
-    let test_ok = run_command(Command::new("cargo").arg("test").current_dir(&project_path));
+    let test_ok = cargo_run(&project_path, &["test"]);
     assert!(test_ok, "`cargo test` should pass in generated project");
 
     // 5. Exercise ALL supported generators:
@@ -137,18 +154,14 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
     );
 
     // 7. Check that all generated components compile cleanly with no errors
-    let check_after_gen = run_command(
-        Command::new("cargo")
-            .arg("check")
-            .current_dir(&project_path),
-    );
+    let check_after_gen = cargo_run(&project_path, &["check"]);
     assert!(
         check_after_gen,
         "`cargo check` should pass after running all generators"
     );
 
     // 8. Run tests in the generated project after running all generators
-    let test_after_gen = run_command(Command::new("cargo").arg("test").current_dir(&project_path));
+    let test_after_gen = cargo_run(&project_path, &["test"]);
     assert!(
         test_after_gen,
         "`cargo test` should pass after running all generators"
@@ -493,7 +506,7 @@ fn new_project_passes_rume_sql_check_across_dialects() {
         String::from_utf8_lossy(&sqlite_sql_check.stderr)
     );
 
-    let sqlite_test_ok = run_command(Command::new("cargo").arg("test").current_dir(&sqlite_dir));
+    let sqlite_test_ok = cargo_run(&sqlite_dir, &["test"]);
     assert!(sqlite_test_ok, "`cargo test` must pass on default project");
 
     // 2. `--dialect postgres` scaffold uses `$1, $2, $3` placeholders and passes both sql:check and smoke tests.
@@ -536,7 +549,7 @@ fn new_project_passes_rume_sql_check_across_dialects() {
         "postgres `$N` templates must be rejected when checked with `--dialect sqlite`"
     );
 
-    let pg_test_ok = run_command(Command::new("cargo").arg("test").current_dir(&pg_dir));
+    let pg_test_ok = cargo_run(&pg_dir, &["test"]);
     assert!(
         pg_test_ok,
         "`cargo test` must pass on `--dialect postgres` project"

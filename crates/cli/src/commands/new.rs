@@ -113,6 +113,7 @@ const TEMPLATES: &[(&str, &str)] = &[
         "tests/smoke.rs",
         include_str!("../../templates/tests/smoke.rs.tpl"),
     ),
+    (".gitignore", include_str!("../../templates/.gitignore.tpl")),
     (".env", include_str!("../../templates/.env.tpl")),
     (
         ".env.example",
@@ -150,9 +151,7 @@ pub fn run(
 
     let mut instructions = Instructions::new();
     instructions.add(&format!("cd {}", name));
-    instructions.add("cp .env.example .env   # then edit .env and config/app.toml");
-    instructions.add("cargo run               # run the app (validates env/config at boot)");
-    instructions.add("cargo watch -x run      # or auto-reload during development");
+    instructions.add("rume dev               # run with live reload on 127.0.0.1:3333");
     instructions.add("cargo test              # run tests (uses test env automatically)");
     instructions.add("");
     instructions.add("rume doctor            # validate project setup");
@@ -265,9 +264,36 @@ fn render_dev_rume_dependency(rume_dependency: &str) -> String {
     }
 }
 
+/// Rewrites the base dependency to select exactly the scaffolded SQL dialect.
+///
+/// SQLite keeps the default features; Postgres/MySQL turn defaults off so a
+/// generated project does not pull every backend driver.
+fn render_dialect_rume_dependency(rume_dependency: &str, dialect: NewProjectDialect) -> String {
+    let feature = match dialect {
+        NewProjectDialect::Sqlite => return rume_dependency.to_string(),
+        NewProjectDialect::Postgres => "postgres",
+        NewProjectDialect::Mysql => "mysql",
+    };
+    if let Some(prefix) = rume_dependency.strip_suffix(" }") {
+        format!("{prefix}, default-features = false, features = [\"{feature}\"] }}")
+    } else if let Some(ver) = rume_dependency
+        .strip_prefix("rume = \"")
+        .and_then(|s| s.strip_suffix('"'))
+    {
+        format!(
+            "rume = {{ version = \"{ver}\", default-features = false, features = [\"{feature}\"] }}"
+        )
+    } else {
+        rume_dependency.to_string()
+    }
+}
+
 fn render(template: &str, context: &TemplateContext<'_>) -> String {
     let crate_name = context.name.replace('-', "_");
+    // The dev dependency keeps default features (the smoke test uses the
+    // SQLite fixture) and only adds `testing`.
     let rume_dev_dependency = render_dev_rume_dependency(context.rume_dependency);
+    let rume_dependency = render_dialect_rume_dependency(context.rume_dependency, context.dialect);
     // Why: Keep `sql/items/*.sql` un-dialected (`dialect: None`) while substituting `?` vs
     // `$1`/`$2`/`$3` placeholders per `--dialect` so `sql_assets!` preserves flat
     // `queries::items::*` bindings and `tests/smoke.rs`'s `SqliteTestFixture` continues to pass
@@ -282,7 +308,7 @@ fn render(template: &str, context: &TemplateContext<'_>) -> String {
     template
         .replace("{{name}}", context.name)
         .replace("{{crate_name}}", &crate_name)
-        .replace("{{rume_dependency}}", context.rume_dependency)
+        .replace("{{rume_dependency}}", &rume_dependency)
         .replace("{{rume_dev_dependency}}", &rume_dev_dependency)
         .replace("{{dialect}}", dialect_name)
         .replace("{{p1}}", &p1)

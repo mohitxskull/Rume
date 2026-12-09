@@ -11,3 +11,4 @@ tokio = { version = "1.54.1", features = ["full"] }
 
 [dev-dependencies]
 {{rume_dev_dependency}}
+serde_json = "1.0"

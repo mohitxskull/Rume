@@ -306,8 +306,9 @@ pub enum Commands {
         #[arg(long, default_value = "127.0.0.1:9400")]
         ui_addr: std::net::SocketAddr,
         /// Address of the running application HTTP server for the dashboard.
-        #[arg(long, default_value = "127.0.0.1:3000")]
-        app_addr: std::net::SocketAddr,
+        /// Defaults to `HOST`/`PORT` from `.env`, else `127.0.0.1:3333`.
+        #[arg(long)]
+        app_addr: Option<std::net::SocketAddr>,
     },
 }
 

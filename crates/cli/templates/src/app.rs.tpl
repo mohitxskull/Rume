@@ -11,7 +11,7 @@ pub fn build_router(
     ctx: AppContext<Env, Config, AppState>,
 ) -> rume::routing::Router<AppContext<Env, Config, AppState>> {
     let router = routes::router(ctx.clone());
-    health_routes::<Env, Config, AppState>().merge(router)
+    health_routes::<AppContext<Env, Config, AppState>>().merge(router)
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,11 +29,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let router = build_router(ctx.clone());
 
-    let run_result = Rume::builder(ctx)
-        .router(router)
-        .bind((env.host, env.port))
-        .run()
-        .await;
+    let mut builder = Rume::builder(ctx).router(router).bind((env.host, env.port));
+    // `rume dev` exports RUME_DEV_TOKEN; without it the dev surface stays inert
+    // and is never mounted in production.
+    if let Some(dev) = rume::app::DevConfig::from_env() {
+        builder = builder.dev(dev);
+    }
+
+    let run_result = builder.run().await;
 
     shutdown_global_observability_async().await;
     run_result?;
