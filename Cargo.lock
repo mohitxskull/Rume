@@ -6198,6 +6198,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "url",
  "uuid",
 ]
 

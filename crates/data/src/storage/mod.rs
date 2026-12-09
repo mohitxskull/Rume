@@ -5,10 +5,12 @@ use std::ops::Deref;
 use std::pin::Pin;
 
 pub mod local;
+pub mod memory;
 #[cfg(feature = "s3")]
 pub mod s3;
 
 pub use local::LocalFsObjectStore;
+pub use memory::InMemoryObjectStore;
 #[cfg(feature = "s3")]
 pub use s3::{S3Config, S3ObjectStore};
 

@@ -95,71 +95,109 @@ impl WebhookEndpoint {
     }
 }
 
+/// One request captured by [`TestWebhookTransport`].
+#[derive(Debug, Clone)]
+pub struct RecordedWebhookRequest {
+    /// Destination URL.
+    pub url: String,
+    /// `X-Rume-Signature` header value.
+    pub signature: String,
+    /// Event type.
+    pub event_type: String,
+    /// Delivery identifier.
+    pub delivery_id: String,
+    /// Raw request body.
+    pub body: Vec<u8>,
+}
+
+/// In-memory [`WebhookTransport`] test double recording requests.
+#[derive(Debug, Default)]
+pub struct TestWebhookTransport {
+    responses: std::sync::Mutex<Vec<Result<WebhookHttpResponse, WebhookError>>>,
+    requests: std::sync::Mutex<Vec<RecordedWebhookRequest>>,
+}
+
+impl TestWebhookTransport {
+    /// Creates a transport returning `responses` in order.
+    pub fn new(responses: Vec<Result<WebhookHttpResponse, WebhookError>>) -> Self {
+        Self {
+            responses: std::sync::Mutex::new(responses),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Creates a transport returning a single `status` response.
+    pub fn with_status(status: u16) -> Self {
+        Self::new(vec![Ok(WebhookHttpResponse { status, body: None })])
+    }
+
+    /// Returns every recorded request.
+    pub fn requests(&self) -> Vec<RecordedWebhookRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Asserts the `index`-th request carries a valid HMAC for `secret`.
+    pub fn assert_signed_with(
+        &self,
+        index: usize,
+        secret: &SecretString,
+    ) -> RecordedWebhookRequest {
+        let request = self
+            .requests()
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| panic!("no webhook request recorded at index {index}"));
+        let timestamp = request
+            .signature
+            .split(',')
+            .find_map(|part| part.strip_prefix("t="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("malformed signature header: {}", request.signature));
+        let expected = sign_webhook_payload(secret, timestamp, &request.body);
+        assert_eq!(
+            request.signature, expected,
+            "webhook signature mismatch for request {index}"
+        );
+        request
+    }
+}
+
+impl WebhookTransport for TestWebhookTransport {
+    fn send<'a>(
+        &'a self,
+        url: &'a str,
+        signature_header: &'a str,
+        event_type: &'a str,
+        delivery_id: &'a str,
+        body: Vec<u8>,
+    ) -> crate::outbox::repository::BoxFuture<'a, Result<WebhookHttpResponse, WebhookError>> {
+        let request = RecordedWebhookRequest {
+            url: url.to_owned(),
+            signature: signature_header.to_owned(),
+            event_type: event_type.to_owned(),
+            delivery_id: delivery_id.to_owned(),
+            body,
+        };
+        self.requests.lock().unwrap().push(request);
+        let next = self.responses.lock().unwrap().remove(0);
+        Box::pin(async move { next })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use secrecy::SecretString;
 
     use super::*;
     use crate::jobs::RetryPolicy;
-    use crate::outbox::repository::BoxFuture;
-
-    #[derive(Debug, Clone)]
-    struct RecordedRequest {
-        url: String,
-        signature: String,
-        event_type: String,
-        delivery_id: String,
-        body: Vec<u8>,
-    }
-
-    #[derive(Debug)]
-    struct MockTransport {
-        responses: Mutex<Vec<Result<WebhookHttpResponse, WebhookError>>>,
-        requests: Mutex<Vec<RecordedRequest>>,
-    }
-
-    impl MockTransport {
-        fn new(responses: Vec<Result<WebhookHttpResponse, WebhookError>>) -> Self {
-            Self {
-                responses: Mutex::new(responses),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl WebhookTransport for MockTransport {
-        fn send<'a>(
-            &'a self,
-            url: &'a str,
-            signature_header: &'a str,
-            event_type: &'a str,
-            delivery_id: &'a str,
-            body: Vec<u8>,
-        ) -> BoxFuture<'a, Result<WebhookHttpResponse, WebhookError>> {
-            let req = RecordedRequest {
-                url: url.to_string(),
-                signature: signature_header.to_string(),
-                event_type: event_type.to_string(),
-                delivery_id: delivery_id.to_string(),
-                body,
-            };
-            self.requests.lock().unwrap().push(req);
-            let next = self.responses.lock().unwrap().remove(0);
-            Box::pin(async move { next })
-        }
-    }
 
     #[tokio::test]
     async fn outbound_webhook_dispatcher_signs_and_logs_delivery_with_backoff() {
         let store = Arc::new(InMemoryWebhookDeliveryStore::new());
-        let transport = Arc::new(MockTransport::new(vec![
+        let transport = Arc::new(TestWebhookTransport::new(vec![
             Ok(WebhookHttpResponse {
                 status: 503,
                 body: Some("unavailable".into()),
@@ -178,12 +216,9 @@ mod tests {
                     .with_max_backoff(Duration::from_millis(50)),
             );
 
-        let endpoint = WebhookEndpoint::new(
-            "ep-1",
-            "https://example.test/webhook",
-            SecretString::from("whsec_test_secret".to_string()),
-        )
-        .with_events(["order.paid"]);
+        let secret = SecretString::from("whsec_test_secret".to_string());
+        let endpoint = WebhookEndpoint::new("ep-1", "https://example.test/webhook", secret.clone())
+            .with_events(["order.paid"]);
         dispatcher.register_endpoint(endpoint);
 
         let records = dispatcher
@@ -224,15 +259,13 @@ mod tests {
         assert!(after_second.next_attempt_at.is_none());
         assert_eq!(after_second.last_response.as_deref(), Some("HTTP 200"));
 
-        let reqs = transport.requests();
-        assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[0].url, "https://example.test/webhook");
-        assert_eq!(reqs[0].event_type, "order.paid");
-        assert_eq!(reqs[0].delivery_id, delivery_id);
-        assert!(reqs[0].signature.starts_with("t="));
-        assert!(reqs[0].signature.contains(",v1="));
-        assert_eq!(reqs[0].signature.split(",v1=").nth(1).unwrap().len(), 64);
-        assert!(!reqs[0].body.is_empty());
+        assert_eq!(transport.requests().len(), 2);
+        let first = transport.assert_signed_with(0, &secret);
+        assert_eq!(first.url, "https://example.test/webhook");
+        assert_eq!(first.event_type, "order.paid");
+        assert_eq!(first.delivery_id, delivery_id);
+        assert!(!first.body.is_empty());
+        transport.assert_signed_with(1, &secret);
     }
 
     #[cfg(feature = "sqlite")]
