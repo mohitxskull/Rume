@@ -82,6 +82,12 @@ const MYSQL_WORKFLOW_ENTRIES_SELECT: &str =
     include_str!("../sql/mysql/workflow_entries_select.sql");
 const SQLITE_WORKFLOW_ENTRIES_SELECT: &str =
     include_str!("../sql/sqlite/workflow_entries_select.sql");
+const PG_WORKFLOW_ENTRIES_DELETE: &str =
+    include_str!("../sql/postgres/workflow_entries_delete.sql");
+const MYSQL_WORKFLOW_ENTRIES_DELETE: &str =
+    include_str!("../sql/mysql/workflow_entries_delete.sql");
+const SQLITE_WORKFLOW_ENTRIES_DELETE: &str =
+    include_str!("../sql/sqlite/workflow_entries_delete.sql");
 const PG_WORKFLOW_TENANT_SCHEMA: &str =
     include_str!("../sql/postgres/workflow_runs_tenant_schema.sql");
 const MYSQL_WORKFLOW_TENANT_SCHEMA: &str =
@@ -112,6 +118,8 @@ const PG_WORKFLOW_RETRY: &str = include_str!("../sql/postgres/workflow_runs_retr
 const WORKFLOW_RETRY: &str = include_str!("../sql/common/workflow_runs_retry.sql");
 const PG_WORKFLOW_PRUNE: &str = include_str!("../sql/postgres/workflow_runs_prune.sql");
 const WORKFLOW_PRUNE: &str = include_str!("../sql/common/workflow_runs_prune.sql");
+const WORKFLOW_PRUNE_IDS: &str = include_str!("../sql/common/workflow_runs_prunable_ids.sql");
+const PG_WORKFLOW_PRUNE_IDS: &str = include_str!("../sql/postgres/workflow_runs_prunable_ids.sql");
 const PG_WORKFLOW_CLAIM_LEASE_UPDATE: &str =
     include_str!("../sql/postgres/workflow_runs_claim_lease_update.sql");
 const WORKFLOW_CLAIM_LEASE_UPDATE: &str =
@@ -398,6 +406,14 @@ fn retry_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     with_tenant_clause(dialect, base, 4, tenant)
 }
 
+fn prunable_ids_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_PRUNE_IDS,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE_IDS,
+    };
+    with_tenant_clause(dialect, base, 2, tenant)
+}
+
 fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
     let base = match dialect {
         SqlDialect::Postgres => PG_WORKFLOW_PRUNE,
@@ -508,6 +524,14 @@ fn entries_select_sql(dialect: SqlDialect) -> &'static str {
         SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_SELECT,
         SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_SELECT,
         SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_SELECT,
+    }
+}
+
+fn entries_delete_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_DELETE,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_DELETE,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_DELETE,
     }
 }
 
@@ -1061,7 +1085,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             )
             .await
             .map_err(persistence_error)?;
-        merge_journal_rows(journal_rows, &mut record)?;
+        merge_journal_rows(journal_rows, &mut record.entries)?;
         Ok(Some(record))
     }
 
@@ -1179,7 +1203,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
                 return Err(persistence_error(err));
             }
         };
-        if let Err(err) = merge_journal_rows(journal_rows, &mut record) {
+        if let Err(err) = merge_journal_rows(journal_rows, &mut record.entries) {
             let _ = tx.rollback().await;
             return Err(err);
         }
@@ -1372,7 +1396,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
                 )
                 .await
                 .map_err(persistence_error)?;
-            merge_journal_rows(journal_rows, record)?;
+            merge_journal_rows(journal_rows, &mut record.entries)?;
         }
         Ok(records)
     }
@@ -1445,6 +1469,23 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
                 )));
             }
         };
+        let journal_rows = match tx
+            .fetch_all(
+                entries_select_sql(dialect),
+                &[DbValue::Text(id.as_str().to_string())],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if let Err(err) = merge_journal_rows(journal_rows, &mut entries) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
         crate::store::strip_failed_tail(&mut entries);
         let entries = match serde_json::to_string(&entries) {
             Ok(entries) => entries,
@@ -1479,6 +1520,19 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             return Ok(false);
         }
 
+        // Why: the retained entries are now in the run's entries column; leaving
+        // the journal rows would replay the failed step on the next read.
+        if let Err(err) = tx
+            .execute_params(
+                entries_delete_sql(dialect),
+                &[DbValue::Text(id.as_str().to_string())],
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(persistence_error(err));
+        }
+
         tx.commit().await.map_err(persistence_error)?;
         Ok(true)
     }
@@ -1492,10 +1546,30 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
         }
-        self.backend
-            .execute_params(&prune_sql(self.backend.dialect(), tenant), &params)
+        let dialect = self.backend.dialect();
+        let ids = self
+            .backend
+            .fetch_all(&prunable_ids_sql(dialect, tenant), &params)
             .await
-            .map_err(persistence_error)
+            .map_err(persistence_error)?;
+        let pruned = self
+            .backend
+            .execute_params(&prune_sql(dialect, tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        // Why: the journal has no FK cascade, so delete it for the runs that were
+        // actually pruned. Doing it after the prune keeps an orphan (safe) rather
+        // than losing a live run's journal (unsafe).
+        if pruned > 0 {
+            for row in ids {
+                let id = row.get_by_index::<String>(0).map_err(persistence_error)?;
+                self.backend
+                    .execute_params(&entries_delete_sql(dialect), &[DbValue::Text(id)])
+                    .await
+                    .map_err(persistence_error)?;
+            }
+        }
+        Ok(pruned)
     }
 
     async fn overdue_scoped(
@@ -1525,7 +1599,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
                 )
                 .await
                 .map_err(persistence_error)?;
-            merge_journal_rows(journal_rows, record)?;
+            merge_journal_rows(journal_rows, &mut record.entries)?;
         }
         Ok(records)
     }
@@ -1536,12 +1610,12 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
 /// Why: steps are journaled to `rume_workflow_entries` instead of the run's
 /// `entries` column, so every read path (claim, load, list, overdue) must merge
 /// them in recorded order or completed steps would re-execute.
-fn merge_journal_rows(rows: Vec<DbRow>, record: &mut RunRecord) -> Result<(), StoreError> {
+fn merge_journal_rows(rows: Vec<DbRow>, entries: &mut Vec<Entry>) -> Result<(), StoreError> {
     for row in rows {
         let payload = row.get_by_index::<String>(0).map_err(persistence_error)?;
         let entry = serde_json::from_str::<Entry>(&payload)
             .map_err(|err| StoreError::Backend(format!("corrupt workflow journal entry: {err}")))?;
-        record.entries.push(entry);
+        entries.push(entry);
     }
     Ok(())
 }
@@ -2317,6 +2391,122 @@ mod tests {
             .append_entry_scoped(&id, None, &token, Entry::completed_step("c", vec![3]))
             .await
             .expect_err("expired lease must be rejected");
+    }
+
+    #[tokio::test]
+    async fn sqlite_prune_removes_the_normalized_journal() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("prune-run");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: Vec::new(),
+                created_at: at(1_000),
+            })
+            .await
+            .expect("create");
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), at(1_001))
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("lease token");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("a", vec![1]))
+            .await
+            .expect("append");
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'completed', updated_at = ? WHERE id = ?",
+                &[DbValue::from(1_500_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("complete");
+
+        let pruned = store.prune(at(10_000)).await.expect("prune");
+        assert_eq!(pruned, 1);
+        let journal_rows = store
+            .backend
+            .fetch_all(
+                "SELECT seq FROM rume_workflow_entries WHERE run_id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("read journal");
+        assert!(
+            journal_rows.is_empty(),
+            "pruning a run must delete its journal rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_retry_clears_the_normalized_journal() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("retry-run");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: Vec::new(),
+                created_at: at(1_000),
+            })
+            .await
+            .expect("create");
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), at(1_001))
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("lease token");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("a", vec![1]))
+            .await
+            .expect("append a");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::failed_step("b", "boom"))
+            .await
+            .expect("append b");
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'failed', error = 'boom' WHERE id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("mark failed");
+
+        assert!(store.retry(&id).await.expect("retry"));
+
+        let loaded = store.load(&id).await.expect("load").expect("exists");
+        assert_eq!(
+            loaded.entries.iter().map(Entry::key).collect::<Vec<_>>(),
+            vec!["step:a"],
+            "the failed tail must not come back from the journal"
+        );
+        let journal_rows = store
+            .backend
+            .fetch_all(
+                "SELECT seq FROM rume_workflow_entries WHERE run_id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("read journal");
+        assert!(
+            journal_rows.is_empty(),
+            "retry rewrites the entries column and clears the journal"
+        );
     }
 
     #[tokio::test]
