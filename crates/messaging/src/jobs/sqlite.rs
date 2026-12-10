@@ -31,6 +31,13 @@ impl SqlJobQueue<SqliteBackend> {
         Self::from_migrated(SqliteBackend::from_pool(pool)).await
     }
 
+    /// Runs the jobs migrations and creates a queue over an existing SQLite backend.
+    pub async fn migrate_and_connect(
+        backend: &SqliteBackend,
+    ) -> Result<Self, super::error::JobError> {
+        Self::from_migrated(backend.clone()).await
+    }
+
     /// Returns a reference to the underlying SQLite connection pool.
     pub fn pool(&self) -> &SqlitePool {
         self.backend().pool()
