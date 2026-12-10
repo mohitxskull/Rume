@@ -356,8 +356,7 @@ impl StateMachineTest for JobQueueStateMachine {
 
 async fn setup_queue() -> SqliteJobQueue {
     let backend = SqliteBackend::in_memory().await.expect("in-memory sqlite");
-    let pool = backend.pool().clone();
-    let queue = SqliteJobQueue::connect_and_migrate(pool)
+    let queue = SqliteJobQueue::migrate_and_connect(&backend)
         .await
         .expect("jobs migrations");
     // A lease far longer than the test run keeps claims from expiring.
