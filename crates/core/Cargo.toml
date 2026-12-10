@@ -146,6 +146,12 @@ graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
 ui = ["views", "dep:rume-ui"]
 workflow = ["dep:rume-workflow"]
+# Capability bundles: pure unions with no behavior of their own.
+# `web` = typed model + HTML views; `auth` = the JWT/password/MFA stack;
+# `observability` = OTel SDK, metrics and the /metrics helper.
+web = ["model", "views"]
+auth = ["password", "jwt-rsa", "jwt-ecdsa", "mfa"]
+observability = ["otel"]
 # Everything except `testing` (which is test-only by design).
 full = [
     "model",

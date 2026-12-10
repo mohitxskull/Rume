@@ -81,6 +81,8 @@ Default features: `sqlite`, `password`, `jwt-rsa`, `jwt-ecdsa`, `mfa`, `realtime
 | `ui` | Accessible UI primitives (`rume-ui`, implies `views`) |
 | `workflow` | Durable, replayable workflows, tenant-scoped runs, and the Saga coordinator (`rume-workflow`) |
 
+Capability bundles are pure unions: `web` (`model` + `views`), `auth`
+(`password` + `jwt-rsa` + `jwt-ecdsa` + `mfa`), and `observability` (`otel`).
 Enable several at once with `full` (everything except `testing`). A minimal
 stateless app can opt out of all backends:
 
