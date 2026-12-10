@@ -231,6 +231,9 @@ where
         // Why: startup is LIFO, so modules must be up before services start;
         // shutdown then drains services before running module hooks.
         let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
+        // Keep the service handles for the early-shutdown signal: each service
+        // decides how to stop accepting work before the drain begins.
+        let shutdown_services = runtime_services.clone();
         for service in runtime_services {
             if role.includes(service.role()) {
                 supervisor = supervisor.add_shared(service);
@@ -317,8 +320,12 @@ where
             let _ = budget_tx.send(Some(budget));
             budget.pre_drain().await;
 
-            // Why: initiate_shutdown only broadcasts the shutdown signal so the HTTP/TLS
+            // Why: begin_shutdown only broadcasts the shutdown signal so the HTTP/TLS
             // accept loop exits immediately instead of blocking on connection drain.
+            for service in &shutdown_services {
+                service.begin_shutdown();
+            }
+            // TODO(T-030-02): remove once RealtimeHub is registered as a service.
             #[cfg(feature = "realtime")]
             if let Some(hub) = shutdown_realtime {
                 hub.initiate_shutdown();
