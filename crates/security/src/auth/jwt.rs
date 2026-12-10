@@ -1133,14 +1133,14 @@ pub fn hs256_jwk_for_tests(secret: &[u8], kid: &str) -> Jwk {
 }
 
 /// An ephemeral ES256 signing key with its JWK for tests.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(all(any(test, feature = "test-utils"), feature = "jwt-ecdsa"))]
 #[derive(Clone)]
 pub struct Es256TestKey {
     signing: p256::ecdsa::SigningKey,
     jwk: Jwk,
 }
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(all(any(test, feature = "test-utils"), feature = "jwt-ecdsa"))]
 impl Es256TestKey {
     /// Generates a random P-256 key with `kid`.
     pub fn generate(kid: &str) -> Self {

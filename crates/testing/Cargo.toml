@@ -18,7 +18,7 @@ rume-data.workspace = true
 rume-messaging = { workspace = true, features = ["mailer"] }
 rume-http.workspace = true
 rume-app.workspace = true
-rume-security = { workspace = true, features = ["test-utils"] }
+rume-security = { workspace = true, features = ["test-utils", "jwt-ecdsa"] }
 axum = { workspace = true, features = ["ws"] }
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util", "fs"] }

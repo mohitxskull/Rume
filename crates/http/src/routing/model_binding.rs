@@ -74,10 +74,13 @@ where
         if M::TENANT_COLUMN.is_some() {
             // Why: querying a tenant-owned row by key alone would serve another
             // tenant's data; require the tenant-scoped extractor instead.
-            return Err(AppError::internal(format!(
-                "ModelPath used with tenant-scoped model '{}': use TenantModelPath",
-                M::TABLE
-            )));
+            tracing::error!(
+                model = M::TABLE,
+                "ModelPath used with a tenant-scoped model; use TenantModelPath"
+            );
+            return Err(AppError::internal(
+                "model requires the tenant-scoped path extractor",
+            ));
         }
         let Path(key) = Path::<M::Key>::from_request_parts(parts, state)
             .await

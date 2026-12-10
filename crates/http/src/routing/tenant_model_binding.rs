@@ -62,10 +62,13 @@ where
         let Some(tenant_column) = M::TENANT_COLUMN else {
             // Why: a non-tenant model has no tenant predicate to apply; using
             // this extractor anyway would silently serve cross-tenant rows.
-            return Err(AppError::internal(format!(
-                "TenantModelPath used with non-tenant model '{}'",
-                M::TABLE
-            )));
+            tracing::error!(
+                model = M::TABLE,
+                "TenantModelPath used with a non-tenant model"
+            );
+            return Err(AppError::internal(
+                "tenant path extractor requires a tenant-scoped model",
+            ));
         };
         let _ = tenant_column;
 

@@ -35,9 +35,10 @@ impl PostgresTemplateFixture {
         let _guard = TEMPLATE_LOCK.lock().await;
         let exists = admin_pool
             .backend()
-            .query_scalar(&format!(
-                "SELECT 1 FROM pg_database WHERE datname = '{template}'"
-            ))
+            .query_scalar_params(
+                "SELECT 1 FROM pg_database WHERE datname = $1",
+                &[rume_data::persistence::DbValue::from(template.as_str())],
+            )
             .await?
             .is_some();
         if !exists {
@@ -96,7 +97,12 @@ impl PostgresTemplateFixture {
         if let Some(admin) = self.admin_pool.as_ref() {
             admin
                 .backend()
-                .execute(&terminate_sql(&self.database_name))
+                .execute_params(
+                    TERMINATE_SQL,
+                    &[rume_data::persistence::DbValue::from(
+                        self.database_name.as_str(),
+                    )],
+                )
                 .await?;
             admin
                 .backend()
@@ -143,26 +149,28 @@ impl Drop for PostgresTemplateFixture {
 }
 
 #[cfg(feature = "postgres")]
-fn terminate_sql(database: &str) -> String {
-    format!(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE datname = '{database}' AND pid <> pg_backend_pid()"
-    )
-}
+const TERMINATE_SQL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+     WHERE datname = $1 AND pid <> pg_backend_pid()";
 
 #[cfg(feature = "postgres")]
 fn drop_database_sync(
     admin: DatabasePool<rume_data::persistence::PostgresBackend>,
     database: &str,
 ) {
-    let terminate = terminate_sql(database);
     let drop_sql = format!("DROP DATABASE IF EXISTS \"{database}\"");
+    let terminate_param = database.to_string();
     let timeout = std::time::Duration::from_secs(5);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| {
                 let _ = handle.block_on(tokio::time::timeout(timeout, async {
-                    let _ = admin.backend().query_scalar(&terminate).await;
+                    let params = [rume_data::persistence::DbValue::from(
+                        terminate_param.as_str(),
+                    )];
+                    let _ = admin
+                        .backend()
+                        .query_scalar_params(TERMINATE_SQL, &params)
+                        .await;
                     let _ = admin.backend().execute(&drop_sql).await;
                 }));
             });
@@ -182,7 +190,10 @@ fn drop_database_sync(
                             if let Ok(backend) =
                                 rume_data::persistence::PostgresBackend::connect(&config).await
                             {
-                                let _ = backend.query_scalar(&terminate).await;
+                                let params = [rume_data::persistence::DbValue::from(
+                                    terminate_param.as_str(),
+                                )];
+                                let _ = backend.query_scalar_params(TERMINATE_SQL, &params).await;
                                 let _ = backend.execute(&drop_sql).await;
                                 backend.close().await;
                             }
