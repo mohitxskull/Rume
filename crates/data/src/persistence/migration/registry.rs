@@ -59,6 +59,13 @@ impl MigrationRegistry {
         Ok(())
     }
 
+    /// Registered migration IDs in registration order.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.migrations
+            .iter()
+            .map(|migration| migration.id.as_str())
+    }
+
     /// Number of registered migrations.
     pub fn len(&self) -> usize {
         self.migrations.len()

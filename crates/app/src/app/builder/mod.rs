@@ -502,7 +502,7 @@ where
 {
     packages: Vec<PackageEntry>,
     package_boots: Vec<(String, &'static str, PackageBoot)>,
-    package_migrations: Migrator,
+    package_migrations: rume_data::persistence::migration::MigrationRegistry,
     #[cfg(feature = "static-embed")]
     package_assets: Vec<PackageAssetMount<E, C, S>>,
     config_defaults: Vec<PackageConfigDefault>,
@@ -605,7 +605,7 @@ where
             package_state: PackageState {
                 packages: Vec::new(),
                 package_boots: Vec::new(),
-                package_migrations: Migrator::new(),
+                package_migrations: rume_data::persistence::migration::MigrationRegistry::new(),
                 #[cfg(feature = "static-embed")]
                 package_assets: Vec::new(),
                 config_defaults: Vec::new(),
@@ -803,19 +803,17 @@ where
 
     /// Migration identifiers already contributed by installed packages.
     pub(crate) fn package_migration_ids(&self) -> impl Iterator<Item = &str> + '_ {
-        self.package_state
-            .package_migrations
-            .migrations()
-            .iter()
-            .map(|migration| migration.id.as_str())
+        self.package_state.package_migrations.ids()
     }
 
     /// Appends package migrations, preserving their declaration order.
-    pub(crate) fn extend_package_migrations(&mut self, migrations: Migrator) {
-        for migration in migrations.migrations() {
-            let current = std::mem::take(&mut self.package_state.package_migrations);
-            self.package_state.package_migrations = current.add_migration(migration.clone());
-        }
+    pub(crate) fn extend_package_migrations(
+        &mut self,
+        migrations: Migrator,
+    ) -> Result<(), rume_data::persistence::migration::DuplicateMigrationId> {
+        self.package_state
+            .package_migrations
+            .extend(migrations.migrations().iter().cloned())
     }
 
     /// Returns the migrations contributed by installed packages in installation order.
@@ -823,7 +821,10 @@ where
     /// Rume does not run migrations itself: the application merges this
     /// [`Migrator`] with its own and decides when to call `run_pending`.
     pub fn package_migrations(&self) -> Migrator {
-        self.package_state.package_migrations.clone()
+        self.package_state
+            .package_migrations
+            .clone()
+            .into_migrator()
     }
 
     /// Package that already owns `namespace`, if any.
