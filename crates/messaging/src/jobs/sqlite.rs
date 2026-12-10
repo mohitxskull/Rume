@@ -103,7 +103,7 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("connect in-memory sqlite");
-        SqliteJobQueue::connect_and_migrate(pool)
+        SqliteJobQueue::migrate_and_connect(&SqliteBackend::from_pool(pool))
             .await
             .expect("init_schema")
     }
@@ -392,7 +392,9 @@ mod tests {
         let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .unwrap();
-        let queue = SqliteJobQueue::connect_and_migrate(pool).await.unwrap();
+        let queue = SqliteJobQueue::migrate_and_connect(&SqliteBackend::from_pool(pool))
+            .await
+            .unwrap();
 
         queue.enqueue(ShortLeaseJob).await.unwrap();
         let claimed = queue.dequeue_for("worker-1").await.unwrap().unwrap();
