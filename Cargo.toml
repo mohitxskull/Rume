@@ -138,7 +138,7 @@ garde = { version = "0.23.0", features = ["derive", "email", "url"] }
 # Constant-time comparison for security-sensitive equality checks (RC-14).
 subtle = "2.6.1"
 # Non-poisoning synchronous RwLock/Mutex for hot-path resilience, routing, and health registries.
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Milestone D: cron scheduling, DNS SRV discovery, and external message brokers.
 croner = "5.0.1"
