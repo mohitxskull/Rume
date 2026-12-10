@@ -109,6 +109,12 @@ where
 
             let mut req = Request::from_parts(parts, body);
             if let Some(user) = identified_user {
+                let mut identity = req
+                    .extensions_mut()
+                    .remove::<rume_foundation::identity::RequestIdentity>()
+                    .unwrap_or_default();
+                identity.set_user(rume_foundation::identity::UserId::new(user.id.as_str()).ok());
+                req.extensions_mut().insert(identity);
                 req.extensions_mut().insert(user);
             }
 

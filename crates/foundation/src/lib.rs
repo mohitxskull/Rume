@@ -8,6 +8,7 @@ pub mod env;
 pub mod error;
 pub mod health;
 pub mod id;
+pub mod identity;
 pub mod paths;
 pub mod runtime;
 pub mod sql;
@@ -22,6 +23,7 @@ pub use error::{AppError, ValidationErrorDetail};
 pub use health::{
     HealthCheck, HealthCheckObserver, HealthCheckResult, HealthChecks, HealthReport, HealthStatus,
 };
+pub use identity::{IdentityError, RequestIdentity, TenantId, UserId};
 pub use paths::ProjectPaths;
 pub use sql::{ParseSqlDialectError, SqlDialect};
 pub use state::{

@@ -479,6 +479,18 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
     assert_eq!(put_hits.load(Ordering::SeqCst), 1);
 }
 
+/// Adds both the legacy tenant extension (read by the handler) and the
+/// transport-agnostic identity (read by the cache key).
+fn with_tenant(req: &mut Request<Body>, id: &str) {
+    req.extensions_mut()
+        .insert(rume_security::tenant::Tenant::new(id, id));
+    let mut identity = rume_foundation::identity::RequestIdentity::new();
+    identity.set_tenant(Some(
+        rume_foundation::identity::TenantId::new(id).expect("valid tenant id"),
+    ));
+    req.extensions_mut().insert(identity);
+}
+
 #[cfg(feature = "tenancy")]
 #[tokio::test]
 async fn tenant_isolation_and_multi_value_headers_are_preserved() {
@@ -518,9 +530,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_a
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-a", "a"));
+    with_tenant(&mut req_a, "tenant-a");
     let res_a = app.clone().oneshot(req_a).await.unwrap();
     assert_eq!(
         to_bytes(res_a.into_body(), usize::MAX).await.unwrap(),
@@ -532,9 +542,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_b
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-b", "b"));
+    with_tenant(&mut req_b, "tenant-b");
     let res_b = app.clone().oneshot(req_b).await.unwrap();
     assert_eq!(
         to_bytes(res_b.into_body(), usize::MAX).await.unwrap(),
@@ -547,9 +555,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_a2
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-a", "a"));
+    with_tenant(&mut req_a2, "tenant-a");
     let res_a2 = app.oneshot(req_a2).await.unwrap();
     let multi: Vec<&str> = res_a2
         .headers()

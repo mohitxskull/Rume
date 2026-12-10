@@ -85,6 +85,14 @@ where
             match resolver.resolve(&parts).await {
                 Ok(Some(tenant)) => {
                     let mut req = Request::from_parts(parts, body);
+                    let mut identity = req
+                        .extensions_mut()
+                        .remove::<rume_foundation::identity::RequestIdentity>()
+                        .unwrap_or_default();
+                    identity.set_tenant(
+                        rume_foundation::identity::TenantId::new(tenant.id.as_str()).ok(),
+                    );
+                    req.extensions_mut().insert(identity);
                     req.extensions_mut().insert(tenant);
                     inner.call(req).await
                 }
