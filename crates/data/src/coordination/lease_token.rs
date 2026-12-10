@@ -12,6 +12,13 @@ use zeroize::Zeroizing;
 /// silent stale-completion bug.
 ///
 /// Stores mint a token when they claim a row; `Debug` never prints it.
+///
+/// A bare string cannot stand in for a token:
+///
+/// ```compile_fail
+/// fn requires_token(_: &rume_data::coordination::LeaseToken) {}
+/// requires_token("raw-lease-token");
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct LeaseToken(Zeroizing<String>);
 
