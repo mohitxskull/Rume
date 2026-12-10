@@ -99,6 +99,9 @@ mod tests {
             "//evil.com",
             "/\\evil.com",
             "\\evil.com",
+            "\\/evil.example",
+            "\\\\evil.example",
+            "http:\\evil.example",
             "",
         ] {
             assert!(

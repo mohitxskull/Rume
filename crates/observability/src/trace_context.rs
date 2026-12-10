@@ -331,10 +331,15 @@ impl TraceContext {
         // `trace-flags` to lowercase hexadecimal `[0-9a-f]` only.
         let is_lower_hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
         let parts: Vec<&str> = s.split('-').collect();
-        if parts.len() != 4 {
+        // Why: W3C TraceContext §3.2.1 allows future versions with extra fields.
+        // Version `00` is fixed at four fields and `ff` is invalid.
+        if parts.len() < 4 {
             return false;
         }
-        if parts[0] != "00" {
+        if parts[0].len() != 2 || !parts[0].chars().all(is_lower_hex) || parts[0] == "ff" {
+            return false;
+        }
+        if parts[0] == "00" && parts.len() != 4 {
             return false;
         }
         if parts[1].len() != 32
@@ -457,6 +462,21 @@ mod tests {
             TraceContext::parse_serialized(single_line).expect("must parse single line");
         assert_eq!(parsed_single.traceparent, single_line);
         assert_eq!(parsed_single.tracestate, None);
+    }
+
+    #[test]
+    fn traceparent_accepts_future_versions_and_pins_version_zero() {
+        let base = "4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        assert!(TraceContext::is_valid_traceparent(&format!("00-{base}")));
+        assert!(TraceContext::is_valid_traceparent(&format!("01-{base}")));
+        assert!(TraceContext::is_valid_traceparent(&format!(
+            "cc-{base}-extra-field"
+        )));
+        assert!(!TraceContext::is_valid_traceparent(&format!(
+            "00-{base}-extra-field"
+        )));
+        assert!(!TraceContext::is_valid_traceparent(&format!("ff-{base}")));
+        assert!(!TraceContext::is_valid_traceparent(&format!("0A-{base}")));
     }
 
     #[test]
