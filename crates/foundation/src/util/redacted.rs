@@ -71,16 +71,19 @@ mod tests {
 
     proptest! {
         #[test]
-        fn debug_never_contains_the_secret(value in "[^\\x00]{1,64}") {
-            let rendered = format!("{:?}", Redacted::new(value.clone()));
-            prop_assert!(!rendered.contains(&value));
-            prop_assert_eq!(rendered, "Redacted([REDACTED])");
+        fn debug_is_independent_of_the_secret(value in "[^\\x00]{1,64}") {
+            // Why: "does not contain the value" is false for short strings that
+            // occur inside the placeholder; the invariant is that the output
+            // never varies with the secret.
+            prop_assert_eq!(
+                format!("{:?}", Redacted::new(value)),
+                "Redacted([REDACTED])"
+            );
         }
 
         #[test]
-        fn display_never_contains_the_secret(value in "[^\\x00]{1,64}") {
-            let rendered = Redacted::new(value.clone()).to_string();
-            prop_assert!(!rendered.contains(&value));
+        fn display_is_independent_of_the_secret(value in "[^\\x00]{1,64}") {
+            prop_assert_eq!(Redacted::new(value).to_string(), "[REDACTED]");
         }
     }
 }
