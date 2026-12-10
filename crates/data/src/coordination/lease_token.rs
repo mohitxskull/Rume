@@ -56,9 +56,11 @@ mod tests {
 
     proptest! {
         #[test]
-        fn debug_never_contains_the_token(raw in "[!-~]{1,64}") {
-            let rendered = format!("{:?}", LeaseToken::mint(raw.clone()));
-            prop_assert!(!rendered.contains(&raw));
+        fn debug_is_independent_of_the_token(raw in "[!-~]{1,64}") {
+            // Why: asserting "does not contain raw" is false for short strings
+            // that occur inside the placeholder itself; the real invariant is
+            // that the output never varies with the secret.
+            prop_assert_eq!(format!("{:?}", LeaseToken::mint(raw)), "LeaseToken([REDACTED])");
         }
     }
 }
