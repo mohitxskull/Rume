@@ -75,7 +75,7 @@ impl DevConfig {
         self
     }
 
-    /// Builds a dev config from `RUME_DEV_TOKEN` / `RUME_DEV_PATH`.
+    /// Builds a dev config from `RUME_DEV_TOKEN` / `RUME_DASHBOARD_PATH`.
     ///
     /// `rume dev` sets `RUME_DEV_TOKEN` for its child processes, so the
     /// dashboard endpoints activate without app boilerplate. The router still
@@ -84,7 +84,8 @@ impl DevConfig {
         let token = std::env::var("RUME_DEV_TOKEN")
             .ok()
             .filter(|token| !token.is_empty())?;
-        let path = std::env::var("RUME_DEV_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
+        let path =
+            std::env::var("RUME_DASHBOARD_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
         Some(Self::at(path).token(token))
     }
 
