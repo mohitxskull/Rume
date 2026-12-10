@@ -255,7 +255,7 @@ required-features = ["testing", "test-capabilities"]
 [[test]]
 name = "dst"
 path = "tests/dst.rs"
-required-features = ["testing", "workflow"]
+required-features = ["testing", "workflow", "sqlite"]
 
 [[bench]]
 name = "hot_path"

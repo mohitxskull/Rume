@@ -18,7 +18,7 @@ pub struct UserId(String);
 pub enum IdentityError {
     /// The identifier was empty or whitespace-only.
     Empty,
-    /// The identifier exceeded [`MAX_ID_LEN`] bytes.
+    /// The identifier exceeded the maximum accepted length.
     TooLong {
         /// Actual byte length.
         len: usize,
