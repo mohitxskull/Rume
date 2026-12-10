@@ -37,6 +37,8 @@ lettre = { workspace = true, optional = true }
 minijinja = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The OTel context helpers are feature-gated in rume-observability.
+rume-observability = { workspace = true, features = ["otel"] }
 proptest.workspace = true
 proptest-state-machine = "0.9.0"
 tokio = { workspace = true, features = ["test-util"] }

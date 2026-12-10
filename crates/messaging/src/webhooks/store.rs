@@ -690,7 +690,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn complete_delivery(
         &self,
         record: WebhookDeliveryRecord,
-        _expected_lease: Option<DateTime<Utc>>,
+        expected_lease: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, Result<bool, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
@@ -719,6 +719,10 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 DbValue::Text(format_ts(dialect, record.updated_at)),
                 DbValue::Text(record.id),
                 lease_token_val,
+                match expected_lease {
+                    Some(dt) => DbValue::Text(format_ts(dialect, dt)),
+                    None => DbValue::Null,
+                },
             ];
             let affected = self
                 .backend
@@ -829,6 +833,16 @@ mod tests {
                 .expect("stale complete"),
             "the previous worker's token must not finalize the reclaimed delivery"
         );
+        // A worker holding the token but a different lease must not finalize.
+        let lease = fresh.next_attempt_at.expect("claimed lease");
+        assert!(
+            !store
+                .complete_delivery(fresh.clone(), Some(lease + chrono::Duration::seconds(1)))
+                .await
+                .expect("mismatched lease complete"),
+            "a stale lease timestamp must not finalize the delivery"
+        );
+
         fresh.status = WebhookDeliveryStatus::Delivered;
         fresh.next_attempt_at = None;
         assert!(

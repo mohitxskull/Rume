@@ -8,4 +8,5 @@ SET status = ?,
     updated_at = CAST(? AS DATETIME(6))
 WHERE id = ?
   AND lease_token = ?
-  AND status = 'in_flight';
+  AND status = 'in_flight'
+  AND next_attempt_at = COALESCE(CAST(? AS DATETIME(6)), next_attempt_at);

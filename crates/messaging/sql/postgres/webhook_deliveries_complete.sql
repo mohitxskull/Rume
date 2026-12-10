@@ -8,4 +8,5 @@ SET status = $1,
     updated_at = $5::text::timestamptz
 WHERE id = $6
   AND lease_token = $7
-  AND status = 'in_flight';
+  AND status = 'in_flight'
+  AND next_attempt_at = COALESCE($8::text::timestamptz, next_attempt_at);
