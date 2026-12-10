@@ -230,7 +230,17 @@ async-graphql.workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-required-features = ["testing"]
+# The integration suite exercises the whole facade; isolated backend legs
+# build it only when these are enabled (the all-features leg does).
+required-features = [
+    "testing",
+    "model",
+    "workflow",
+    "grpc",
+    "graphql",
+    "enterprise",
+    "scim",
+]
 
 [[test]]
 name = "containers"

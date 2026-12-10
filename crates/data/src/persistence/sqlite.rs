@@ -134,8 +134,7 @@ impl SqliteBackend {
     /// Creates a backend directly from an existing `SqlitePool`.
     ///
     /// Because the pool is already built, an `after_release` hook cannot be attached; the
-    /// backend instead resets `PRAGMA busy_timeout = 5000` on every connection it acquires
-    /// (see [`Self::acquire`]).
+    /// backend instead resets `PRAGMA busy_timeout = 5000` on every connection it acquires.
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self {
             pool,

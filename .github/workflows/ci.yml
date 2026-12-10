@@ -194,7 +194,9 @@ jobs:
       - name: Run ${{ matrix.name }}
         # `cargo test` treats a target with no tests as success; nextest defaults
         # to failing in that case, so keep the old behavior but surface a warning.
-        run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --all-targets --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
+        # Why not --all-targets: benches are gungraun harnesses that need the
+        # external gungraun-runner; the benchmark job covers them separately.
+        run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --lib --tests --bins --examples --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
 
   dst:
     name: dst (seeded simulation)
@@ -289,13 +291,6 @@ jobs:
           --health-retries 25
         ports:
           - 3306:3306
-      # Why no `-js` here: GitHub service containers cannot override the image
-      # command, and no test needs JetStream until JetStreamBroker lands (PR 5).
-      # docker-compose.test.yml runs NATS with `-js -m 8222` for that future.
-      nats:
-        image: nats:2.10-alpine
-        ports:
-          - 4222:4222
       rabbitmq:
         image: rabbitmq:3.13-alpine
         options: >-
@@ -324,13 +319,15 @@ jobs:
       # a nested `cargo build` inside every nextest process.
       - name: Build crash harness binary
         run: cargo build --locked -p rume-crash --bin rume-crash
-      # Why Compose for these four: GitHub service containers cannot bootstrap a
-      # Redis Cluster or run the one-shot MinIO bucket initializer. Only the
-      # named services start, so they do not collide with the `services:` above.
+      # Why Compose for these: GitHub service containers cannot enable JetStream,
+      # bootstrap a Redis Cluster or run the one-shot MinIO bucket initializer.
+      # Only the named services start, so they do not collide with `services:`.
       - name: Start extra container services
+        # JetStream is enabled in compose (a service container cannot override
+        # the image command), so NATS is started here rather than in services.
         run: >-
           docker compose -f docker-compose.test.yml up -d
-          s3 s3-init mailpit mariadb redis-cluster
+          nats s3 s3-init mailpit mariadb redis-cluster
       - name: Run container suites
         # nextest runs each test in its own process, so the `containers` profile
         # balances concurrency (test-threads = 4) and serializes MySQL migrations.
