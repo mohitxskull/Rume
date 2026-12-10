@@ -1,6 +1,6 @@
 //! Isolated database and transaction fixtures for test isolation.
 
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
+#[cfg(feature = "sqlite")]
 use rume_data::persistence::DatabaseConfig;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use rume_data::persistence::{DatabaseBackend, DatabasePool};

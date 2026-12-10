@@ -196,7 +196,7 @@ jobs:
         # to failing in that case, so keep the old behavior but surface a warning.
         # Why not --all-targets: benches are gungraun harnesses that need the
         # external gungraun-runner; the benchmark job covers them separately.
-        run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --lib --tests --bins --examples --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
+        run: cargo nextest run --locked ${{ matrix.args }} ${{ matrix.features }} --tests --bins --examples --profile ${{ matrix.profile || 'ci' }} --no-tests=warn
 
   dst:
     name: dst (seeded simulation)
