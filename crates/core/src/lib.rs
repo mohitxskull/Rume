@@ -55,6 +55,7 @@ pub use rume_enterprise::enterprise;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
 pub use rume_foundation::error;
+pub use rume_foundation::identity;
 #[cfg(feature = "testing")]
 pub use rume_foundation::time::TestClock;
 pub use rume_foundation::time::{Clock, SystemClock, now};

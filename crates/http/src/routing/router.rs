@@ -71,10 +71,7 @@ where
     /// the registry and the HTTP tree consistent instead of silently
     /// describing only one endpoint.
     pub fn record_route(&self, info: RouteInfo) {
-        self.registry
-            .write()
-            .try_register(info)
-            .unwrap_or_else(|conflict| panic!("{conflict}: endpoint mounted twice"));
+        self.registry.write().register(info);
     }
 
     /// Clear all registered route metadata from this router.

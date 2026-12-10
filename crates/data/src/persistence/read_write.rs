@@ -127,7 +127,10 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         replicas: Vec<DatabasePool<B>>,
         config: ReadWriteConfig,
     ) -> Self {
-        Self::with_clock(primary, replicas, config, Arc::new(SystemClock))
+        // Preserve the ambient clock contract (a scoped TestClock applies);
+        // with_clock is the explicit injection point.
+        let clock = rume_foundation::time::try_clock().unwrap_or_else(|| Arc::new(SystemClock));
+        Self::with_clock(primary, replicas, config, clock)
     }
 
     /// Creates a [`ReadWritePool`] driven by `clock`.

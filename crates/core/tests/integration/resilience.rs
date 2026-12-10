@@ -404,6 +404,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req1.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req1.extensions_mut().insert(identity);
     let res1 = app.request(req1).await;
     assert_eq!(res1.status(), StatusCode::OK);
 
@@ -416,6 +420,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req2.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req2.extensions_mut().insert(identity);
     let res2 = app.request(req2).await;
     assert_eq!(res2.status(), StatusCode::OK);
 
@@ -428,6 +436,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req3.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req3.extensions_mut().insert(identity);
     let res3 = app.request(req3).await;
     assert_eq!(res3.status(), StatusCode::TOO_MANY_REQUESTS);
 
@@ -442,6 +454,10 @@ async fn test_tenant_extension_rate_limiting() {
     req_t2
         .extensions_mut()
         .insert(AuthUser::new("user-2").with_tenant_id("tenant_456"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_456").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_456").ok());
+    req_t2.extensions_mut().insert(identity);
     let res_t2 = app.request(req_t2).await;
     assert_eq!(res_t2.status(), StatusCode::OK);
 }
