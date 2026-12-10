@@ -115,6 +115,26 @@ impl<T> OffsetPage<T> {
     }
 }
 
+/// Direction a cursor page is fetched in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorDirection {
+    /// Follow the query's declared order (the common case).
+    #[default]
+    Forward,
+    /// Walk back towards the start; the query must be ordered and filtered in reverse.
+    Backward,
+}
+
+impl CursorDirection {
+    /// Returns the opposite direction.
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Forward => Self::Backward,
+            Self::Backward => Self::Forward,
+        }
+    }
+}
+
 /// Bounded cursor pagination request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorPageRequest {
@@ -122,6 +142,12 @@ pub struct CursorPageRequest {
     pub cursor: Option<String>,
     /// Maximum number of items to return.
     pub limit: u64,
+    /// Direction of travel.
+    ///
+    /// For [`CursorDirection::Backward`] the caller must build the query with the
+    /// inverted comparison and reversed `ORDER BY`; [`crate::persistence::pagination`]
+    /// returns the items in their natural order after reversing the fetched rows.
+    pub direction: CursorDirection,
 }
 
 impl Default for CursorPageRequest {
@@ -129,6 +155,7 @@ impl Default for CursorPageRequest {
         Self {
             cursor: None,
             limit: DEFAULT_PER_PAGE,
+            direction: CursorDirection::Forward,
         }
     }
 }
@@ -139,12 +166,33 @@ impl CursorPageRequest {
         Self::new_with_max(cursor, limit, DEFAULT_MAX_PER_PAGE)
     }
 
+    /// Creates a backward [`CursorPageRequest`], clamping `1 <= limit <= DEFAULT_MAX_PER_PAGE`.
+    pub fn new_backward(cursor: Option<String>, limit: u64) -> Self {
+        Self::with_direction(
+            cursor,
+            limit,
+            DEFAULT_MAX_PER_PAGE,
+            CursorDirection::Backward,
+        )
+    }
+
     /// Creates a new [`CursorPageRequest`] with a custom `max_limit` upper bound.
     pub fn new_with_max(cursor: Option<String>, limit: u64, max_limit: u64) -> Self {
+        Self::with_direction(cursor, limit, max_limit, CursorDirection::Forward)
+    }
+
+    /// Creates a [`CursorPageRequest`] in `direction` with a custom `max_limit`.
+    pub fn with_direction(
+        cursor: Option<String>,
+        limit: u64,
+        max_limit: u64,
+        direction: CursorDirection,
+    ) -> Self {
         let max_bound = std::cmp::max(max_limit, 1);
         Self {
             cursor: cursor.filter(|c| !c.is_empty()),
             limit: limit.clamp(1, max_bound),
+            direction,
         }
     }
 }
@@ -160,6 +208,34 @@ pub struct CursorPage<T> {
     pub prev_cursor: Option<String>,
     /// Whether additional items exist beyond this page.
     pub has_next: bool,
+    /// Direction this page was fetched in.
+    pub direction: CursorDirection,
+}
+
+impl<T> CursorPage<T> {
+    /// Request for the next page in the same direction, if one exists.
+    pub fn next_request(&self, limit: u64) -> Option<CursorPageRequest> {
+        self.next_cursor.as_ref().map(|cursor| {
+            CursorPageRequest::with_direction(
+                Some(cursor.clone()),
+                limit,
+                DEFAULT_MAX_PER_PAGE,
+                self.direction,
+            )
+        })
+    }
+
+    /// Request for the page back towards the start, if a cursor was supplied.
+    pub fn prev_request(&self, limit: u64) -> Option<CursorPageRequest> {
+        self.prev_cursor.as_ref().map(|cursor| {
+            CursorPageRequest::with_direction(
+                Some(cursor.clone()),
+                limit,
+                DEFAULT_MAX_PER_PAGE,
+                self.direction.flipped(),
+            )
+        })
+    }
 }
 
 /// Encodes and decodes pagination cursors as URL-safe base64url JSON payloads,
@@ -329,17 +405,25 @@ impl DynamicSelect {
         if has_next {
             rows.truncate(req.limit as usize);
         }
+        // A backward query is ordered descending; return natural order to the caller.
+        if req.direction == CursorDirection::Backward {
+            rows.reverse();
+        }
 
+        // `next_cursor` continues in the requested direction; `prev_cursor` goes back.
+        let (next_boundary, prev_boundary) = match req.direction {
+            CursorDirection::Forward => (rows.last(), rows.first()),
+            CursorDirection::Backward => (rows.first(), rows.last()),
+        };
         let next_cursor = if has_next {
-            rows.last()
+            next_boundary
                 .map(|row| codec.encode(&cursor_of(row)))
                 .transpose()?
         } else {
             None
         };
-
         let prev_cursor = if req.cursor.is_some() {
-            rows.first()
+            prev_boundary
                 .map(|row| codec.encode(&cursor_of(row)))
                 .transpose()?
         } else {
@@ -351,6 +435,7 @@ impl DynamicSelect {
             next_cursor,
             prev_cursor,
             has_next,
+            direction: req.direction,
         })
     }
 }
@@ -509,6 +594,64 @@ mod tests {
         let next_tok = first_cursor_page.next_cursor.expect("next_cursor");
         let decoded: TestCursor = codec.decode(&next_tok).expect("decode next_cursor");
         assert_eq!(decoded.id, 3);
+
+        // Direction-aware round trip: page 1 -> next -> page 2 -> prev -> page 1.
+        let cursor_select = |cursor: Option<i64>, direction: CursorDirection| {
+            let mut query = Query::select();
+            query
+                .columns([Alias::new("id"), Alias::new("name")])
+                .from(Alias::new("items"));
+            match (cursor, direction) {
+                (Some(id), CursorDirection::Forward) => {
+                    query
+                        .and_where(Expr::col(Alias::new("id")).gt(id))
+                        .order_by(Alias::new("id"), Order::Asc);
+                }
+                (Some(id), CursorDirection::Backward) => {
+                    query
+                        .and_where(Expr::col(Alias::new("id")).lt(id))
+                        .order_by(Alias::new("id"), Order::Desc);
+                }
+                (None, _) => {
+                    query.order_by(Alias::new("id"), Order::Asc);
+                }
+            }
+            DynamicSelect::new(query)
+        };
+        let ids = |page: &CursorPage<ItemRow>| page.items.iter().map(|r| r.id).collect::<Vec<_>>();
+
+        let page1: CursorPage<ItemRow> = cursor_select(None, CursorDirection::Forward)
+            .paginate_cursor(
+                &pool,
+                &CursorPageRequest::new(None, 2),
+                &codec,
+                |r: &ItemRow| TestCursor { id: r.id },
+            )
+            .await
+            .expect("page 1");
+        assert_eq!(ids(&page1), vec![1, 2]);
+
+        let next = page1.next_request(2).expect("next request");
+        let next_from: TestCursor = codec
+            .decode(next.cursor.as_deref().unwrap())
+            .expect("decode");
+        let page2: CursorPage<ItemRow> = cursor_select(Some(next_from.id), next.direction)
+            .paginate_cursor(&pool, &next, &codec, |r: &ItemRow| TestCursor { id: r.id })
+            .await
+            .expect("page 2");
+        assert_eq!(ids(&page2), vec![3, 4]);
+
+        let prev = page2.prev_request(2).expect("prev request");
+        assert_eq!(prev.direction, CursorDirection::Backward);
+        let prev_from: TestCursor = codec
+            .decode(prev.cursor.as_deref().unwrap())
+            .expect("decode");
+        let back: CursorPage<ItemRow> = cursor_select(Some(prev_from.id), prev.direction)
+            .paginate_cursor(&pool, &prev, &codec, |r: &ItemRow| TestCursor { id: r.id })
+            .await
+            .expect("back");
+        assert_eq!(ids(&back), vec![1, 2], "prev must return the original page");
+        assert!(back.prev_request(2).is_some(), "can return towards page 2");
     }
 
     #[test]
