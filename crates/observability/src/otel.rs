@@ -475,6 +475,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn global_guard_can_be_taken_and_reports_shutdown() {
+        use opentelemetry_sdk::logs::SdkLoggerProvider;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::sync::atomic::AtomicBool;
+
+        // Why: the slot is process-global; serialize with the other global tests.
+        let _global_guard = test_global_otel_lock().blocking_lock();
+        let reader = Arc::new(ManualReader::builder().build());
+        *global_guard() = Some(ObservabilityGuard {
+            tracer_provider: SdkTracerProvider::builder().build(),
+            meter_provider: crate::metrics::configure_meter_provider_builder(
+                SdkMeterProvider::builder(),
+                Arc::clone(&reader),
+            )
+            .build(),
+            logger_provider: SdkLoggerProvider::builder().build(),
+            manual_reader: reader,
+            shut_down: AtomicBool::new(false),
+        });
+
+        let taken = take_global_observability_guard().expect("global guard is taken");
+        assert!(!taken.is_shut_down());
+        taken.shutdown();
+        assert!(taken.is_shut_down());
+        assert!(
+            take_global_observability_guard().is_none(),
+            "the guard is taken exactly once"
+        );
+    }
+
+    #[test]
     fn observability_try_init_tracing_is_idempotent_and_non_panicking() {
         // Why: installs the process-global `tracing` subscriber and global OTel propagator, which
         // cannot be uninstalled; serialize with the other tests that mutate or depend on them.
