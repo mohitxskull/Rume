@@ -1050,7 +1050,19 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             .await
             .map_err(persistence_error)?;
 
-        row.map(row_to_record).transpose()
+        let Some(mut record) = row.map(row_to_record).transpose()? else {
+            return Ok(None);
+        };
+        let journal_rows = self
+            .backend
+            .fetch_all(
+                entries_select_sql(self.backend.dialect()),
+                &[DbValue::Text(record.id.as_str().to_string())],
+            )
+            .await
+            .map_err(persistence_error)?;
+        merge_journal_rows(journal_rows, &mut record)?;
+        Ok(Some(record))
     }
 
     async fn claim_run_scoped(
@@ -1154,10 +1166,6 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             }
         };
 
-        // Why: per-step entries are journaled to `rume_workflow_entries`
-        // instead of the run's `entries` column, so replay after a crash must
-        // merge them back in recorded order or every completed step would
-        // re-execute.
         let journal_rows = match tx
             .fetch_all(
                 entries_select_sql(dialect),
@@ -1171,23 +1179,9 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
                 return Err(persistence_error(err));
             }
         };
-        for row in journal_rows {
-            let payload = match row.get_by_index::<String>(0) {
-                Ok(payload) => payload,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(persistence_error(err));
-                }
-            };
-            match serde_json::from_str::<Entry>(&payload) {
-                Ok(entry) => record.entries.push(entry),
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(StoreError::Backend(format!(
-                        "corrupt workflow journal entry: {err}"
-                    )));
-                }
-            }
+        if let Err(err) = merge_journal_rows(journal_rows, &mut record) {
+            let _ = tx.rollback().await;
+            return Err(err);
         }
 
         tx.commit().await.map_err(persistence_error)?;
@@ -1365,7 +1359,22 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             .fetch_all(&sql, &params)
             .await
             .map_err(persistence_error)?;
-        rows.into_iter().map(row_to_record).collect()
+        let mut records: Vec<RunRecord> = rows
+            .into_iter()
+            .map(row_to_record)
+            .collect::<Result<_, _>>()?;
+        for record in &mut records {
+            let journal_rows = self
+                .backend
+                .fetch_all(
+                    entries_select_sql(self.backend.dialect()),
+                    &[DbValue::Text(record.id.as_str().to_string())],
+                )
+                .await
+                .map_err(persistence_error)?;
+            merge_journal_rows(journal_rows, record)?;
+        }
+        Ok(records)
     }
 
     async fn cancel_scoped(
@@ -1503,8 +1512,38 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             .fetch_all(&overdue_sql(self.backend.dialect(), tenant), &params)
             .await
             .map_err(persistence_error)?;
-        rows.into_iter().map(row_to_record).collect()
+        let mut records: Vec<RunRecord> = rows
+            .into_iter()
+            .map(row_to_record)
+            .collect::<Result<_, _>>()?;
+        for record in &mut records {
+            let journal_rows = self
+                .backend
+                .fetch_all(
+                    entries_select_sql(self.backend.dialect()),
+                    &[DbValue::Text(record.id.as_str().to_string())],
+                )
+                .await
+                .map_err(persistence_error)?;
+            merge_journal_rows(journal_rows, record)?;
+        }
+        Ok(records)
     }
+}
+
+/// Merges the normalized per-step journal into `record`.
+///
+/// Why: steps are journaled to `rume_workflow_entries` instead of the run's
+/// `entries` column, so every read path (claim, load, list, overdue) must merge
+/// them in recorded order or completed steps would re-execute.
+fn merge_journal_rows(rows: Vec<DbRow>, record: &mut RunRecord) -> Result<(), StoreError> {
+    for row in rows {
+        let payload = row.get_by_index::<String>(0).map_err(persistence_error)?;
+        let entry = serde_json::from_str::<Entry>(&payload)
+            .map_err(|err| StoreError::Backend(format!("corrupt workflow journal entry: {err}")))?;
+        record.entries.push(entry);
+    }
+    Ok(())
 }
 
 /// Release an execution claim lease for a saga in MySQL.
@@ -2278,6 +2317,75 @@ mod tests {
             .append_entry_scoped(&id, None, &token, Entry::completed_step("c", vec![3]))
             .await
             .expect_err("expired lease must be rejected");
+    }
+
+    #[tokio::test]
+    async fn sqlite_load_list_and_overdue_merge_the_normalized_journal() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("journal-run");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: Vec::new(),
+                created_at: at(1_000),
+            })
+            .await
+            .expect("create");
+
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), at(1_001))
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("lease token");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("a", vec![1]))
+            .await
+            .expect("append under lease");
+
+        // The run row's entries column is empty; only the journal has the step.
+        let loaded = store.load(&id).await.expect("load").expect("exists");
+        assert_eq!(
+            loaded.entries.iter().map(Entry::key).collect::<Vec<_>>(),
+            vec!["step:a"],
+            "load must merge rume_workflow_entries"
+        );
+
+        let listed = store
+            .list(RunFilter {
+                status: None,
+                name: None,
+                limit: None,
+            })
+            .await
+            .expect("list");
+        let listed = listed
+            .iter()
+            .find(|record| record.id == id)
+            .expect("listed");
+        assert_eq!(listed.entries.len(), 1, "list must merge the journal");
+
+        // Make the run due, then check the overdue scan as well.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'sleeping', wake_at = ? WHERE id = ?",
+                &[DbValue::from(500_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("mark due");
+        let overdue = store.overdue(at(2_000)).await.expect("overdue");
+        let overdue = overdue
+            .iter()
+            .find(|record| record.id == id)
+            .expect("overdue");
+        assert_eq!(overdue.entries.len(), 1, "overdue must merge the journal");
     }
 
     #[tokio::test]
