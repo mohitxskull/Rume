@@ -126,6 +126,11 @@ pub struct RouteRegistry {
 /// OpenAPI document without manual synchronization.
 pub type SharedRouteRegistry = std::sync::Arc<parking_lot::RwLock<RouteRegistry>>;
 
+/// Creates an empty shared route registry.
+pub fn shared_route_registry() -> SharedRouteRegistry {
+    std::sync::Arc::new(parking_lot::RwLock::new(RouteRegistry::new()))
+}
+
 /// Two routes registered for the same method and path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteConflict {

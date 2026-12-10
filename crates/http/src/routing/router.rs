@@ -58,7 +58,7 @@ where
     pub fn new() -> Self {
         Self {
             inner: axum::Router::new(),
-            registry: Arc::new(RwLock::new(RouteRegistry::new())),
+            registry: crate::routing::registry::shared_route_registry(),
         }
     }
 
@@ -482,7 +482,7 @@ impl<S> From<axum::Router<S>> for Router<S> {
     fn from(axum_router: axum::Router<S>) -> Self {
         Self {
             inner: axum_router,
-            registry: Arc::new(RwLock::new(RouteRegistry::new())),
+            registry: crate::routing::registry::shared_route_registry(),
         }
     }
 }

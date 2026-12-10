@@ -46,7 +46,9 @@ pub use metrics::{metrics_handler, metrics_routes, metrics_routes_at};
 #[cfg(feature = "model")]
 pub use model_binding::ModelPath;
 pub use mount_path::{MountPathError, normalize_mount_path};
-pub use registry::{RouteConflict, RouteInfo, RouteRegistry, SharedRouteRegistry};
+pub use registry::{
+    RouteConflict, RouteInfo, RouteRegistry, SharedRouteRegistry, shared_route_registry,
+};
 pub use resource::Resource;
 pub use router::Router;
 pub use spec::{ParamValidationLayer, RouteSpec};
