@@ -25,7 +25,6 @@ pub const MIN_CSRF_SECRET_LEN: usize = 32;
 /// Default CSRF token lifetime (12 hours).
 const DEFAULT_CSRF_TOKEN_TTL: Duration = Duration::from_secs(12 * 3600);
 /// Default session cookie name used to derive per-session CSRF binding context.
-const DEFAULT_SESSION_COOKIE_NAME: &str = "rume_session";
 /// Fallback binding context used by the standalone token helpers.
 const ANON_BINDING_CONTEXT: &str = "anon";
 /// Server-issued HttpOnly cookie carrying the anonymous browser binding token.
@@ -112,7 +111,6 @@ pub struct CsrfConfig {
     /// Optional secret key for HMAC-signing tokens to defeat subdomain cookie tossing.
     secret: Option<Zeroizing<Vec<u8>>>,
     token_ttl: Duration,
-    session_cookie_name: Option<String>,
     allow_unauthenticated: bool,
     auto_inject_cookie: bool,
     cookie_path: String,
@@ -129,7 +127,6 @@ impl std::fmt::Debug for CsrfConfig {
             .field("exempt_prefixes", &self.exempt_prefixes)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .field("token_ttl", &self.token_ttl)
-            .field("session_cookie_name", &self.session_cookie_name)
             .field("allow_unauthenticated", &self.allow_unauthenticated)
             .field("auto_inject_cookie", &self.auto_inject_cookie)
             .field("cookie_path", &self.cookie_path)
@@ -168,7 +165,6 @@ impl CsrfConfig {
             exempt_prefixes: BTreeSet::new(),
             secret: None,
             token_ttl: DEFAULT_CSRF_TOKEN_TTL,
-            session_cookie_name: Some(DEFAULT_SESSION_COOKIE_NAME.to_string()),
             allow_unauthenticated: false,
             auto_inject_cookie: false,
             cookie_path: "/".to_string(),
@@ -218,13 +214,6 @@ impl CsrfConfig {
     /// Sets the CSRF token TTL (default: 12 hours).
     pub fn with_token_ttl(mut self, ttl: Duration) -> Self {
         self.token_ttl = ttl;
-        self
-    }
-
-    /// Sets the session cookie name used to bind CSRF tokens to the caller's session.
-    /// Pass `None` to skip cookie-based session lookup and fall back to [`AuthUser`] or `"anon"`.
-    pub fn with_session_cookie_name(mut self, name: Option<String>) -> Self {
-        self.session_cookie_name = name;
         self
     }
 
@@ -412,10 +401,7 @@ enum CsrfBindingError {
     AnonymousBindingMissing,
 }
 
-fn derive_session_binding(
-    req: &Request<Body>,
-    _config: &CsrfConfig,
-) -> Result<String, CsrfBindingError> {
+fn derive_session_binding(req: &Request<Body>) -> Result<String, CsrfBindingError> {
     // Why: bind to the identity the auth layer actually verified. Raw session
     // cookies are client-controlled and may be tossed; deriving from them lets
     // an attacker mint a CSRF token for a victim's identity.
@@ -574,7 +560,7 @@ where
                 // never block or lock out a safe request; it only disables cookie
                 // injection because there is no trustworthy binding to sign.
                 let mut anon_cookie_to_inject = None;
-                let session_binding = match derive_session_binding(&req, &config) {
+                let session_binding = match derive_session_binding(&req) {
                     Ok(binding) => Some(binding),
                     Err(CsrfBindingError::AnonymousBindingMissing) => {
                         if config.auto_inject_cookie {
@@ -645,7 +631,7 @@ where
             }
 
             // Fail closed only for non-exempt, mutating requests.
-            let session_binding = match derive_session_binding(&req, &config) {
+            let session_binding = match derive_session_binding(&req) {
                 Ok(binding) => binding,
                 Err(CsrfBindingError::ConflictingAnonymousCookies) => {
                     let err = AppError::Public {
