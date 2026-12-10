@@ -6,17 +6,20 @@ mod baseline;
 #[tokio::test]
 async fn test_rume_production_benchmark_network_and_concurrent_load() {
     // Why: the measured load suite is wall-clock and needs a dedicated machine
-    // plus Docker, so it stays opt-in. The acceptance gates are never skipped:
-    // without RUME_PERF_BASELINE they are evaluated against a synthetic passing
-    // result, which keeps the gate logic itself under test in the ordinary suite.
-    let results = if std::env::var_os("RUME_PERF_BASELINE").is_some() {
-        let concurrencies = [1, 8, 32, 64];
-        let results = baseline::run_full_production_suite(&concurrencies, 500).await;
-        baseline::print_suite_report(&results);
-        results
-    } else {
-        baseline::passing_sample_suite()
-    };
+    // plus Docker, so it stays opt-in. Without a baseline the test does not run a
+    // synthetic passing suite (that would be green by construction); it reports
+    // that it was skipped. The gate logic itself is covered by
+    // `test_acceptance_gates_reject_a_degraded_suite` below.
+    if std::env::var_os("RUME_PERF_BASELINE").is_none() {
+        eprintln!(
+            "skipping production load benchmark: set RUME_PERF_BASELINE=1 to run it \
+             (needs Docker and a quiet machine)"
+        );
+        return;
+    }
+    let concurrencies = [1, 8, 32, 64];
+    let results = baseline::run_full_production_suite(&concurrencies, 500).await;
+    baseline::print_suite_report(&results);
 
     let violations = baseline::acceptance_violations(&results);
     assert!(
