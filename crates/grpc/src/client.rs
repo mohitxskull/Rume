@@ -448,47 +448,69 @@ impl GrpcTransport {
         } else {
             1
         };
-        let deadline = tokio::time::Instant::now() + timeout;
+        // Why: `Instant + Duration` panics on overflow; a `Duration::MAX` timeout
+        // means "no deadline", not a crash.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         let mut attempt: u32 = 0;
 
         loop {
             attempt += 1;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
                 return Err(timeout_error());
             }
 
             let mut attempt_request =
                 Request::from_parts(metadata.clone(), extensions.clone(), message.clone());
-            attempt_request.set_timeout(remaining);
+            if let Some(remaining) = remaining {
+                attempt_request.set_timeout(remaining);
+            }
 
             let mut grpc = tonic::client::Grpc::new(self.channel.clone());
 
             // Why: tonic's Channel is a tower Buffer; calling it without first
             // reserving capacity panics (`send_item` without `poll_reserve`).
             // Bound readiness by the same deadline as the call itself.
-            match tokio::time::timeout(remaining, grpc.ready()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "gRPC channel failed readiness");
-                    return Err(AppError::internal("gRPC transport unavailable"));
-                }
-                Err(_elapsed) => {
-                    tracing::warn!("gRPC channel readiness timed out");
-                    return Err(timeout_error());
-                }
+            let ready = match remaining {
+                Some(remaining) => match tokio::time::timeout(remaining, grpc.ready()).await {
+                    Ok(ready) => ready,
+                    Err(_elapsed) => {
+                        tracing::warn!("gRPC channel readiness timed out");
+                        return Err(timeout_error());
+                    }
+                },
+                None => grpc.ready().await,
+            };
+            if let Err(err) = ready {
+                tracing::error!(error = %err, "gRPC channel failed readiness");
+                return Err(AppError::internal("gRPC transport unavailable"));
             }
 
             let call = grpc.unary(attempt_request, path.clone(), codec.clone());
 
-            match tokio::time::timeout(remaining, call).await {
-                Ok(Ok(response)) => return Ok(response),
-                Ok(Err(status)) => {
+            let call = match remaining {
+                Some(remaining) => match tokio::time::timeout(remaining, call).await {
+                    Ok(call) => call,
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            path = path.as_str(),
+                            timeout_ms = timeout.as_millis() as u64,
+                            "gRPC call timed out"
+                        );
+                        return Err(timeout_error());
+                    }
+                },
+                None => call.await,
+            };
+            match call {
+                Ok(response) => return Ok(response),
+                Err(status) => {
                     // Why: the per-attempt `grpc-timeout` header can surface a
                     // peer-side cancellation/deadline at the same instant as our
                     // outer deadline. Once the deadline has elapsed, report the
                     // transport timeout contract rather than a peer status.
-                    if tokio::time::Instant::now() >= deadline {
+                    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                         tracing::warn!(
                             path = path.as_str(),
                             grpc.code = ?status.code(),
@@ -509,14 +531,6 @@ impl GrpcTransport {
                         continue;
                     }
                     return Err(status_to_app_error(&status));
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        path = path.as_str(),
-                        timeout_ms = timeout.as_millis() as u64,
-                        "gRPC call timed out"
-                    );
-                    return Err(timeout_error());
                 }
             }
         }

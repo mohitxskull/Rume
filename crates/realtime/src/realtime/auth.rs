@@ -254,7 +254,7 @@ pub(crate) fn expiry_deadline(
         (None, Some(cap)) => Some(cap),
         (None, None) => None,
     };
-    ttl.map(|ttl| tokio::time::Instant::now() + ttl)
+    ttl.and_then(|ttl| tokio::time::Instant::now().checked_add(ttl))
 }
 
 /// Axum extractor authenticating a real-time WebSocket or SSE request and binding its `tenant_id`.
@@ -632,4 +632,16 @@ pub fn redact_ticket_query(uri: &str) -> String {
         })
         .collect();
     format!("{path}?{}", redacted_pairs.join("&"))
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn expiry_deadline_does_not_overflow_on_extreme_ttls() {
+        assert!(expiry_deadline(None, Some(Duration::MAX)).is_none());
+        assert!(expiry_deadline(None, Some(Duration::from_secs(30))).is_some());
+        assert!(expiry_deadline(None, None).is_none());
+    }
 }

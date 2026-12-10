@@ -141,7 +141,8 @@ async fn handle_ws_socket(
     let mut pings_in_window = 0u32;
 
     loop {
-        let pong_deadline = awaiting_pong_since.map(|t| t + hb_timeout);
+        // Why: an overflowing (absurdly large) timeout means "no deadline", not a panic.
+        let pong_deadline = awaiting_pong_since.and_then(|t| t.checked_add(hb_timeout));
 
         // Why: fair (unbiased) `select!` ensures continuous outbound broadcasts on `sub.recv()`
         // cannot starve incoming `Pong` frames on `socket.recv()` and trigger false heartbeat timeouts.
