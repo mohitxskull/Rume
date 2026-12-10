@@ -84,6 +84,8 @@ impl MigrationRegistry {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -116,5 +118,27 @@ mod tests {
             .map(|m| m.id.clone())
             .collect();
         assert_eq!(ids, vec!["b", "a"]);
+    }
+
+    proptest! {
+        #[test]
+        fn preserves_registration_order(ids in proptest::collection::vec("[a-z]{1,8}", 0..20)) {
+            let mut seen = BTreeSet::new();
+            let ids: Vec<String> = ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+
+            let mut registry = MigrationRegistry::new();
+            for id in &ids {
+                registry
+                    .add(Migration::from_sql(id.clone(), "test", "SELECT 1;"))
+                    .expect("distinct ids");
+            }
+            let got: Vec<String> = registry
+                .into_migrator()
+                .migrations()
+                .iter()
+                .map(|migration| migration.id.clone())
+                .collect();
+            prop_assert_eq!(got, ids);
+        }
     }
 }
