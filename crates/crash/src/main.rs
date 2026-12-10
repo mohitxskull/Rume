@@ -188,7 +188,7 @@ async fn handle_batch(
     let batch_id = get_arg(args, "--batch-id").expect("--batch-id required");
     let config = DatabaseConfig::new(&db_url).with_max_connections(5);
     let backend = PostgresBackend::connect(&config).await?;
-    let queue = PostgresJobQueue::connect_and_migrate(backend.pool().clone()).await?;
+    let queue = PostgresJobQueue::migrate_and_connect(&backend).await?;
     let store = rume::jobs::SqlBatchStore::from_migrated(backend).await?;
     use rume::jobs::BatchStore as _;
 
