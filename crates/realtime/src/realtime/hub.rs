@@ -1015,6 +1015,12 @@ impl rume_foundation::runtime::RuntimeService for RealtimeHub {
         rume_foundation::runtime::RuntimeRole::Server
     }
 
+    fn begin_shutdown(&self) {
+        // Stop accepting new streams as soon as the signal arrives; `start`'s
+        // drain handle waits for the existing ones.
+        self.initiate_shutdown();
+    }
+
     fn start(
         &self,
     ) -> rume_foundation::runtime::BoxFuture<

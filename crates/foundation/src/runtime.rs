@@ -389,6 +389,12 @@ pub trait RuntimeService: fmt::Debug + Send + Sync + 'static {
         RuntimeRole::Worker
     }
 
+    /// Called as soon as a shutdown signal is received, before draining.
+    ///
+    /// Services that must stop accepting new work early (for example a
+    /// realtime hub) override this; the default does nothing.
+    fn begin_shutdown(&self) {}
+
     /// Starts the service and returns its drain handle.
     fn start(&self) -> BoxFuture<'_, Result<RuntimeHandle, RuntimeError>>;
 
