@@ -1,6 +1,6 @@
 //! SQLite-backed durable background job queue.
 //!
-//! [`SqliteJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
+//! [`SqliteJobQueue`] is an alias over the shared [`SqlJobQueue`]
 //! implementation.
 
 use rume_data::sql::SqlitePool;
@@ -41,6 +41,7 @@ impl SqlJobQueue<SqliteBackend> {
 mod tests {
     use std::time::Duration;
 
+    use rume_data::persistence::DatabaseBackend;
     use rume_data::sql::SqlitePool;
     use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,18 @@ mod tests {
     use crate::jobs::retry::RetryPolicy;
 
     use super::*;
+
+    /// Bounded, yielding wait: polls `cond` without blind wall-clock sleeps.
+    async fn wait_for(mut cond: impl FnMut() -> bool, what: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     struct SampleJob {
@@ -294,12 +307,70 @@ mod tests {
         let reclaimed = queue.dequeue_for("worker-2").await.unwrap().unwrap();
         assert_eq!(reclaimed.attempt, 1);
 
+        // A live lease protects the job even when the worker is presumed dead.
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-2".to_string()])
+            .await
+            .expect("reclaim_abandoned_jobs");
+        assert_eq!(reaped, 0);
+
+        use rume_data::persistence::{DatabaseBackend, DbValue};
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(reclaimed.id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+
         let reaped = queue
             .reclaim_abandoned_jobs(&["worker-2".to_string()])
             .await
             .expect("reclaim_abandoned_jobs");
         assert_eq!(reaped, 1);
         assert_eq!(queue.pending_count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn reap_dead_worker_does_not_steal_job_with_active_lease() {
+        use rume_data::persistence::{DatabaseBackend, DbValue};
+
+        let queue = setup_sqlite_queue().await;
+        let id = queue
+            .enqueue(SampleJob {
+                msg: "leased".into(),
+            })
+            .await
+            .expect("enqueue");
+        let claimed = queue
+            .dequeue_for("worker-1")
+            .await
+            .expect("dequeue")
+            .expect("claimed");
+        assert_eq!(claimed.id, id);
+
+        // The worker is presumed dead, but its job lease is still live: do not
+        // steal the job from a healthy worker on a heartbeat blip.
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-1".to_string()])
+            .await
+            .expect("reap active lease");
+        assert_eq!(reaped, 0);
+
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+        let reaped = queue
+            .reclaim_abandoned_jobs(&["worker-1".to_string()])
+            .await
+            .expect("reap expired lease");
+        assert_eq!(reaped, 1);
     }
 
     #[tokio::test]
@@ -314,17 +385,22 @@ mod tests {
         let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
             .await
             .unwrap();
-        let queue = SqliteJobQueue::connect_and_migrate(pool)
-            .await
-            .unwrap()
-            .with_lease_duration(Duration::from_millis(25));
+        let queue = SqliteJobQueue::connect_and_migrate(pool).await.unwrap();
 
         queue.enqueue(ShortLeaseJob).await.unwrap();
         let claimed = queue.dequeue_for("worker-1").await.unwrap().unwrap();
         let tok = claimed.lease_token.clone().unwrap();
 
-        // Wait past the 25ms lease expiry without any peer reclaiming the job yet.
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Why backdate: the lease check uses the database clock, so expiring the
+        // stored row is exact and needs no wall-clock sleep.
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = ?",
+                &[rume_data::persistence::DbValue::Text(claimed.id.clone())],
+            )
+            .await
+            .expect("expire lease");
 
         let err = queue
             .renew_lease(&claimed.id, &tok, Duration::from_secs(30))
@@ -375,8 +451,7 @@ mod tests {
         let queue = Arc::new(
             SqliteJobQueue::connect_and_migrate(backend.pool().clone())
                 .await
-                .expect("init_schema")
-                .with_lease_duration(Duration::from_millis(50)),
+                .expect("init_schema"),
         );
 
         queue
@@ -392,8 +467,15 @@ mod tests {
             .expect("job claimed");
         assert_eq!(claimed.attempt, 1);
 
-        // Wait for lease to expire.
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        // Expire the stored lease exactly instead of sleeping past it.
+        queue
+            .backend()
+            .execute_params(
+                "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = ?",
+                &[rume_data::persistence::DbValue::Text(claimed.id.clone())],
+            )
+            .await
+            .expect("expire lease");
 
         let executions = Arc::new(AtomicUsize::new(0));
         let mut registry = JobRegistry::new();
@@ -404,11 +486,12 @@ mod tests {
 
         // Wait until the worker claims the expired row and dead-letters it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if queue.dead_letter_count().await.expect("dlq count") == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+        while queue.dead_letter_count().await.expect("dlq count") != 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for dead letter"
+            );
+            tokio::task::yield_now().await;
         }
 
         assert!(
@@ -528,15 +611,14 @@ mod tests {
         let handle = worker.start();
 
         // Both fast jobs must complete while the slow queue is saturated with slow_1 still running.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if fast_completed.load(Ordering::SeqCst) == 2
-                && slow_started.load(Ordering::SeqCst) == 1
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || {
+                fast_completed.load(Ordering::SeqCst) == 2
+                    && slow_started.load(Ordering::SeqCst) == 1
+            },
+            "expected state",
+        )
+        .await;
 
         assert_eq!(
             fast_completed.load(Ordering::SeqCst),
@@ -552,22 +634,18 @@ mod tests {
 
         // Release both slow jobs one by one.
         slow_release.notify_one();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if slow_started.load(Ordering::SeqCst) == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || slow_started.load(Ordering::SeqCst) == 2,
+            "expected state",
+        )
+        .await;
         slow_release.notify_one();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if slow_completed.load(Ordering::SeqCst) == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || slow_completed.load(Ordering::SeqCst) == 2,
+            "expected state",
+        )
+        .await;
         assert_eq!(slow_completed.load(Ordering::SeqCst), 2);
 
         assert!(
@@ -689,15 +767,14 @@ mod tests {
 
         let handle = worker.start();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if fast_completed.load(Ordering::SeqCst) == 1
-                && slow_started.load(Ordering::SeqCst) == 1
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || {
+                fast_completed.load(Ordering::SeqCst) == 1
+                    && slow_started.load(Ordering::SeqCst) == 1
+            },
+            "expected state",
+        )
+        .await;
 
         assert_eq!(
             fast_completed.load(Ordering::SeqCst),
@@ -709,21 +786,17 @@ mod tests {
 
         // Release both slow jobs and shut down cleanly.
         slow_release.notify_one();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if slow_started.load(Ordering::SeqCst) == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || slow_started.load(Ordering::SeqCst) == 2,
+            "expected state",
+        )
+        .await;
         slow_release.notify_one();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if slow_completed.load(Ordering::SeqCst) == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        wait_for(
+            || slow_completed.load(Ordering::SeqCst) == 2,
+            "expected state",
+        )
+        .await;
         assert_eq!(slow_completed.load(Ordering::SeqCst), 2);
         assert!(handle.shutdown(Duration::from_secs(2)).await);
     }

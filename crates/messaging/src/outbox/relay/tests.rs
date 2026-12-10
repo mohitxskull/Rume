@@ -24,7 +24,7 @@ impl OutboxRepository for NoopOutboxRepo {
     fn claim_pending_with_lease(
         &self,
         _limit: usize,
-        _lease_duration_secs: u64,
+        _lease_duration_ms: u64,
     ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
         Box::pin(async { Ok(vec![]) })
     }
@@ -145,7 +145,7 @@ async fn outbox_relay_batch_heartbeat_renews_all_remaining_messages_in_batch() {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             let batch = std::mem::take(&mut *self.messages.lock().unwrap());
             Box::pin(async move { Ok(batch) })
@@ -154,7 +154,7 @@ async fn outbox_relay_batch_heartbeat_renews_all_remaining_messages_in_batch() {
             &self,
             id: &str,
             _lease_token: &str,
-            _extension_secs: u64,
+            _extension_ms: u64,
         ) -> BoxFuture<'_, Result<(), OutboxError>> {
             let id = id.to_string();
             Box::pin(async move {
@@ -225,7 +225,7 @@ async fn outbox_relay_batch_heartbeat_renews_all_remaining_messages_in_batch() {
     })
     .with_config(OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 0, // clamps hb_interval to 50ms
+        lease_duration_ms: 0, // clamps hb_interval to 50ms
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -308,7 +308,7 @@ async fn outbox_relay_enforces_dispatch_timeout_and_try_drain_uses_tokio_time() 
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             self.poll_calls.fetch_add(1, Ordering::SeqCst);
             let batch = std::mem::take(&mut *self.messages.lock().unwrap());
@@ -318,7 +318,7 @@ async fn outbox_relay_enforces_dispatch_timeout_and_try_drain_uses_tokio_time() 
             &self,
             _id: &str,
             _lease_token: &str,
-            _extension_secs: u64,
+            _extension_ms: u64,
         ) -> BoxFuture<'_, Result<(), OutboxError>> {
             Box::pin(async { Ok(()) })
         }
@@ -411,7 +411,7 @@ async fn outbox_relay_bounds_pre_dispatch_lease_renewal_with_timeout() {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             let msgs = std::mem::take(&mut *self.messages.lock().unwrap());
             Box::pin(async move { Ok(msgs) })
@@ -420,7 +420,7 @@ async fn outbox_relay_bounds_pre_dispatch_lease_renewal_with_timeout() {
             &self,
             _id: &str,
             _lease_token: &str,
-            _extension_secs: u64,
+            _extension_ms: u64,
         ) -> BoxFuture<'_, Result<(), OutboxError>> {
             // Hang forever to verify pre-dispatch renewal is bounded by `renew_timeout` (`P2-13`).
             Box::pin(async {
@@ -508,7 +508,7 @@ async fn finalized_flag_suppresses_spurious_lease_loss_from_late_heartbeat_error
         fn claim_pending_with_lease(
             &self,
             _batch_size: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             let msgs = std::mem::take(&mut *self.messages.lock().unwrap());
             Box::pin(async move { Ok(msgs) })
@@ -517,7 +517,7 @@ async fn finalized_flag_suppresses_spurious_lease_loss_from_late_heartbeat_error
             &self,
             _message_id: &str,
             _lease_token: &str,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<(), OutboxError>> {
             let call = self.renew_calls.fetch_add(1, Ordering::SeqCst);
             let started = Arc::clone(&self.hb_started);
@@ -595,7 +595,7 @@ async fn finalized_flag_suppresses_spurious_lease_loss_from_late_heartbeat_error
         }
     })
     .with_config(OutboxRelayConfig {
-        lease_duration_secs: 1,
+        lease_duration_ms: 1,
         ..Default::default()
     });
 

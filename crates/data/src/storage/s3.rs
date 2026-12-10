@@ -25,6 +25,8 @@ pub const DEFAULT_S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_S3_MAX_LIST_PAGES: usize = 10_000;
 /// Default maximum object body size accepted by `get()` (100 MiB).
 pub const DEFAULT_S3_MAX_GET_BYTES: usize = 100 * 1024 * 1024;
+/// Default maximum response body size accepted for one `ListObjectsV2` page (8 MiB).
+pub const DEFAULT_S3_MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum AWS SigV4 presigned URL lifetime (7 days in seconds).
 const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
 
@@ -53,6 +55,9 @@ pub struct S3Config {
     pub max_list_pages: Option<usize>,
     /// Optional maximum bytes buffered in `get()` (defaults to [`DEFAULT_S3_MAX_GET_BYTES`]).
     pub max_get_bytes: Option<usize>,
+    /// Optional maximum response body bytes accepted per `list()` page (defaults to
+    /// [`DEFAULT_S3_MAX_LIST_BYTES`]).
+    pub max_list_bytes: Option<usize>,
 }
 
 impl std::fmt::Debug for S3Config {
@@ -72,6 +77,7 @@ impl std::fmt::Debug for S3Config {
             .field("request_timeout", &self.request_timeout)
             .field("max_list_pages", &self.max_list_pages)
             .field("max_get_bytes", &self.max_get_bytes)
+            .field("max_list_bytes", &self.max_list_bytes)
             .finish()
     }
 }
@@ -520,6 +526,11 @@ impl ObjectStore for S3ObjectStore {
                 .send_signed(Method::DELETE, Some(key.as_str()), "", Vec::new(), None)
                 .await?;
 
+            // Why: deleting a missing key is idempotent; AWS returns 204, but some
+            // S3-compatible servers answer 404, which must not surface as an error.
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(());
+            }
             if !resp.status().is_success() {
                 return Err(map_status_error(resp.status(), key.as_str()));
             }
@@ -534,6 +545,10 @@ impl ObjectStore for S3ObjectStore {
             .max_list_pages
             .unwrap_or(DEFAULT_S3_MAX_LIST_PAGES)
             .max(1);
+        let max_list_bytes = self
+            .config
+            .max_list_bytes
+            .unwrap_or(DEFAULT_S3_MAX_LIST_BYTES);
         Box::pin(async move {
             let mut all_items = Vec::new();
             let mut continuation_token: Option<String> = None;
@@ -561,7 +576,7 @@ impl ObjectStore for S3ObjectStore {
                     .collect::<Vec<_>>()
                     .join("&");
 
-                let resp = self
+                let mut resp = self
                     .send_signed(Method::GET, None, &query, Vec::new(), None)
                     .await?;
 
@@ -569,10 +584,26 @@ impl ObjectStore for S3ObjectStore {
                     return Err(map_status_error(resp.status(), &prefix));
                 }
 
-                let xml = resp
-                    .text()
+                // Why: `resp.text()` buffers an unbounded body. Cap the XML page so a
+                // malicious or misconfigured endpoint cannot exhaust memory during `list()`.
+                let mut body = Vec::new();
+                while let Some(chunk) = resp
+                    .chunk()
                     .await
-                    .map_err(|e| ObjectStoreError::Http(e.to_string()))?;
+                    .map_err(|e| ObjectStoreError::Http(e.to_string()))?
+                {
+                    if body.len().saturating_add(chunk.len()) > max_list_bytes {
+                        return Err(ObjectStoreError::Http(format!(
+                            "S3 ListObjectsV2 response for prefix '{prefix}' exceeded max_list_bytes ({max_list_bytes})"
+                        )));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let xml = String::from_utf8(body).map_err(|e| {
+                    ObjectStoreError::Http(format!(
+                        "S3 ListObjectsV2 response is not valid UTF-8: {e}"
+                    ))
+                })?;
                 let page = parse_list_objects_v2_page(&xml)?;
                 all_items.extend(page.items);
 
@@ -675,6 +706,24 @@ struct ListObjectsV2Page {
     items: Vec<ObjectMeta>,
     is_truncated: bool,
     next_continuation_token: Option<String>,
+}
+
+/// Fuzzing-only entry points for the S3 response parsers.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_support {
+    /// Parses a `ListObjectsV2` page, returning `(item_count, is_truncated)`.
+    ///
+    /// Never panics; a successful parse is bounded by the XML document size.
+    pub fn fuzz_parse_list_objects_v2(xml: &str) -> Option<(usize, bool)> {
+        super::parse_list_objects_v2_page(xml).ok().map(|page| {
+            assert!(
+                page.items.len() <= xml.len() + 1,
+                "key count must be bounded"
+            );
+            (page.items.len(), page.is_truncated)
+        })
+    }
 }
 
 fn parse_list_objects_v2_page(xml: &str) -> Result<ListObjectsV2Page, ObjectStoreError> {

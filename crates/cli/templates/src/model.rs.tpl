@@ -1,6 +1,10 @@
-use serde::{Deserialize, Serialize};
+use rume::prelude::*;
+use rume::Model;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A typed model over the `{{table}}` table.
+#[derive(Debug, Clone, Serialize, Deserialize, Model)]
+#[model(table = "{{table}}")]
 pub struct {{Name}} {
+    #[key]
     pub id: i64,
 }

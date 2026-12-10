@@ -17,6 +17,9 @@ use crate::tools;
 /// JSON-RPC parse error instead of being deserialized.
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of requests accepted in a single JSON-RPC batch.
+pub const MAX_BATCH_SIZE: usize = 100;
+
 fn parse_error(message: impl Into<String>) -> String {
     Response::failure(Id::Null, &McpError::Parse(message.into()))
         .into_value()
@@ -93,6 +96,18 @@ impl DocsMcpServer {
                         Response::failure(
                             Id::Null,
                             &McpError::InvalidRequest("empty batch".to_string()),
+                        )
+                        .into_value(),
+                    );
+                }
+                if items.len() > MAX_BATCH_SIZE {
+                    return Some(
+                        Response::failure(
+                            Id::Null,
+                            &McpError::InvalidRequest(format!(
+                                "batch too large: {} requests (max {MAX_BATCH_SIZE})",
+                                items.len()
+                            )),
                         )
                         .into_value(),
                     );

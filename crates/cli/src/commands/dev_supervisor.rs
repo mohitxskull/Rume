@@ -569,11 +569,32 @@ impl DevChild for ProcessChild {
 
     fn terminate(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.id() {
+                // Why SIGTERM first: the supervised roles (server, worker,
+                // relay) drain in-flight work on SIGTERM, while `Child::kill`
+                // would SIGKILL them mid-request. `kill` runs as a subprocess
+                // so the crate stays `#![forbid(unsafe_code)]`.
+                let _ = std::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .status();
+                if tokio::time::timeout(TERMINATION_GRACE, self.child.wait())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            // Unresponsive (or non-Unix): escalate to SIGKILL.
             let _ = self.child.kill().await;
             let _ = self.child.wait().await;
         })
     }
 }
+
+/// How long a child gets to exit after SIGTERM before it is killed.
+const TERMINATION_GRACE: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 mod tests {

@@ -8,13 +8,16 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4.13"
 rume-ai = { path = "../crates/ai" }
-rume-data = { path = "../crates/data", features = ["fuzzing"] }
+rume-data = { path = "../crates/data", features = ["fuzzing", "s3"] }
 rume-enterprise = { path = "../crates/enterprise", features = ["enterprise"] }
-rume-foundation = { path = "../crates/foundation" }
+rume-foundation = { path = "../crates/foundation", features = ["fuzzing"] }
 rume-http = { path = "../crates/http", features = ["fuzzing"] }
-rume-observability = { path = "../crates/observability" }
+rume-observability = { path = "../crates/observability", features = ["otel"] }
+rume-realtime = { path = "../crates/realtime" }
+rume-grpc = { path = "../crates/grpc" }
 rume-security = { path = "../crates/security", features = ["fuzzing"] }
 serde_json = "1.0.154"
 
@@ -98,6 +101,62 @@ bench = false
 [[bin]]
 name = "jwt_parsing"
 path = "fuzz_targets/jwt_parsing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssrf_url_validator"
+path = "fuzz_targets/ssrf_url_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_list_xml"
+path = "fuzz_targets/s3_list_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dotenv_parser"
+path = "fuzz_targets/dotenv_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_tokens_and_csrf"
+path = "fuzz_targets/auth_tokens_and_csrf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "realtime_wire"
+path = "fuzz_targets/realtime_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_multipart_and_mime"
+path = "fuzz_targets/http_multipart_and_mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_identifiers"
+path = "fuzz_targets/sql_identifiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpc_error_details"
+path = "fuzz_targets/grpc_error_details.rs"
 test = false
 doc = false
 bench = false

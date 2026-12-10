@@ -199,12 +199,140 @@ async fn in_memory_store_enforces_leases() {
 
 #[tokio::test]
 async fn sqlite_store_enforces_leases() {
+    use rume_data::persistence::{DatabaseBackend, DbValue};
+
     let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
-    let store = SqlWorkflowStore::from_migrated(backend)
+    let store = SqlWorkflowStore::from_migrated(Arc::clone(&backend))
         .await
         .expect("schema");
-    renew_lease_conformance(&store).await;
-    lease_conformance(store).await;
+
+    // Why not `renew_lease_conformance`: the SQL store deliberately evaluates
+    // lease expiry and the new deadline on the database clock (a skewed caller
+    // must neither steal a live lease nor strand an expired one), so
+    // caller-supplied instants cannot express expiry. Assert the same contract
+    // against the database clock instead.
+    let id = seed(&store, "renew-1").await;
+    let lease = Duration::from_secs(30);
+    let claimed = store
+        .claim_run(&id, lease, at(100))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    let token = claimed.lease_token.expect("token");
+    assert!(
+        store
+            .renew_lease(&id, &token, lease, at(110))
+            .await
+            .expect("renew")
+    );
+    let record = store.load(&id).await.expect("load").expect("exists");
+    let renewed = record.leased_until.expect("renewed lease deadline");
+    assert!(
+        renewed > Utc::now(),
+        "renew must extend from the database clock, got {renewed}"
+    );
+    assert!(
+        !store
+            .renew_lease(&id, "stale-token", lease, at(111))
+            .await
+            .expect("renew stale")
+    );
+    backend
+        .execute_params(
+            "UPDATE rume_workflow_runs SET leased_until = 0 WHERE id = ?",
+            &[DbValue::Text(id.as_str().to_string())],
+        )
+        .await
+        .expect("expire lease");
+    assert!(
+        !store
+            .renew_lease(&id, &token, lease, at(140))
+            .await
+            .expect("renew expired")
+    );
+    let reclaimed = store
+        .claim_run(&id, lease, at(140))
+        .await
+        .expect("claim")
+        .expect("reclaimed");
+    assert_ne!(reclaimed.lease_token.as_deref(), Some(token.as_str()));
+
+    // Claim/commit/cancel conformance against the database clock (the generic
+    // `lease_conformance` asserts caller-clock deadlines instead).
+    let run = seed(&store, "run-1").await;
+    let first = store
+        .claim_run(&run, lease, at(100))
+        .await
+        .expect("claim")
+        .expect("first claim");
+    assert!(first.leased_until.is_some());
+    let first_token = first.lease_token.expect("token");
+    assert!(
+        store
+            .claim_run(&run, lease, at(100))
+            .await
+            .expect("claim")
+            .is_none(),
+        "a held lease cannot be claimed twice"
+    );
+    store
+        .commit(&run, commit(RunStatus::Completed, Some(first_token), 132))
+        .await
+        .expect("commit");
+    let record = store.load(&run).await.expect("load").expect("exists");
+    assert_eq!(record.status, RunStatus::Completed);
+    assert!(record.leased_until.is_none());
+    assert!(
+        store
+            .claim_run(&run, lease, at(200))
+            .await
+            .expect("claim")
+            .is_none(),
+        "terminal runs cannot be claimed"
+    );
+
+    let cancelled = seed(&store, "run-2").await;
+    let holder = store
+        .claim_run(&cancelled, lease, at(300))
+        .await
+        .expect("claim")
+        .expect("held");
+    let holder_token = holder.lease_token.expect("token");
+    assert!(
+        store
+            .cancel(&cancelled, Some("tenant closed".into()))
+            .await
+            .expect("cancel")
+    );
+    let err = store
+        .commit(
+            &cancelled,
+            commit(RunStatus::Completed, Some(holder_token), 301),
+        )
+        .await
+        .expect_err("cancellation revokes the lease");
+    assert_eq!(err, StoreError::LeaseLost(cancelled.clone()));
+
+    let expired = seed(&store, "run-3").await;
+    let held = store
+        .claim_run(&expired, lease, at(400))
+        .await
+        .expect("claim")
+        .expect("held");
+    let held_token = held.lease_token.expect("token");
+    backend
+        .execute_params(
+            "UPDATE rume_workflow_runs SET leased_until = 0 WHERE id = ?",
+            &[DbValue::Text(expired.as_str().to_string())],
+        )
+        .await
+        .expect("expire lease");
+    let reclaimed = store
+        .claim_run(&expired, lease, at(401))
+        .await
+        .expect("claim")
+        .expect("expired lease is reclaimable");
+    assert_ne!(reclaimed.lease_token.as_deref(), Some(held_token.as_str()));
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -16,8 +16,10 @@ pub mod error;
 pub mod identity;
 pub mod jwt;
 pub mod layer;
+#[cfg(feature = "mfa")]
 pub mod mfa;
 pub mod oauth2;
+#[cfg(feature = "password")]
 pub mod password;
 pub mod policy;
 pub mod rbac;
@@ -41,6 +43,7 @@ pub use jwt::{
     Jwk, JwkSet, JwksFetcher, JwtAlgorithm, JwtClaims, JwtValidationConfig, JwtVerifier,
 };
 pub use layer::{AuthLayer, FromExtension, PolicyLayer, PolicyResource};
+#[cfg(feature = "mfa")]
 pub use mfa::{
     RecoveryCodeSet, TotpAlgorithm, TotpConfig, TotpSecret, WebAuthnAssertion, WebAuthnChallenge,
     WebAuthnVerification,
@@ -51,6 +54,7 @@ pub use oauth2::{
     InMemoryOAuth2StateStore, OAuth2AuthState, OAuth2Client, OAuth2Config, OAuth2StateStore,
     OidcDiscovery, PkceChallenge,
 };
+#[cfg(feature = "password")]
 pub use password::{PasswordHasher, PasswordHasherConfig};
 pub use policy::{
     CustomPolicy, Policy, RequireAllPermissions, RequireAnyRole, RequirePermission, RequireRole,
@@ -63,6 +67,9 @@ pub use rbac::{
 pub use schemes::{
     ApiKeyScheme, AuthenticationScheme, BearerTokenScheme, JwtClaimsMapper, SessionScheme,
 };
-pub use session::{InMemorySessionStore, Session, SessionStore};
+pub use session::{
+    InMemorySessionStore, MIN_SESSION_ID_LEN, Session, SessionCookieConfig, SessionStore,
+    SessionTtlPolicy, hash_session_id,
+};
 pub use sql_session::SqlSessionStore;
 pub use tokens::{SignedTokenClaims, SignedUrl, TokenSigner};

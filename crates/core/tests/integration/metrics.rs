@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::routing::post;
 use rume::metrics::{MetricsLayer, MetricsRegistry};
-use rume::prelude::*;
+use rume::testing::TestApp;
 
 #[tokio::test]
 async fn metrics_middleware_and_otel_registry() {
@@ -39,23 +39,29 @@ async fn metrics_middleware_and_otel_registry() {
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "GET"), ("status", "200")]
+            &[("method", "GET"), ("status", "200"), ("route", "/users")]
         ),
         Some(2)
     );
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "POST"), ("status", "201")]
+            &[("method", "POST"), ("status", "201"), ("route", "/users")]
         ),
         Some(1)
     );
     let (get_count, _, _, _) = snap
-        .histogram_f64("http_request_duration_seconds", &[("method", "GET")])
+        .histogram_f64(
+            "http_request_duration_seconds",
+            &[("method", "GET"), ("route", "/users")],
+        )
         .expect("GET duration histogram recorded");
     assert_eq!(get_count, 2);
     let (post_count, _, _, _) = snap
-        .histogram_f64("http_request_duration_seconds", &[("method", "POST")])
+        .histogram_f64(
+            "http_request_duration_seconds",
+            &[("method", "POST"), ("route", "/users")],
+        )
         .expect("POST duration histogram recorded");
     assert_eq!(post_count, 1);
 }

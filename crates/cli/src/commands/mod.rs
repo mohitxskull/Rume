@@ -16,6 +16,7 @@ mod mcp;
 mod new;
 mod openapi;
 mod package;
+mod skill;
 mod sql_check;
 mod sql_lint;
 mod task;
@@ -123,21 +124,22 @@ pub async fn run(cli: Cli) {
             )
             .await;
         }
-        Some(Commands::AiRules { format, out }) => {
+        Some(Commands::AiRules { format, out, bin }) => {
             require_rume_project();
-            ai::run_rules(format, out);
+            ai::run_rules(format, out, bin.as_deref());
         }
-        Some(Commands::AiContext { json }) => {
+        Some(Commands::AiContext { json, bin }) => {
             require_rume_project();
-            ai::run_context(json);
+            ai::run_context(json, bin.as_deref());
         }
         Some(Commands::AiPrompt {
             request,
             format,
             include,
+            bin,
         }) => {
             require_rume_project();
-            ai::run_prompt(&request, format, &include);
+            ai::run_prompt(&request, format, &include, bin.as_deref());
         }
         Some(Commands::Codegen { dry_run }) => {
             require_rume_project();
@@ -219,6 +221,9 @@ pub async fn run(cli: Cli) {
                 app_addr,
             )
             .await;
+        }
+        Some(Commands::Skill { command }) => {
+            skill::run(command);
         }
         Some(Commands::Completions { shell }) => {
             use clap::CommandFactory;

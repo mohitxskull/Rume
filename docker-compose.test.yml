@@ -1,0 +1,150 @@
+# Backing services for the `rume` container tests (local runs and any CI job
+# that needs the exact same stack). Start with:
+#
+#   docker compose -f docker-compose.test.yml up -d
+#
+# then export the matching URLs:
+#
+#   TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/workbench
+#   TEST_MYSQL_URL=mysql://root@localhost:3306/workbench
+#   TEST_REDIS_URL=redis://localhost:6379
+#   TEST_NATS_URL=nats://localhost:4222
+#   TEST_RABBITMQ_URL=amqp://guest:guest@localhost:5672
+#   TEST_S3_ENDPOINT=http://localhost:9000
+#   TEST_S3_ACCESS_KEY=minioadmin
+#   TEST_S3_SECRET_KEY=minioadmin
+#   TEST_S3_BUCKET=rume-test
+#   TEST_SMTP_ADDR=localhost:1025
+#   TEST_MAILPIT_API_URL=http://localhost:8025
+#   TEST_MARIADB_URL=mysql://root@localhost:3307/workbench
+#   TEST_REDIS_CLUSTER_URLS=redis://localhost:7000,redis://localhost:7001,redis://localhost:7002
+#
+# Stop and remove everything (including volumes) with:
+#
+#   docker compose -f docker-compose.test.yml down -v
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: workbench
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d workbench"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+      MYSQL_DATABASE: workbench
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  nats:
+    image: nats:2.10-alpine
+    # JetStream enabled, matching the CI service as closely as possible.
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "4222:4222"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    ports:
+      - "5672:5672"
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ── PR 8 live-backend services ─────────────────────────────────────────────
+  # RustFS stands in for MinIO: it speaks the S3 API (path-style) and its image
+  # is publicly pullable. The tests address it through TEST_S3_ENDPOINT.
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+      RUSTFS_REGION: us-east-1
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  s3-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      - s3
+    environment:
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: >
+      /bin/sh -c "
+      until aws --endpoint-url http://s3:9000 s3api list-buckets >/dev/null 2>&1; do sleep 1; done;
+      aws --endpoint-url http://s3:9000 s3api create-bucket --bucket rume-test || true;
+      exit 0;
+      "
+
+  mailpit:
+    image: axllent/mailpit:latest
+    # Why: exercise the mailer's AUTH path over plaintext. Mailpit otherwise
+    # only advertises AUTH after STARTTLS, which a self-signed cert cannot
+    # complete (lettre pins the webpki root store).
+    command: ["--smtp-auth-accept-any", "--smtp-auth-allow-insecure"]
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "yes"
+      MARIADB_DATABASE: workbench
+    ports:
+      - "3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized || mysqladmin ping -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  # Three single-node Redis servers bootstrapped into one cluster. Host port
+  # mappings make the MOVED redirects (which announce 127.0.0.1:700x) reachable.
+  redis-cluster:
+    image: redis:7-alpine
+    volumes:
+      - ./docker/redis-cluster.sh:/usr/local/bin/redis-cluster.sh:ro
+    entrypoint: ["sh", "/usr/local/bin/redis-cluster.sh"]
+    ports:
+      - "7000-7002:7000-7002"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 7000 cluster info | grep -q cluster_state:ok"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

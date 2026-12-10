@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use sea_query::{Asterisk, Expr, ExprTrait, Order as SeaOrder, Query, SelectStatement};
 
-use crate::persistence::backend::DatabaseBackend;
+use crate::persistence::backend::QueryExecutor;
 use crate::persistence::builder::{BuiltQuery, DynamicSelect, SqlDialect};
 use crate::persistence::error::PersistenceError;
 use crate::persistence::{OffsetPage, OffsetPageRequest};
@@ -180,35 +180,43 @@ impl<M: Model> ModelQuery<M> {
     }
 
     /// Executes the query and hydrates every matching row.
-    pub async fn get<B: DatabaseBackend + ?Sized>(
+    pub async fn get<E: QueryExecutor>(&self, executor: E) -> Result<Vec<M>, PersistenceError> {
+        self.get_with(&executor).await
+    }
+
+    async fn get_with<E: QueryExecutor + ?Sized>(
         &self,
-        backend: &B,
+        executor: &E,
     ) -> Result<Vec<M>, PersistenceError> {
-        let dialect = backend.dialect();
+        let dialect = executor.dialect();
         let query = self.build(dialect)?;
-        let rows = backend.fetch_all(&query.sql, &query.params).await?;
+        let rows = executor.fetch_all(&query.sql, &query.params).await?;
         rows.iter().map(M::from_row).collect()
     }
 
     /// Executes the query with `LIMIT 1` and hydrates the first matching row.
-    pub async fn first<B: DatabaseBackend + ?Sized>(
+    pub async fn first<E: QueryExecutor>(
         &self,
-        backend: &B,
+        executor: E,
     ) -> Result<Option<M>, PersistenceError> {
-        let dialect = backend.dialect();
+        let dialect = executor.dialect();
         let mut query = self.clone();
         query.limit = Some(1);
         let query = query.build(dialect)?;
-        match backend.fetch_optional(&query.sql, &query.params).await? {
+        match executor.fetch_optional(&query.sql, &query.params).await? {
             Some(row) => M::from_row(&row).map(Some),
             None => Ok(None),
         }
     }
 
     /// Counts matching rows, ignoring `ORDER BY` and `LIMIT`.
-    pub async fn count<B: DatabaseBackend + ?Sized>(
+    pub async fn count<E: QueryExecutor>(&self, executor: E) -> Result<u64, PersistenceError> {
+        self.count_with(&executor).await
+    }
+
+    async fn count_with<E: QueryExecutor + ?Sized>(
         &self,
-        backend: &B,
+        executor: &E,
     ) -> Result<u64, PersistenceError> {
         self.require_tenant_scope()?;
 
@@ -217,8 +225,8 @@ impl<M: Model> ModelQuery<M> {
             .from(alias(M::TABLE)?);
         self.apply_filters(&mut stmt)?;
 
-        let query = DynamicSelect::new(stmt).build(backend.dialect());
-        let Some(raw) = backend
+        let query = DynamicSelect::new(stmt).build(executor.dialect());
+        let Some(raw) = executor
             .query_scalar_params(&query.sql, &query.params)
             .await?
         else {
@@ -237,10 +245,7 @@ impl<M: Model> ModelQuery<M> {
     }
 
     /// Returns whether any row matches.
-    pub async fn exists<B: DatabaseBackend + ?Sized>(
-        &self,
-        backend: &B,
-    ) -> Result<bool, PersistenceError> {
+    pub async fn exists<E: QueryExecutor>(&self, executor: E) -> Result<bool, PersistenceError> {
         self.require_tenant_scope()?;
 
         let mut inner = Query::select();
@@ -250,8 +255,8 @@ impl<M: Model> ModelQuery<M> {
         let mut stmt = Query::select();
         stmt.expr(Expr::exists(inner));
 
-        let query = DynamicSelect::new(stmt).build(backend.dialect());
-        let raw = backend
+        let query = DynamicSelect::new(stmt).build(executor.dialect());
+        let raw = executor
             .query_scalar_params(&query.sql, &query.params)
             .await?;
         Ok(matches!(raw.as_deref(), Some("1" | "true" | "t")))
@@ -261,13 +266,13 @@ impl<M: Model> ModelQuery<M> {
     ///
     /// `V` is the Rust type to parse the scalar result into, so callers choose
     /// `i64` for sums/counts and `f64` for averages.
-    pub async fn aggregate<B, V>(
+    pub async fn aggregate<E, V>(
         &self,
-        backend: &B,
+        executor: E,
         aggregate: Aggregate,
     ) -> Result<Option<V>, PersistenceError>
     where
-        B: DatabaseBackend + ?Sized,
+        E: QueryExecutor,
         V: std::str::FromStr,
         V::Err: std::fmt::Display,
     {
@@ -286,7 +291,7 @@ impl<M: Model> ModelQuery<M> {
         // uniformly. Casting to text makes every dialect return one string form
         // that the caller parses as `V`.
         let aggregate_expr = aggregate.to_expr()?;
-        let aggregate_expr = match backend.dialect() {
+        let aggregate_expr = match executor.dialect() {
             // MySQL has no TEXT cast target; CHAR(65,535) covers every scalar.
             SqlDialect::MySql => aggregate_expr.cast_as(sea_query::Alias::new("CHAR")),
             SqlDialect::Postgres | SqlDialect::Sqlite => {
@@ -296,8 +301,8 @@ impl<M: Model> ModelQuery<M> {
         stmt.expr(aggregate_expr).from(alias(M::TABLE)?);
         self.apply_filters(&mut stmt)?;
 
-        let query = DynamicSelect::new(stmt).build(backend.dialect());
-        match backend
+        let query = DynamicSelect::new(stmt).build(executor.dialect());
+        match executor
             .query_scalar_params(&query.sql, &query.params)
             .await?
         {
@@ -314,17 +319,17 @@ impl<M: Model> ModelQuery<M> {
     ///
     /// Runs two queries (count then page); use a transaction on the caller side
     /// when a consistent snapshot matters.
-    pub async fn paginate<B: DatabaseBackend + ?Sized>(
+    pub async fn paginate<E: QueryExecutor>(
         &self,
-        backend: &B,
+        executor: E,
         request: OffsetPageRequest,
     ) -> Result<OffsetPage<M>, PersistenceError> {
-        let total = self.count(backend).await?;
+        let total = self.count_with(&executor).await?;
         let items = self
             .clone()
             .limit(request.limit())
             .offset(request.offset())
-            .get(backend)
+            .get_with(&executor)
             .await?;
         Ok(OffsetPage::new(items, total, &request))
     }

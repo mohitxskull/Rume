@@ -112,7 +112,12 @@ impl From<PersistenceError> for rume_foundation::error::AppError {
             PersistenceError::VersionConflict { .. } => {
                 Self::conflict("The resource was modified by another request. Please retry.")
             }
-            other => Self::internal(other.to_string()),
+            other => {
+                // Why: raw driver/broker strings leak hosts, SQL, and secrets
+                // through ProblemDetails.detail; log them and stay opaque.
+                tracing::error!(error = %other, "persistence operation failed");
+                Self::internal("database operation failed")
+            }
         }
     }
 }

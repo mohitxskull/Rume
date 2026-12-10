@@ -1,0 +1,5 @@
+error: relationship fields must have type BelongsTo<T>
+  --> tests/ui_model/model_bad_relation.rs:10:11
+   |
+10 |     user: i64,
+   |           ^^^

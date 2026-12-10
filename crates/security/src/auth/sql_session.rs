@@ -7,7 +7,7 @@ use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
 
 use crate::auth::error::AuthError;
-use crate::auth::session::{BoxFuture, Session, SessionStore};
+use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
 
 fn current_epoch_secs() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
@@ -34,11 +34,12 @@ fn decode_session_row(row: &DbRow) -> Result<Session, AuthError> {
         roles,
         permissions,
         expires_at: row.get("expires_at").map_err(map_err)?,
+        absolute_expires_at: row.get_opt("absolute_expires_at").map_err(map_err)?,
         data,
     })
 }
 
-fn upsert_params(session: &Session, created_at: u64) -> Result<[DbValue; 8], AuthError> {
+fn upsert_params(session: &Session, created_at: u64) -> Result<[DbValue; 9], AuthError> {
     let roles_json = serde_json::to_string(&session.roles)
         .map_err(|e| AuthError::ProviderError(e.to_string()))?;
     let permissions_json = serde_json::to_string(&session.permissions)
@@ -46,13 +47,16 @@ fn upsert_params(session: &Session, created_at: u64) -> Result<[DbValue; 8], Aut
     let data_json = serde_json::to_string(&session.data)
         .map_err(|e| AuthError::ProviderError(e.to_string()))?;
     Ok([
-        DbValue::from(session.id.as_str()),
+        DbValue::from(hash_session_id(&session.id)),
         DbValue::from(session.user_id.as_str()),
         DbValue::from(session.tenant_id.as_deref()),
         DbValue::from(roles_json),
         DbValue::from(permissions_json),
         DbValue::from(data_json),
         DbValue::from(session.expires_at),
+        session
+            .absolute_expires_at
+            .map_or(DbValue::Null, DbValue::from),
         DbValue::from(created_at),
     ])
 }
@@ -85,7 +89,8 @@ impl<B: DatabaseBackend> SqlSessionStore<B> {
 
 impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
-        let id = id.to_owned();
+        let raw_id = id.to_owned();
+        let id = hash_session_id(id);
         Box::pin(async move {
             let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_SESSION_LOAD,
@@ -100,10 +105,12 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             else {
                 return Ok(None);
             };
-            let session = decode_session_row(&row)?;
+            let mut session = decode_session_row(&row)?;
             if session.is_expired() {
                 return Ok(None);
             }
+            // The stored ID is a hash; callers only ever see the cookie value.
+            session.id = raw_id;
             Ok(Some(session))
         })
     }
@@ -125,7 +132,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     }
 
     fn destroy(&self, id: &str) -> BoxFuture<'_, Result<(), AuthError>> {
-        let id = id.to_owned();
+        let id = hash_session_id(id);
         Box::pin(async move {
             let stmt = self.backend.dialect().select(
                 sql::PG_AUTH_SESSION_DELETE,
@@ -140,8 +147,23 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
         })
     }
 
+    fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
+        let user_id = user_id.to_owned();
+        Box::pin(async move {
+            let stmt = self.backend.dialect().select(
+                sql::PG_AUTH_SESSION_DELETE_USER,
+                sql::MYSQL_AUTH_SESSION_DELETE_USER,
+                sql::SQLITE_AUTH_SESSION_DELETE_USER,
+            );
+            self.backend
+                .execute_params(stmt, &[DbValue::from(user_id)])
+                .await
+                .map_err(|e| AuthError::ProviderError(e.to_string()))
+        })
+    }
+
     fn regenerate_id(&self, old_id: &str) -> BoxFuture<'_, Result<Session, AuthError>> {
-        let old_id = old_id.to_owned();
+        let old_id = hash_session_id(old_id);
         Box::pin(async move {
             let dialect = self.backend.dialect();
             let tx = self
@@ -187,7 +209,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             }
 
             let new_session = Session {
-                id: rume_foundation::id::uuid_v4().to_string(),
+                id: crate::auth::session::random_b64_token(32),
                 ..old_session
             };
             let params = upsert_params(&new_session, current_epoch_secs())?;
@@ -258,6 +280,42 @@ mod tests {
         // Destroy removes active session.
         store.destroy("sess-active").await.unwrap();
         assert!(store.load("sess-active").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sql_session_store_hashes_ids_at_rest_and_revokes_all_for_user() {
+        let backend = setup_sqlite().await;
+        let store = SqlSessionStore::new(Arc::clone(&backend));
+
+        store
+            .save(Session::new("sess-plaintext-01", "user-9", 600))
+            .await
+            .unwrap();
+
+        let rows = backend
+            .fetch_all("SELECT id FROM rume_sessions", &[])
+            .await
+            .unwrap();
+        let stored: String = rows[0].get("id").unwrap();
+        assert_eq!(stored, hash_session_id("sess-plaintext-01"));
+        assert!(!stored.contains("sess-plaintext-01"));
+
+        let loaded = store.load("sess-plaintext-01").await.unwrap().unwrap();
+        assert_eq!(loaded.id, "sess-plaintext-01");
+
+        store
+            .save(Session::new("sess-plaintext-02", "user-9", 600))
+            .await
+            .unwrap();
+        store
+            .save(Session::new("sess-plaintext-03", "user-10", 600))
+            .await
+            .unwrap();
+
+        assert_eq!(store.destroy_all_for_user("user-9").await.unwrap(), 2);
+        assert!(store.load("sess-plaintext-01").await.unwrap().is_none());
+        assert!(store.load("sess-plaintext-02").await.unwrap().is_none());
+        assert!(store.load("sess-plaintext-03").await.unwrap().is_some());
     }
 
     #[tokio::test]

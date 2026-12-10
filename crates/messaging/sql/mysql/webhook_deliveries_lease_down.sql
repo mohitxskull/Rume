@@ -1,0 +1,3 @@
+DROP INDEX rume_webhook_deliveries_endpoint ON rume_webhook_deliveries;
+ALTER TABLE rume_webhook_deliveries DROP COLUMN lease_expires_at;
+ALTER TABLE rume_webhook_deliveries DROP COLUMN lease_token;

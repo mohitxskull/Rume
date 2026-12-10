@@ -34,20 +34,12 @@ use rume::persistence::postgres::PostgresBackend;
 use rume::persistence::{DatabaseBackend, DatabaseTransaction, DbValue};
 use rume::routing::health::{HealthCheck, HealthStatus};
 
-use testcontainers_modules::postgres::Postgres;
-
 use crate::common;
 
-/// Helper to spin up a PostgreSQL 16 container and return a configured connection pool.
-async fn setup_postgres_pool(
-    max_connections: u32,
-) -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-    DatabasePool<PostgresBackend>,
-) {
-    let node = common::containers::shared_postgres().await;
+/// Creates an isolated PostgreSQL database and returns a configured connection pool.
+async fn setup_postgres_pool(max_connections: u32) -> DatabasePool<PostgresBackend> {
     let (_db_name, pool) = common::containers::create_isolated_postgres_pool(max_connections).await;
-    (node, pool)
+    pool
 }
 
 /// Applies the core Rume schema (outbox, jobs, locks, leaders) to `backend`.
@@ -63,16 +55,19 @@ async fn migrate_core(backend: &PostgresBackend) {
 
 #[tokio::test]
 async fn test_postgres_unified_database_conformance_suite() {
-    let (_container, pool) = setup_postgres_pool(16).await;
-    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::Postgres)
-        .await
-        .expect("postgres database conformance suite must pass");
+    let pool = setup_postgres_pool(16).await;
+    crate::common::db_conformance::verify_database_conformance(
+        &pool,
+        rume::persistence::SqlDialect::Postgres,
+    )
+    .await
+    .expect("postgres database conformance suite must pass");
     pool.close_async().await;
 }
 
 #[tokio::test]
 async fn test_postgres_null_bind_into_non_text_columns() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     pool.execute(
         "CREATE TABLE IF NOT EXISTS null_bind_test (
             id TEXT PRIMARY KEY,
@@ -118,7 +113,7 @@ async fn test_postgres_null_bind_into_non_text_columns() {
 
 #[tokio::test]
 async fn test_postgres_pool_lifecycle_and_health() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
 
     // Verify database connectivity
     let health = pool.health_check("postgres").run().await;
@@ -170,7 +165,7 @@ async fn test_postgres_pool_lifecycle_and_health() {
 
 #[tokio::test]
 async fn test_postgres_migrations_up_and_rollback() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
 
     let migrator = Migrator::new()
@@ -270,7 +265,7 @@ async fn test_postgres_migrations_up_and_rollback() {
 
 #[tokio::test]
 async fn test_postgres_transactional_outbox_atomicity() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
 
     // Initialize schema
@@ -363,7 +358,7 @@ async fn test_postgres_transactional_outbox_atomicity() {
 
 #[tokio::test]
 async fn test_postgres_outbox_concurrency_skip_locked() {
-    let (_container, pool) = setup_postgres_pool(8).await;
+    let pool = setup_postgres_pool(8).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -388,14 +383,14 @@ async fn test_postgres_outbox_concurrency_skip_locked() {
 
     let task1 = tokio::spawn(async move {
         backend1
-            .claim_pending_with_lease(5, 30)
+            .claim_pending_with_lease(5, 30_000)
             .await
             .expect("worker 1 claim failed")
     });
 
     let task2 = tokio::spawn(async move {
         backend2
-            .claim_pending_with_lease(5, 30)
+            .claim_pending_with_lease(5, 30_000)
             .await
             .expect("worker 2 claim failed")
     });
@@ -430,7 +425,7 @@ async fn test_postgres_outbox_concurrency_skip_locked() {
 
 #[tokio::test]
 async fn test_postgres_outbox_expired_claim_recovery() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -493,7 +488,7 @@ impl Event for OrderPlacedEvent {
 
 #[tokio::test]
 async fn test_postgres_outbox_relay_pipeline_with_event_bus() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -550,7 +545,7 @@ async fn test_postgres_outbox_relay_pipeline_with_event_bus() {
 
 #[tokio::test]
 async fn test_postgres_pool_connection_limits_and_timeout() {
-    let (_container, pool) = setup_postgres_pool(2).await;
+    let pool = setup_postgres_pool(2).await;
 
     // Acquire all available connections (max = 2)
     let lease1 = pool
@@ -583,7 +578,7 @@ async fn test_postgres_pool_connection_limits_and_timeout() {
 
 #[tokio::test]
 async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let lock_svc = PostgresDistributedLock::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -623,6 +618,12 @@ async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
         .expect("release call failed");
     assert!(released, "lock release should report true");
 
+    // Even if the sequence is rewound, the retained row's token floor wins.
+    pool.backend()
+        .execute("ALTER SEQUENCE rume_lock_fencing_seq RESTART WITH 1")
+        .await
+        .expect("rewind fencing sequence");
+
     // Now Worker 2 acquires lock -> receives strictly higher monotonic fencing token
     let guard2 = lock_svc
         .acquire("billing-reconciliation", Duration::from_secs(3))
@@ -642,7 +643,7 @@ async fn test_postgres_distributed_lock_mutual_exclusion_and_fencing() {
 
 #[tokio::test]
 async fn test_postgres_distributed_lock_ttl_expiration_recovery() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let lock_svc = PostgresDistributedLock::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -692,7 +693,7 @@ async fn test_postgres_distributed_lock_ttl_expiration_recovery() {
 
 #[tokio::test]
 async fn test_postgres_leader_election_failover_and_resignation() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let elector = PostgresLeaderElector::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -728,7 +729,12 @@ async fn test_postgres_leader_election_failover_and_resignation() {
 
     // Alpha renews leadership
     let renewed = elector
-        .renew("cluster-coordinator", "node-alpha", Duration::from_secs(3))
+        .renew(
+            "cluster-coordinator",
+            "node-alpha",
+            lease_a.term,
+            Duration::from_secs(3),
+        )
         .await
         .expect("renew failed")
         .expect("renew should succeed");
@@ -736,10 +742,30 @@ async fn test_postgres_leader_election_failover_and_resignation() {
 
     // Alpha voluntarily resigns
     let resigned = elector
-        .resign("cluster-coordinator", "node-alpha")
+        .resign("cluster-coordinator", "node-alpha", lease_a.term)
         .await
         .expect("resign failed");
     assert!(resigned, "resignation should succeed");
+
+    // A delayed renew/resign from alpha's old term must not touch beta's term.
+    assert!(
+        elector
+            .renew(
+                "cluster-coordinator",
+                "node-alpha",
+                lease_a.term,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("stale renew")
+            .is_none()
+    );
+    assert!(
+        !elector
+            .resign("cluster-coordinator", "node-alpha", lease_a.term)
+            .await
+            .expect("stale resign")
+    );
 
     // Beta immediately acquires leadership with strictly higher term
     let lease_b = elector
@@ -777,7 +803,7 @@ impl Job for SendInvoiceJob {
 
 #[tokio::test]
 async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -815,7 +841,7 @@ async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
 
 #[tokio::test]
 async fn test_postgres_job_queue_concurrency_skip_locked() {
-    let (_container, pool) = setup_postgres_pool(8).await;
+    let pool = setup_postgres_pool(8).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -881,7 +907,7 @@ async fn test_postgres_job_queue_concurrency_skip_locked() {
 
 #[tokio::test]
 async fn test_postgres_job_queue_abandoned_worker_reclaim_and_dlq() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -902,7 +928,15 @@ async fn test_postgres_job_queue_abandoned_worker_reclaim_and_dlq() {
     assert_eq!(claimed.id, job_id);
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
-    // Reclaim dead worker's jobs
+    // Reclaim dead worker's jobs: the lease must be expired first.
+    queue
+        .backend()
+        .execute_params(
+            "UPDATE rume_jobs SET lease_expires_at = 0 WHERE id = $1",
+            &[DbValue::Text(job_id.clone())],
+        )
+        .await
+        .expect("expire crashed worker lease");
     let dead_workers = vec!["crashed-worker-node".to_string()];
     let reclaimed = queue
         .reclaim_abandoned_jobs(&dead_workers)
@@ -952,7 +986,7 @@ impl Job for IdempotentChargeJob {
 
 #[tokio::test]
 async fn test_postgres_job_queue_idempotency_deduplication() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -997,7 +1031,7 @@ impl Job for FulfillOrderJob {
 
 #[tokio::test]
 async fn test_postgres_realistic_enterprise_transaction_pipeline() {
-    let (_container, pool) = setup_postgres_pool(6).await;
+    let pool = setup_postgres_pool(6).await;
     let backend = pool.backend();
 
     // 1. Initialize schema
@@ -1147,7 +1181,7 @@ async fn test_postgres_realistic_enterprise_transaction_pipeline() {
 
 #[tokio::test]
 async fn test_postgres_outbox_lease_expiry_rejects_completion_before_another_claims() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -1186,7 +1220,7 @@ async fn test_postgres_outbox_lease_expiry_rejects_completion_before_another_cla
 
 #[tokio::test]
 async fn test_postgres_outbox_superseded_worker_cannot_change_state_after_reclaim() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -1234,7 +1268,7 @@ async fn test_postgres_outbox_superseded_worker_cannot_change_state_after_reclai
 
 #[tokio::test]
 async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_before_reclaim() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -1330,7 +1364,7 @@ async fn test_postgres_job_queue_lease_expiry_rejects_ack_nack_dead_letter_befor
 
 #[tokio::test]
 async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -1375,7 +1409,7 @@ async fn test_postgres_job_queue_superseded_worker_cannot_ack_after_peer_claims(
 
 #[tokio::test]
 async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue =
         PostgresJobQueue::from_backend(pool.backend()).with_lease_duration(Duration::from_secs(2));
     migrate_core(pool.backend()).await;
@@ -1445,7 +1479,7 @@ async fn test_postgres_job_queue_valid_lease_renewal_prevents_recovery() {
 /// worker cannot resurrect an expired lease before a peer reclaims the job.
 #[tokio::test]
 async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -1508,7 +1542,7 @@ async fn expired_job_lease_renewal_is_rejected_and_peer_can_reclaim() {
 
 #[tokio::test]
 async fn postgres_job_queue_purge_completed_respects_retention_window() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -1573,7 +1607,10 @@ async fn postgres_job_queue_purge_completed_respects_retention_window() {
         )
         .await
         .expect("query new status");
-    assert_eq!(old_status.as_deref(), Some("purged"));
+    assert_eq!(
+        old_status, None,
+        "purge_completed deletes rows past retention instead of retaining a marker"
+    );
     assert_eq!(new_status.as_deref(), Some("completed"));
 }
 
@@ -1614,7 +1651,7 @@ impl JobHandler<LongRunningWorkerJob> for LongRunningWorkerHandler {
 
 #[tokio::test]
 async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     // A 3s lease ticks the heartbeat every second. The test never waits for a
     // wall-clock duration: it forces the lease near expiry and observes renewal.
     let queue = Arc::new(
@@ -1663,20 +1700,30 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
         .await
         .expect("backdate job lease");
 
-    // A heartbeat extends the lease by at least 60s, so crossing a 30s horizon
-    // proves a renewal happened rather than the original claim surviving.
+    // Why read the value back: renewal extends by the configured 3s lease, so
+    // crossing the *backdated* value proves a renewal happened rather than the
+    // original claim surviving.
+    let backdated: i64 = pool
+        .backend()
+        .query_scalar("SELECT MAX(lease_expires_at) FROM rume_jobs WHERE status = 'in_flight'")
+        .await
+        .expect("read backdated lease")
+        .expect("in-flight row")
+        .parse()
+        .expect("integer lease");
+    let pool_ref = &pool;
     assert!(
-        common::containers::wait_until(Duration::from_secs(10), || async {
-            pool.backend()
+        common::containers::wait_until(Duration::from_secs(10), move || async move {
+            pool_ref
+                .backend()
                 .query_scalar(
-                    "SELECT COUNT(*) FROM rume_jobs WHERE status = 'in_flight' AND \
-                     lease_expires_at > \
-                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 30000",
+                    "SELECT MAX(lease_expires_at) FROM rume_jobs WHERE status = 'in_flight'",
                 )
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|count| count != "0")
+                .and_then(|value| value.parse::<i64>().ok())
+                .is_some_and(|lease| lease > backdated)
         })
         .await,
         "the heartbeat must renew the lease past the original horizon"
@@ -1712,7 +1759,7 @@ async fn test_postgres_job_worker_heartbeat_renewal_keeps_long_running_job_valid
 
 #[tokio::test]
 async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = Arc::new(pool.backend().clone());
     backend
         .init_outbox_table()
@@ -1729,7 +1776,7 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
     // Configure relay with a 3-second lease (heartbeat ticks every second)
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1768,7 +1815,7 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
         backend
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await
@@ -1812,7 +1859,7 @@ async fn test_postgres_outbox_relay_heartbeat_renewal_keeps_long_running_dispatc
 
 #[tokio::test]
 async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = Arc::new(pool.backend().clone());
     backend
         .init_outbox_table()
@@ -1828,7 +1875,7 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
     // 3-second lease: the heartbeat ticks every second and renews by 3s.
     let config = OutboxRelayConfig {
         batch_size: 2,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1889,7 +1936,7 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
         backend
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await
@@ -1938,7 +1985,7 @@ async fn test_postgres_outbox_batch_lease_expiry_and_pre_dispatch_renewal() {
 #[tokio::test]
 async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid()
  {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     pool.backend()
         .init_outbox_table()
         .await
@@ -1954,7 +2001,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1993,7 +2040,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
             .backend()
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT + 2 \
+                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + 2000 \
                  WHERE status = 'inflight'",
             )
             .await
@@ -2038,7 +2085,7 @@ async fn test_postgres_database_pool_outbox_relay_heartbeat_renewal_keeps_long_r
 
 #[tokio::test]
 async fn test_postgres_parameterized_transaction_and_native_escape_hatch() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
 
     backend
@@ -2113,7 +2160,7 @@ async fn test_postgres_parameterized_transaction_and_native_escape_hatch() {
 
 #[tokio::test]
 async fn test_postgres_transaction_raw_no_param_and_error_classification() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
 
     // 1. Multi-statement raw SQL via both `execute` and `execute_params(..., &[])` on a transaction.
@@ -2203,7 +2250,7 @@ async fn test_postgres_transaction_raw_no_param_and_error_classification() {
 
 #[tokio::test]
 async fn test_postgres_fetch_pending_does_not_skip_locked_rows() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let backend = pool.backend();
     backend
         .init_outbox_table()
@@ -2253,7 +2300,7 @@ async fn test_postgres_fetch_pending_does_not_skip_locked_rows() {
 
 #[tokio::test]
 async fn postgres_list_dead_letters_preserves_trace_context() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let queue = PostgresJobQueue::from_backend(pool.backend());
     migrate_core(pool.backend()).await;
 
@@ -2303,7 +2350,7 @@ async fn postgres_list_dead_letters_preserves_trace_context() {
 
 #[tokio::test]
 async fn postgres_schema_fixture_drop_cleans_up_on_current_thread_runtime() {
-    let (_container, admin_pool) = setup_postgres_pool(4).await;
+    let admin_pool = setup_postgres_pool(4).await;
     let fixture = rume::testing::PostgresSchemaFixture::create(&admin_pool)
         .await
         .expect("create PostgresSchemaFixture");
@@ -2353,7 +2400,7 @@ async fn postgres_schema_fixture_drop_cleans_up_on_current_thread_runtime() {
 
 #[tokio::test]
 async fn container_postgres_rls_enforces_tenant_isolation_via_set_tenant_context() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
 
     pool.execute(
         "CREATE TABLE rls_tenant_items (
@@ -2459,7 +2506,7 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
     };
     use serde_json::json;
 
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     Migrator::new()
         .add_migration(presence_migration(rume::persistence::SqlDialect::Postgres))
         .run_pending_backend(pool.backend())
@@ -2579,7 +2626,7 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
 async fn test_postgres_workflow_store_round_trip_and_tenant_isolation() {
     use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};
 
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     let store = SqlWorkflowStore::from_migrated(pool.backend_arc())
         .await
         .expect("workflow schema");
@@ -2661,13 +2708,20 @@ async fn test_postgres_workflow_store_round_trip_and_tenant_isolation() {
 
 #[tokio::test]
 async fn test_postgres_security_sql_stores_conformance() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     crate::common::security_stores::run_security_store_conformance(pool.backend_arc()).await;
 }
 
 #[tokio::test]
+async fn test_postgres_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_isolation() {
+    let pool = setup_postgres_pool(4).await;
+    crate::common::webhooks::run_webhook_delivery_store_conformance(pool.backend_arc()).await;
+    pool.close_async().await;
+}
+
+#[tokio::test]
 async fn test_postgres_sql_batch_store_conformance() {
-    let (_container, pool) = setup_postgres_pool(4).await;
+    let pool = setup_postgres_pool(4).await;
     crate::common::batches::sql_batch_store_round_trip(pool.backend().clone()).await;
     pool.close_async().await;
 }

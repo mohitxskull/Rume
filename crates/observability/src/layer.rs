@@ -10,11 +10,12 @@ use axum::http::Request;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
 use axum::response::Response;
 use futures_util::StreamExt;
-use opentelemetry::context::FutureExt as OtelFutureExt;
+#[cfg(feature = "otel")]
 use opentelemetry::propagation::Extractor;
+#[cfg(feature = "otel")]
 use opentelemetry::trace::TraceContextExt;
 use rume_foundation::telemetry::{RequestId, X_REQUEST_ID, is_valid_request_id};
-use tracing::Instrument;
+#[cfg(feature = "otel")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::redaction::RedactionConfig;
@@ -66,8 +67,31 @@ pub fn extract_request_context(headers: &HeaderMap) -> RequestContext {
     RequestContext { trace, request_id }
 }
 
+/// Redacts `ticket=` query parameters from a URI before it is recorded in a span.
+///
+/// The realtime ticket is a bearer credential; it must never reach traces/logs.
+pub fn redact_ticket_query(uri: &str) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            if key.eq_ignore_ascii_case("ticket") {
+                "ticket=[REDACTED]".to_string()
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    format!("{path}?{}", redacted.join("&"))
+}
+
+#[cfg(feature = "otel")]
 struct HeaderMapExtractor<'a>(&'a HeaderMap);
 
+#[cfg(feature = "otel")]
 impl Extractor for HeaderMapExtractor<'_> {
     fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).and_then(|v| v.to_str().ok())
@@ -110,6 +134,35 @@ impl<S> tower::Layer<S> for ObservabilityLayer {
     }
 }
 
+/// Completes the request future with the OTel execution context and span instrumentation.
+#[cfg(feature = "otel")]
+fn finish_request<F>(
+    fut: F,
+    exec_cx: opentelemetry::Context,
+    span: tracing::Span,
+) -> impl Future<Output = F::Output> + Send
+where
+    F: Future + Send,
+{
+    use opentelemetry::context::FutureExt as _;
+    use tracing::Instrument as _;
+    fut.with_context(exec_cx).instrument(span)
+}
+
+/// Completes the request future with the span instrumentation and task-local trace context.
+#[cfg(not(feature = "otel"))]
+fn finish_request<F>(
+    fut: F,
+    trace: TraceContext,
+    span: tracing::Span,
+) -> impl Future<Output = F::Output> + Send
+where
+    F: Future + Send,
+{
+    use tracing::Instrument as _;
+    crate::trace_context::scope_current(trace, fut.instrument(span))
+}
+
 /// Tower service that manages request identity, observability spans, and response headers.
 #[derive(Debug, Clone)]
 pub struct ObservabilityService<S> {
@@ -142,6 +195,7 @@ where
         // `NoopTextMapPropagator::extract_with_context` ignores its `cx` argument and returns
         // `Context::current()`, so without detaching the ambient thread-local context, any request
         // arriving while a global propagator has not yet been registered would inherit ambient traces.
+        #[cfg(feature = "otel")]
         let propagated_cx = {
             let _isolated = opentelemetry::Context::new().attach();
             opentelemetry::global::get_text_map_propagator(|prop| {
@@ -151,6 +205,7 @@ where
                 )
             })
         };
+        #[cfg(feature = "otel")]
         let parent_cx = if propagated_cx.span().span_context().is_valid() {
             propagated_cx
         } else if let Some(incoming_tc) = request_context.trace.as_ref() {
@@ -165,11 +220,13 @@ where
         // Incoming W3C trace parents are attached explicitly via `span.set_parent(parent_cx)`
         // immediately below.
         let span = {
+            #[cfg(feature = "otel")]
             let _isolated = opentelemetry::Context::new().attach();
             tracing::info_span!(
                 parent: None,
                 "http_request",
                 request_id = %request_id,
+                uri = %redact_ticket_query(&req.uri().to_string()),
                 traceparent = tracing::field::Empty,
                 tracestate = tracing::field::Empty,
                 method = %req.method(),
@@ -182,12 +239,15 @@ where
         // Why: unconditionally call `set_parent(parent_cx)` BEFORE `span.context()` so both
         // incoming W3C trace parents and baggage-only `parent_cx` contexts (no `traceparent`,
         // valid `baggage`) are bound before `span.context()` starts the OTel span builder.
+        #[cfg(feature = "otel")]
         let _ = span.set_parent(parent_cx.clone());
+        #[cfg(feature = "otel")]
         let span_cx = {
             let _isolated = opentelemetry::Context::new().attach();
             span.context()
         };
 
+        #[cfg(feature = "otel")]
         let (server_tc, exec_cx) = if let Some(tc) = TraceContext::from_otel_context(&span_cx) {
             (tc, span_cx)
         } else {
@@ -200,6 +260,13 @@ where
             let cx = tc.apply_to_otel_context(&parent_cx);
             (tc, cx)
         };
+        // Why: without the OTel context, the server span is derived directly from the validated
+        // inbound W3C headers: a child of the incoming parent, or a new root when absent/invalid.
+        #[cfg(not(feature = "otel"))]
+        let server_tc = request_context
+            .trace
+            .as_ref()
+            .map_or_else(TraceContext::generate, TraceContext::new_child);
 
         span.record("traceparent", server_tc.traceparent.as_str());
         span.record("tracestate", server_tc.tracestate.as_deref().unwrap_or(""));
@@ -214,12 +281,14 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let req_id_str = request_id.0;
+        #[cfg(not(feature = "otel"))]
+        let exec_cx = server_tc.clone();
         let trace_parent_str = server_tc.traceparent;
         let tracestate_str = server_tc.tracestate;
         let span_clone = span.clone();
         let redaction = self.redaction.clone();
 
-        Box::pin(
+        Box::pin(finish_request(
             async move {
                 let start = rume_foundation::time::monotonic_now();
 
@@ -381,10 +450,10 @@ where
                 }
 
                 Ok(response)
-            }
-            .with_context(exec_cx)
-            .instrument(span),
-        )
+            },
+            exec_cx,
+            span,
+        ))
     }
 }
 
@@ -448,8 +517,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_layer_emits_child_span_id_with_and_without_otel_subscriber() {
+        use opentelemetry::context::FutureExt as _;
         use opentelemetry::propagation::TextMapPropagator;
         use opentelemetry::trace::TracerProvider as _;
         use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -761,6 +832,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_fallback_preserves_future_trace_version_and_baggage() {
         use opentelemetry::baggage::BaggageExt as _;
@@ -842,6 +914,7 @@ mod tests {
         assert_eq!(handler_tc.span_id(), resp_tc.span_id());
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_otel_layer_preserves_baggage_only_request_without_traceparent() {
         use opentelemetry::baggage::BaggageExt as _;
@@ -1056,5 +1129,19 @@ mod tests {
             .await
             .expect("stream body readable");
         assert_eq!(bytes.as_ref(), b"chunk-1-chunk-2");
+    }
+
+    #[test]
+    fn ticket_query_param_is_redacted_before_span_recording() {
+        let redacted = redact_ticket_query(
+            "/ws/lobby?ticket=super-secret-ticket&socket_id=tab-a&TICKET=another",
+        );
+        assert!(!redacted.contains("super-secret-ticket"));
+        assert!(!redacted.contains("another"));
+        assert_eq!(
+            redacted,
+            "/ws/lobby?ticket=[REDACTED]&socket_id=tab-a&ticket=[REDACTED]"
+        );
+        assert_eq!(redact_ticket_query("/health"), "/health");
     }
 }

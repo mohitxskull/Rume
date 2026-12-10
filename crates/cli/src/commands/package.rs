@@ -32,6 +32,7 @@ struct TemplateContext<'a> {
     name: &'a str,
     struct_name: &'a str,
     rume_dependency: &'a str,
+    rume_dev_dependency: &'a str,
 }
 
 const TEMPLATES: &[(&str, &str)] = &[
@@ -101,10 +102,13 @@ fn run_inner(name: &str, root: &Path, rume_dependency: &str) -> Result<(), Packa
         fs::create_dir_all(root.join("src")).map_err(PackageScaffoldError::Io)?;
 
         let struct_name = to_struct_name(name);
+        // The scaffolded package test uses `rume`'s `testing` helpers.
+        let rume_dev_dependency = crate::commands::new::render_dev_rume_dependency(rume_dependency);
         let context = TemplateContext {
             name,
             struct_name: &struct_name,
             rume_dependency,
+            rume_dev_dependency: &rume_dev_dependency,
         };
 
         for (relative_path, template) in TEMPLATES {
@@ -166,6 +170,7 @@ fn render(template: &str, context: &TemplateContext<'_>) -> String {
         .replace("{{name}}", context.name)
         .replace("{{struct_name}}", context.struct_name)
         .replace("{{rume_dependency}}", context.rume_dependency)
+        .replace("{{rume_dev_dependency}}", context.rume_dev_dependency)
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), PackageScaffoldError> {

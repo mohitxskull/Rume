@@ -23,15 +23,16 @@ fn headers_from(lines: &str) -> HeaderMap {
     map
 }
 
-/// Exercises the request `Cache-Control` parser.
-pub fn fuzz_parse_request_cache_control(value: Option<&str>) {
+/// Exercises the request `Cache-Control` parser, returning `(skip_read, skip_write)`.
+pub fn fuzz_parse_request_cache_control(value: Option<&str>) -> (bool, bool) {
     let mut map = HeaderMap::new();
     if let Some(value) = value
         && let Ok(value) = axum::http::HeaderValue::try_from(value)
     {
         map.insert(axum::http::header::CACHE_CONTROL, value);
     }
-    let _ = crate::http_cache::directives::parse_request_cache_control(&map);
+    let directives = crate::http_cache::directives::parse_request_cache_control(&map);
+    (directives.skip_read, directives.skip_write)
 }
 
 /// Exercises response cacheability and TTL derivation.
@@ -54,12 +55,11 @@ pub fn fuzz_resolve_forwarded(
     socket_ip: Option<std::net::IpAddr>,
     header: Option<&str>,
     trusted: &[std::net::IpAddr],
-) {
-    let _ =
-        crate::resilience::rate_limiter::resolve_forwarded_client_ip(socket_ip, header, trusted);
+) -> String {
+    crate::resilience::rate_limiter::resolve_forwarded_client_ip(socket_ip, header, trusted)
 }
 
 /// Exercises the inbound webhook `t=<timestamp>,v1=<hex>` signature parser.
-pub fn fuzz_parse_webhook_signature(header_val: &str) {
-    let _ = crate::webhooks::parse_signature_header(header_val);
+pub fn fuzz_parse_webhook_signature(header_val: &str) -> bool {
+    crate::webhooks::parse_signature_header(header_val).is_some()
 }

@@ -14,6 +14,7 @@ use tower::{Layer, Service};
 use zeroize::Zeroizing;
 
 use crate::auth::identity::AuthUser;
+use crate::auth::session::Session;
 use rume_foundation::error::AppError;
 use rume_foundation::util::safe_equal;
 
@@ -25,8 +26,10 @@ pub const MIN_CSRF_SECRET_LEN: usize = 32;
 const DEFAULT_CSRF_TOKEN_TTL: Duration = Duration::from_secs(12 * 3600);
 /// Default session cookie name used to derive per-session CSRF binding context.
 const DEFAULT_SESSION_COOKIE_NAME: &str = "rume_session";
-/// Fallback binding context for anonymous (unauthenticated, no session cookie) requests.
+/// Fallback binding context used by the standalone token helpers.
 const ANON_BINDING_CONTEXT: &str = "anon";
+/// Server-issued HttpOnly cookie carrying the anonymous browser binding token.
+const ANON_BINDING_COOKIE: &str = "__rume_csrf_anon";
 /// Small clock-skew tolerance for tokens issued slightly in the future on a peer node.
 const CLOCK_SKEW_TOLERANCE_SECS: u64 = 60;
 
@@ -403,52 +406,74 @@ fn compute_csrf_hmac(
 /// Why a request cannot be bound to a CSRF session context.
 #[derive(Debug, PartialEq, Eq)]
 enum CsrfBindingError {
-    /// More than one distinct session cookie value was presented.
-    ConflictingSessionCookies,
+    /// More than one distinct anonymous binding cookie was presented.
+    ConflictingAnonymousCookies,
+    /// No verified identity and no server-issued anonymous binding cookie.
+    AnonymousBindingMissing,
 }
 
 fn derive_session_binding(
     req: &Request<Body>,
-    config: &CsrfConfig,
+    _config: &CsrfConfig,
 ) -> Result<String, CsrfBindingError> {
-    // Why: session cookies are client-controlled and can be duplicated
-    // (cookie tossing), while the auth layer only accepts the first cookie it
-    // can actually verify. Bind to the identity that authorized the request
-    // first, so a token signed for a tossed cookie can never ride a victim's
-    // authenticated session.
+    // Why: bind to the identity the auth layer actually verified. Raw session
+    // cookies are client-controlled and may be tossed; deriving from them lets
+    // an attacker mint a CSRF token for a victim's identity.
+    if let Some(session) = req.extensions().get::<Session>()
+        && !session.id.is_empty()
+    {
+        return Ok(format!("sid:{}", session.id));
+    }
+
     if let Some(user) = req.extensions().get::<AuthUser>()
         && !user.id.is_empty()
     {
-        return Ok(user.id.clone());
+        return Ok(format!("uid:{}", user.id));
     }
 
-    if let Some(ref session_cookie_name) = config.session_cookie_name {
-        let mut found: Option<&str> = None;
-        for header_val in req.headers().get_all(COOKIE) {
-            if let Ok(cookies) = header_val.to_str() {
-                for pair in cookies.split(';') {
-                    if let Some((name, value)) = pair.trim().split_once('=')
-                        && name == session_cookie_name
-                        && !value.is_empty()
-                    {
-                        // Why: conflicting duplicates mean an attacker stacked
-                        // a cookie. Without a verified identity there is no safe
-                        // binding, and falling back to the anonymous context
-                        // would accept a token any attacker can mint.
-                        if found.is_some_and(|first| first != value) {
-                            return Err(CsrfBindingError::ConflictingSessionCookies);
-                        }
-                        found = Some(value);
+    // Unauthenticated requests bind to a server-issued random browser token.
+    let mut found: Option<&str> = None;
+    for header_val in req.headers().get_all(COOKIE) {
+        if let Ok(cookies) = header_val.to_str() {
+            for pair in cookies.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=')
+                    && name == ANON_BINDING_COOKIE
+                    && !value.is_empty()
+                {
+                    if found.is_some_and(|first| first != value) {
+                        return Err(CsrfBindingError::ConflictingAnonymousCookies);
                     }
+                    found = Some(value);
                 }
             }
         }
-        if let Some(value) = found {
-            return Ok(value.to_string());
-        }
     }
+    match found {
+        Some(token) => Ok(format!("anon:{token}")),
+        None => Err(CsrfBindingError::AnonymousBindingMissing),
+    }
+}
 
-    Ok(ANON_BINDING_CONTEXT.to_string())
+fn new_anonymous_token() -> String {
+    // Two UUIDv4 values give 244 random bits, more than the 256-bit cookie's
+    // practical entropy budget after encoding.
+    format!(
+        "{}{}",
+        rume_foundation::id::uuid_v4().simple(),
+        rume_foundation::id::uuid_v4().simple()
+    )
+}
+
+fn make_anonymous_cookie_header(token: &str, config: &CsrfConfig) -> String {
+    let mut header = format!(
+        "{ANON_BINDING_COOKIE}={token}; Path={}; HttpOnly; SameSite={}",
+        config.cookie_path,
+        config.cookie_same_site.as_str()
+    );
+    if config.cookie_secure {
+        header.push_str("; Secure");
+    }
+    header
 }
 
 /// Tower Layer enforcing CSRF token validation on mutating requests.
@@ -548,7 +573,22 @@ where
                 // Why: a binding conflict (tossed duplicate session cookie) must
                 // never block or lock out a safe request; it only disables cookie
                 // injection because there is no trustworthy binding to sign.
-                let session_binding = derive_session_binding(&req, &config).ok();
+                let mut anon_cookie_to_inject = None;
+                let session_binding = match derive_session_binding(&req, &config) {
+                    Ok(binding) => Some(binding),
+                    Err(CsrfBindingError::AnonymousBindingMissing) => {
+                        if config.auto_inject_cookie {
+                            let token = new_anonymous_token();
+                            anon_cookie_to_inject = Some(token.clone());
+                            Some(format!("anon:{token}"))
+                        } else {
+                            None
+                        }
+                    }
+                    // Why: a binding conflict must never block a safe request;
+                    // it only disables cookie injection.
+                    Err(CsrfBindingError::ConflictingAnonymousCookies) => None,
+                };
                 // If auto_inject_cookie is enabled, ensure the client has a valid cookie token
                 let mut token_to_inject = None;
                 if let (true, Some(binding)) = (config.auto_inject_cookie, session_binding) {
@@ -574,6 +614,12 @@ where
                 }
 
                 let mut res = inner.call(req).await?;
+                if let Some(anon) = anon_cookie_to_inject {
+                    let cookie_str = make_anonymous_cookie_header(&anon, &config);
+                    if let Ok(val) = HeaderValue::from_str(&cookie_str) {
+                        res.headers_mut().append(SET_COOKIE, val);
+                    }
+                }
                 if let Some(tok) = token_to_inject {
                     let cookie_str = config.make_cookie_header(&tok);
                     if let Ok(val) = HeaderValue::from_str(&cookie_str) {
@@ -601,11 +647,19 @@ where
             // Fail closed only for non-exempt, mutating requests.
             let session_binding = match derive_session_binding(&req, &config) {
                 Ok(binding) => binding,
-                Err(CsrfBindingError::ConflictingSessionCookies) => {
+                Err(CsrfBindingError::ConflictingAnonymousCookies) => {
                     let err = AppError::Public {
                         status: StatusCode::FORBIDDEN,
-                        code: "CSRF_SESSION_COOKIE_CONFLICT",
-                        message: "Conflicting session cookies; refusing CSRF binding".into(),
+                        code: "CSRF_ANON_COOKIE_CONFLICT",
+                        message: "Conflicting anonymous CSRF cookies; refusing binding".into(),
+                    };
+                    return Ok(err.into_response());
+                }
+                Err(CsrfBindingError::AnonymousBindingMissing) => {
+                    let err = AppError::Public {
+                        status: StatusCode::FORBIDDEN,
+                        code: "CSRF_BINDING_MISSING",
+                        message: "No verified identity or anonymous CSRF binding".into(),
                     };
                     return Ok(err.into_response());
                 }
@@ -732,9 +786,7 @@ mod tests {
         let layer = CsrfLayer::with_random_secret();
         let header_name = layer.config.header_name.clone();
         let cookie_name = layer.config.cookie_name.clone();
-        let anon_token = layer
-            .config
-            .generate_token_for_session(ANON_BINDING_CONTEXT);
+        let anon_token = layer.config.generate_token_for_session("anon:browser");
 
         let inner = tower::service_fn(|_req: Request<Body>| async {
             Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
@@ -752,7 +804,10 @@ mod tests {
         let post = Request::builder()
             .method(Method::POST)
             .uri("/")
-            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .header(
+                COOKIE,
+                format!("__rume_csrf_anon=browser; {cookie_name}={anon_token}"),
+            )
             .body(Body::empty())
             .unwrap();
         let res = service.ready().await.unwrap().call(post).await.unwrap();
@@ -761,7 +816,10 @@ mod tests {
         let post = Request::builder()
             .method(Method::POST)
             .uri("/")
-            .header(COOKIE, format!("{cookie_name}={anon_token}"))
+            .header(
+                COOKIE,
+                format!("__rume_csrf_anon=browser; {cookie_name}={anon_token}"),
+            )
             .header(header_name, &anon_token)
             .body(Body::empty())
             .unwrap();
@@ -814,13 +872,13 @@ mod tests {
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
         let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
-        let token_for_a = config.generate_token_for_session("sess-A");
+        let token_for_a = config.generate_token_for_session("sid:sess-A-01");
 
         let app = Router::new()
             .route("/mutate", post(|| async { StatusCode::OK }))
             .layer(CsrfLayer::new(secret).unwrap());
 
-        // Same session cookie -> 200 OK.
+        // Same verified session -> 200 OK.
         let resp_ok = app
             .clone()
             .oneshot(
@@ -828,10 +886,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
-                    .header(
-                        COOKIE,
-                        format!("rume_session=sess-A; csrf_token={token_for_a}"),
-                    )
+                    .header(COOKIE, format!("csrf_token={token_for_a}"))
+                    .extension(Session::new("sess-A-01", "user-A", 60))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -839,17 +895,15 @@ mod tests {
             .unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK);
 
-        // Victim session B with attacker's tossed session-A token -> 403 Forbidden.
+        // Victim session B with attacker's session-A token -> 403 Forbidden.
         let resp_cross_session = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
-                    .header(
-                        COOKIE,
-                        format!("rume_session=sess-B; csrf_token={token_for_a}"),
-                    )
+                    .header(COOKIE, format!("csrf_token={token_for_a}"))
+                    .extension(Session::new("sess-B-01", "user-B", 60))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1003,15 +1057,16 @@ mod tests {
 
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
         let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
-        let valid_token = config.generate_token();
+        let valid_token = config.generate_token_for_session("anon:browser");
 
         let app = Router::new()
             .route("/mutate", post(|| async { StatusCode::OK }))
             .layer(CsrfLayer::new(secret).unwrap());
 
         // 7 tossed cookies + 1 valid cookie (8th candidate, within cap) -> 200 OK
-        let mut within_cap: Vec<String> = (0..7)
-            .map(|i| format!("csrf_token=tossed{i}.deadbeef"))
+        let mut within_cap: Vec<String> = vec!["__rume_csrf_anon=browser".to_string()]
+            .into_iter()
+            .chain((0..7).map(|i| format!("csrf_token=tossed{i}.deadbeef")))
             .collect();
         within_cap.push(format!("csrf_token={valid_token}"));
         let resp_ok = app
@@ -1030,8 +1085,9 @@ mod tests {
         assert_eq!(resp_ok.status(), StatusCode::OK);
 
         // 8 tossed cookies + 1 valid cookie (9th candidate, beyond cap) -> 403 Forbidden
-        let mut beyond_cap: Vec<String> = (0..8)
-            .map(|i| format!("csrf_token=tossed{i}.deadbeef"))
+        let mut beyond_cap: Vec<String> = vec!["__rume_csrf_anon=browser".to_string()]
+            .into_iter()
+            .chain((0..8).map(|i| format!("csrf_token=tossed{i}.deadbeef")))
             .collect();
         beyond_cap.push(format!("csrf_token={valid_token}"));
         let resp_denied = app
@@ -1050,6 +1106,225 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_auth_unverified_cookie_cannot_forge_victim_csrf_token() {
+        use tower::ServiceExt;
+
+        let mut config = CsrfConfig::base()
+            .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
+            .unwrap();
+        config.auto_inject_cookie = true;
+        let checker = config.clone();
+        let app = axum::Router::new()
+            .route(
+                "/read",
+                axum::routing::get(|| async { "ok" }).post(|| async { "ok" }),
+            )
+            .layer(CsrfLayer::with_config(config));
+
+        // Unverified, client-supplied session cookie equal to the victim's ID.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/read")
+                    .header(COOKIE, "rume_session=victim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let set_cookies: Vec<String> = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        let csrf = set_cookies
+            .iter()
+            .find_map(|c| c.strip_prefix("csrf_token="))
+            .and_then(|rest| rest.split(';').next())
+            .expect("csrf token injected")
+            .to_string();
+        let anon = set_cookies
+            .iter()
+            .find_map(|c| c.strip_prefix("__rume_csrf_anon="))
+            .and_then(|rest| rest.split(';').next())
+            .expect("anon binding injected")
+            .to_string();
+        assert!(
+            !checker.verify_token_for_session(&csrf, "uid:victim"),
+            "the token must not be bound to the unverified cookie value"
+        );
+
+        // Even presenting the token alongside a verified victim identity fails.
+        let forged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/read")
+                    .header("x-csrf-token", &csrf)
+                    .header(
+                        COOKIE,
+                        format!("__rume_csrf_anon={anon}; csrf_token={csrf}"),
+                    )
+                    .extension(AuthUser::new("victim"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+
+        // The same token is valid for the anonymous browser it was minted for.
+        let legit = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/read")
+                    .header("x-csrf-token", &csrf)
+                    .header(
+                        COOKIE,
+                        format!("__rume_csrf_anon={anon}; csrf_token={csrf}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legit.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn user_id_literal_anon_cannot_use_anonymous_csrf_token() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        let anon_token = config.generate_token_for_session("anon:browser");
+        let user_token = config.generate_token_for_session("uid:anon");
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        let request = |token: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mutate")
+                .header("x-csrf-token", token)
+                .header(
+                    COOKIE,
+                    format!("__rume_csrf_anon=browser; csrf_token={token}"),
+                )
+                .extension(AuthUser::new("anon"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let denied = app.clone().oneshot(request(&anon_token)).await.unwrap();
+        assert_eq!(
+            denied.status(),
+            StatusCode::FORBIDDEN,
+            "a user literally named 'anon' must not share the anonymous namespace"
+        );
+        let allowed = app.oneshot(request(&user_token)).await.unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn session_id_rotation_invalidates_previous_csrf_token() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        let token = config.generate_token_for_session("sid:session-old");
+
+        let app = Router::new()
+            .route("/mutate", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        let rotated = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mutate")
+                    .header("x-csrf-token", &token)
+                    .header(COOKIE, format!("csrf_token={token}"))
+                    .extension(Session::new("session-new", "user-1", 60))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rotated.status(),
+            StatusCode::FORBIDDEN,
+            "rotating the verified session id must invalidate the old token"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_anonymous_browsers_cannot_share_csrf_token_login_csrf() {
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let config = CsrfConfig::base().with_secret(secret.clone()).unwrap();
+        let token = config.generate_token_for_session("anon:browser-1");
+
+        let app = Router::new()
+            .route("/login", post(|| async { StatusCode::OK }))
+            .layer(CsrfLayer::new(secret).unwrap());
+
+        let shared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/login")
+                    .header("x-csrf-token", &token)
+                    .header(
+                        COOKIE,
+                        format!("__rume_csrf_anon=browser-2; csrf_token={token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.status(),
+            StatusCode::FORBIDDEN,
+            "an anonymous token is bound to one browser"
+        );
+
+        let own = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/login")
+                    .header("x-csrf-token", &token)
+                    .header(
+                        COOKIE,
+                        format!("__rume_csrf_anon=browser-1; csrf_token={token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn safe_method_auto_inject_cookie_caps_csrf_cookie_candidates() {
         use tower::ServiceExt;
 
@@ -1057,15 +1332,19 @@ mod tests {
             .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
             .unwrap();
         config.auto_inject_cookie = true;
-        let valid_token = config.generate_token();
+        let valid_token = config.generate_token_for_session("anon:browser");
 
         let app = axum::Router::new()
-            .route("/read", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/read",
+                axum::routing::get(|| async { "ok" }).post(|| async { "ok" }),
+            )
             .layer(CsrfLayer::with_config(config));
 
         // 7 invalid CSRF cookies + 1 valid CSRF cookie (8th candidate, within cap) -> no Set-Cookie needed.
-        let mut within_cap: Vec<String> = (0..7)
-            .map(|i| format!("csrf_token=tossed{i}.deadbeef"))
+        let mut within_cap: Vec<String> = vec!["__rume_csrf_anon=browser".to_string()]
+            .into_iter()
+            .chain((0..7).map(|i| format!("csrf_token=tossed{i}.deadbeef")))
             .collect();
         within_cap.push(format!("csrf_token={valid_token}"));
         let resp_within = app
@@ -1087,8 +1366,9 @@ mod tests {
         );
 
         // 8 invalid CSRF cookies + 1 valid CSRF cookie (9th candidate, beyond cap) -> stops at cap and injects fresh cookie.
-        let mut beyond_cap: Vec<String> = (0..8)
-            .map(|i| format!("csrf_token=tossed{i}.deadbeef"))
+        let mut beyond_cap: Vec<String> = vec!["__rume_csrf_anon=browser".to_string()]
+            .into_iter()
+            .chain((0..8).map(|i| format!("csrf_token=tossed{i}.deadbeef")))
             .collect();
         beyond_cap.push(format!("csrf_token={valid_token}"));
         let resp_beyond = app

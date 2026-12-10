@@ -509,6 +509,97 @@ async fn test_worker_heartbeat_loss_routes_to_dlq() {
     );
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingTestJob;
+impl Job for PendingTestJob {
+    const NAME: &'static str = "PendingTestJob";
+}
+
+struct PendingTestHandler {
+    dropped: Arc<tokio::sync::Notify>,
+}
+
+impl JobHandler<PendingTestJob> for PendingTestHandler {
+    fn handle<'a>(
+        &'a self,
+        _ctx: &'a JobContext,
+        _job: PendingTestJob,
+    ) -> BoxFuture<'a, Result<(), JobError>> {
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            struct DropNotify(Arc<tokio::sync::Notify>);
+            impl Drop for DropNotify {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = DropNotify(dropped);
+            std::future::pending::<Result<(), JobError>>().await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn job_worker_aborts_non_cooperative_handler_on_lease_loss() {
+    let (enter_tx, _) = mpsc::channel(1);
+    let (_, release_rx) = mpsc::channel(1);
+    let dlq_count = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(tokio::sync::Notify::new());
+
+    let job = QueuedJob {
+        id: "job-non-coop".to_string(),
+        name: PendingTestJob::NAME.to_string(),
+        queue: "default".to_string(),
+        priority: 0,
+        payload: serde_json::to_vec(&PendingTestJob).unwrap(),
+        attempt: 1,
+        retry_policy: RetryPolicy::new(),
+        timeout: Some(Duration::from_secs(5)),
+        idempotency_key: None,
+        tenant_id: None,
+        assigned_worker: Some("worker-1".into()),
+        lease_token: Some("token-1".into()),
+        available_at: monotonic_now(),
+        lease_duration: Duration::from_millis(30),
+        trace_context: None,
+    };
+
+    let queue = Arc::new(BlockingTestQueue {
+        job: Mutex::new(None),
+        enter_tx,
+        release_rx: Mutex::new(release_rx),
+        defer_count: Arc::new(AtomicUsize::new(0)),
+        nack_count: Arc::new(AtomicUsize::new(0)),
+        ack_count: Arc::new(AtomicUsize::new(0)),
+        dlq_count: Arc::clone(&dlq_count),
+        fail_renew: true,
+    });
+
+    let mut registry = JobRegistry::new();
+    registry.register(PendingTestHandler {
+        dropped: Arc::clone(&dropped),
+    });
+
+    let (_, ()) = tokio::join!(
+        JobWorker::execute_job(
+            Arc::clone(&queue),
+            Arc::new(registry),
+            job,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        dropped.notified()
+    );
+
+    assert_eq!(
+        dlq_count.load(Ordering::SeqCst),
+        1,
+        "the non-cooperative handler must be dropped and the job dead-lettered"
+    );
+}
+
 #[derive(Debug)]
 struct FailingIdempotencyStore;
 

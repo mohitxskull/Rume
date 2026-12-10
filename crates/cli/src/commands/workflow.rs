@@ -128,8 +128,11 @@ async fn open_store() -> Box<dyn Store> {
     };
 
     match handle {
+        #[cfg(feature = "postgres")]
         BackendHandle::Postgres(backend) => open(Arc::new(backend)).await,
+        #[cfg(feature = "sqlite")]
         BackendHandle::Sqlite(backend) => open(Arc::new(backend)).await,
+        #[cfg(feature = "mysql")]
         BackendHandle::Mysql(backend) => open(Arc::new(backend)).await,
     }
 }
@@ -244,6 +247,22 @@ impl EntrySummary {
                 kind: "sleep",
                 status: None,
                 wake_at: Some(*wake_at),
+                output_bytes: 0,
+                has_error: false,
+            },
+            Entry::Now { .. } => Self {
+                key: entry.key(),
+                kind: "now",
+                status: None,
+                wake_at: None,
+                output_bytes: 0,
+                has_error: false,
+            },
+            Entry::Uuid { .. } => Self {
+                key: entry.key(),
+                kind: "uuid",
+                status: None,
+                wake_at: None,
                 output_bytes: 0,
                 has_error: false,
             },

@@ -1,1 +1,1 @@
-UPDATE rume_workflow_runs SET entries = $1, status = $2, wake_at = $3, output = $4, error = $5, updated_at = $6, lease_token = NULL, leased_until = NULL WHERE id = $7
+UPDATE rume_workflow_runs SET entries = $1, status = $2, wake_at = $3, output = $4, error = $5, updated_at = $6, lease_token = NULL, leased_until = NULL WHERE id = $7 AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until > {db_now})

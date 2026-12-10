@@ -421,14 +421,17 @@ impl<B: CacheBackend> HealthCheck for CacheHealthCheck<B> {
                     cached: false,
                     duration_ms: None,
                 },
-                Err(err) => HealthCheckResult {
-                    name,
-                    status: HealthStatus::Failed,
-                    message: format!("cache connection check failed: {err}"),
-                    meta,
-                    cached: false,
-                    duration_ms: None,
-                },
+                Err(err) => {
+                    tracing::error!(error = %err, "cache health check failed");
+                    HealthCheckResult {
+                        name,
+                        status: HealthStatus::Failed,
+                        message: "cache connection check failed".to_string(),
+                        meta,
+                        cached: false,
+                        duration_ms: None,
+                    }
+                }
             }
         })
     }

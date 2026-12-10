@@ -2,23 +2,25 @@
 
 use axum::http::StatusCode;
 use rume::events::EventBus;
-use rume::testing::TestServer;
+use rume::testing::{TestEventBus, TestServer};
 use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::{Notify, RwLock};
-use workbench_modular_monolith::{Order, Product, build_modular_monolith_instrumented};
+use tokio::sync::RwLock;
+use workbench_modular_monolith::{
+    Order, OrderPlacedEvent, Product, build_modular_monolith, connect_and_migrate,
+};
 
 #[tokio::test]
 async fn test_modular_monolith_domain_isolation_and_events() {
     let event_bus = Arc::new(EventBus::new());
     let boot_log = Arc::new(RwLock::new(Vec::new()));
-    let event_completion = Arc::new(Notify::new());
+    let test_events = TestEventBus::new();
+    test_events.attach(&event_bus);
 
-    let builder = build_modular_monolith_instrumented(
-        Arc::clone(&event_bus),
-        Arc::clone(&boot_log),
-        Some(Arc::clone(&event_completion)),
-    );
+    let pool = connect_and_migrate("sqlite::memory:")
+        .await
+        .expect("in-memory database");
+    let builder = build_modular_monolith(pool, Arc::clone(&event_bus), Arc::clone(&boot_log));
     let server = TestServer::from_builder(builder)
         .await
         .expect("modular monolith server starts");
@@ -48,7 +50,6 @@ async fn test_modular_monolith_domain_isolation_and_events() {
         "product_id": "prod_laptop",
         "quantity": 3
     });
-    let notified = event_completion.notified();
     let order_resp = server
         .post_json("/orders", order_payload.to_string())
         .await
@@ -58,10 +59,9 @@ async fn test_modular_monolith_domain_isolation_and_events() {
     assert_eq!(placed_order.product_id, "prod_laptop");
     assert_eq!(placed_order.quantity, 3);
 
-    // Deterministic synchronization: await event delivery notification from catalog domain
-    tokio::time::timeout(std::time::Duration::from_secs(5), notified)
-        .await
-        .expect("event delivery notification received within 5s");
+    // Deterministic synchronization: drain the event bus instead of sleeping.
+    test_events.drain_async().await;
+    test_events.assert_published::<OrderPlacedEvent>();
 
     // 4. Verify catalog domain automatically updated inventory in response to the decoupled event
     let updated_resp = server

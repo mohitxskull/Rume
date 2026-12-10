@@ -1,6 +1,6 @@
 //! Production PostgreSQL-backed durable background job queue.
 //!
-//! [`PostgresJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
+//! [`PostgresJobQueue`] is an alias over the shared [`SqlJobQueue`]
 //! implementation; the PostgreSQL-specific SQL lives in the shared queue module.
 
 use rume_data::sql::PgPool;

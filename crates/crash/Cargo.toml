@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 publish = false
 description = "Subprocess crash and recovery test harness for Rume."
 
@@ -12,8 +15,12 @@ name = "rume-crash"
 path = "src/main.rs"
 
 [dependencies]
-rume = { path = "../core", features = ["postgres", "redis", "workflow"] }
-tokio.workspace = true
+rume = { path = "../core", features = ["mysql", "postgres", "redis", "sqlite", "workflow"] }
+tokio = { workspace = true, features = ["signal"] }
 sqlx = { workspace = true, features = ["postgres"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

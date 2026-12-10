@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use rume_data::redis::{RedisNamespace, RedisPool};
 
 use crate::auth::error::AuthError;
-use crate::auth::session::{BoxFuture, Session, SessionStore};
+use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
 
 fn current_timestamp() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
@@ -140,12 +140,13 @@ impl RedisSessionStore {
     }
 
     fn key(&self, id: &str) -> String {
-        self.namespace.member(id)
+        self.namespace.member(&hash_session_id(id))
     }
 }
 
 impl SessionStore for RedisSessionStore {
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
+        let raw_id = id.to_owned();
         let redis_key = self.key(id);
         Box::pin(async move {
             let mut conn = self
@@ -161,11 +162,12 @@ impl SessionStore for RedisSessionStore {
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
             if let Some(bytes) = data {
-                let session: Session = serde_json::from_slice(&bytes)
+                let mut session: Session = serde_json::from_slice(&bytes)
                     .map_err(|e| AuthError::ProviderError(format!("malformed session: {e}")))?;
                 if session.is_expired() {
                     Ok(None)
                 } else {
+                    session.id = raw_id;
                     Ok(Some(session))
                 }
             } else {
@@ -176,6 +178,8 @@ impl SessionStore for RedisSessionStore {
 
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
         let redis_key = self.key(&session.id);
+        let mut session = session;
+        session.id = hash_session_id(&session.id);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -184,7 +188,7 @@ impl SessionStore for RedisSessionStore {
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
             let now = current_timestamp();
-            let ttl_secs = session_ttl_secs(session.expires_at, now);
+            let ttl_secs = session_ttl_secs(session.effective_expires_at(), now);
 
             let bytes = serde_json::to_vec(&session).map_err(|e| {
                 AuthError::ProviderError(format!("failed to serialize session: {e}"))
@@ -224,8 +228,10 @@ impl SessionStore for RedisSessionStore {
 
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
         let old_key = self.key(old_id);
-        let new_id = rume_foundation::id::uuid_v4().to_string();
+        let new_id = crate::auth::session::random_b64_token(32);
         let new_key = self.key(&new_id);
+        // At rest only the hash is stored; the caller gets the raw ID back.
+        let new_stored_id = hash_session_id(&new_id);
 
         Box::pin(async move {
             let mut conn = self
@@ -239,7 +245,7 @@ impl SessionStore for RedisSessionStore {
             let res: Result<Option<Vec<u8>>, redis::RedisError> = REGENERATE_ID
                 .key(&old_key)
                 .key(&new_key)
-                .arg(&new_id)
+                .arg(&new_stored_id)
                 .arg(now)
                 .invoke_async(&mut *conn)
                 .await;
@@ -256,10 +262,60 @@ impl SessionStore for RedisSessionStore {
                 AuthError::InvalidCredentials("cannot regenerate nonexistent session".into())
             })?;
 
-            let session: Session = serde_json::from_slice(&bytes)
+            let mut session: Session = serde_json::from_slice(&bytes)
                 .map_err(|e| AuthError::ProviderError(format!("malformed session: {e}")))?;
+            session.id = new_id;
 
             Ok(session)
+        })
+    }
+
+    fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
+        let user_id = user_id.to_owned();
+        Box::pin(async move {
+            let mut conn = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+            let pattern = self.namespace.member("*");
+            let mut cursor = 0u64;
+            let mut removed = 0u64;
+            loop {
+                let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(100)
+                    .query_async(&mut *conn)
+                    .await
+                    .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+                for key in keys {
+                    let data: Option<Vec<u8>> = redis::cmd("GET")
+                        .arg(&key)
+                        .query_async(&mut *conn)
+                        .await
+                        .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+                    let Some(bytes) = data else { continue };
+                    let Ok(session) = serde_json::from_slice::<Session>(&bytes) else {
+                        continue;
+                    };
+                    if session.user_id == user_id {
+                        let _: () = redis::cmd("DEL")
+                            .arg(&key)
+                            .query_async(&mut *conn)
+                            .await
+                            .map_err(|e| AuthError::ProviderError(e.to_string()))?;
+                        removed += 1;
+                    }
+                }
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            Ok(removed)
         })
     }
 }

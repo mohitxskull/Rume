@@ -12,8 +12,9 @@ summary: The rume CLI ships the project MCP server. rume mcp exposes a project's
 
 Both servers speak JSON-RPC 2.0 and are read-only by default. The project
 server uses newline-delimited stdio by default, or the stateless Streamable
-HTTP transport with `--http`; the docs server is stdio-only. stdout carries
-protocol messages only; diagnostics go to stderr.
+HTTP transport with `--http`; the docs server speaks stdio (`rume-docs mcp`)
+and HTTP (`/docs/mcp`). stdout carries protocol messages only; diagnostics go
+to stderr.
 
 ## Project MCP: `rume mcp`
 

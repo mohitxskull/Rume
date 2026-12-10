@@ -15,4 +15,5 @@ SET status = CASE
     lease_expires_at = NULL,
     lease_token = NULL
 WHERE status = 'in_flight'
-  AND assigned_worker = ?;
+  AND assigned_worker = ?
+  AND (lease_expires_at IS NULL OR lease_expires_at <= FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000));

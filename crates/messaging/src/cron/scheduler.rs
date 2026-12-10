@@ -9,6 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use rume_data::coordination::LeaderElector;
+use rume_data::coordination::heartbeat::run_cancellable;
 use rume_foundation::time::{Clock, MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::watch;
@@ -84,6 +85,19 @@ struct RegisteredCronJob {
     handler: CronHandler,
 }
 
+/// Durable per-job last-run watermark used to survive leader failover.
+///
+/// Without it, a new leader recomputes the schedule from "now" and can silently drop a tick
+/// that became due exactly while leadership moved (notably under
+/// [`MissedTickPolicy::RunOnce`](crate::cron::MissedTickPolicy::RunOnce)).
+pub trait CronWatermarkStore: Debug + Send + Sync + 'static {
+    /// Loads the last successfully executed `scheduled_at` for `job`, if any.
+    fn load(&self, job: &str) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, CronError>>;
+
+    /// Persists the last successfully executed `scheduled_at` for `job`.
+    fn save(&self, job: &str, scheduled_at: DateTime<Utc>) -> BoxFuture<'_, Result<(), CronError>>;
+}
+
 /// Leader-elected cron scheduler ensuring each recurring job runs once per cluster.
 #[derive(Clone)]
 pub struct CronScheduler {
@@ -92,6 +106,7 @@ pub struct CronScheduler {
     candidate_id: String,
     lease_ttl: Duration,
     jobs: Vec<RegisteredCronJob>,
+    watermark_store: Option<Arc<dyn CronWatermarkStore>>,
 }
 
 impl Debug for CronScheduler {
@@ -119,7 +134,14 @@ impl CronScheduler {
             candidate_id: candidate_id.into(),
             lease_ttl,
             jobs: Vec::new(),
+            watermark_store: None,
         }
+    }
+
+    /// Attaches a durable last-run watermark store.
+    pub fn with_watermark_store(mut self, store: Arc<dyn CronWatermarkStore>) -> Self {
+        self.watermark_store = Some(store);
+        self
     }
 
     /// Registers a recurring cron job with an async handler closure.
@@ -235,9 +257,11 @@ impl CronScheduler {
             .await;
         });
 
+        let watermark_store = self.watermark_store;
         for job in self.jobs {
             let mut job_shutdown = job_shutdown_rx.clone();
             let mut job_leader = leader_rx.clone();
+            let job_watermarks = watermark_store.clone();
             let job_guard = status.as_ref().map(|status| {
                 rume_foundation::runtime::RuntimeTaskGuard::new(
                     status.clone(),
@@ -249,7 +273,7 @@ impl CronScheduler {
                 let _guard = job_guard;
                 with_clock(
                     job_clock,
-                    run_job_loop(job, &mut job_leader, &mut job_shutdown),
+                    run_job_loop(job, &mut job_leader, &mut job_shutdown, job_watermarks),
                 )
                 .await;
             });
@@ -299,6 +323,7 @@ async fn run_election_loop(
     // Why: the local lease deadline is a time reading, so it uses the injectable
     // monotonic clock. The waits themselves stay on `tokio::time`.
     let mut leader_deadline: Option<MonotonicInstant> = None;
+    let mut leader_term: u64 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -326,16 +351,18 @@ async fn run_election_loop(
                     }
                     continue;
                 }
-                res = tokio::time::timeout(remaining, elector.renew(&role, &candidate_id, lease_ttl)) => res,
+                res = tokio::time::timeout(remaining, elector.renew(&role, &candidate_id, leader_term, lease_ttl)) => res,
             };
             match renew_res {
-                Ok(Ok(Some(_))) => {
+                Ok(Ok(Some(lease))) => {
+                    leader_term = lease.term;
                     let next_deadline = call_start + lease_ttl;
                     leader_deadline = Some(next_deadline);
                     let _ = leader_tx.send(leader_deadline);
                 }
                 Ok(Ok(None)) => {
                     warn!(role = %role, candidate_id = %candidate_id, "lost cron leadership lease");
+                    leader_term = 0;
                     leader_deadline = None;
                     let _ = leader_tx.send(None);
                 }
@@ -363,7 +390,8 @@ async fn run_election_loop(
                 res = tokio::time::timeout(lease_ttl, elector.try_acquire(&role, &candidate_id, lease_ttl)) => res,
             };
             match acquire_res {
-                Ok(Ok(Some(_))) => {
+                Ok(Ok(Some(lease))) => {
+                    leader_term = lease.term;
                     debug!(role = %role, candidate_id = %candidate_id, "acquired cron leadership");
                     let next_deadline = call_start + lease_ttl;
                     leader_deadline = Some(next_deadline);
@@ -392,7 +420,7 @@ async fn run_election_loop(
     let _ = leader_tx.send(None);
     if leader_deadline.is_some()
         && let Ok(Err(err)) =
-            tokio::time::timeout(lease_ttl, elector.resign(&role, &candidate_id)).await
+            tokio::time::timeout(lease_ttl, elector.resign(&role, &candidate_id, leader_term)).await
     {
         warn!(role = %role, candidate_id = %candidate_id, error = %err, "failed to resign cron leadership on shutdown");
     }
@@ -402,6 +430,7 @@ async fn run_job_loop(
     job: RegisteredCronJob,
     leader_rx: &mut watch::Receiver<Option<MonotonicInstant>>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    watermark_store: Option<Arc<dyn CronWatermarkStore>>,
 ) {
     let mut next_scheduled = match job.spec.next_tick(rume_foundation::time::now()) {
         Ok(next) => next,
@@ -438,7 +467,21 @@ async fn run_job_loop(
         // so a long-running standby never fires stale missed ticks from before it became
         // leader (which the previous leader already executed).
         if !was_leader {
-            match job.spec.next_tick(rume_foundation::time::now()) {
+            // Why: resume from the durable watermark when one is configured, so a tick that
+            // became due during failover is evaluated (and either run once or skipped by
+            // policy) instead of being silently dropped by recomputing from `now`.
+            let base = match &watermark_store {
+                Some(store) => match store.load(&job.spec.name).await {
+                    Ok(Some(last)) => last,
+                    Ok(None) => rume_foundation::time::now(),
+                    Err(err) => {
+                        warn!(job = %job.spec.name, error = %err, "failed to load cron watermark; resuming from now");
+                        rume_foundation::time::now()
+                    }
+                },
+                None => rume_foundation::time::now(),
+            };
+            match job.spec.next_tick(base) {
                 Ok(next) => next_scheduled = next,
                 Err(err) => {
                     error!(job = %job.spec.name, error = %err, "failed to recompute cron tick on leadership acquisition");
@@ -499,15 +542,42 @@ async fn run_job_loop(
                         (job.handler)(scheduled_at)
                     }));
                     match fut_res {
-                        Ok(fut) => match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                error!(job = %job.spec.name, error = %err, "cron job handler failed");
+                        Ok(fut) => {
+                            let guarded = std::panic::AssertUnwindSafe(fut).catch_unwind();
+                            let (lost_tx, lost_rx) = watch::channel(false);
+                            let mut leader_watch = leader_rx.clone();
+                            let monitor = async move {
+                                while is_leader_valid(&leader_watch) {
+                                    if leader_watch.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = lost_tx.send(true);
+                            };
+                            tokio::pin!(monitor);
+                            match tokio::select! {
+                                res = run_cancellable(guarded, Some(&lost_rx)) => res,
+                                _ = &mut monitor => None,
+                            } {
+                                Some(Ok(Ok(()))) => {
+                                    if let Some(store) = &watermark_store
+                                        && let Err(err) =
+                                            store.save(&job.spec.name, scheduled_at).await
+                                    {
+                                        warn!(job = %job.spec.name, error = %err, "failed to persist cron watermark");
+                                    }
+                                }
+                                Some(Ok(Err(err))) => {
+                                    error!(job = %job.spec.name, error = %err, "cron job handler failed");
+                                }
+                                Some(Err(_)) => {
+                                    error!(job = %job.spec.name, "cron job handler panicked during execution");
+                                }
+                                None => {
+                                    warn!(job = %job.spec.name, "cron job handler cancelled after leadership loss");
+                                }
                             }
-                            Err(_) => {
-                                error!(job = %job.spec.name, "cron job handler panicked during execution");
-                            }
-                        },
+                        }
                         Err(_) => {
                             error!(job = %job.spec.name, "cron job handler panicked during invocation");
                         }
@@ -674,6 +744,7 @@ mod tests {
             &'a self,
             role: &'a str,
             candidate_id: &'a str,
+            _term: u64,
             ttl: Duration,
         ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
             let lease = LeaderLease {
@@ -689,6 +760,7 @@ mod tests {
             &'a self,
             _role: &'a str,
             _candidate_id: &'a str,
+            _term: u64,
         ) -> BoxFuture<'a, Result<bool, CoordinationError>> {
             if !self.handler_done.load(Ordering::SeqCst) {
                 self.resigned_before_handler_done
@@ -704,6 +776,109 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
             Box::pin(async { Ok(None) })
         }
+    }
+
+    #[derive(Debug)]
+    struct LosingElector {
+        handler_started: Arc<AtomicBool>,
+    }
+
+    impl LeaderElector for LosingElector {
+        fn try_acquire<'a>(
+            &'a self,
+            role: &'a str,
+            candidate_id: &'a str,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            let lease = LeaderLease {
+                role: role.to_string(),
+                candidate_id: candidate_id.to_string(),
+                term: 1,
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
+            };
+            Box::pin(async move { Ok(Some(lease)) })
+        }
+
+        fn renew<'a>(
+            &'a self,
+            role: &'a str,
+            candidate_id: &'a str,
+            _term: u64,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            let started = self.handler_started.load(Ordering::SeqCst);
+            let lease = LeaderLease {
+                role: role.to_string(),
+                candidate_id: candidate_id.to_string(),
+                term: 1,
+                expires_at: Some(rume_foundation::time::monotonic_now() + ttl),
+            };
+            Box::pin(async move {
+                if started {
+                    Err(CoordinationError::Backend("leadership lost".into()))
+                } else {
+                    Ok(Some(lease))
+                }
+            })
+        }
+
+        fn resign<'a>(
+            &'a self,
+            _role: &'a str,
+            _candidate_id: &'a str,
+            _term: u64,
+        ) -> BoxFuture<'a, Result<bool, CoordinationError>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn get_leader<'a>(
+            &'a self,
+            _role: &'a str,
+        ) -> BoxFuture<'a, Result<Option<LeaderLease>, CoordinationError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_raw_handler_aborted_on_leadership_loss() {
+        struct DropNotify(Arc<Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let handler_started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(Notify::new());
+        let mut scheduler = CronScheduler::new(
+            Arc::new(LosingElector {
+                handler_started: Arc::clone(&handler_started),
+            }),
+            "cron-cancel-test",
+            "node-1",
+            Duration::from_millis(300),
+        );
+        let started = Arc::clone(&handler_started);
+        let dropped_handler = Arc::clone(&dropped);
+        scheduler
+            .register(
+                CronJobSpec::new("pending-job", "* * * * * *").unwrap(),
+                move || {
+                    let started = Arc::clone(&started);
+                    let dropped = Arc::clone(&dropped_handler);
+                    async move {
+                        started.store(true, Ordering::SeqCst);
+                        let _guard = DropNotify(dropped);
+                        std::future::pending::<Result<(), CronError>>().await
+                    }
+                },
+            )
+            .unwrap();
+
+        let _handle = scheduler.start();
+        tokio::time::timeout(Duration::from_secs(30), dropped.notified())
+            .await
+            .expect("a non-cooperative cron handler must be dropped when leadership is lost");
     }
 
     #[tokio::test]

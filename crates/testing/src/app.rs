@@ -147,7 +147,17 @@ impl TestApp {
 
     /// Run teardown asynchronously without blocking the active Tokio runtime worker thread.
     pub async fn teardown_async(self) {
-        let _ = tokio::task::spawn_blocking(move || self.teardown()).await;
+        let _ =
+            tokio::task::spawn_blocking(move || crate::ext::detached_teardown(|| self.teardown()))
+                .await;
+    }
+
+    /// Explicitly shuts the test application down, awaiting its lifecycle hooks.
+    ///
+    /// Prefer this over dropping the app on a `current_thread` runtime: drop
+    /// cannot await and therefore skips module `on_shutdown` hooks there.
+    pub async fn shutdown(self) {
+        self.teardown_async().await;
     }
 }
 
@@ -174,7 +184,7 @@ impl Drop for TestApp {
 pub struct TestAppBuilder<S> {
     state: S,
     router: Router<S>,
-    cleanup: Option<Box<dyn FnOnce() + Send>>,
+    cleanup: Vec<TeardownHook>,
 }
 
 impl<S> TestAppBuilder<S>
@@ -186,7 +196,7 @@ where
         Self {
             state,
             router: Router::new(),
-            cleanup: None,
+            cleanup: Vec::new(),
         }
     }
 
@@ -202,9 +212,11 @@ where
         self
     }
 
-    /// Register a cleanup hook for DB-backed tests.
+    /// Registers a cleanup hook for DB-backed tests.
+    ///
+    /// Hooks are chained in registration order instead of replacing each other.
     pub fn with_cleanup(mut self, cleanup: impl FnOnce() + Send + 'static) -> Self {
-        self.cleanup = Some(Box::new(cleanup));
+        self.cleanup.push(Box::new(cleanup));
         self
     }
 
@@ -213,13 +225,22 @@ where
     where
         F: FnOnce() + Send + 'static,
     {
-        self.cleanup = Some(Box::new(rollback_fn));
+        self.cleanup.push(Box::new(rollback_fn));
         self
     }
 
     /// Builds the test app.
     pub async fn build(self) -> TestApp {
-        let cleanup = self.cleanup;
+        let hooks = self.cleanup;
+        let cleanup: Option<TeardownHook> = if hooks.is_empty() {
+            None
+        } else {
+            Some(Box::new(move || {
+                for hook in hooks {
+                    hook();
+                }
+            }))
+        };
         let router = self.router.with_state(self.state);
         TestApp {
             router,
@@ -238,6 +259,17 @@ impl TestAppBuilder<()> {
 /// Status code helper for assertions.
 pub fn status(response: &Response<Body>) -> StatusCode {
     response.status()
+}
+
+/// Splits a `set-cookie` value into its name and raw value.
+fn cookie_pair(cookie: &str) -> (&str, &str) {
+    let pair = cookie.split(';').next().unwrap_or_default();
+    pair.split_once('=').unwrap_or((pair, ""))
+}
+
+fn cookie_name(cookie: &str) -> Option<&str> {
+    let (name, _) = cookie_pair(cookie);
+    (!name.is_empty()).then_some(name)
 }
 
 /// A wrapped HTTP test response providing fluent, expressive assertion methods.
@@ -291,25 +323,109 @@ impl TestResponse {
             "expected HTTP status {}, got {} with body: {}",
             expected,
             self.status,
-            self.text()
+            self.text_lossy()
         );
         self
     }
 
     /// Asserts that the response headers contain `name` with exact value `expected`.
+    ///
+    /// Multi-value headers (such as repeated `set-cookie`) pass when any value
+    /// equals `expected`.
     pub fn assert_header(self, name: &str, expected: &str) -> Self {
         let header_name = axum::http::HeaderName::from_bytes(name.as_bytes())
             .unwrap_or_else(|_| panic!("invalid header name '{name}'"));
-        let val = self
-            .headers
-            .get(&header_name)
-            .unwrap_or_else(|| panic!("header '{name}' not found in response"));
-        let val_str = val.to_str().expect("valid utf-8 header value");
-        assert_eq!(
-            val_str, expected,
-            "expected header '{name}' to equal '{expected}', got '{val_str}'"
+        let values: Vec<_> = self.headers.get_all(&header_name).iter().collect();
+        assert!(
+            !values.is_empty(),
+            "header '{name}' not found in response; headers: {:?}",
+            self.headers
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| value.to_str().ok() == Some(expected)),
+            "expected header '{name}' to equal '{expected}', got {values:?}"
         );
         self
+    }
+
+    /// Asserts a `set-cookie` header for `name` with exactly `value`.
+    pub fn assert_cookie(self, name: &str, value: &str) -> Self {
+        let cookies = self.set_cookies();
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie_pair(cookie) == (name, value)),
+            "expected cookie '{name}={value}', got {cookies:?}"
+        );
+        self
+    }
+
+    /// Asserts no `set-cookie` header exists for `name`.
+    pub fn assert_cookie_missing(self, name: &str) -> Self {
+        let cookies = self.set_cookies();
+        assert!(
+            !cookies
+                .iter()
+                .any(|cookie| cookie_name(cookie) == Some(name)),
+            "expected no cookie '{name}', got {cookies:?}"
+        );
+        self
+    }
+
+    /// Asserts the `set-cookie` header for `name` is `HttpOnly`.
+    pub fn assert_cookie_http_only(self, name: &str) -> Self {
+        self.assert_cookie_attribute(name, "httponly")
+    }
+
+    /// Asserts the `set-cookie` header for `name` is `Secure`.
+    pub fn assert_cookie_secure(self, name: &str) -> Self {
+        self.assert_cookie_attribute(name, "secure")
+    }
+
+    fn assert_cookie_attribute(self, name: &str, attribute: &str) -> Self {
+        let cookies = self.set_cookies();
+        let cookie = cookies
+            .iter()
+            .find(|cookie| cookie_name(cookie) == Some(name))
+            .unwrap_or_else(|| panic!("cookie '{name}' not found in {cookies:?}"));
+        assert!(
+            cookie
+                .split(';')
+                .any(|part| part.trim().eq_ignore_ascii_case(attribute)),
+            "expected cookie '{name}' to have attribute '{attribute}', got '{cookie}'"
+        );
+        self
+    }
+
+    fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Asserts `409 Conflict`.
+    pub fn assert_conflict(self) -> Self {
+        self.assert_status(StatusCode::CONFLICT)
+    }
+
+    /// Asserts `304 Not Modified`.
+    pub fn assert_not_modified(self) -> Self {
+        self.assert_status(StatusCode::NOT_MODIFIED)
+    }
+
+    /// Asserts `500 Internal Server Error`.
+    pub fn assert_internal_server_error(self) -> Self {
+        self.assert_status(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// Asserts `503 Service Unavailable`.
+    pub fn assert_service_unavailable(self) -> Self {
+        self.assert_status(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     /// Asserts that the JSON response body matches a dot-separated path query.
@@ -348,14 +464,46 @@ impl TestResponse {
         self
     }
 
+    /// Asserts the JSON value at RFC 6901 `pointer` (for example `/users/0/name`) equals `expected`.
+    pub fn assert_json_pointer<V: serde::Serialize>(self, pointer: &str, expected: V) -> Self {
+        let expected = serde_json::to_value(expected).expect("serialize expected value");
+        let body: serde_json::Value =
+            serde_json::from_slice(&self.body).expect("response body is not valid JSON");
+        let actual = body
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("JSON pointer '{pointer}' not found in: {body}"));
+        assert_eq!(
+            *actual, expected,
+            "expected JSON pointer '{pointer}' to equal {expected:?}, got {actual:?}"
+        );
+        self
+    }
+
+    /// Asserts the JSON array at RFC 6901 `pointer` has exactly `expected` elements.
+    pub fn assert_json_array_len(self, pointer: &str, expected: usize) -> Self {
+        let body: serde_json::Value =
+            serde_json::from_slice(&self.body).expect("response body is not valid JSON");
+        let array = body
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("JSON pointer '{pointer}' is not an array in: {body}"));
+        assert_eq!(
+            array.len(),
+            expected,
+            "expected {expected} elements at '{pointer}', got {}: {body}",
+            array.len()
+        );
+        self
+    }
+
     /// Asserts that the response body text equals `expected`.
     pub fn assert_text_equals(self, expected: &str) -> Self {
         assert_eq!(
-            self.text(),
+            self.text_lossy(),
             expected,
             "expected body '{}', got '{}'",
             expected,
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -363,6 +511,14 @@ impl TestResponse {
     /// Reads the response body as a UTF-8 string.
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.body).expect("response body is not valid UTF-8")
+    }
+
+    /// Reads the response body as text, replacing invalid UTF-8 instead of panicking.
+    ///
+    /// Use this in failure diagnostics so a binary response cannot cause a
+    /// second panic while formatting the first one.
+    pub fn text_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
     }
 
     /// Reads the response body bytes.
@@ -375,7 +531,7 @@ impl TestResponse {
         serde_json::from_slice(&self.body).unwrap_or_else(|e| {
             panic!(
                 "failed to deserialize response body as JSON: {e}\nbody was: {}",
-                self.text()
+                self.text_lossy()
             )
         })
     }
@@ -513,6 +669,67 @@ mod tests {
             .assert_json_path("user.name", "Antigravity")
             .assert_json_path("user.roles.0", "admin")
             .assert_json_path("active", true);
+    }
+
+    #[tokio::test]
+    async fn response_assertions_cover_cookies_pointer_and_multi_value_headers() {
+        let router = axum::Router::new().route(
+            "/cookies",
+            get(|| async {
+                let mut headers = axum::http::HeaderMap::new();
+                for cookie in [
+                    "session=abc; HttpOnly; Secure; Path=/",
+                    "theme=dark; Path=/",
+                    "session=def; Path=/other",
+                ] {
+                    headers.append(
+                        axum::http::header::SET_COOKIE,
+                        axum::http::HeaderValue::from_static(cookie),
+                    );
+                }
+                let body = axum::body::Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "items": [{ "id": 1 }, { "id": 2 }],
+                        "meta": { "total": 2 }
+                    }))
+                    .unwrap(),
+                );
+                let mut response = Response::new(body);
+                *response.headers_mut() = headers;
+                response
+            }),
+        );
+        let app = TestApp::new(router);
+
+        app.get_res("/cookies")
+            .await
+            .assert_ok()
+            // Multi-value header: any matching value passes.
+            .assert_header("set-cookie", "theme=dark; Path=/")
+            .assert_cookie("session", "abc")
+            .assert_cookie("theme", "dark")
+            .assert_cookie_http_only("session")
+            .assert_cookie_secure("session")
+            .assert_cookie_missing("missing")
+            .assert_json_pointer("/items/1/id", 2)
+            .assert_json_pointer("/meta/total", 2)
+            .assert_json_array_len("/items", 2);
+    }
+
+    #[tokio::test]
+    async fn builder_chains_cleanup_hooks_instead_of_clobbering() {
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = std::sync::Arc::clone(&order);
+        let second = std::sync::Arc::clone(&order);
+
+        let app = TestAppBuilder::http()
+            .with_cleanup(move || first.lock().unwrap().push("first"))
+            .with_transaction_rollback(move || second.lock().unwrap().push("second"))
+            .build()
+            .await;
+        app.teardown();
+
+        assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
     }
 
     #[test]

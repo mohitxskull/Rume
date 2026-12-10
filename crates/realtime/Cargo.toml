@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "WebSocket/SSE realtime hub, broadcast channels, and presence for Rume."
 
 [dependencies]
@@ -16,11 +21,12 @@ axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 futures-util.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -33,3 +39,6 @@ default = []
 redis = ["dep:redis", "rume-data/redis", "rume-security/redis", "rume-messaging/redis"]
 postgres = ["rume-data/postgres", "rume-security/postgres", "rume-messaging/postgres"]
 sqlite = ["rume-data/sqlite", "rume-security/sqlite", "rume-messaging/sqlite"]
+
+[lints]
+workspace = true

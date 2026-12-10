@@ -24,7 +24,11 @@ CREATE TABLE IF NOT EXISTS rume_jobs (
     completed_at BIGINT,
     lease_token VARCHAR(64),
     trace_context TEXT,
-    INDEX idx_rume_jobs_pending (status, queue, priority, available_at, created_at),
+    INDEX idx_rume_jobs_pending (status, priority DESC, available_at ASC, created_at ASC),
+    -- Why: the claim's ORDER BY must be index-ordered. With a filesort InnoDB
+    -- locks every candidate row before LIMIT 1, so concurrent claims with
+    -- SKIP LOCKED observe an empty queue even when jobs remain.
+    INDEX idx_rume_jobs_claim_order (priority DESC, available_at ASC, created_at ASC),
     INDEX idx_rume_jobs_dead_letter (status, dead_lettered_at),
     UNIQUE INDEX idx_rume_jobs_idempotency (active_tenant_id, active_idempotency_key)
 ) ENGINE=InnoDB;

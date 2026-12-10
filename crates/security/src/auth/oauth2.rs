@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -64,8 +64,16 @@ impl PkceChallenge {
     }
 
     /// Verifies a PKCE `verifier` against `challenge` using S256 in constant time.
+    ///
+    /// Rejects verifiers outside RFC 7636's `43..=128` length or its
+    /// `[A-Za-z0-9-._~]` charset before hashing.
     pub fn verify_s256(verifier: &str, challenge: &str) -> bool {
-        if verifier.is_empty() || challenge.is_empty() {
+        if !(43..=128).contains(&verifier.len())
+            || !verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            || challenge.is_empty()
+        {
             return false;
         }
         let digest = Sha256::digest(verifier.as_bytes());
@@ -192,6 +200,9 @@ impl OidcDiscovery {
         if let Some(ref userinfo) = self.userinfo_endpoint {
             validate_discovery_endpoint("userinfo_endpoint", userinfo, allow_http)?;
         }
+        if let Some(ref end_session) = self.end_session_endpoint {
+            validate_discovery_endpoint("end_session_endpoint", end_session, allow_http)?;
+        }
 
         Ok(OAuth2Config {
             client_id: client_id.into(),
@@ -246,6 +257,8 @@ pub struct OAuth2AuthState {
     pub pkce_verifier: SecretString,
     /// Optional post-login redirect target.
     pub redirect_to: Option<String>,
+    /// Browser/session binding captured when the flow started.
+    pub session_binding: Option<String>,
     /// Expiration timestamp (UNIX epoch seconds).
     pub expires_at: u64,
 }
@@ -253,10 +266,11 @@ pub struct OAuth2AuthState {
 impl std::fmt::Debug for OAuth2AuthState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuth2AuthState")
-            .field("state", &self.state)
+            .field("state", &"[REDACTED]")
             .field("nonce", &"[REDACTED]")
             .field("pkce_verifier", &"[REDACTED]")
             .field("redirect_to", &self.redirect_to)
+            .field("session_binding", &self.session_binding)
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -398,6 +412,22 @@ impl OAuth2Client {
         now_epoch_sec: u64,
         redirect_to: Option<String>,
     ) -> Result<(Url, OAuth2AuthState), AuthError> {
+        self.begin_authorization_with_binding(store, ttl_secs, now_epoch_sec, redirect_to, None)
+            .await
+    }
+
+    /// Starts a flow bound to a browser session identifier.
+    ///
+    /// The binding is stored server-side and compared in constant time when the
+    /// callback is consumed, so a state stolen by another browser is unusable.
+    pub async fn begin_authorization_with_binding<S: OAuth2StateStore>(
+        &self,
+        store: &S,
+        ttl_secs: u64,
+        now_epoch_sec: u64,
+        redirect_to: Option<String>,
+        session_binding: Option<String>,
+    ) -> Result<(Url, OAuth2AuthState), AuthError> {
         if let Some(ref target) = redirect_to {
             let valid = target.starts_with('/')
                 && !target.starts_with("//")
@@ -409,6 +439,13 @@ impl OAuth2Client {
             }
         }
 
+        validate_discovery_endpoint(
+            "authorization_endpoint",
+            &self.config.authorization_endpoint,
+            false,
+        )?;
+        validate_redirect_uri(&self.config.redirect_uri)?;
+
         let state = random_b64_token();
         let nonce = random_b64_token();
         let pkce = PkceChallenge::generate();
@@ -418,6 +455,7 @@ impl OAuth2Client {
             nonce: nonce.clone(),
             pkce_verifier: pkce.code_verifier,
             redirect_to,
+            session_binding,
             expires_at: now_epoch_sec.saturating_add(ttl_secs),
         };
 
@@ -443,14 +481,20 @@ impl OAuth2Client {
         Ok((url, auth_state))
     }
 
-    /// Validates a callback `state` and optional ID-token `nonce` in constant time.
-    pub async fn validate_callback<S: OAuth2StateStore>(
+    /// Consumes a callback `state` and returns the pending exchange.
+    ///
+    /// Validates expiry, the RFC 9207 `iss` callback parameter (when the
+    /// provider advertises an issuer), and the browser session binding in
+    /// constant time. The returned value must be used: it carries the PKCE
+    /// verifier and the nonce check.
+    pub async fn consume_callback_state<S: OAuth2StateStore>(
         &self,
         store: &S,
         received_state: &str,
-        id_token_nonce: Option<&str>,
+        callback_iss: Option<&str>,
+        session_binding: &str,
         now_epoch_sec: u64,
-    ) -> Result<OAuth2AuthState, AuthError> {
+    ) -> Result<PendingOAuth2Exchange, AuthError> {
         let Some(auth_state) = store.consume(received_state).await? else {
             return Err(AuthError::InvalidCredentials(
                 "unknown or replayed OAuth2 state".to_owned(),
@@ -461,33 +505,139 @@ impl OAuth2Client {
             return Err(AuthError::Expired);
         }
 
+        if let Some(expected_issuer) = self.config.issuer.as_deref() {
+            let Some(received_issuer) = callback_iss else {
+                return Err(AuthError::InvalidCredentials(
+                    "missing RFC 9207 iss callback parameter".to_owned(),
+                ));
+            };
+            if !bool::from(received_issuer.as_bytes().ct_eq(expected_issuer.as_bytes())) {
+                return Err(AuthError::InvalidCredentials(
+                    "OAuth2 callback issuer mismatch".to_owned(),
+                ));
+            }
+        }
+
+        if let Some(expected_binding) = auth_state.session_binding.as_deref()
+            && !bool::from(
+                session_binding
+                    .as_bytes()
+                    .ct_eq(expected_binding.as_bytes()),
+            )
+        {
+            return Err(AuthError::InvalidCredentials(
+                "OAuth2 callback session binding mismatch".to_owned(),
+            ));
+        }
+
         let requires_nonce = self
             .config
             .scopes
             .iter()
             .flat_map(|s| s.split_whitespace())
             .any(|s| s == "openid");
-        match id_token_nonce {
+
+        Ok(PendingOAuth2Exchange {
+            nonce: auth_state.nonce,
+            requires_nonce,
+            pkce_verifier: auth_state.pkce_verifier,
+            redirect_to: auth_state.redirect_to,
+        })
+    }
+}
+
+/// A callback state that has been consumed but not yet fully validated.
+///
+/// The ID-token nonce must be checked with [`Self::verify_id_token_nonce`]
+/// before the authorization code is exchanged.
+#[must_use = "the pending exchange must verify the ID-token nonce"]
+pub struct PendingOAuth2Exchange {
+    nonce: String,
+    requires_nonce: bool,
+    pkce_verifier: SecretString,
+    redirect_to: Option<String>,
+}
+
+impl std::fmt::Debug for PendingOAuth2Exchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOAuth2Exchange")
+            .field("nonce", &"[REDACTED]")
+            .field("requires_nonce", &self.requires_nonce)
+            .field("pkce_verifier", &"[REDACTED]")
+            .field("redirect_to", &self.redirect_to)
+            .finish()
+    }
+}
+
+impl PendingOAuth2Exchange {
+    /// The PKCE verifier to send with the token exchange.
+    pub fn pkce_verifier(&self) -> &str {
+        self.pkce_verifier.expose_secret()
+    }
+
+    /// Optional post-login redirect target.
+    pub fn redirect_to(&self) -> Option<&str> {
+        self.redirect_to.as_deref()
+    }
+
+    /// Verifies the ID-token `nonce` in constant time, consuming the exchange.
+    pub fn verify_id_token_nonce(self, nonce: Option<&str>) -> Result<(), AuthError> {
+        match nonce {
             Some(nonce) => {
-                if !bool::from(nonce.as_bytes().ct_eq(auth_state.nonce.as_bytes())) {
+                if !bool::from(nonce.as_bytes().ct_eq(self.nonce.as_bytes())) {
                     return Err(AuthError::InvalidCredentials(
                         "OAuth2 nonce mismatch".to_owned(),
                     ));
                 }
             }
-            // Why: OIDC flows (`openid` scope) issue an ID token bound to `auth_state.nonce`
-            // to prevent replay/mix-up; accepting `None` would let a caller bypass nonce
-            // verification completely (`RC-04`).
-            None if requires_nonce => {
+            // Why: OIDC flows (`openid` scope) issue an ID token bound to the
+            // stored nonce; accepting `None` would bypass replay/mix-up
+            // protection completely (`RC-04`).
+            None if self.requires_nonce => {
                 return Err(AuthError::InvalidCredentials(
                     "missing required OIDC nonce".to_owned(),
                 ));
             }
             None => {}
         }
-
-        Ok(auth_state)
+        Ok(())
     }
+}
+
+/// Rejects a `redirect_uri` that is not an absolute http(s) URL.
+fn validate_redirect_uri(raw: &str) -> Result<(), AuthError> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| AuthError::InvalidCredentials(format!("invalid redirect_uri: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AuthError::InvalidCredentials(
+            "redirect_uri must use http or https".to_owned(),
+        ));
+    }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err(AuthError::InvalidCredentials(
+            "redirect_uri must not contain userinfo".to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(AuthError::InvalidCredentials(
+            "redirect_uri missing host".to_owned(),
+        ));
+    }
+    if parsed.scheme() == "http" {
+        let host = parsed.host_str().unwrap_or_default();
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if !loopback {
+            return Err(AuthError::InvalidCredentials(
+                "redirect_uri must use HTTPS outside loopback".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reqwest-backed OIDC discovery client (enabled by feature `http-client`).
@@ -505,6 +655,7 @@ impl ReqwestOidcDiscoveryClient {
     }
 
     /// Allows plain HTTP URLs for local tests only.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn allow_http_for_tests(mut self) -> Self {
         self.allow_http = true;
         self
@@ -606,6 +757,8 @@ impl Default for ReqwestOidcDiscoveryClient {
 mod tests {
     use super::*;
 
+    const ISSUER: Option<&str> = Some("https://idp.example.com");
+
     #[test]
     fn pkce_s256_challenge_matches_rfc7636_test_vector_and_verifies_constant_time() {
         // RFC 7636 Appendix B test vector
@@ -616,11 +769,121 @@ mod tests {
         assert!(!PkceChallenge::verify_s256("", expected_challenge));
 
         let generated = PkceChallenge::generate();
-        use secrecy::ExposeSecret;
         assert!(PkceChallenge::verify_s256(
             generated.code_verifier.expose_secret(),
             &generated.code_challenge
         ));
+
+        // RFC 7636 §4.1: 43..=128 chars from [A-Za-z0-9-._~].
+        let short = "a".repeat(42);
+        let long = "a".repeat(129);
+        let illegal = "a".repeat(42) + "+/";
+        for bad in [short.as_str(), long.as_str(), illegal.as_str()] {
+            assert!(!PkceChallenge::verify_s256(bad, expected_challenge));
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth2_two_step_exchange_round_trip_binds_pkce_and_nonce() {
+        let store = InMemoryOAuth2StateStore::new();
+        let client = OAuth2Client::new(OAuth2Config {
+            client_id: "rume-web".to_owned(),
+            client_secret: None,
+            authorization_endpoint: "https://idp.example.com/oauth2/authorize".to_owned(),
+            token_endpoint: "https://idp.example.com/oauth2/token".to_owned(),
+            redirect_uri: "https://app.example.com/callback".to_owned(),
+            scopes: vec!["openid".to_owned()],
+            issuer: Some("https://idp.example.com".to_owned()),
+            jwks_uri: None,
+        });
+        let now = current_epoch_secs();
+
+        let (_, state) = client
+            .begin_authorization(&store, 300, now, Some("/dashboard".to_owned()))
+            .await
+            .unwrap();
+        let debug = format!("{state:?}");
+        assert!(!debug.contains(&state.state), "Debug must hide state");
+        assert!(!debug.contains(state.pkce_verifier.expose_secret()));
+
+        let pending = client
+            .consume_callback_state(&store, &state.state, ISSUER, "", now + 10)
+            .await
+            .unwrap();
+        assert_eq!(pending.redirect_to(), Some("/dashboard"));
+        // Simulated token exchange uses the verifier, then the nonce is checked.
+        assert_eq!(pending.pkce_verifier().len(), 43);
+        assert!(pending.verify_id_token_nonce(Some(&state.nonce)).is_ok());
+
+        let (_, state) = client
+            .begin_authorization(&store, 300, now, None)
+            .await
+            .unwrap();
+        let pending = client
+            .consume_callback_state(&store, &state.state, ISSUER, "", now + 10)
+            .await
+            .unwrap();
+        assert!(
+            pending
+                .verify_id_token_nonce(Some("mismatched-nonce"))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth2_callback_rejects_issuer_mismatch_and_binding_mismatch() {
+        let store = InMemoryOAuth2StateStore::new();
+        let client = OAuth2Client::new(OAuth2Config {
+            client_id: "rume-web".to_owned(),
+            client_secret: None,
+            authorization_endpoint: "https://idp.example.com/oauth2/authorize".to_owned(),
+            token_endpoint: "https://idp.example.com/oauth2/token".to_owned(),
+            redirect_uri: "https://app.example.com/callback".to_owned(),
+            scopes: vec!["profile".to_owned()],
+            issuer: Some("https://idp.example.com".to_owned()),
+            jwks_uri: None,
+        });
+        let now = current_epoch_secs();
+
+        let (_, state) = client
+            .begin_authorization(&store, 300, now, None)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .consume_callback_state(
+                    &store,
+                    &state.state,
+                    Some("https://evil.example"),
+                    "",
+                    now + 1
+                )
+                .await
+                .is_err()
+        );
+
+        let (_, state) = client
+            .begin_authorization_with_binding(&store, 300, now, None, Some("browser-a".into()))
+            .await
+            .unwrap();
+        assert!(
+            client
+                .consume_callback_state(&store, &state.state, ISSUER, "browser-b", now + 1)
+                .await
+                .is_err(),
+            "a state consumed by another browser must be rejected"
+        );
+
+        let (_, state) = client
+            .begin_authorization_with_binding(&store, 300, now, None, Some("browser-a".into()))
+            .await
+            .unwrap();
+        assert!(
+            client
+                .consume_callback_state(&store, &state.state, ISSUER, "browser-a", now + 1)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -668,32 +931,31 @@ mod tests {
         let _ = url2;
         assert!(matches!(
             client
-                .validate_callback(&store, &auth_state2.state, Some("wrong-nonce"), now + 10)
-                .await,
+                .consume_callback_state(&store, &auth_state2.state, ISSUER, "", now + 10)
+                .await
+                .and_then(|pending| pending.verify_id_token_nonce(Some("wrong-nonce"))),
             Err(AuthError::InvalidCredentials(_))
         ));
         assert!(matches!(
             client
-                .validate_callback(
-                    &store,
-                    &auth_state2.state,
-                    Some(&auth_state2.nonce),
-                    now + 10
-                )
-                .await,
+                .consume_callback_state(&store, &auth_state2.state, ISSUER, "", now + 10)
+                .await
+                .and_then(|pending| pending.verify_id_token_nonce(Some(&auth_state2.nonce))),
             Err(AuthError::InvalidCredentials(_))
         ));
 
         // Valid callback succeeds once, replay fails
         let validated = client
-            .validate_callback(&store, &auth_state.state, Some(&auth_state.nonce), now + 10)
+            .consume_callback_state(&store, &auth_state.state, ISSUER, "", now + 10)
             .await
             .unwrap();
-        assert_eq!(validated.redirect_to.as_deref(), Some("/dashboard"));
+        validated
+            .verify_id_token_nonce(Some(&auth_state.nonce))
+            .expect("matching nonce");
 
         assert!(matches!(
             client
-                .validate_callback(&store, &auth_state.state, Some(&auth_state.nonce), now + 11)
+                .consume_callback_state(&store, &auth_state.state, ISSUER, "", now + 11)
                 .await,
             Err(AuthError::InvalidCredentials(_))
         ));
@@ -722,7 +984,7 @@ mod tests {
         // `expires_at` is exclusive: the exact deadline is already expired.
         assert!(matches!(
             client
-                .validate_callback(&store, &auth_state.state, None, now + 60)
+                .consume_callback_state(&store, &auth_state.state, ISSUER, "", now + 60)
                 .await,
             Err(AuthError::Expired)
         ));
@@ -730,7 +992,7 @@ mod tests {
         // Expiry must not leave the state replayable.
         assert!(matches!(
             client
-                .validate_callback(&store, &auth_state.state, None, now + 1)
+                .consume_callback_state(&store, &auth_state.state, ISSUER, "", now + 1)
                 .await,
             Err(AuthError::InvalidCredentials(_))
         ));
@@ -757,8 +1019,10 @@ mod tests {
             .unwrap();
 
         let err = oidc_client
-            .validate_callback(&store, &oidc_state.state, None, now + 10)
+            .consume_callback_state(&store, &oidc_state.state, ISSUER, "", now + 10)
             .await
+            .unwrap()
+            .verify_id_token_nonce(None)
             .unwrap_err();
         assert!(
             matches!(err, AuthError::InvalidCredentials(ref msg) if msg == "missing required OIDC nonce"),
@@ -782,7 +1046,7 @@ mod tests {
             .unwrap();
         assert!(
             oauth2_client
-                .validate_callback(&store, &oauth2_state.state, None, now + 10)
+                .consume_callback_state(&store, &oauth2_state.state, None, "", now + 10)
                 .await
                 .is_ok()
         );
@@ -803,8 +1067,10 @@ mod tests {
             .await
             .unwrap();
         let err = space_delimited_oidc
-            .validate_callback(&store, &space_state.state, None, now + 10)
+            .consume_callback_state(&store, &space_state.state, ISSUER, "", now + 10)
             .await
+            .unwrap()
+            .verify_id_token_nonce(None)
             .unwrap_err();
         assert!(
             matches!(err, AuthError::InvalidCredentials(ref msg) if msg == "missing required OIDC nonce"),
@@ -995,6 +1261,7 @@ mod tests {
             nonce: "n".to_owned(),
             pkce_verifier: SecretString::from("v".to_owned()),
             redirect_to: None,
+            session_binding: None,
             expires_at,
         };
 

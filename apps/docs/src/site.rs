@@ -168,6 +168,7 @@ where
 {
     builder
         .get("/", landing)
+        .get("/ui", ui_showcase)
         .get("/docs", docs_index_page)
         .route("/docs/mcp", get(mcp_get).post(mcp_post))
         .get("/docs/{*path}", doc_page)
@@ -726,7 +727,7 @@ fn normalize_doc_path(raw: &str) -> Result<String, ()> {
 
 async fn llms_txt(Extension(site): Extension<DocsSite>, headers: HeaderMap) -> Response {
     let path = site.index.root.join("docs").join("llms.txt");
-    match std::fs::read_to_string(path) {
+    match tokio::fs::read_to_string(path).await {
         Ok(text) => cached_text_response(
             &headers,
             "text/plain; charset=utf-8",
@@ -1046,6 +1047,9 @@ fn layout(
     let description = description.unwrap_or("Documentation for the Rume Rust web framework.");
     let versions = version_selector(site, current_version, slug);
     let body = ViewHtml::raw(body);
+    // Why: html! rejects dynamic interpolation inside <style>; the theme is a
+    // compile-time asset, so wrap it as a trusted fragment instead.
+    let styles = ViewHtml::raw(format!("<style>{CSS}</style>"));
 
     let document = html! {
         <html lang="en">
@@ -1054,7 +1058,7 @@ fn layout(
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>{ &title }</title>
                 <meta name="description" content=(description)>
-                <style>{ ViewHtml::raw(CSS) }</style>
+                { styles }
             </head>
             <body>
                 <a class="skip" href="#main">"Skip to content"</a>

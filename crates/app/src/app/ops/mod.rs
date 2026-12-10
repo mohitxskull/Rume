@@ -13,12 +13,17 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! use rume_app::app::{OpsAuth, OpsConfig, Rume};
+//!
 //! Rume::new()
 //!     .ops(
 //!         OpsConfig::at("/_ops")
 //!             .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?)),
-//!     )
+//!     );
+//! # Ok(())
+//! # }
 //! ```
 
 use rume_foundation::time::MonotonicInstant;
@@ -132,6 +137,11 @@ impl OpsAuth {
     }
 
     fn authorize(&self, headers: &HeaderMap) -> bool {
+        // Why: multiple Authorization headers are ambiguous; a proxy could
+        // smuggle a second value past a single-value check.
+        if headers.get_all(AUTHORIZATION).iter().count() > 1 {
+            return false;
+        }
         match &self.source {
             OpsAuthSource::Bearer(expected) => {
                 let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
@@ -220,6 +230,9 @@ impl OpsConfig {
         if !self.path.starts_with('/')
             || self.path.contains("..")
             || self.path.contains(':')
+            || self.path.contains('{')
+            || self.path.contains('}')
+            || self.path.contains('*')
             || self.path == "/"
         {
             return Err(OpsConfigError::InvalidPath {
@@ -534,6 +547,19 @@ mod tests {
             .expect_err("must fail");
             assert!(matches!(err, OpsConfigError::InvalidPath { .. }), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_headers_are_rejected() {
+        let app = app(OpsConfig::at("/_ops").auth(OpsAuth::bearer("secret-token")));
+        let request = Request::builder()
+            .uri("/_ops/info")
+            .header(AUTHORIZATION, "Bearer secret-token")
+            .header(AUTHORIZATION, "Bearer secret-token")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

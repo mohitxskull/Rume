@@ -479,7 +479,7 @@ Requirements:
 Write a deterministic test for `{target}` ({kind}).
 
 Requirements:
-- Use `rume-testing::TestServer` for integration tests; keep unit tests next to the code.
+- Use `rume_testing::TestServer` for integration tests; keep unit tests next to the code.
 - No `sleep`, no `#[ignore]`: use `Notify` barriers, poll-until helpers, or paused time.
 - Assert the full observable behavior: status, body schema, and side effects (database rows, queued jobs, emitted events).
 - Isolate state per test (fresh schema or namespace) so tests can run in parallel.

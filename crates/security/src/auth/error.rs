@@ -35,7 +35,10 @@ impl From<AuthError> for AppError {
             AuthError::MissingCredentials
             | AuthError::InvalidCredentials(_)
             | AuthError::Expired => AppError::Unauthorized,
-            AuthError::ProviderError(msg) => AppError::internal(msg),
+            AuthError::ProviderError(msg) => {
+                tracing::error!(error = %msg, "authentication provider error");
+                AppError::internal("authentication service unavailable")
+            }
         }
     }
 }

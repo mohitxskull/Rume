@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::storage::{
     BoxFuture, ObjectKey, ObjectMeta, ObjectStore, ObjectStoreError, PresignedUrl, PutObjectOptions,
@@ -14,6 +15,12 @@ use crate::storage::{
 const META_DIR_NAME: &str = ".rume-meta";
 const TEMP_PREFIX: &str = ".tmp-";
 const STREAM_HASH_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Default maximum object size buffered by [`LocalFsObjectStore::get`] (100 MiB).
+///
+/// Matches the S3 backend's default so a local backend cannot be used to bypass the remote
+/// backend's memory bound.
+pub const DEFAULT_LOCAL_MAX_GET_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SidecarMeta {
@@ -31,6 +38,7 @@ struct SidecarMeta {
 #[derive(Debug, Clone)]
 pub struct LocalFsObjectStore {
     base_dir: PathBuf,
+    max_get_bytes: usize,
 }
 
 impl LocalFsObjectStore {
@@ -42,12 +50,19 @@ impl LocalFsObjectStore {
         let canonical = std::fs::canonicalize(base_dir.as_ref())?;
         Ok(Self {
             base_dir: canonical,
+            max_get_bytes: DEFAULT_LOCAL_MAX_GET_BYTES,
         })
     }
 
     /// Returns the canonicalized root directory of this store.
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    /// Sets the maximum number of bytes [`ObjectStore::get`] will buffer.
+    pub fn with_max_get_bytes(mut self, max_get_bytes: usize) -> Self {
+        self.max_get_bytes = max_get_bytes;
+        self
     }
 
     fn sidecar_path(&self, key: &str) -> PathBuf {
@@ -222,10 +237,28 @@ impl ObjectStore for LocalFsObjectStore {
             let etag = sha256_hex(&data);
 
             let tmp_path = parent.join(format!("{TEMP_PREFIX}{}", rume_foundation::id::uuid_v4()));
-            if let Err(e) = tokio::fs::write(&tmp_path, &data).await {
+            // Why: create the temp file with `O_NOFOLLOW` + `create_new` so an attacker who
+            // can write to the directory cannot pre-create a symlink at the random temp path
+            // and redirect the payload write outside the store.
+            let mut open_options = tokio::fs::OpenOptions::new();
+            open_options.write(true).create_new(true);
+            #[cfg(unix)]
+            open_options.custom_flags(libc::O_NOFOLLOW);
+            let mut tmp_file = match open_options.open(&tmp_path).await {
+                Ok(file) => file,
+                Err(e) => return Err(ObjectStoreError::Io(e)),
+            };
+            if let Err(e) = tmp_file.write_all(&data).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(ObjectStoreError::Io(e));
             }
+            // Why: fsync the temp file before the rename so a crash cannot leave a renamed
+            // but empty/partial object visible under the final key.
+            if let Err(e) = tmp_file.sync_all().await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(ObjectStoreError::Io(e));
+            }
+            drop(tmp_file);
             // Why: remove any stale sidecar BEFORE renaming the new object into place so
             // concurrent `head()`/`list()` readers between `rename` and `write_sidecar`
             // fall back to hashing the new file instead of pairing the new size with an
@@ -234,6 +267,11 @@ impl ObjectStore for LocalFsObjectStore {
             if let Err(e) = tokio::fs::rename(&tmp_path, &target).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(ObjectStoreError::Io(e));
+            }
+            // Why: fsync the parent directory so the rename itself survives a crash; the
+            // temp file's `sync_all` only makes its contents durable, not the directory entry.
+            if let Ok(dir) = tokio::fs::File::open(parent).await {
+                let _ = dir.sync_all().await;
             }
 
             self.write_sidecar(key.as_str(), options.content_type.as_deref(), &etag)
@@ -265,15 +303,41 @@ impl ObjectStore for LocalFsObjectStore {
 
     fn get(&self, key: &ObjectKey) -> BoxFuture<'_, Result<Vec<u8>, ObjectStoreError>> {
         let key = key.clone();
+        let max_bytes = self.max_get_bytes;
         Box::pin(async move {
             let path = self.resolve_existing(&key).await?;
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => Ok(bytes),
+            // Why: open with `O_NOFOLLOW` so the final component cannot be swapped for a
+            // symlink between `resolve_existing`'s check and this read (TOCTOU).
+            let mut open_options = tokio::fs::OpenOptions::new();
+            open_options.read(true);
+            #[cfg(unix)]
+            open_options.custom_flags(libc::O_NOFOLLOW);
+            let file = match open_options.open(&path).await {
+                Ok(file) => file,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    Err(ObjectStoreError::NotFound(key.into_inner()))
+                    return Err(ObjectStoreError::NotFound(key.into_inner()));
                 }
-                Err(e) => Err(ObjectStoreError::Io(e)),
+                Err(e) => return Err(ObjectStoreError::Io(e)),
+            };
+            let len = file.metadata().await?.len();
+            if len > max_bytes as u64 {
+                return Err(ObjectStoreError::TooLarge(format!(
+                    "object '{}' size ({len} bytes) exceeds max_get_bytes ({max_bytes})",
+                    key.as_str()
+                )));
             }
+            let mut bytes = Vec::with_capacity(len as usize);
+            // Why: read at most `max_bytes + 1` so a file that grows after the metadata
+            // check still cannot exceed the configured bound.
+            let mut limited = file.take(max_bytes as u64 + 1);
+            limited.read_to_end(&mut bytes).await?;
+            if bytes.len() > max_bytes {
+                return Err(ObjectStoreError::TooLarge(format!(
+                    "object '{}' exceeded max_get_bytes ({max_bytes})",
+                    key.as_str()
+                )));
+            }
+            Ok(bytes)
         })
     }
 
@@ -311,14 +375,24 @@ impl ObjectStore for LocalFsObjectStore {
     fn delete(&self, key: &ObjectKey) -> BoxFuture<'_, Result<(), ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let path = self.resolve_existing(&key).await?;
+            // Why: align with S3, where deleting a missing key succeeds; a retried delete
+            // must be idempotent regardless of backend.
+            let path = match self.resolve_existing(&key).await {
+                Ok(path) => path,
+                Err(ObjectStoreError::NotFound(_)) => {
+                    self.remove_sidecar(key.as_str()).await?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
                     self.remove_sidecar(key.as_str()).await?;
                     Ok(())
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    Err(ObjectStoreError::NotFound(key.into_inner()))
+                    self.remove_sidecar(key.as_str()).await?;
+                    Ok(())
                 }
                 Err(e) => Err(ObjectStoreError::Io(e)),
             }
@@ -729,5 +803,34 @@ mod tests {
         assert_eq!(head.size, 16);
         assert_eq!(head.etag, meta2.etag);
         assert_eq!(head.content_type.as_deref(), Some("application/json"));
+    }
+}
+
+#[cfg(test)]
+mod size_and_idempotency_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_fs_store_get_respects_max_bytes_and_delete_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LocalFsObjectStore::new(dir.path())
+            .expect("store")
+            .with_max_get_bytes(8);
+        let key = ObjectKey::new("cap/data.bin").expect("valid key");
+
+        store
+            .put(&key, vec![0u8; 9], PutObjectOptions::default())
+            .await
+            .expect("put");
+        assert!(
+            matches!(store.get(&key).await, Err(ObjectStoreError::TooLarge(_))),
+            "get must enforce max_get_bytes"
+        );
+
+        store.delete(&key).await.expect("first delete");
+        store
+            .delete(&key)
+            .await
+            .expect("deleting a missing key is idempotent");
     }
 }

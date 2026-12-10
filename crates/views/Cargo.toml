@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Typed, escaped HTML views, layouts, and head metadata for Rume."
 
 [dependencies]
@@ -37,3 +42,6 @@ default = ["live"]
 # Bridge live fragments to `rume-realtime`'s RealtimeHub. Disable with
 # `default-features = false` for a lean, transport-agnostic build.
 live = ["dep:rume-realtime"]
+
+[lints]
+workspace = true

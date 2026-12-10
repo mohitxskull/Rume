@@ -1,0 +1,5 @@
+error: Model #[tenant] field must be String
+ --> tests/ui_model/model_tenant_wrong_type.rs:9:5
+  |
+9 |     tenant_id: i64,
+  |     ^^^^^^^^^

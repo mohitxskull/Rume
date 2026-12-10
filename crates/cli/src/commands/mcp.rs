@@ -14,15 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rume_ai::{
-    Catalog, HostFuture, HostTools, HttpTransportConfig, McpServer, Mutation, MutationPolicy,
-    ProjectSnapshot, RunTaskArgs, SqlCheckArgs,
+    Catalog, HostFuture, HostTools, HttpTransportConfig, MAX_REQUEST_BYTES, McpServer, Mutation,
+    MutationPolicy, ProjectSnapshot, RunTaskArgs, SqlCheckArgs,
 };
 use serde_json::{Value, json};
 
 use crate::cli::AllowTool;
 use crate::commands::sql_lint::{LintSeverity, lint_dialect_from_name, lint_dialect_label};
 
-use super::{config, doctor, inspect, openapi, sql_check, task};
+use super::{config, doctor, inspect, sql_check, task};
 
 /// Maximum bytes of task stdout/stderr echoed back through the MCP tool result.
 const MAX_CAPTURED_OUTPUT: usize = 32 * 1024;
@@ -46,8 +46,12 @@ pub async fn run(
     let mutations = mutation_policy(read_only, allow);
 
     if json_output {
-        match serde_json::to_string_pretty(&Catalog::with_mutations(load_openapi, true, &mutations))
-        {
+        match serde_json::to_string_pretty(&Catalog::with_mutations(
+            load_openapi,
+            true,
+            true,
+            &mutations,
+        )) {
             Ok(rendered) => println!("{rendered}"),
             Err(err) => eprintln!("error: failed to render MCP catalog: {err}"),
         }
@@ -62,17 +66,28 @@ pub async fn run(
         }
     };
 
-    let manifest = inspect::load_manifest(bin);
-    let mut snapshot = ProjectSnapshot::new(manifest);
-
-    if load_openapi {
-        match openapi::try_fetch_openapi_from_binary(bin) {
-            Some(spec) => snapshot = snapshot.with_openapi(spec),
-            None => eprintln!(
-                "warning: OpenAPI spec unavailable; rume://openapi and openapi_export are disabled"
-            ),
+    // Why one boot: the manifest and the OpenAPI spec come from the same
+    // application process, so `rume mcp` starts the user binary once.
+    let mut snapshot = if load_openapi {
+        match inspect::try_load_bundle(bin) {
+            Ok(bundle) => {
+                let mut snapshot = ProjectSnapshot::new(bundle.manifest);
+                match bundle.openapi {
+                    Some(spec) => snapshot = snapshot.with_openapi(spec),
+                    None => eprintln!(
+                        "warning: OpenAPI spec unavailable; rume://openapi and openapi_export are disabled"
+                    ),
+                }
+                snapshot
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
         }
-    }
+    } else {
+        ProjectSnapshot::new(inspect::load_manifest(bin))
+    };
 
     match config::redacted_config_json() {
         Ok(config) => snapshot = snapshot.with_config(config),
@@ -85,6 +100,7 @@ pub async fn run(
         snapshot,
         Box::new(CliHostTools {
             bin: bin.map(str::to_string),
+            load_openapi,
             project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }),
     )
@@ -137,19 +153,51 @@ fn mutation_policy(read_only: bool, allow: &[AllowTool]) -> MutationPolicy {
         })
 }
 
+/// Reads one newline-terminated request, refusing to buffer more than
+/// [`MAX_REQUEST_BYTES`]. Returns `None` at end of input.
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if line.is_empty() { None } else { Some(line) });
+        }
+        let (done, used) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(position) => (true, position + 1),
+            None => (false, available.len()),
+        };
+        if line.len() + used > MAX_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("MCP request exceeds {MAX_REQUEST_BYTES} bytes"),
+            ));
+        }
+        line.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if done {
+            return Ok(Some(line));
+        }
+    }
+}
+
 /// Reads newline-delimited JSON-RPC from `reader` and writes responses to `writer`.
 async fn serve<R, W>(server: &McpServer, reader: R, writer: &mut W)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
 
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
 
     loop {
-        match lines.next_line().await {
+        match read_bounded_line(&mut reader).await {
             Ok(Some(line)) => {
+                let line = String::from_utf8_lossy(&line);
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -176,6 +224,7 @@ where
 /// Host tools backed by the same code paths as the CLI commands.
 struct CliHostTools {
     bin: Option<String>,
+    load_openapi: bool,
     project_root: PathBuf,
 }
 
@@ -215,7 +264,11 @@ impl HostTools for CliHostTools {
             match sql_check::lint_path(&resolved, dialect) {
                 Ok(findings) => {
                     let mut findings_out = Vec::new();
+                    let mut has_error = false;
                     for (file, lint) in findings {
+                        if lint.severity == LintSeverity::Error {
+                            has_error = true;
+                        }
                         if !production && lint.severity != LintSeverity::Error {
                             continue;
                         }
@@ -229,7 +282,9 @@ impl HostTools for CliHostTools {
                         }));
                     }
                     Ok(json!({
-                        "ok": true,
+                        // Why: callers branch on `ok`, so it must reflect
+                        // errors even when warnings are filtered out.
+                        "ok": !has_error,
                         "path": path,
                         "dialect": lint_dialect_label(dialect),
                         "production": production,
@@ -276,8 +331,8 @@ impl HostTools for CliHostTools {
                         "task": name,
                         "success": run.success,
                         "exit_code": run.code,
-                        "stdout": truncate_output(&run.stdout),
-                        "stderr": truncate_output(&run.stderr),
+                        "stdout": redact_output(&run.stdout),
+                        "stderr": redact_output(&run.stderr),
                     }))
                 }
                 Err(err) => {
@@ -287,6 +342,34 @@ impl HostTools for CliHostTools {
             }
         })
     }
+    fn supports_refresh_snapshot(&self) -> bool {
+        true
+    }
+
+    fn refresh_snapshot(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ProjectSnapshot, String>> + Send + '_>,
+    > {
+        let bin = self.bin.clone();
+        let load_openapi = self.load_openapi;
+        Box::pin(async move {
+            let mut snapshot = if load_openapi {
+                let bundle = inspect::try_load_bundle(bin.as_deref())?;
+                let mut snapshot = ProjectSnapshot::new(bundle.manifest);
+                if let Some(spec) = bundle.openapi {
+                    snapshot = snapshot.with_openapi(spec);
+                }
+                snapshot
+            } else {
+                ProjectSnapshot::new(inspect::load_manifest(bin.as_deref()))
+            };
+            if let Ok(config) = config::redacted_config_json() {
+                snapshot = snapshot.with_config(config);
+            }
+            Ok(snapshot)
+        })
+    }
 }
 
 /// Formats one mutation audit line. Arguments are redacted first so a secret
@@ -294,6 +377,12 @@ impl HostTools for CliHostTools {
 fn audit_line(tool: &str, arguments: &Value, outcome: &str) -> String {
     let redacted = rume_ai::redact_secrets(arguments.clone());
     format!("[rume mcp audit] tool={tool} arguments={redacted} outcome={outcome}")
+}
+
+/// Redacts credential URLs and secret-looking lines, then caps the output.
+fn redact_output(output: &str) -> String {
+    let redacted = rume::env::secrets::redact_credential_urls_in_text(output);
+    truncate_output(&redacted)
 }
 
 /// Caps captured task output so a chatty task cannot balloon the MCP response.
@@ -468,7 +557,7 @@ mod tests {
         );
         assert!(line.contains("tool=run_task"));
         assert!(line.contains("outcome=success"));
-        assert!(line.contains("[redacted]"));
+        assert!(line.contains("[REDACTED]"));
         assert!(line.contains("deploy"));
         assert!(!line.contains("sk_live_secret"));
     }
@@ -493,6 +582,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("sql")).expect("sql dir");
         let tools = CliHostTools {
             bin: None,
+            load_openapi: false,
             project_root: root.path().to_path_buf(),
         };
 

@@ -6,13 +6,58 @@ use serde::{Deserialize, Serialize};
 use super::config::HttpCacheConfig;
 use super::directives::apply_cache_headers;
 
+/// Version byte of the binary cache envelope.
+const ENVELOPE_VERSION: u8 = 1;
+
 /// Serialized cache entry for a full response.
+///
+/// The metadata is JSON; the body is stored raw, so a 10 KiB body costs 10 KiB
+/// instead of the ~4x expansion of a JSON byte array.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct CachedHttpResponse {
     pub(super) status: u16,
     pub(super) headers: Vec<(String, Vec<u8>)>,
+    #[serde(skip)]
     pub(super) body: Vec<u8>,
     pub(super) etag: String,
+}
+
+impl CachedHttpResponse {
+    /// Encodes `[version][meta_len: u32 BE][json meta][raw body]`.
+    pub(super) fn encode(&self) -> Option<Vec<u8>> {
+        let meta = serde_json::to_vec(self).ok()?;
+        let meta_len = u32::try_from(meta.len()).ok()?;
+        let mut out = Vec::with_capacity(5 + meta.len() + self.body.len());
+        out.push(ENVELOPE_VERSION);
+        out.extend_from_slice(&meta_len.to_be_bytes());
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&self.body);
+        Some(out)
+    }
+
+    /// Decodes an envelope; corrupt or unknown-version bytes are a cache miss.
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&version, rest) = bytes.split_first()?;
+        if version != ENVELOPE_VERSION {
+            tracing::debug!(
+                version,
+                "ignoring cache entry with an unknown envelope version"
+            );
+            return None;
+        }
+        let (len_bytes, rest) = rest.split_at_checked(4)?;
+        let meta_len = usize::try_from(u32::from_be_bytes(len_bytes.try_into().ok()?)).ok()?;
+        let (meta, body) = rest.split_at_checked(meta_len)?;
+        let mut cached: Self = match serde_json::from_slice(meta) {
+            Ok(cached) => cached,
+            Err(err) => {
+                tracing::debug!(error = %err, "ignoring corrupt cache entry metadata");
+                return None;
+            }
+        };
+        cached.body = body.to_vec();
+        Some(cached)
+    }
 }
 
 /// RFC 9110 §15.4.5 headers that must be preserved on `304 Not Modified` responses.

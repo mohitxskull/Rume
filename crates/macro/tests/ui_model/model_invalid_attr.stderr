@@ -1,0 +1,5 @@
+error: unknown #[model(...)] attribute; expected `table = "..."` or `crate = "..."`
+ --> tests/ui_model/model_invalid_attr.rs:4:9
+  |
+4 | #[model(tabel = "posts", crate = "rume_data::model")]
+  |         ^^^^^

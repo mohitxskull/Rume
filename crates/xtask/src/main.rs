@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use std::env;
 
 use crate::commands::{
-    audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, quick::run_quick,
-    test::run_test,
+    audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, lint::run_lint,
+    quick::run_quick, test::run_test,
 };
 use crate::util::workspace_root;
 
@@ -54,6 +54,10 @@ enum Commands {
     /// Run workspace doc-tests and build rustdoc documentation
     Doc,
 
+    /// Check stateless repository invariants (unsafe guards, ignored tests, layer DAG,
+    /// opaque internal errors, SQL paths, secret-key helpers)
+    Lint,
+
     /// Run security advisory and dependency policy checks via cargo-audit and cargo-deny
     Audit {
         /// Treat missing cargo-audit or cargo-deny binary as fatal error
@@ -76,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Test { containers } => run_test(containers)?,
         Commands::Features => run_features()?,
         Commands::Doc => run_doc()?,
+        Commands::Lint => run_lint()?,
         Commands::Audit { strict } => run_audit(strict)?,
     }
 

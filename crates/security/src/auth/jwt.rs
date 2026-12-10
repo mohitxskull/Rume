@@ -6,14 +6,19 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "jwt-ecdsa")]
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
+#[cfg(feature = "jwt-ecdsa")]
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
+#[cfg(feature = "jwt-rsa")]
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+#[cfg(feature = "jwt-rsa")]
 use rsa::{BoxedUint, PublicKey as RsaPublicKey};
 use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
+#[cfg(any(feature = "jwt-ecdsa", feature = "jwt-rsa"))]
 use signature::Verifier as _;
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
@@ -24,8 +29,10 @@ use crate::auth::identity::AuthUser;
 use crate::auth::session::BoxFuture;
 
 /// Minimum RSA modulus size accepted from a JWK (2048 bits).
+#[cfg(feature = "jwt-rsa")]
 const MIN_RSA_MODULUS_BYTES: usize = 256;
 /// Maximum RSA modulus size accepted from a JWK (8192 bits).
+#[cfg(feature = "jwt-rsa")]
 const MAX_RSA_MODULUS_BYTES: usize = 1024;
 /// Maximum JWKS HTTP response size (1 MiB).
 #[cfg(feature = "http-client")]
@@ -240,8 +247,11 @@ pub trait JwksFetcher: Send + Sync + 'static {
 #[derive(Clone)]
 enum KeyMaterial {
     Hmac(Zeroizing<Vec<u8>>),
+    #[cfg(feature = "jwt-rsa")]
     Rsa(RsaPublicKey),
+    #[cfg(feature = "jwt-ecdsa")]
     EcP256(P256VerifyingKey),
+    #[cfg(feature = "jwt-ecdsa")]
     EcP384(P384VerifyingKey),
 }
 
@@ -259,17 +269,21 @@ impl ParsedKey {
         {
             return false;
         }
-        matches!(
-            (&self.material, alg),
+        match (&self.material, alg) {
             (
                 KeyMaterial::Hmac(_),
                 JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512,
-            ) | (
+            ) => true,
+            #[cfg(feature = "jwt-rsa")]
+            (
                 KeyMaterial::Rsa(_),
                 JwtAlgorithm::Rs256 | JwtAlgorithm::Rs384 | JwtAlgorithm::Rs512,
-            ) | (KeyMaterial::EcP256(_), JwtAlgorithm::Es256)
-                | (KeyMaterial::EcP384(_), JwtAlgorithm::Es384)
-        )
+            ) => true,
+            #[cfg(feature = "jwt-ecdsa")]
+            (KeyMaterial::EcP256(_), JwtAlgorithm::Es256)
+            | (KeyMaterial::EcP384(_), JwtAlgorithm::Es384) => true,
+            _ => false,
+        }
     }
 
     fn verify(&self, alg: JwtAlgorithm, signing_input: &[u8], signature: &[u8]) -> bool {
@@ -286,6 +300,7 @@ impl ParsedKey {
             (KeyMaterial::Hmac(secret), JwtAlgorithm::Hs512) => {
                 verify_hmac::<Hmac<Sha512>>(secret, signing_input, signature)
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs256) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -294,6 +309,7 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs384) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -302,6 +318,7 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs512) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -310,12 +327,14 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-ecdsa")]
             (KeyMaterial::EcP256(vk), JwtAlgorithm::Es256) => {
                 let Ok(sig) = P256Signature::from_slice(signature) else {
                     return false;
                 };
                 vk.verify(signing_input, &sig).is_ok()
             }
+            #[cfg(feature = "jwt-ecdsa")]
             (KeyMaterial::EcP384(vk), JwtAlgorithm::Es384) => {
                 let Ok(sig) = P384Signature::from_slice(signature) else {
                     return false;
@@ -359,6 +378,7 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
     };
 
     let material = match jwk.kty.as_str() {
+        #[cfg(feature = "jwt-rsa")]
         "RSA" => {
             let n_b64 = jwk
                 .n
@@ -393,6 +413,7 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
                 .map_err(|err| format!("invalid RSA JWK key material: {err}"))?;
             KeyMaterial::Rsa(pk)
         }
+        #[cfg(feature = "jwt-ecdsa")]
         "EC" => {
             let crv = jwk
                 .crv
@@ -969,6 +990,10 @@ pub struct ReqwestJwksFetcher {
     allow_http: bool,
     timeout: Duration,
     max_bytes: usize,
+    allowed_ports: Vec<u16>,
+    /// One pooled client per fetcher: rebuilding it per request threw away the
+    /// connection pool and the TLS session cache.
+    client: Option<reqwest::Client>,
 }
 
 #[cfg(feature = "http-client")]
@@ -978,9 +1003,14 @@ impl ReqwestJwksFetcher {
         let jwks_url = jwks_url.into();
         let parsed = url::Url::parse(&jwks_url)
             .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
-        if !matches!(parsed.scheme(), "https" | "http") {
+        if parsed.scheme() != "https" {
             return Err(AuthError::InvalidCredentials(
-                "JWKS URL must use http or https".to_owned(),
+                "JWKS URL must use HTTPS".to_owned(),
+            ));
+        }
+        if parsed.username() != "" || parsed.password().is_some() {
+            return Err(AuthError::InvalidCredentials(
+                "JWKS URL must not contain userinfo".to_owned(),
             ));
         }
         Ok(Self {
@@ -988,13 +1018,38 @@ impl ReqwestJwksFetcher {
             allow_http: false,
             timeout: DEFAULT_JWKS_TIMEOUT,
             max_bytes: MAX_JWKS_RESPONSE_BYTES,
+            allowed_ports: crate::auth::ssrf::DEFAULT_ALLOWED_AUTH_PORTS.to_vec(),
+            client: None,
         })
     }
 
+    /// Restricts (or widens) the outbound auth ports, default `[443]`.
+    pub fn with_allowed_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.allowed_ports = ports.into_iter().collect();
+        self
+    }
+
     /// Allows plain HTTP URLs for local tests only.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn allow_http_for_tests(mut self) -> Self {
         self.allow_http = true;
         self
+    }
+
+    /// Creates a fetcher over plain HTTP for local tests only.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_http_for_tests(jwks_url: impl Into<String>) -> Result<Self, AuthError> {
+        let jwks_url = jwks_url.into();
+        url::Url::parse(&jwks_url)
+            .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
+        Ok(Self {
+            jwks_url,
+            allow_http: true,
+            timeout: DEFAULT_JWKS_TIMEOUT,
+            max_bytes: MAX_JWKS_RESPONSE_BYTES,
+            allowed_ports: crate::auth::ssrf::DEFAULT_ALLOWED_AUTH_PORTS.to_vec(),
+            client: None,
+        })
     }
 }
 
@@ -1004,9 +1059,17 @@ impl JwksFetcher for ReqwestJwksFetcher {
         Box::pin(async move {
             let parsed = url::Url::parse(&self.jwks_url)
                 .map_err(|e| AuthError::InvalidCredentials(format!("invalid JWKS URL: {e}")))?;
-            crate::auth::ssrf::validate_outbound_url(&parsed, self.allow_http, "JWKS URL")?;
+            crate::auth::ssrf::validate_outbound_url_with_ports(
+                &parsed,
+                self.allow_http,
+                "JWKS URL",
+                &self.allowed_ports,
+            )?;
 
-            let client = crate::auth::ssrf::build_hardened_client(self.timeout, self.allow_http)?;
+            let client = match &self.client {
+                Some(client) => client.clone(),
+                None => crate::auth::ssrf::build_hardened_client(self.timeout, self.allow_http)?,
+            };
 
             let resp = client
                 .get(parsed)
@@ -1049,6 +1112,112 @@ impl JwksFetcher for ReqwestJwksFetcher {
                 .map_err(|e| AuthError::ProviderError(format!("invalid JWKS JSON: {e}")))
         })
     }
+}
+
+/// Builds an HS256 JWK for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn hs256_jwk_for_tests(secret: &[u8], kid: &str) -> Jwk {
+    Jwk {
+        kty: "oct".to_owned(),
+        kid: Some(kid.to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: Some(vec!["verify".to_owned()]),
+        alg: Some("HS256".to_owned()),
+        n: None,
+        e: None,
+        crv: None,
+        x: None,
+        y: None,
+        k: Some(URL_SAFE_NO_PAD.encode(secret)),
+    }
+}
+
+/// An ephemeral ES256 signing key with its JWK for tests.
+#[cfg(all(any(test, feature = "test-utils"), feature = "jwt-ecdsa"))]
+#[derive(Clone)]
+pub struct Es256TestKey {
+    signing: p256::ecdsa::SigningKey,
+    jwk: Jwk,
+}
+
+#[cfg(all(any(test, feature = "test-utils"), feature = "jwt-ecdsa"))]
+impl Es256TestKey {
+    /// Generates a random P-256 key with `kid`.
+    pub fn generate(kid: &str) -> Self {
+        let mut bytes = [0u8; 32];
+        rume_foundation::id::fill_bytes(&mut bytes);
+        let signing =
+            p256::ecdsa::SigningKey::from_bytes(&bytes.into()).expect("valid P-256 scalar");
+        let sec1 = signing.verifying_key().to_sec1_point(false);
+        let sec1 = sec1.as_bytes();
+        let jwk = Jwk {
+            kty: "EC".to_owned(),
+            kid: Some(kid.to_owned()),
+            key_use: Some("sig".to_owned()),
+            key_ops: Some(vec!["verify".to_owned()]),
+            alg: Some("ES256".to_owned()),
+            n: None,
+            e: None,
+            crv: Some("P-256".to_owned()),
+            x: Some(URL_SAFE_NO_PAD.encode(&sec1[1..33])),
+            y: Some(URL_SAFE_NO_PAD.encode(&sec1[33..65])),
+            k: None,
+        };
+        Self { signing, jwk }
+    }
+
+    /// Returns the public JWK.
+    pub fn jwk(&self) -> Jwk {
+        self.jwk.clone()
+    }
+
+    /// Signs `claims` with ES256.
+    pub fn sign(&self, claims: &Value) -> Result<String, AuthError> {
+        let header = serde_json::json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": self.jwk.kid,
+        });
+        let encode = |value: &Value| {
+            serde_json::to_vec(value)
+                .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+                .map_err(|e| AuthError::ProviderError(format!("JWT serialization failed: {e}")))
+        };
+        let input = format!("{}.{}", encode(&header)?, encode(claims)?);
+        let signature: p256::ecdsa::Signature =
+            signature::Signer::sign(&self.signing, input.as_bytes());
+        Ok(format!(
+            "{input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        ))
+    }
+}
+
+/// Signs `claims` with HS256 for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn sign_hs256_for_tests(
+    secret: &[u8],
+    kid: Option<&str>,
+    claims: &Value,
+) -> Result<String, AuthError> {
+    let header = serde_json::json!({
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": kid,
+    });
+    let encode = |value: &Value| {
+        serde_json::to_vec(value)
+            .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+            .map_err(|e| AuthError::ProviderError(format!("JWT serialization failed: {e}")))
+    };
+    let input = format!("{}.{}", encode(&header)?, encode(claims)?);
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
+        .map_err(|e| AuthError::ProviderError(format!("invalid HMAC key: {e}")))?;
+    mac.update(input.as_bytes());
+    Ok(format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
 }
 
 #[cfg(test)]

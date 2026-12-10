@@ -1,12 +1,18 @@
+#[cfg(feature = "dev-infra")]
 use testcontainers_modules::testcontainers::core::client::docker_client_instance;
+#[cfg(feature = "dev-infra")]
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+#[cfg(feature = "dev-infra")]
 use testcontainers_modules::testcontainers::{ContainerAsync, Image, ImageExt};
+#[cfg(feature = "dev-infra")]
 use testcontainers_modules::{
     mysql::Mysql, nats::Nats, postgres::Postgres, rabbitmq::RabbitMq, redis::Redis,
 };
 
 use super::BoxFuture;
-use super::plan::{Endpoint, InfraService, ServiceKind, url_for_endpoint};
+use super::plan::{Endpoint, InfraService};
+#[cfg(feature = "dev-infra")]
+use super::plan::{ServiceKind, url_for_endpoint};
 
 /// A container that was started for this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +44,7 @@ pub trait ContainerRuntime: Send {
     fn keep_all(&mut self) -> BoxFuture<'_, ()>;
 }
 
+#[cfg(feature = "dev-infra")]
 enum ContainerHandle {
     Postgres(ContainerAsync<Postgres>),
     Mysql(ContainerAsync<Mysql>),
@@ -46,6 +53,7 @@ enum ContainerHandle {
     RabbitMq(ContainerAsync<RabbitMq>),
 }
 
+#[cfg(feature = "dev-infra")]
 impl ContainerHandle {
     async fn remove(self) -> Result<(), String> {
         let result = match self {
@@ -59,14 +67,17 @@ impl ContainerHandle {
     }
 }
 
+#[cfg(feature = "dev-infra")]
 /// Real Docker-backed runtime using the workspace `testcontainers-modules` dependency.
 #[derive(Default)]
+#[cfg(feature = "dev-infra")]
 pub struct DockerRuntime {
     handles: Vec<ContainerHandle>,
     adopted: Vec<String>,
     available: Option<bool>,
 }
 
+#[cfg(feature = "dev-infra")]
 impl DockerRuntime {
     /// Creates an empty runtime.
     pub fn new() -> Self {
@@ -74,6 +85,7 @@ impl DockerRuntime {
     }
 }
 
+#[cfg(feature = "dev-infra")]
 async fn container_endpoint<I: Image>(
     container: &ContainerAsync<I>,
     port: u16,
@@ -92,6 +104,7 @@ async fn container_endpoint<I: Image>(
     })
 }
 
+#[cfg(feature = "dev-infra")]
 impl ContainerRuntime for DockerRuntime {
     fn available(&mut self) -> BoxFuture<'_, bool> {
         Box::pin(async move {
@@ -239,5 +252,50 @@ impl ContainerRuntime for DockerRuntime {
             std::mem::forget(std::mem::take(&mut self.handles));
             self.adopted.clear();
         })
+    }
+}
+
+/// Stub runtime when the CLI is built without the `dev-infra` feature.
+#[cfg(not(feature = "dev-infra"))]
+#[derive(Default)]
+pub struct DockerRuntime;
+
+#[cfg(not(feature = "dev-infra"))]
+impl DockerRuntime {
+    /// Creates an empty runtime.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(feature = "dev-infra"))]
+impl ContainerRuntime for DockerRuntime {
+    fn available(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn start(
+        &mut self,
+        service: &InfraService,
+        _namespace: &str,
+    ) -> BoxFuture<'_, Result<StartedService, String>> {
+        let kind = service.kind;
+        Box::pin(async move {
+            Err(format!(
+                "cannot start {}: this rume binary was built without the `dev-infra` feature; \
+                 rebuild with `--features dev-infra` or download a prebuilt binary",
+                kind.as_str()
+            ))
+        })
+    }
+
+    fn adopt(&mut self, _container_id: String) {}
+
+    fn stop_all(&mut self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn keep_all(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 }

@@ -25,7 +25,7 @@
 //! - **Stable (Tier 1)**: Core HTTP shell, application lifecycle, routing, typed configuration,
 //!   RFC 9457 error contracts, and module composition
 //!   (`app`, `config`, `env`, `error`, `module`, `routing`, `transport`, `util`, `time`).
-//!   *Contract:* Frozen API contracts. Breaking changes require major or exceptional minor transitions with explicit migration pathways.
+//!   *Contract:* Backwards-compatible within a minor series. Breaking changes are called out in `CHANGELOG.md` with migration notes.
 //! - **Evolving (Tier 2)**: Persistence, caching, resilience, realtime transport, background jobs,
 //!   messaging, observability, and web security
 //!   (`persistence`, `cache`, `sql`, `redis`, `storage`, `coordination`, `resilience`, `client`,
@@ -50,6 +50,7 @@ pub use rume_data::persistence;
 pub use rume_data::redis;
 pub use rume_data::sql;
 pub use rume_data::storage;
+#[cfg(feature = "saml")]
 pub use rume_enterprise::enterprise;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
@@ -62,12 +63,16 @@ pub use rume_foundation::util;
 pub use rume_graphql as graphql;
 #[cfg(feature = "grpc")]
 pub use rume_grpc as grpc;
+#[cfg(feature = "http-client")]
 pub use rume_http::client;
+#[cfg(feature = "http-data")]
 pub use rume_http::http_cache;
+#[cfg(feature = "http-data")]
 pub use rume_http::pagination;
 #[cfg(feature = "workflow")]
 pub use rume_workflow::saga;
 /// Real-time WebSocket/SSE transport plus presence migration registration.
+#[cfg(feature = "realtime")]
 pub mod realtime {
     pub use rume_realtime::broadcast::presence::{
         RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
@@ -91,7 +96,9 @@ pub use rume_messaging::jobs;
 pub use rume_messaging::mailer;
 pub use rume_messaging::outbox;
 pub use rume_messaging::pubsub;
+#[cfg(feature = "otel")]
 pub use rume_observability::metrics;
+#[cfg(feature = "otel")]
 pub use rume_observability::prometheus;
 pub use rume_observability::redaction;
 pub use rume_security::auth;
@@ -107,6 +114,23 @@ pub use rume_ui as ui;
 pub use rume_views as views;
 #[cfg(feature = "workflow")]
 pub use rume_workflow as workflow;
+
+/// Injectable clock and monotonic time.
+pub mod time {
+    pub use rume_foundation::time::{Clock, MonotonicInstant, SystemClock, monotonic_now, now};
+    #[cfg(feature = "testing")]
+    pub use rume_foundation::time::{TestClock, scope, try_clock};
+}
+
+/// Typed module service bindings.
+pub mod service {
+    pub use rume_app::service::*;
+}
+
+/// Telemetry, tracing, and metrics setup.
+pub mod observability {
+    pub use rume_observability::*;
+}
 
 pub mod prelude;
 
@@ -128,21 +152,25 @@ pub mod openapi {
 pub mod module {
     pub use rume_app::module::*;
     #[cfg(feature = "testing")]
-    pub use rume_testing::{ModuleHarness, ModuleTestHarness};
+    pub use rume_testing::ModuleHarness;
 }
 
 /// Outbound webhook dispatching/signing and inbound HMAC-SHA256 verification.
 pub mod webhooks {
     pub use rume_http::webhooks::*;
+    #[cfg(feature = "webhooks")]
     pub use rume_messaging::webhooks::*;
 }
 
-/// Routing re-exports from `rume-http` with `AppContext`-typed `health_routes`.
+/// Routing re-exports from `rume-http` plus an `AppContext`-typed health router.
 pub mod routing {
     pub use rume_http::routing::*;
 
     /// Routes for health checks (`/health/live` and `/health/ready`) bound to [`crate::app::AppContext`].
-    pub fn health_routes<E, C, S>() -> Router<crate::app::AppContext<E, C, S>>
+    ///
+    /// This is the `AppContext`-specialised variant; [`rume_http::routing::health_routes`]
+    /// remains available as `routing::health_routes` for other state types.
+    pub fn app_health_routes<E, C, S>() -> Router<crate::app::AppContext<E, C, S>>
     where
         E: Clone + Send + Sync + 'static,
         C: Clone + Send + Sync + 'static,
@@ -162,12 +190,16 @@ pub use error::AppError;
 pub use events::{DistributedEventBus, Event, EventBus};
 pub use module::{Module, ModuleContext};
 pub use routing::Router;
-pub use rume_data::{MetricsRegistryPoolExt, params};
+#[cfg(feature = "otel")]
+pub use rume_data::MetricsRegistryPoolExt;
 #[cfg(feature = "model")]
-pub use rume_macros::Model;
+pub use rume_data::model::FillFrom;
+pub use rume_data::params;
+#[cfg(feature = "model")]
+pub use rume_macros::{Fill, Model};
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "realtime"))]
 mod tests {
     use super::*;
 

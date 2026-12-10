@@ -154,7 +154,7 @@ async fn test_chunked_response_streaming() {
     let server = TestServer::from_builder(app).await.expect("start server");
 
     let mut resp = server
-        .client()
+        .raw_client()
         .get(server.url("/stream"))
         .send()
         .await
@@ -296,11 +296,11 @@ async fn test_graceful_shutdown_with_active_in_flight_requests() {
 
     let server = TestServer::from_builder(app).await.expect("start server");
 
-    let client = server.client().clone();
+    let client = server.client();
     let url = server.url("/slow-work");
 
     // Start in-flight request
-    let request_task = tokio::spawn(async move { client.get(&url).send().await });
+    let request_task = tokio::spawn(async move { client.get(url).send().await });
 
     // Wait until the handler has actively started executing
     entered.notified().await;
@@ -309,12 +309,9 @@ async fn test_graceful_shutdown_with_active_in_flight_requests() {
     server.shutdown().await.expect("shutdown initiated");
 
     // Verify the in-flight request completed successfully before termination
-    let resp = request_task
-        .await
-        .expect("task joins")
-        .expect("request finishes");
+    let resp = request_task.await.expect("task joins");
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "work-completed");
+    assert_eq!(resp.text(), "work-completed");
 }
 
 #[tokio::test]
@@ -374,7 +371,7 @@ async fn test_server_lifecycle_retains_modules_until_explicit_shutdown() {
     assert_eq!(*events.lock().unwrap(), vec!["start", "shutdown"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_server_lifecycle_drop_triggers_cleanup() {
     use rume::module::{BoxFuture, Module, ModuleContext, ModuleHookResult};
     use std::sync::Mutex;

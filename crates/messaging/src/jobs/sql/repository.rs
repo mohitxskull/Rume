@@ -69,6 +69,75 @@ fn insert_params(
     }
 }
 
+/// Inserts a pre-serialized job inside an existing transaction.
+pub(crate) async fn enqueue_raw_in_tx<T: DatabaseTransaction + ?Sized>(
+    tx: &T,
+    raw: &RawJob,
+) -> Result<String, JobError> {
+    let id = rume_foundation::id::uuid_v4().to_string();
+    let dialect = tx.dialect();
+    let sql = JobSql::for_dialect(dialect);
+    let max_attempts = i32::try_from(raw.retry_policy.max_attempts).unwrap_or(i32::MAX);
+    let initial_backoff_ms = i64::try_from(raw.retry_policy.initial_backoff_ms).unwrap_or(i64::MAX);
+    let max_backoff_ms = i64::try_from(raw.retry_policy.max_backoff_ms).unwrap_or(i64::MAX);
+    let timeout_ms = raw
+        .timeout
+        .map(|t| i64::try_from(t.as_millis()).unwrap_or(i64::MAX));
+    let params = insert_params(
+        dialect,
+        &id,
+        raw,
+        0,
+        max_attempts,
+        initial_backoff_ms,
+        max_backoff_ms,
+        timeout_ms,
+    );
+
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::Sqlite => {
+            let row = tx
+                .fetch_optional(sql.insert, &params)
+                .await
+                .map_err(fatal)?;
+            match row {
+                Some(row) => Ok(row.get_by_index::<String>(0).unwrap_or(id)),
+                None => Err(fatal("job insert returned no row")),
+            }
+        }
+        SqlDialect::MySql => {
+            // Why not key off affected rows: MySQL reports the no-op
+            // `ON DUPLICATE KEY UPDATE id = id` as a found row, so a duplicate
+            // idempotency key would look like a fresh insert. The check below
+            // resolves the authoritative id in both cases.
+            tx.execute_params(sql.insert, &params)
+                .await
+                .map_err(fatal)?;
+            match raw.idempotency_key {
+                None => Ok(id),
+                Some(ref ikey) => {
+                    let existing = tx
+                        .fetch_optional(
+                            sql.idempotency_check,
+                            &[
+                                DbValue::from(raw.tenant_id.as_deref()),
+                                DbValue::from(ikey.as_str()),
+                            ],
+                        )
+                        .await
+                        .map_err(fatal)?;
+                    match existing {
+                        Some(row) => Ok(row.get_by_index::<String>(0).unwrap_or(id)),
+                        None => Err(fatal(
+                            "idempotency conflict race: conflicting row is no longer active",
+                        )),
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<B: DatabaseBackend> SqlJobQueue<B> {
     /// Claims one job matching `queues` (include) or not matching them (exclude).
     async fn dequeue_matching(
@@ -134,7 +203,16 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
                 .transpose()
             }
             SqlDialect::MySql => {
-                let tx = backend.begin_transaction().await.map_err(fatal)?;
+                // Why READ COMMITTED: under MySQL's default REPEATABLE READ the
+                // claim's `SELECT ... FOR UPDATE SKIP LOCKED` takes gap locks,
+                // so concurrent workers skip each other's gaps and can both
+                // observe an empty queue even when jobs remain.
+                let tx = backend
+                    .begin_transaction_with_isolation(
+                        rume_data::persistence::TransactionIsolation::ReadCommitted,
+                    )
+                    .await
+                    .map_err(fatal)?;
                 let row = match queues {
                     Some(names) => {
                         let template = if exclude {
@@ -205,6 +283,33 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
         }
     }
 
+    fn enqueue_tx<'a, J: Job, T: DatabaseTransaction + ?Sized>(
+        &'a self,
+        tx: &'a mut T,
+        job: J,
+    ) -> BoxFuture<'a, Result<String, JobError>> {
+        let trace = job
+            .trace_context()
+            .or_else(|| rume_observability::TraceContext::current().map(|tc| tc.to_string()));
+        let raw = match RawJob::from_job(job, trace) {
+            Ok(raw) => raw,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
+        Box::pin(async move { enqueue_raw_in_tx(tx, &raw).await })
+    }
+
+    fn enqueue_raw_tx<'a, T: DatabaseTransaction + ?Sized>(
+        &'a self,
+        tx: &'a mut T,
+        job: RawJob,
+        delay: Duration,
+    ) -> BoxFuture<'a, Result<String, JobError>> {
+        if !delay.is_zero() {
+            return Box::pin(async { Err(JobError::Unsupported("delayed enqueue_raw_tx".into())) });
+        }
+        Box::pin(async move { enqueue_raw_in_tx(tx, &job).await })
+    }
+
     fn enqueue_raw(&self, job: RawJob, delay: Duration) -> BoxFuture<'_, Result<String, JobError>> {
         let id = rume_foundation::id::uuid_v4().to_string();
         let backend = self.backend();
@@ -243,11 +348,13 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
                     }
                 }
                 SqlDialect::MySql => {
-                    let affected = backend
+                    // See `enqueue_raw_in_tx`: affected rows cannot distinguish
+                    // an insert from a no-op duplicate on MySQL.
+                    backend
                         .execute_params(sql.insert, &params)
                         .await
                         .map_err(fatal)?;
-                    if affected > 0 {
+                    if job.idempotency_key.is_none() {
                         return Ok(id);
                     }
                 }
@@ -602,14 +709,26 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
     }
 
     fn purge_completed(&self, retention: Duration) -> BoxFuture<'_, Result<u64, JobError>> {
+        /// Rows deleted per statement; matches the `LIMIT` baked into `jobs_purge.sql`.
+        const PURGE_BATCH_SIZE: u64 = 1000;
+
         let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let backend = self.backend();
         let sql = JobSql::for_dialect(backend.dialect());
         Box::pin(async move {
-            backend
-                .execute_params(sql.purge, &[DbValue::from(retention_ms)])
-                .await
-                .map_err(fatal)
+            // Why: delete in bounded batches instead of marking rows `purged` forever. A
+            // single unbounded DELETE would hold locks for an arbitrarily long time.
+            let mut total = 0u64;
+            loop {
+                let affected = backend
+                    .execute_params(sql.purge, &[DbValue::from(retention_ms)])
+                    .await
+                    .map_err(fatal)?;
+                total = total.saturating_add(affected);
+                if affected < PURGE_BATCH_SIZE {
+                    return Ok(total);
+                }
+            }
         })
     }
 

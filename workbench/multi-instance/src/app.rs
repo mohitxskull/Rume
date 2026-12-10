@@ -1,12 +1,13 @@
 use axum::Router;
-use rume::app::init_tracing;
-use rume::app::runtime::RuntimeSupervisor;
+use rume::app::{AppContext, DevConfig, Rume, init_tracing};
 use rume::jobs::postgres::PostgresJobQueue;
 use rume::jobs::{JobQueue, JobRegistry, JobWorker};
+use rume::module::Module;
 use rume::outbox::{OutboxMessage, OutboxRelay, OutboxRelayService};
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::pool::DatabasePool;
 use rume::persistence::postgres::PostgresBackend;
+use rume::routing::Router as RumeRouter;
 use rume::tenant::model::Tenant;
 use rume::tenant::resolver::HeaderTenantResolver;
 use std::sync::Arc;
@@ -99,6 +100,9 @@ pub async fn run_with_listener_and_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let env = rume::env::load::<Env>()?;
+    let config = rume::config::load::<Config>()?;
+
     // 1. Execute Pending Migrations
     let migrator = workbench_migrator();
     pool.apply_auto_migrations(&migrator).await?;
@@ -147,7 +151,7 @@ where
         .add_tenant(Tenant::new("acme-corp", "acme-corp"))
         .add_tenant(Tenant::new("globex", "globex"));
 
-    // 6. Assemble State & Router
+    // 6. Assemble state and modules for the Rume application builder.
     let state = WorkbenchState {
         pool: pool.clone(),
         job_queue,
@@ -155,44 +159,58 @@ where
         relay: Some(relay.clone()),
         worker: Some(worker.clone()),
     };
-    let app = build_app(state, tenant_resolver);
+    let ctx = AppContext::builder(env, config)
+        .state(state.clone())
+        .build();
 
-    // 7. Start supervised runtime. Registration order is start order; drain is
-    // reversed, so the relay stops producing before the worker drains.
-    let runtime = RuntimeSupervisor::new()
-        .with_service(worker.clone())
-        .with_service(OutboxRelayService::new(
-            relay.clone(),
-            Duration::from_millis(250),
-        ));
-    let runtime_handles = runtime.start().await?;
-
-    // 8. Bind & Serve HTTP Server with Graceful Shutdown
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
-
-    // 9. Supervised Graceful Shutdown Drain Sequence
-    tracing::info!("Shutting down Workbench background workers, relay, and connection pool...");
-    let drain_timeout = Duration::from_secs(5);
-
-    let runtime_report = runtime_handles.shutdown(drain_timeout).await;
-    let runtime_ok = runtime_report.all_drained();
-    if !runtime_ok {
-        tracing::error!(
-            failed = ?runtime_report.failed().collect::<Vec<_>>(),
-            "Runtime services failed to drain"
-        );
+    // 7. Bind & serve through Rume. Registration order is start order; drain
+    // is reversed, so the relay stops producing before the worker drains.
+    let mut builder = Rume::builder(ctx)
+        .module(WorkbenchModule {
+            pool: pool.clone(),
+            tenant_resolver,
+            state,
+        })
+        .service(worker)
+        .service(OutboxRelayService::new(relay, Duration::from_millis(250)))
+        .bind(listener.local_addr()?);
+    if let Some(dev) = DevConfig::from_env() {
+        builder = builder.dev(dev);
     }
-    let pool_ok = pool.close_and_drain(drain_timeout).await;
 
-    if !runtime_ok || !pool_ok {
-        return Err(format!(
-            "Workbench graceful shutdown failure: runtime_ok={runtime_ok}, pool_ok={pool_ok}"
-        )
-        .into());
+    if let Err(err) = builder
+        .run_with_listener_and_signal(listener, shutdown)
+        .await
+    {
+        let _ = pool.close_and_drain(Duration::from_secs(5)).await;
+        return Err(err.into());
+    }
+
+    // 8. The runtime services drained during Rume shutdown; close the pool.
+    tracing::info!("Shutting down Workbench connection pool...");
+    if !pool.close_and_drain(Duration::from_secs(5)).await {
+        return Err("Workbench connection pool failed to drain".into());
     }
 
     tracing::info!("Workbench stopped cleanly.");
     Ok(())
+}
+
+/// The Workbench API mounted as one Rume module.
+struct WorkbenchModule {
+    pool: DatabasePool<PostgresBackend>,
+    tenant_resolver: HeaderTenantResolver,
+    state: WorkbenchState,
+}
+
+impl Module for WorkbenchModule {
+    fn name(&self) -> &str {
+        "workbench"
+    }
+
+    fn register_routes(&self, router: RumeRouter) -> RumeRouter {
+        let api = build_api_router(self.pool.clone(), self.tenant_resolver.clone())
+            .with_state(self.state.clone());
+        router.merge_stateless(api)
+    }
 }

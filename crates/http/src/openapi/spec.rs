@@ -507,9 +507,10 @@ pub fn generate_openapi<S: OpenApiRouteSource + ?Sized>(
                 }
             } else if param.contains("uuid") {
                 OpenApiSchema::uuid()
-            } else if param.contains("id") || param.contains("count") {
-                OpenApiSchema::integer()
             } else {
+                // Why: a name is not a type. `{id}`, `{width}`, `{sidebar}` and
+                // `{friday}` all contain "id" but may be UUIDs or strings;
+                // only an explicit matcher may make a path param an integer.
                 OpenApiSchema::string()
             };
 
@@ -562,8 +563,14 @@ pub fn generate_openapi<S: OpenApiRouteSource + ?Sized>(
             responses,
         };
 
+        // Why: HEAD/OPTIONS/ANY have no operation here; skipping them keeps
+        // empty `{}` path items out of the document.
+        let method = route.method().as_str();
+        if !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH") {
+            continue;
+        }
         let path_item = paths.entry(openapi_path).or_default();
-        match route.method().as_str() {
+        match method {
             "GET" => path_item.get = Some(operation),
             "POST" => path_item.post = Some(operation),
             "PUT" => path_item.put = Some(operation),
@@ -583,9 +590,21 @@ pub fn generate_openapi<S: OpenApiRouteSource + ?Sized>(
                 "title": { "type": "string" },
                 "status": { "type": "integer" },
                 "detail": { "type": "string" },
-                "instance": { "type": "string", "format": "uri-reference" }
+                "instance": { "type": "string", "format": "uri-reference" },
+                "code": { "type": "string" },
+                "request_id": { "type": "string" },
+                "details": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": { "type": "string" },
+                            "message": { "type": "string" }
+                        }
+                    }
+                }
             },
-            "required": ["title", "status"]
+            "required": ["title", "status", "code"]
         }),
     );
 
@@ -751,7 +770,8 @@ mod tests {
         assert_eq!(params["slug"].min_length, Some(3));
         assert!(params["slug"].pattern.is_some());
         assert_eq!(params["uuidish"].format.as_deref(), Some("uuid"));
-        assert_eq!(params["countish"].r#type, "integer");
+        // A name heuristic ("count", "id") must never imply an integer type.
+        assert_eq!(params["countish"].r#type, "string");
         assert_eq!(params["other"].r#type, "string");
     }
 
@@ -904,11 +924,31 @@ mod tests {
             "schemas": {
               "ProblemDetails": {
                 "properties": {
+                  "code": {
+                    "type": "string"
+                  },
                   "detail": {
                     "type": "string"
                   },
+                  "details": {
+                    "items": {
+                      "properties": {
+                        "field": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "instance": {
                     "format": "uri-reference",
+                    "type": "string"
+                  },
+                  "request_id": {
                     "type": "string"
                   },
                   "status": {
@@ -924,7 +964,8 @@ mod tests {
                 },
                 "required": [
                   "title",
-                  "status"
+                  "status",
+                  "code"
                 ],
                 "type": "object"
               }

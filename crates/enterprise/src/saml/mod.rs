@@ -16,6 +16,7 @@
 
 mod assertion;
 mod discovery;
+mod limits;
 pub mod redis_replay;
 mod verify;
 pub mod xmldsig;
@@ -24,11 +25,12 @@ pub use assertion::{
     SamlAssertion, SamlParser, SamlSubjectConfirmationData, VerifiedSamlAssertion,
     parse_iso8601_strict,
 };
+pub use limits::{MAX_SAML_XML_BYTES, MAX_SAML_XML_BYTES_CEILING, SamlXmlLimits};
 #[cfg(feature = "redis")]
 pub use redis_replay::RedisSamlReplayCache;
 pub use redis_replay::{AsyncSamlReplayCache, SyncReplayCacheAdapter};
 pub use verify::{
-    InMemorySamlReplayCache, SamlError, SamlReplayCache, SamlSignatureVerifier,
+    InMemorySamlReplayCache, SamlError, SamlFlowMode, SamlReplayCache, SamlSignatureVerifier,
     SamlValidationConfig,
 };
 pub use xmldsig::XmlDsigSamlVerifier;

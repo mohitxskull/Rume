@@ -100,10 +100,10 @@ where
                 }
             };
             let gen_key = derive_generation_key(&req, authority.as_deref());
-            let generation = load_generation(backend.as_ref(), &gen_key).await;
-            let cache_key = derive_cache_key(&req, authority.as_deref(), &config, generation);
 
             if method == Method::GET || method == Method::HEAD {
+                // Why: cheap request-only checks run before the generation lookup
+                // (a backend round-trip) so bypassed requests never pay for it.
                 let has_auth_headers = req.headers().contains_key(header::AUTHORIZATION)
                     || req.headers().contains_key(header::COOKIE);
                 if !config.cache_authenticated && has_auth_headers {
@@ -111,10 +111,16 @@ where
                 }
 
                 let req_cc = parse_request_cache_control(req.headers());
+                if req_cc.skip_read && req_cc.skip_write {
+                    return Ok(inner.call(req).await?.into_response());
+                }
+
+                let generation = load_generation(backend.as_ref(), &gen_key).await;
+                let cache_key = derive_cache_key(&req, authority.as_deref(), &config, generation);
                 let if_none_match = joined_header_values(req.headers(), &header::IF_NONE_MATCH);
                 if !req_cc.skip_read
                     && let Ok(Some(raw)) = backend.get(&cache_key).await
-                    && let Ok(cached) = serde_json::from_slice::<CachedHttpResponse>(&raw)
+                    && let Some(cached) = CachedHttpResponse::decode(&raw)
                 {
                     if let Some(ref inm) = if_none_match
                         && etag_matches_weak(inm, &cached.etag)
@@ -155,7 +161,11 @@ where
                         return Ok(Response::from_parts(parts, out_body));
                     }
                     BufferedBody::StreamError => {
-                        return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        tracing::error!("failed to buffer a cacheable response body");
+                        return Ok(rume_foundation::AppError::internal(
+                            "failed to buffer response body",
+                        )
+                        .into_response());
                     }
                 };
 
@@ -197,7 +207,7 @@ where
                         body: bytes.to_vec(),
                         etag: etag_val.clone(),
                     };
-                    if let Ok(encoded) = serde_json::to_vec(&cached) {
+                    if let Some(encoded) = cached.encode() {
                         let _ = backend.set(&cache_key, encoded, Some(effective_ttl)).await;
                     }
                 }
@@ -236,9 +246,13 @@ where
                             return Ok(StatusCode::PRECONDITION_FAILED.into_response());
                         }
                         StrictHeaderValues::Present(if_match) => {
+                            // Why: only an `If-Match` request needs the cache entry,
+                            // so the generation lookup stays inside this branch.
+                            let generation = load_generation(backend.as_ref(), &gen_key).await;
+                            let cache_key =
+                                derive_cache_key(&req, authority.as_deref(), &config, generation);
                             if let Ok(Some(raw)) = backend.get(&cache_key).await
-                                && let Ok(cached) =
-                                    serde_json::from_slice::<CachedHttpResponse>(&raw)
+                                && let Some(cached) = CachedHttpResponse::decode(&raw)
                                 && !etag_matches_strong(&if_match, &cached.etag)
                             {
                                 return Ok(StatusCode::PRECONDITION_FAILED.into_response());
@@ -250,7 +264,8 @@ where
 
                 let res = inner.call(req).await?.into_response();
                 if res.status().is_success() {
-                    let _ = backend.delete(&cache_key).await;
+                    // Bumping the generation invalidates every cached variant,
+                    // so no per-key delete or generation load is needed here.
                     bump_generation(backend.as_ref(), &gen_key, config.ttl).await;
                 }
                 return Ok(res);

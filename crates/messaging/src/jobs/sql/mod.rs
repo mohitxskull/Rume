@@ -16,6 +16,8 @@
 
 mod dialect;
 mod repository;
+
+pub(crate) use repository::enqueue_raw_in_tx;
 mod row;
 
 #[cfg(test)]
@@ -35,13 +37,24 @@ use dialect::JobSql;
 /// Migration identifier for the durable jobs table.
 pub const JOBS_MIGRATION_ID: &str = "20261204_100_rume_jobs";
 
+/// Migration identifier for the jobs purge/in-flight indexes.
+pub const JOBS_PURGE_INDEXES_MIGRATION_ID: &str = "20261206_002_rume_jobs_purge_indexes";
+
 /// Returns the durable jobs schema migrations for `dialect`.
 pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
-    vec![Migration::from_sql(
-        JOBS_MIGRATION_ID,
-        "Initialize Rume durable jobs table",
-        JobSql::for_dialect(dialect).schema,
-    )]
+    let sql = JobSql::for_dialect(dialect);
+    vec![
+        Migration::from_sql(
+            JOBS_MIGRATION_ID,
+            "Initialize Rume durable jobs table",
+            sql.schema,
+        ),
+        Migration::from_sql(
+            JOBS_PURGE_INDEXES_MIGRATION_ID,
+            "Drop soft-deleted jobs and index purge/in-flight scans",
+            sql.purge_indexes,
+        ),
+    ]
 }
 
 /// Durable background job queue over any [`DatabaseBackend`].

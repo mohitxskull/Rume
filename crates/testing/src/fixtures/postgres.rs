@@ -122,19 +122,8 @@ impl PostgresSchemaFixture {
             schema_name: schema_name.clone(),
         };
 
-        let base_url = &admin_pool.config().url;
-        let scoped_url = if base_url.contains('?') {
-            format!(
-                "{base_url}&application_name={schema_name}&options=-csearch_path%3D{schema_name}"
-            )
-        } else {
-            format!(
-                "{base_url}?application_name={schema_name}&options=-csearch_path%3D{schema_name}"
-            )
-        };
-
         let mut config = admin_pool.config().clone();
-        config.url = scoped_url;
+        config.url = scoped_schema_url(&config.url, &schema_name)?;
         let backend = rume_data::persistence::PostgresBackend::connect(&config).await?;
         let pool = DatabasePool::new(backend, config);
 
@@ -217,6 +206,38 @@ impl std::fmt::Debug for PostgresSchemaFixture {
     }
 }
 
+/// Adds `application_name` and `search_path` to a PostgreSQL URL without
+/// discarding existing query parameters or the fragment.
+fn scoped_schema_url(base_url: &str, schema_name: &str) -> Result<String, PersistenceError> {
+    let mut scoped = url::Url::parse(base_url)
+        .map_err(|e| PersistenceError::ConnectionFailed(format!("invalid database URL: {e}")))?;
+    let existing_options = scoped
+        .query_pairs()
+        .find(|(key, _)| key == "options")
+        .map(|(_, value)| value.into_owned());
+    let options = match existing_options {
+        Some(options) if !options.trim().is_empty() => {
+            format!("{options} -csearch_path={schema_name}")
+        }
+        _ => format!("-csearch_path={schema_name}"),
+    };
+    let retained: Vec<(String, String)> = scoped
+        .query_pairs()
+        .filter(|(key, _)| key != "options" && key != "application_name")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    scoped.set_query(None);
+    {
+        let mut query = scoped.query_pairs_mut();
+        for (key, value) in retained {
+            query.append_pair(&key, &value);
+        }
+        query.append_pair("application_name", schema_name);
+        query.append_pair("options", &options);
+    }
+    Ok(scoped.to_string())
+}
+
 #[cfg(feature = "postgres")]
 impl Drop for PostgresSchemaFixture {
     fn drop(&mut self) {
@@ -225,5 +246,38 @@ impl Drop for PostgresSchemaFixture {
         {
             drop_schema_sync(admin, &self.schema_name);
         }
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_url_preserves_existing_query_and_fragment() {
+        let url = scoped_schema_url(
+            "postgres://user:pass@localhost:5432/app?sslmode=disable&application_name=old&options=-c%20statement_timeout%3D5s#frag",
+            "test_abc",
+        )
+        .expect("url");
+        let parsed = url::Url::parse(&url).expect("parse");
+        assert_eq!(parsed.fragment(), Some("frag"));
+        let pairs: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("sslmode").map(String::as_str), Some("disable"));
+        assert_eq!(
+            pairs.get("application_name").map(String::as_str),
+            Some("test_abc")
+        );
+        assert_eq!(
+            pairs.get("options").map(String::as_str),
+            Some("-c statement_timeout=5s -csearch_path=test_abc")
+        );
+    }
+
+    #[test]
+    fn scoped_url_adds_query_when_absent() {
+        let url = scoped_schema_url("postgres://localhost/app", "test_x").expect("url");
+        assert!(url.contains("application_name=test_x"));
+        assert!(url.contains("options=-csearch_path%3Dtest_x"));
     }
 }

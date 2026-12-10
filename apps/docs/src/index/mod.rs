@@ -219,11 +219,11 @@ pub struct VersionIndex {
 
 /// A set of versioned indexes with one default version.
 ///
-/// Dereferences to the default [`VersionIndex`], so single-version callers can
+/// Dereferences to the default `VersionIndex`, so single-version callers can
 /// keep reading `index.docs` or calling `index.search_docs(..)` directly.
 ///
 /// Versions are indexed eagerly when the set is built. Each indexed file is
-/// bounded by [`MAX_SOURCE_FILE_BYTES`] and only the [`SOURCE_ALLOWLIST`]
+/// bounded by `MAX_SOURCE_FILE_BYTES` and only the `SOURCE_ALLOWLIST`
 /// trees are read, so startup cost and memory stay linear in the number of
 /// served checkouts.
 #[derive(Debug, Clone)]
@@ -246,7 +246,7 @@ impl DocsIndex {
     /// and the crate map.
     ///
     /// Used by the docs site, which only needs `docs/*.md` and the shared
-    /// deterministic search in [`VersionIndex::search_docs`].
+    /// deterministic search in `VersionIndex::search_docs`.
     pub fn build_docs_only(
         root: impl AsRef<Path>,
         version: impl Into<String>,

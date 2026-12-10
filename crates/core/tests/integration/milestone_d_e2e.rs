@@ -13,17 +13,29 @@ use std::time::Duration;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use rume::broker::{BrokerConsumer, BrokerMessage};
+use rume::broker::{InMemoryBroker, MessageBroker};
+use rume::client::RumeClient;
 use rume::client::{OutboundHttpError, RetryConfig};
 use rume::coordination::lock::CoordinationFuture;
 use rume::coordination::{LeaderElector, LeaderLease};
+use rume::cron::CronJobSpec;
+use rume::cron::CronScheduler;
+use rume::events::DistributedEventBus;
+use rume::jobs::SqliteJobQueue;
 use rume::jobs::{
     BatchBuilder, BatchStatus, BatchStore, BoxFuture, Job, JobContext, JobError, JobHandler,
     JobRegistry,
 };
+use rume::jobs::{JobQueue, SqlBatchStore};
 use rume::outbox::{OutboxMessage, OutboxRelay, OutboxRepository};
 use rume::persistence::SqliteBackend;
 use rume::prelude::*;
+use rume::pubsub::InMemoryPubSub;
+use rume::pubsub::PubSub;
 use rume::resilience::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
+use rume::saga::Saga;
+use rume::saga::SagaStore;
+use rume::saga::SqlSagaStore;
 use rume::saga::{SagaError, SagaStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -124,6 +136,7 @@ impl LeaderElector for InMemoryLeaderElector {
         &'a self,
         role: &'a str,
         candidate_id: &'a str,
+        term: u64,
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
@@ -132,6 +145,7 @@ impl LeaderElector for InMemoryLeaderElector {
             if let Some(existing) = leases.get_mut(role)
                 && !existing.is_expired()
                 && existing.candidate_id == candidate_id
+                && existing.term == term
             {
                 existing.expires_at = Some(now + ttl);
                 return Ok(Some(existing.clone()));
@@ -147,11 +161,17 @@ impl LeaderElector for InMemoryLeaderElector {
         })
     }
 
-    fn resign<'a>(&'a self, role: &'a str, candidate_id: &'a str) -> CoordinationFuture<'a, bool> {
+    fn resign<'a>(
+        &'a self,
+        role: &'a str,
+        candidate_id: &'a str,
+        term: u64,
+    ) -> CoordinationFuture<'a, bool> {
         Box::pin(async move {
             let mut leases = self.leases.lock().expect("lock");
             if let Some(existing) = leases.get(role)
                 && existing.candidate_id == candidate_id
+                && existing.term == term
             {
                 leases.remove(role);
                 return Ok(true);
@@ -159,6 +179,61 @@ impl LeaderElector for InMemoryLeaderElector {
             Ok(false)
         })
     }
+}
+
+#[tokio::test]
+async fn stale_term_resign_and_renew_rejected_for_same_candidate_id() {
+    let elector = InMemoryLeaderElector::default();
+    let first = elector
+        .try_acquire("scheduler", "worker-1", Duration::from_secs(30))
+        .await
+        .expect("acquire")
+        .expect("first lease");
+
+    // Let the lease expire while keeping the same candidate id.
+    {
+        let mut leases = elector.leases.lock().expect("lock");
+        leases.get_mut("scheduler").expect("lease").expires_at =
+            Some(rume_foundation::time::monotonic_now() - Duration::from_secs(1));
+    }
+    let second = elector
+        .try_acquire("scheduler", "worker-1", Duration::from_secs(30))
+        .await
+        .expect("reacquire")
+        .expect("second lease");
+    assert!(second.term > first.term);
+
+    assert!(
+        elector
+            .renew("scheduler", "worker-1", first.term, Duration::from_secs(30))
+            .await
+            .expect("stale renew")
+            .is_none()
+    );
+    assert!(
+        !elector
+            .resign("scheduler", "worker-1", first.term)
+            .await
+            .expect("stale resign")
+    );
+    assert!(
+        elector
+            .renew(
+                "scheduler",
+                "worker-1",
+                second.term,
+                Duration::from_secs(30)
+            )
+            .await
+            .expect("current renew")
+            .is_some()
+    );
+    assert!(
+        elector
+            .resign("scheduler", "worker-1", second.term)
+            .await
+            .expect("current resign")
+    );
 }
 
 #[tokio::test]
@@ -265,12 +340,29 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         label: "finally",
     });
 
-    completed
-        .dispatch_callbacks(&batch_store, &registry)
-        .await
-        .expect("dispatch callbacks");
-    let recorded = callback_events.lock().expect("lock").clone();
-    assert_eq!(recorded, vec!["then".to_string(), "finally".to_string()]);
+    // Why: the batch completion transaction already enqueued `then` and `finally`,
+    // so run them from the queue instead of dispatching again (which is now a no-op).
+    for _ in 0..2 {
+        let callback = queue
+            .dequeue_for("worker-1")
+            .await
+            .expect("dequeue callback")
+            .expect("callback enqueued with the batch completion");
+        registry
+            .dispatch(&callback)
+            .await
+            .expect("run callback handler");
+        queue
+            .ack(
+                &callback.id,
+                callback.lease_token.as_deref().unwrap_or_default(),
+            )
+            .await
+            .expect("ack callback");
+    }
+    let mut recorded = callback_events.lock().expect("lock").clone();
+    recorded.sort();
+    assert_eq!(recorded, vec!["finally".to_string(), "then".to_string()]);
 
     // 3. CronScheduler leader election (only leader executes)
     let elector = Arc::new(InMemoryLeaderElector::default());
@@ -589,10 +681,7 @@ async fn milestone_d_distributed_events_saga_and_broker_e2e() {
     .expect("outbox message");
     backend.save(msg).await.expect("save outbox");
 
-    let relay = OutboxRelay::with_broker(
-        Arc::clone(&backend),
-        Arc::clone(&broker) as Arc<dyn rume::broker::BrokerPublisher>,
-    );
+    let relay = OutboxRelay::with_broker(Arc::clone(&backend), Arc::clone(&broker));
     let poll = relay
         .poll_and_dispatch(10)
         .await

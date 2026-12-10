@@ -136,4 +136,34 @@ impl BatchBuilder {
         }
         Ok(created)
     }
+
+    /// Persists the batch and enqueues all constituent jobs inside `tx`.
+    ///
+    /// The batch record and its child jobs commit or roll back together with
+    /// the caller's transaction.
+    pub async fn dispatch_tx<
+        Q: JobQueue,
+        S: BatchStore,
+        T: rume_data::persistence::DatabaseTransaction,
+    >(
+        self,
+        tx: &mut T,
+        queue: &Q,
+        store: &S,
+    ) -> Result<JobBatch, JobError> {
+        let (batch, jobs) = self.build_record()?;
+        let total = jobs.len();
+        let created = store.create_batch_tx(tx, batch).await?;
+        for (idx, job) in jobs.into_iter().enumerate() {
+            if let Err(err) = queue.enqueue_raw_tx(tx, job, Duration::ZERO).await {
+                for failed_idx in idx..total {
+                    let _ = store
+                        .record_job_failure(&created.id, &format!("enqueue-failed-{failed_idx}"))
+                        .await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(created)
+    }
 }

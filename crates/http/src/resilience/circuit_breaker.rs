@@ -129,7 +129,11 @@ impl Default for CircuitBreaker {
 
 impl CircuitBreaker {
     /// Creates a new circuit breaker with the given configuration.
-    pub fn new(config: CircuitBreakerConfig) -> Self {
+    pub fn new(mut config: CircuitBreakerConfig) -> Self {
+        // Why: a zero threshold would trip/recover on arithmetic that never
+        // reaches it (or on the first request); clamp to at least one.
+        config.failure_threshold = config.failure_threshold.max(1);
+        config.success_threshold = config.success_threshold.max(1);
         Self {
             config,
             inner: Arc::new(RwLock::new(CircuitInner {
@@ -146,6 +150,11 @@ impl CircuitBreaker {
 
     /// Returns the current state of the circuit breaker.
     pub fn state(&self) -> CircuitState {
+        // Fast path: only `Open` can transition, so other states need no write lock.
+        let current = self.inner.read().state;
+        if current != CircuitState::Open {
+            return current;
+        }
         let mut inner = self.inner.write();
         Self::try_transition_to_half_open(&mut inner, self.config.reset_timeout);
         inner.state
@@ -158,6 +167,15 @@ impl CircuitBreaker {
     /// [`TrialPermit::complete_success`] or [`TrialPermit::complete_failure`] automatically
     /// releases the `HalfOpen` trial slot so cancelled futures cannot wedge the circuit.
     pub fn try_acquire(&self) -> Option<TrialPermit> {
+        // Fast path: `Closed` needs no mutation, so a read lock suffices
+        // instead of an exclusive lock per request.
+        if self.inner.read().state == CircuitState::Closed {
+            return Some(TrialPermit {
+                breaker: self.clone(),
+                generation: None,
+                completed: false,
+            });
+        }
         let mut inner = self.inner.write();
         Self::try_transition_to_half_open(&mut inner, self.config.reset_timeout);
 
@@ -188,6 +206,14 @@ impl CircuitBreaker {
     }
 
     fn complete_with_permit(&self, permit_generation: Option<u64>, success: bool) {
+        // Fast path: a successful closed-circuit permit only resets an already
+        // zero failure count, which needs no write lock.
+        if permit_generation.is_none() && success {
+            let inner = self.inner.read();
+            if inner.state == CircuitState::Closed && inner.consecutive_failures == 0 {
+                return;
+            }
+        }
         let mut inner = self.inner.write();
         match permit_generation {
             Some(generation) => {

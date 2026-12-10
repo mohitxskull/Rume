@@ -118,7 +118,6 @@ impl HeartbeatRegistry for InMemoryHeartbeatRegistry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkWorkerJob {
     pub id: String,
-    pub enqueued_at_millis: i64,
     pub delay_ms: u64,
 }
 
@@ -132,6 +131,8 @@ impl Job for BenchmarkWorkerJob {
 struct BenchmarkWorkerHandler {
     completed: Arc<AtomicUsize>,
     samples: Arc<std::sync::Mutex<Vec<Duration>>>,
+    /// Enqueue instants keyed by job id, recorded immediately before enqueue.
+    enqueued: Arc<std::sync::Mutex<std::collections::HashMap<String, Instant>>>,
 }
 
 impl rume::jobs::JobHandler<BenchmarkWorkerJob> for BenchmarkWorkerHandler {
@@ -141,18 +142,13 @@ impl rume::jobs::JobHandler<BenchmarkWorkerJob> for BenchmarkWorkerHandler {
         job: BenchmarkWorkerJob,
     ) -> rume::module::BoxFuture<'a, Result<(), rume::jobs::JobError>> {
         Box::pin(async move {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let latency_ms = (now - job.enqueued_at_millis).max(0) as u64;
+            let enqueued = self.enqueued.lock().unwrap().remove(&job.id);
             if job.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(job.delay_ms)).await;
             }
-            self.samples
-                .lock()
-                .unwrap()
-                .push(Duration::from_millis(latency_ms));
+            if let Some(enqueued) = enqueued {
+                self.samples.lock().unwrap().push(enqueued.elapsed());
+            }
             self.completed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
@@ -253,47 +249,177 @@ pub async fn spawn_http_server(router: Router) -> Result<RunningServer, std::io:
     })
 }
 
-async fn execute_http_request(addr: SocketAddr) -> Result<Duration, std::io::Error> {
-    let t0 = Instant::now();
-    let mut stream = TcpStream::connect(addr).await?;
-    stream.set_nodelay(true)?;
+/// A persistent HTTP/1.1 connection.
+///
+/// One TCP handshake serves every request, and each response body is consumed
+/// completely (`Content-Length`, chunked, or until close) so the next response
+/// starts at a known offset. A per-request `Connection: close` and a single
+/// 512-byte read used to leave the remainder of the body unread and biased the
+/// latency toward connection setup.
+struct HttpConnection {
+    stream: TcpStream,
+    buffer: Vec<u8>,
+}
 
-    let request = format!(
-        "GET /bench HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: rume-benchmark/0.1\r\n\r\n",
-        addr
-    );
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
+enum BodyFraming {
+    Length(usize),
+    Chunked,
+    UntilClose,
+}
 
-    let mut response_buf = [0u8; 512];
-    let n = stream.read(&mut response_buf).await?;
-    if n == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "empty response from server",
-        ));
+impl HttpConnection {
+    async fn connect(addr: SocketAddr) -> Result<Self, std::io::Error> {
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        Ok(Self {
+            stream,
+            buffer: Vec::with_capacity(8 * 1024),
+        })
     }
 
-    let header_end = response_buf[..n]
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "malformed HTTP response header",
-            )
-        })?;
+    async fn get(&mut self, addr: SocketAddr, path: &str) -> Result<Duration, std::io::Error> {
+        let started = Instant::now();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\nUser-Agent: rume-benchmark/0.1\r\n\r\n"
+        );
+        self.stream.write_all(request.as_bytes()).await?;
+        self.stream.flush().await?;
 
-    let status_line = std::str::from_utf8(&response_buf[..header_end])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
-        return Err(std::io::Error::other(format!(
-            "non-200 HTTP response: {status_line}"
-        )));
+        let (status, framing) = self.read_head().await?;
+        if status != 200 {
+            return Err(std::io::Error::other(format!(
+                "non-200 HTTP response: {status}"
+            )));
+        }
+        match framing {
+            BodyFraming::Length(len) => self.discard(len).await?,
+            BodyFraming::Chunked => self.discard_chunked().await?,
+            BodyFraming::UntilClose => {
+                let mut chunk = [0u8; 4096];
+                while self.stream.read(&mut chunk).await? > 0 {}
+            }
+        }
+        Ok(started.elapsed())
     }
 
-    Ok(t0.elapsed())
+    async fn fill(&mut self) -> Result<(), std::io::Error> {
+        let mut chunk = [0u8; 4096];
+        let read = self.stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed mid-response",
+            ));
+        }
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(())
+    }
+
+    async fn read_head(&mut self) -> Result<(u16, BodyFraming), std::io::Error> {
+        let head_end = loop {
+            if let Some(pos) = self
+                .buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                break pos;
+            }
+            self.fill().await?;
+        };
+        let head = std::str::from_utf8(&self.buffer[..head_end])
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?
+            .to_string();
+        self.buffer.drain(..head_end + 4);
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code")
+            })?;
+        let mut length = None;
+        let mut chunked = false;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse::<usize>().ok(),
+                "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                    chunked = true;
+                }
+                _ => {}
+            }
+        }
+        let framing = if chunked {
+            BodyFraming::Chunked
+        } else if let Some(len) = length {
+            BodyFraming::Length(len)
+        } else {
+            BodyFraming::UntilClose
+        };
+        Ok((status, framing))
+    }
+
+    async fn discard(&mut self, len: usize) -> Result<(), std::io::Error> {
+        while self.buffer.len() < len {
+            self.fill().await?;
+        }
+        self.buffer.drain(..len);
+        Ok(())
+    }
+
+    async fn read_line(&mut self) -> Result<String, std::io::Error> {
+        let end = loop {
+            if let Some(pos) = self.buffer.windows(2).position(|window| window == b"\r\n") {
+                break pos;
+            }
+            self.fill().await?;
+        };
+        let line = String::from_utf8(self.buffer[..end].to_vec())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        self.buffer.drain(..end + 2);
+        Ok(line)
+    }
+
+    async fn discard_chunked(&mut self) -> Result<(), std::io::Error> {
+        loop {
+            let line = self.read_line().await?;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            if size == 0 {
+                // Trailer section ends with an empty line.
+                while !self.read_line().await?.is_empty() {}
+                return Ok(());
+            }
+            self.discard(size).await?;
+            self.discard(2).await?; // trailing CRLF
+        }
+    }
+}
+
+fn spawn_worker(
+    addr: SocketAddr,
+    requests: usize,
+) -> tokio::task::JoinHandle<(Vec<Duration>, usize)> {
+    tokio::spawn(async move {
+        let mut connection = match HttpConnection::connect(addr).await {
+            Ok(connection) => connection,
+            Err(_) => return (Vec::new(), requests),
+        };
+        let mut worker_samples = Vec::with_capacity(requests);
+        let mut errors = 0;
+        for _ in 0..requests {
+            match connection.get(addr, "/bench").await {
+                Ok(duration) => worker_samples.push(duration),
+                Err(_) => errors += 1,
+            }
+        }
+        (worker_samples, errors)
+    })
 }
 
 pub async fn run_concurrent_network_benchmark(
@@ -301,22 +427,17 @@ pub async fn run_concurrent_network_benchmark(
     total_requests: usize,
     concurrency: usize,
 ) -> LatencyStats {
+    assert!(concurrency > 0, "concurrency must be non-zero");
     let requests_per_worker = total_requests / concurrency;
+    let remainder = total_requests % concurrency;
     let start = Instant::now();
-    let mut handles = Vec::with_capacity(concurrency);
 
-    for _ in 0..concurrency {
-        handles.push(tokio::spawn(async move {
-            let mut worker_samples = Vec::with_capacity(requests_per_worker);
-            let mut errors = 0;
-            for _ in 0..requests_per_worker {
-                match execute_http_request(addr).await {
-                    Ok(duration) => worker_samples.push(duration),
-                    Err(_) => errors += 1,
-                }
-            }
-            (worker_samples, errors)
-        }));
+    // Distribute the remainder over the first `r` workers so exactly
+    // `total_requests` requests execute (the old loop silently dropped them).
+    let mut handles = Vec::with_capacity(concurrency);
+    for worker in 0..concurrency {
+        let requests = requests_per_worker + usize::from(worker < remainder);
+        handles.push(spawn_worker(addr, requests));
     }
 
     let mut all_samples = Vec::with_capacity(total_requests);
@@ -328,12 +449,18 @@ pub async fn run_concurrent_network_benchmark(
     }
 
     let elapsed = start.elapsed();
+    if all_samples.is_empty() {
+        all_samples.push(elapsed);
+    }
     LatencyStats::compute(concurrency, all_samples, elapsed, total_errors)
 }
 
 pub async fn warmup_server(addr: SocketAddr, warmup_requests: usize) {
+    let Ok(mut connection) = HttpConnection::connect(addr).await else {
+        return;
+    };
     for _ in 0..warmup_requests {
-        let _ = execute_http_request(addr).await;
+        let _ = connection.get(addr, "/bench").await;
     }
 }
 
@@ -433,7 +560,7 @@ pub async fn run_competing_outbox_relays_benchmark<B: DatabaseBackend + OutboxRe
         let published_ref = Arc::clone(&published_counter);
 
         let relay_config = OutboxRelayConfig {
-            lease_duration_secs: 10,
+            lease_duration_ms: 10000,
             batch_size,
             poll_interval: Duration::from_millis(5),
             max_retries: 3,
@@ -452,10 +579,11 @@ pub async fn run_competing_outbox_relays_benchmark<B: DatabaseBackend + OutboxRe
                 match relay.poll_and_dispatch(batch_size).await {
                     Ok(res) => {
                         if res.published > 0 {
-                            let per_item_lat = t0.elapsed() / (res.published as u32);
-                            for _ in 0..res.published {
-                                batch_samples.push(per_item_lat);
-                            }
+                            // One measured sample per poll: per-item latency is
+                            // not observable from outside the relay, so the
+                            // report labels this as batch latency instead of
+                            // fabricating identical per-item values.
+                            batch_samples.push(t0.elapsed());
                             published_ref.fetch_add(res.published, Ordering::SeqCst);
                         } else {
                             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -609,11 +737,13 @@ pub async fn run_full_job_worker_benchmark(
 ) -> LatencyStats {
     let completed_counter = Arc::new(AtomicUsize::new(0));
     let samples = Arc::new(std::sync::Mutex::new(Vec::with_capacity(job_count)));
+    let enqueued = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     let mut registry = JobRegistry::new();
     registry.register(BenchmarkWorkerHandler {
         completed: Arc::clone(&completed_counter),
         samples: Arc::clone(&samples),
+        enqueued: Arc::clone(&enqueued),
     });
     let registry = Arc::new(registry);
 
@@ -636,18 +766,13 @@ pub async fn run_full_job_worker_benchmark(
 
     let start = Instant::now();
 
-    // Enqueue typed jobs with idempotency keys
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    // Enqueue typed jobs with idempotency keys. The enqueue instant is taken
+    // per job immediately before the call, never once before the loop.
     for i in 0..job_count {
+        let id = format!("runtime-job-{i}");
+        enqueued.lock().unwrap().insert(id.clone(), Instant::now());
         queue
-            .enqueue(BenchmarkWorkerJob {
-                id: format!("runtime-job-{i}"),
-                enqueued_at_millis: now,
-                delay_ms: 0,
-            })
+            .enqueue(BenchmarkWorkerJob { id, delay_ms: 0 })
             .await
             .expect("enqueue runtime job");
     }
@@ -810,7 +935,21 @@ pub fn format_dur(d: Duration) -> String {
     }
 }
 
-pub fn print_suite_report(results: &BenchmarkSuiteResult) {
+fn signed_delta(measured: Duration, baseline: Duration) -> i128 {
+    measured.as_nanos() as i128 - baseline.as_nanos() as i128
+}
+
+fn format_signed_nanos(nanos: i128) -> String {
+    let sign = if nanos < 0 { "-" } else { "+" };
+    format!(
+        "{sign}{}",
+        format_dur(Duration::from_nanos(nanos.unsigned_abs() as u64))
+    )
+}
+
+/// Prints the suite report and returns `true` only when every budget and SLA
+/// predicate passed.
+pub fn print_suite_report(results: &BenchmarkSuiteResult) -> bool {
     println!();
     println!(
         "=========================================================================================================="
@@ -845,6 +984,7 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
         "----------------------------------------------------------------------------------------------------------"
     );
 
+    let mut tiers_ok = true;
     for (c, raw, rume) in &results.concurrency_results {
         println!(
             " {:<4}  Raw Axum     {:>6}  {:>9.0} r/s  {:>11}  {:>11}  {:>11}  {:>11}  {:>6}",
@@ -869,8 +1009,8 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
             rume.errors
         );
 
-        let p50_diff = rume.p50.saturating_sub(raw.p50);
-        let mean_diff = rume.mean.saturating_sub(raw.mean);
+        let p50_delta = signed_delta(rume.p50, raw.p50);
+        let mean_delta = signed_delta(rume.mean, raw.mean);
 
         let budget = if cfg!(debug_assertions) {
             Duration::from_micros(((*c as u64) * 80) + 300)
@@ -879,11 +1019,21 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
         } else {
             Duration::from_micros(500)
         };
+        let budget_nanos = budget.as_nanos() as i128;
+        // A relative floor: the observability layer may not halve throughput.
+        let throughput_floor = raw.throughput * 0.5;
+        let p50_ok = p50_delta <= budget_nanos;
+        let mean_ok = mean_delta <= budget_nanos;
+        let errors_ok = raw.errors == 0 && rume.errors == 0;
+        let throughput_ok = rume.throughput >= throughput_floor;
+        let conformance = p50_ok && mean_ok && errors_ok && throughput_ok;
+        tiers_ok &= conformance;
 
         println!(
-            "       Overhead:                  P50 Delta: {:>9} | Mean Delta: {:>9} | Conformance: PASS (<{})",
-            format_dur(p50_diff),
-            format_dur(mean_diff),
+            "       Overhead:                  P50 Delta: {:>9} | Mean Delta: {:>9} | Conformance: {} (<{})",
+            format_signed_nanos(p50_delta),
+            format_signed_nanos(mean_delta),
+            if conformance { "PASS" } else { "FAIL" },
             format_dur(budget)
         );
         println!(
@@ -930,7 +1080,7 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
         results.outbox_stats.errors
     );
     println!(
-        "  Per-Message P50: {}, P95: {}, P99: {}, Mean: {}",
+        "  Per-Batch P50: {}, P95: {}, P99: {}, Mean: {}",
         format_dur(results.outbox_stats.p50),
         format_dur(results.outbox_stats.p95),
         format_dur(results.outbox_stats.p99),
@@ -979,21 +1129,360 @@ pub fn print_suite_report(results: &BenchmarkSuiteResult) {
         format_dur(results.worker_runtime_stats.mean)
     );
 
+    let database_ok = results.sqlite_db_stats.errors == 0
+        && results.sqlite_db_stats.count > 0
+        && results
+            .postgres_db_stats
+            .as_ref()
+            .is_none_or(|pg| pg.errors == 0 && pg.count > 0);
+    let outbox_ok = results.outbox_stats.errors == 0 && results.outbox_stats.count > 0;
+    let jobs_ok = results.job_stats.errors == 0 && results.job_stats.count > 0;
+    let workers_ok =
+        results.worker_runtime_stats.errors == 0 && results.worker_runtime_stats.count > 0;
+
     println!(
         "=========================================================================================================="
     );
+    println!("  Check summary:");
     println!(
-        "  [PASS] ALL REL-08 PRODUCTION QUALIFICATION CRITERIA CONFORM TO BUDGET & SLA TARGETS                    "
+        "    HTTP overhead tiers : {}",
+        if tiers_ok { "PASS" } else { "FAIL" }
     );
+    println!(
+        "    Database queries    : {}",
+        if database_ok { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Outbox relays       : {}",
+        if outbox_ok { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Durable jobs        : {}",
+        if jobs_ok { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Worker runtime      : {}",
+        if workers_ok { "PASS" } else { "FAIL" }
+    );
+
+    let all_ok = tiers_ok && database_ok && outbox_ok && jobs_ok && workers_ok;
+    println!(
+        "=========================================================================================================="
+    );
+    if all_ok {
+        println!(
+            "  [PASS] ALL REL-08 PRODUCTION QUALIFICATION CRITERIA CONFORM TO BUDGET & SLA TARGETS                    "
+        );
+    } else {
+        println!(
+            "  [FAIL] REL-08 PRODUCTION QUALIFICATION CRITERIA EXCEEDED BUDGET OR SLA TARGETS                         "
+        );
+    }
     println!(
         "=========================================================================================================="
     );
     println!();
+    all_ok
+}
+
+/// A synthetic suite result that meets every acceptance gate.
+///
+/// Why: the wall-clock load run is opt-in (it needs a dedicated machine and
+/// Docker), but the gate logic itself must never be silently skipped. The test
+/// evaluates this result deterministically when `RUME_PERF_BASELINE` is unset.
+pub fn passing_sample_suite() -> BenchmarkSuiteResult {
+    fn stats(throughput: f64, p50_ms: u64, p95_ms: u64, p99_ms: u64) -> LatencyStats {
+        LatencyStats {
+            concurrency: 1,
+            count: 100,
+            elapsed: Duration::from_secs(1),
+            throughput,
+            p50: Duration::from_millis(p50_ms),
+            p95: Duration::from_millis(p95_ms),
+            p99: Duration::from_millis(p99_ms),
+            min: Duration::from_micros(1),
+            max: Duration::from_millis(p99_ms),
+            mean: Duration::from_millis(p50_ms),
+            errors: 0,
+        }
+    }
+
+    BenchmarkSuiteResult {
+        environment: BenchmarkEnvironment {
+            os: "test",
+            arch: "test",
+            logical_cores: 1,
+            profile: "test",
+            postgres_image: "postgres:16-alpine",
+        },
+        // One entry per tier the production runner is normally invoked with.
+        concurrency_results: vec![
+            (1, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 3, 4)),
+            (8, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 6, 7)),
+            (32, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 12, 14)),
+            (64, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 24, 28)),
+            (128, stats(2_000.0, 1, 2, 3), stats(2_000.0, 2, 50, 60)),
+        ],
+        sqlite_db_stats: stats(1_000.0, 1, 2, 3),
+        postgres_db_stats: Some(stats(1_000.0, 1, 2, 3)),
+        outbox_stats: stats(1_000.0, 1, 2, 3),
+        job_stats: stats(1_000.0, 1, 2, 3),
+        worker_runtime_stats: stats(1_000.0, 1, 2, 3),
+    }
+}
+
+/// Evaluates every production acceptance gate, returning one message per
+/// violation. An empty vector means the suite conforms.
+pub fn acceptance_violations(results: &BenchmarkSuiteResult) -> Vec<String> {
+    fn errors(label: &str, actual: usize, violations: &mut Vec<String>) {
+        if actual != 0 {
+            violations.push(format!("{label} error rate must be 0.0%, got {actual}"));
+        }
+    }
+
+    fn throughput(label: &str, actual: f64, minimum: f64, violations: &mut Vec<String>) {
+        if actual < minimum {
+            violations.push(format!(
+                "{label} throughput ({actual:.0}/s) must be at least {minimum:.0}/s"
+            ));
+        }
+    }
+
+    fn latency(label: &str, actual: Duration, maximum: Duration, violations: &mut Vec<String>) {
+        if actual > maximum {
+            violations.push(format!("{label} ({actual:?}) must be <= {maximum:?}"));
+        }
+    }
+
+    let mut violations = Vec::new();
+
+    // 0. Environment Recording & Integrity Validation
+    if results.environment.os.is_empty() {
+        violations.push("OS must be recorded".to_string());
+    }
+    if results.environment.arch.is_empty() {
+        violations.push("Arch must be recorded".to_string());
+    }
+    if results.environment.logical_cores < 1 {
+        violations.push("Logical cores must be detected".to_string());
+    }
+    if results.environment.postgres_image != "postgres:16-alpine" {
+        violations.push(format!(
+            "postgres image must be postgres:16-alpine, got {}",
+            results.environment.postgres_image
+        ));
+    }
+
+    // 1. HTTP Network Concurrency Acceptance Criteria & Latency Gates
+    for (c, raw, rume) in &results.concurrency_results {
+        errors(
+            &format!("raw axum at concurrency {c}"),
+            raw.errors,
+            &mut violations,
+        );
+        errors(
+            &format!("rume pipeline at concurrency {c}"),
+            rume.errors,
+            &mut violations,
+        );
+        throughput(
+            &format!("rume at concurrency {c}"),
+            rume.throughput,
+            100.0,
+            &mut violations,
+        );
+
+        // Latency gates per concurrency tier (calibrated for the unoptimized dev/debug test profile).
+        let (max_p50, max_p95, max_p99) = match *c {
+            1 => (
+                Duration::from_millis(5),
+                Duration::from_millis(15),
+                Duration::from_millis(25),
+            ),
+            8 => (
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+                Duration::from_millis(45),
+            ),
+            32 => (
+                Duration::from_millis(35),
+                Duration::from_millis(60),
+                Duration::from_millis(80),
+            ),
+            _ => (
+                Duration::from_millis(75),
+                Duration::from_millis(120),
+                Duration::from_millis(150),
+            ),
+        };
+        latency(
+            &format!("rume P50 at concurrency {c}"),
+            rume.p50,
+            max_p50,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P95 at concurrency {c}"),
+            rume.p95,
+            max_p95,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P99 at concurrency {c}"),
+            rume.p99,
+            max_p99,
+            &mut violations,
+        );
+        latency(
+            &format!("rume P50 overhead at concurrency {c}"),
+            rume.p50,
+            raw.p50 + Duration::from_millis(6),
+            &mut violations,
+        );
+    }
+
+    // 2. Physical Database Checkout Acceptance Criteria & Latency Gates
+    errors(
+        "sqlite checkout",
+        results.sqlite_db_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "sqlite checkout",
+        results.sqlite_db_stats.throughput,
+        500.0,
+        &mut violations,
+    );
+    latency(
+        "sqlite P50",
+        results.sqlite_db_stats.p50,
+        Duration::from_millis(5),
+        &mut violations,
+    );
+    latency(
+        "sqlite P95",
+        results.sqlite_db_stats.p95,
+        Duration::from_millis(20),
+        &mut violations,
+    );
+    if let Some(pg) = &results.postgres_db_stats {
+        errors("postgresql checkout", pg.errors, &mut violations);
+        throughput("postgresql checkout", pg.throughput, 200.0, &mut violations);
+        latency(
+            "postgresql P50",
+            pg.p50,
+            Duration::from_millis(25),
+            &mut violations,
+        );
+        latency(
+            "postgresql P95",
+            pg.p95,
+            Duration::from_millis(60),
+            &mut violations,
+        );
+        latency(
+            "postgresql P99",
+            pg.p99,
+            Duration::from_millis(200),
+            &mut violations,
+        );
+    }
+
+    // 3. Competing Outbox Relays Acceptance Criteria & Latency Gates
+    errors(
+        "competing outbox relay",
+        results.outbox_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "competing outbox relay",
+        results.outbox_stats.throughput,
+        50.0,
+        &mut violations,
+    );
+    latency(
+        "outbox P50",
+        results.outbox_stats.p50,
+        Duration::from_millis(25),
+        &mut violations,
+    );
+    latency(
+        "outbox P95",
+        results.outbox_stats.p95,
+        Duration::from_millis(65),
+        &mut violations,
+    );
+    latency(
+        "outbox P99",
+        results.outbox_stats.p99,
+        Duration::from_millis(100),
+        &mut violations,
+    );
+
+    // 4. Durable Job Queue Concurrent Claim & Ack Acceptance Criteria & Latency Gates
+    errors("durable queue", results.job_stats.errors, &mut violations);
+    throughput(
+        "durable queue claim/ack",
+        results.job_stats.throughput,
+        30.0,
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P50",
+        results.job_stats.p50,
+        Duration::from_millis(30),
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P95",
+        results.job_stats.p95,
+        Duration::from_millis(70),
+        &mut violations,
+    );
+    latency(
+        "queue claim/ack P99",
+        results.job_stats.p99,
+        Duration::from_millis(150),
+        &mut violations,
+    );
+
+    // 5. Full JobWorker Runtime Acceptance Criteria & Latency Gates
+    errors(
+        "full JobWorker runtime",
+        results.worker_runtime_stats.errors,
+        &mut violations,
+    );
+    throughput(
+        "full JobWorker runtime",
+        results.worker_runtime_stats.throughput,
+        30.0,
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P50",
+        results.worker_runtime_stats.p50,
+        Duration::from_millis(250),
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P95",
+        results.worker_runtime_stats.p95,
+        Duration::from_millis(350),
+        &mut violations,
+    );
+    latency(
+        "JobWorker runtime P99",
+        results.worker_runtime_stats.p99,
+        Duration::from_millis(450),
+        &mut violations,
+    );
+
+    violations
 }
 
 #[allow(dead_code)]
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     // Why: a `harness = false` bench is enumerated by invoking it with
     // `--list`. Without this branch, nextest (which lists every target under
     // `--all-targets`) gets an unparseable banner instead of libtest-format
@@ -1001,10 +1490,14 @@ async fn main() {
     // as a benchmark also keeps `cargo nextest run` from executing it.
     if std::env::args().any(|arg| arg == "--list") {
         println!("baseline: benchmark");
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     let concurrencies = [1, 8, 32, 64, 128];
     let results = run_full_production_suite(&concurrencies, 2_000).await;
-    print_suite_report(&results);
+    if print_suite_report(&results) {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }

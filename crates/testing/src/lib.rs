@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod assertions;
+pub mod auth;
 pub mod client;
 pub mod events;
 pub mod ext;
@@ -13,10 +14,13 @@ pub mod harness;
 pub mod jobs;
 pub mod mailer;
 pub mod module_harness;
-#[cfg(feature = "testing")]
+pub mod observability;
+pub mod protocol;
 pub mod server;
+pub mod snapshots;
 
 pub use app::{TestApp, TestAppBuilder, TestResponse, status};
+pub use auth::TestJwtIssuer;
 pub use client::{TestClient, TestRequest};
 pub use events::TestEventBus;
 pub use ext::RumeTestingExt;
@@ -27,14 +31,11 @@ pub use fixtures::SqliteTestFixture;
 pub use fixtures::TestTransactionFixture;
 pub use jobs::TestJobQueue;
 pub use mailer::TestMailer;
-pub use module_harness::{ModuleHarness, ModuleTestHarness};
-#[cfg(feature = "testing")]
+pub use module_harness::ModuleHarness;
+#[cfg(feature = "metrics")]
+pub use observability::MetricsRegistryAssertions;
+pub use observability::capture_logs;
 pub use server::TestServer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub use harness::RumeTestHarness;
-
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub mod conformance;
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
-pub use conformance::{ConformanceRecord, verify_database_conformance};

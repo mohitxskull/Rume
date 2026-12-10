@@ -4,21 +4,29 @@
 #![deny(missing_docs)]
 
 pub mod layer;
+#[cfg(feature = "otel")]
 pub mod metrics;
+#[cfg(feature = "otel")]
 pub mod otel;
+#[cfg(feature = "otel")]
 pub mod prometheus;
 pub mod redaction;
 pub mod trace_context;
+#[cfg(not(feature = "otel"))]
+pub mod tracing_init;
 
 pub use layer::{ObservabilityLayer, ObservabilityService};
+#[cfg(feature = "otel")]
 pub use metrics::{
     DynamicPoolExporter, MetricsLayer, MetricsRegistry, MetricsService, MetricsSnapshot,
     PoolMetricsExporter,
 };
+#[cfg(feature = "otel")]
 pub use otel::{
     ObservabilityBuilder, ObservabilityGuard, init_tracing, shutdown_global_observability,
     shutdown_global_observability_async, try_init_tracing,
 };
+#[cfg(feature = "otel")]
 pub use prometheus::{
     OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, PrometheusFormat, render_metrics,
     render_openmetrics, render_prometheus, render_registry,
@@ -29,3 +37,8 @@ pub use redaction::{
 };
 pub use rume_foundation::telemetry::{PoolStatus, RequestId, X_REQUEST_ID, is_valid_request_id};
 pub use trace_context::{TRACEPARENT, TRACESTATE, TraceContext};
+#[cfg(not(feature = "otel"))]
+pub use tracing_init::{
+    ObservabilityGuard, init_tracing, shutdown_global_observability,
+    shutdown_global_observability_async, try_init_tracing,
+};

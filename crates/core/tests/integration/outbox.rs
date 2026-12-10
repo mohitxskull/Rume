@@ -250,7 +250,7 @@ async fn outbox_relay_drain_fails_closed_when_pending_count_errors() {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             Box::pin(async { Ok(vec![]) })
         }
@@ -683,10 +683,10 @@ impl OutboxRepository for FaultyOutboxRepo {
     fn claim_pending_with_lease<'a>(
         &'a self,
         limit: usize,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> rume::outbox::BoxFuture<'a, Result<Vec<OutboxMessage>, OutboxError>> {
         self.inner
-            .claim_pending_with_lease(limit, lease_duration_secs)
+            .claim_pending_with_lease(limit, lease_duration_ms)
     }
 
     fn renew_outbox_lease<'a>(
@@ -736,7 +736,7 @@ impl OutboxRepository for FaultyOutboxRepo {
 
     fn recover_expired_claims<'a>(
         &'a self,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> rume::outbox::BoxFuture<'a, Result<usize, OutboxError>> {
         if self.fail_recovery {
             Box::pin(async move {
@@ -745,7 +745,7 @@ impl OutboxRepository for FaultyOutboxRepo {
                 ))
             })
         } else {
-            self.inner.recover_expired_claims(lease_duration_secs)
+            self.inner.recover_expired_claims(lease_duration_ms)
         }
     }
 
@@ -1038,7 +1038,7 @@ async fn sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid
     // 3-second lease: the heartbeat ticks every second and renews by 3s.
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1067,7 +1067,7 @@ async fn sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_dispatch_valid
 
         repo.execute(
             "UPDATE rume_outbox SET lease_expires_at = \
-             CAST(strftime('%s', 'now') AS INTEGER) + 2 WHERE status = 'inflight'",
+             CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 2000 WHERE status = 'inflight'",
         )
         .await
         .expect("backdate outbox lease");
@@ -1189,7 +1189,7 @@ async fn database_pool_sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 3,
+        lease_duration_ms: 3000,
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
@@ -1218,7 +1218,7 @@ async fn database_pool_sqlite_outbox_relay_heartbeat_renewal_keeps_long_running_
         pool.backend()
             .execute(
                 "UPDATE rume_outbox SET lease_expires_at = \
-                 CAST(strftime('%s', 'now') AS INTEGER) + 2 WHERE status = 'inflight'",
+                 CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 2000 WHERE status = 'inflight'",
             )
             .await
             .expect("backdate outbox lease");
@@ -1279,33 +1279,48 @@ async fn test_outbox_relay_heartbeat_failure_during_active_dispatch_propagates_c
 
     let config = OutboxRelayConfig {
         batch_size: 10,
-        lease_duration_secs: 1, // 1s lease -> heartbeat interval 333ms
+        lease_duration_ms: 1000, // 1s lease -> heartbeat interval 333ms
         poll_interval: Duration::from_millis(50),
         max_retries: 3,
         ..Default::default()
     };
 
-    let observed_cancellation = Arc::new(AtomicBool::new(false));
-    let observed_clone = Arc::clone(&observed_cancellation);
+    // Why track the drop: the engine cancels a lost-lease dispatch through a watch
+    // channel, so the in-flight future may be dropped at an await point before it
+    // can re-check the cooperative flag. Dropping mid-flight *is* the cancellation.
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler_completed = Arc::new(AtomicBool::new(false));
+    let dropped_clone = Arc::clone(&handler_dropped);
+    let completed_clone = Arc::clone(&handler_completed);
     let fail_renew_clone = Arc::clone(&fail_renew);
 
     let relay = OutboxRelay::new_cancellable(Arc::clone(&faulty), move |_msg, cancel_signal| {
-        let observed = Arc::clone(&observed_clone);
+        let dropped = Arc::clone(&dropped_clone);
+        let completed = Arc::clone(&completed_clone);
         let fail_renew = Arc::clone(&fail_renew_clone);
         async move {
+            struct MarkOnDrop(Arc<AtomicBool>);
+            impl Drop for MarkOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = MarkOnDrop(dropped);
+
             // Once dispatch starts, simulate database failure for subsequent lease renewal heartbeats
             fail_renew.store(true, Ordering::SeqCst);
 
-            // Wait until cancel_signal is observed or timeout
+            // Cooperative check, then keep the dispatch in flight well past the
+            // heartbeat interval so the lease-loss cancellation must drop it.
             let start = tokio::time::Instant::now();
-            while start.elapsed() < Duration::from_millis(800) {
+            while start.elapsed() < Duration::from_secs(5) {
                 if cancel_signal.load(Ordering::SeqCst) {
-                    observed.store(true, Ordering::SeqCst);
                     break;
                 }
                 tokio::task::yield_now().await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            completed.store(true, Ordering::SeqCst);
             Ok(())
         }
     })
@@ -1322,8 +1337,12 @@ async fn test_outbox_relay_heartbeat_failure_during_active_dispatch_propagates_c
     );
     assert!(!res.is_success());
     assert!(
-        observed_cancellation.load(Ordering::SeqCst),
-        "dispatcher must observe cancellation signal when heartbeat fails"
+        handler_dropped.load(Ordering::SeqCst),
+        "the in-flight dispatcher must be cancelled when the heartbeat fails"
+    );
+    assert!(
+        !handler_completed.load(Ordering::SeqCst),
+        "cancellation must interrupt the dispatcher instead of letting it finish"
     );
 }
 

@@ -7,12 +7,19 @@
   },
   "modules": [
     {
-      "name": "catalog"
+      "name": "catalog",
+      "routes": [
+        "/catalog/products",
+        "/catalog/products/{id}"
+      ]
     },
     {
       "name": "orders",
       "dependencies": [
         "catalog"
+      ],
+      "routes": [
+        "/orders"
       ]
     }
   ],
@@ -20,6 +27,7 @@
     {
       "method": "GET",
       "path": "/catalog/products",
+      "module": "catalog",
       "auth": "unknown"
     },
     {
@@ -30,19 +38,26 @@
           "name": "id"
         }
       ],
+      "module": "catalog",
       "auth": "unknown"
     },
     {
       "method": "GET",
       "path": "/orders",
+      "module": "orders",
       "auth": "unknown"
     },
     {
       "method": "POST",
       "path": "/orders",
+      "module": "orders",
       "auth": "unknown"
     }
   ],
+  "migrations": {
+    "embedded": false,
+    "count": 1
+  },
   "capabilities": [
     "http",
     "manifest",

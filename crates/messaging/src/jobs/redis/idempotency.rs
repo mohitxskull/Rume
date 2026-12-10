@@ -54,7 +54,11 @@ elseif current and ARGV[1] == '' and current == 'IN_PROGRESS' then
 end
 
 if matches then
-    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    -- Why: never shrink a longer remaining TTL (another worker may have extended it).
+    local pttl = redis.call('PTTL', KEYS[1])
+    if pttl == -1 or pttl < tonumber(ARGV[2]) then
+        redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    end
     return 1
 else
     return 0

@@ -4,16 +4,44 @@ use std::any::{Any, TypeId};
 use std::fmt::Debug;
 use std::sync::{Arc, RwLock};
 
-use rume_messaging::events::{Event, EventBus, EventHandler};
+use rume_messaging::events::{Event, EventBus, EventHandler, EventObserver};
 
 /// Representation of a captured event recorded by [`TestEventBus`].
 pub type RecordedEvent = (TypeId, &'static str, Arc<dyn Any + Send + Sync>);
 
+#[derive(Clone)]
+struct RecordingObserver {
+    recorded: Arc<RwLock<Vec<RecordedEvent>>>,
+}
+
+impl EventObserver for RecordingObserver {
+    fn record(
+        &self,
+        event_type: TypeId,
+        type_name: &'static str,
+        event: Arc<dyn Any + Send + Sync>,
+    ) {
+        if let Ok(mut recorded) = self.recorded.write() {
+            recorded.push((event_type, type_name, event));
+        }
+    }
+}
+
 /// An in-memory test double for [`EventBus`] that records all published events for assertions.
-#[derive(Clone, Default)]
+///
+/// Recording is installed as an [`EventObserver`] on the bus, so it also captures
+/// events published through [`EventBus`] clones (for example, a handler that only
+/// holds `Arc<EventBus>`). Use [`TestEventBus::attach`] to observe an existing bus.
+#[derive(Clone)]
 pub struct TestEventBus {
     inner: EventBus,
     recorded: Arc<RwLock<Vec<RecordedEvent>>>,
+}
+
+impl Default for TestEventBus {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Debug for TestEventBus {
@@ -26,14 +54,26 @@ impl Debug for TestEventBus {
 }
 
 impl TestEventBus {
-    /// Creates a new empty test event bus.
+    /// Creates a new empty test event bus with recording enabled.
     pub fn new() -> Self {
-        Self::default()
+        let inner = EventBus::new();
+        let recorded = Arc::new(RwLock::new(Vec::new()));
+        inner.set_event_observer(Some(Arc::new(RecordingObserver {
+            recorded: Arc::clone(&recorded),
+        })));
+        Self { inner, recorded }
     }
 
     /// Access the underlying [`EventBus`].
     pub fn bus(&self) -> &EventBus {
         &self.inner
+    }
+
+    /// Installs this test double's recorder on `bus`, capturing every event it publishes.
+    pub fn attach(&self, bus: &EventBus) {
+        bus.set_event_observer(Some(Arc::new(RecordingObserver {
+            recorded: Arc::clone(&self.recorded),
+        })));
     }
 
     /// Subscribes a handler to an event type.
@@ -46,19 +86,17 @@ impl TestEventBus {
         &self,
         event: &E,
     ) -> Result<usize, rume_messaging::events::EventError> {
-        let count = self.inner.publish_sync(event).await?;
-        if let Ok(mut recorded) = self.recorded.write() {
-            recorded.push((TypeId::of::<E>(), E::TYPE, Arc::new(event.clone())));
-        }
-        Ok(count)
+        self.inner.publish_sync(event).await
     }
 
     /// Dispatches an event asynchronously, recording it in the test log.
     pub fn publish_async<E: Event>(&self, event: E) -> usize {
-        if let Ok(mut recorded) = self.recorded.write() {
-            recorded.push((TypeId::of::<E>(), E::TYPE, Arc::new(event.clone())));
-        }
         self.inner.publish_async(event)
+    }
+
+    /// Waits for every in-flight asynchronous delivery to finish.
+    pub async fn drain_async(&self) {
+        self.inner.drain().await;
     }
 
     /// Asserts that at least one event of type `E` was published, returning all published instances.
@@ -82,6 +120,17 @@ impl TestEventBus {
             expected,
             E::TYPE,
             count
+        );
+    }
+
+    /// Asserts that no event of type `E` was published.
+    pub fn assert_not_published<E: Event>(&self) {
+        let events = self.published::<E>();
+        assert!(
+            events.is_empty(),
+            "expected no '{}' events, but found {}",
+            E::TYPE,
+            events.len()
         );
     }
 
@@ -143,5 +192,24 @@ mod tests {
 
         bus.clear();
         assert!(!bus.has_published::<OrderCreated>());
+        bus.assert_not_published::<OrderCreated>();
+    }
+
+    #[tokio::test]
+    async fn attach_captures_events_from_an_existing_bus() {
+        let bus = TestEventBus::new();
+        let shared = Arc::new(EventBus::new());
+        bus.attach(&shared);
+
+        // A handler that only knows about the plain bus still gets recorded.
+        let publisher = Arc::clone(&shared);
+        publisher.publish_async(OrderCreated {
+            order_id: "order-2".into(),
+            amount: 5,
+        });
+        shared.drain().await;
+
+        let events = bus.assert_published::<OrderCreated>();
+        assert_eq!(events[0].order_id, "order-2");
     }
 }

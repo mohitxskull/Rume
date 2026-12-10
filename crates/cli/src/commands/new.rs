@@ -113,6 +113,7 @@ const TEMPLATES: &[(&str, &str)] = &[
         "tests/smoke.rs",
         include_str!("../../templates/tests/smoke.rs.tpl"),
     ),
+    (".gitignore", include_str!("../../templates/.gitignore.tpl")),
     (".env", include_str!("../../templates/.env.tpl")),
     (
         ".env.example",
@@ -150,9 +151,7 @@ pub fn run(
 
     let mut instructions = Instructions::new();
     instructions.add(&format!("cd {}", name));
-    instructions.add("cp .env.example .env   # then edit .env and config/app.toml");
-    instructions.add("cargo run               # run the app (validates env/config at boot)");
-    instructions.add("cargo watch -x run      # or auto-reload during development");
+    instructions.add("rume dev               # run with live reload on 127.0.0.1:3333");
     instructions.add("cargo test              # run tests (uses test env automatically)");
     instructions.add("");
     instructions.add("rume doctor            # validate project setup");
@@ -249,7 +248,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn render_dev_rume_dependency(rume_dependency: &str) -> String {
+pub(crate) fn render_dev_rume_dependency(rume_dependency: &str) -> String {
     // Why: `rume`'s default features omit `testing` so production binaries never
     // pull `rume-testing` / `reqwest`. Generated projects enable `testing` only
     // in `[dev-dependencies]` for `tests/smoke.rs`.
@@ -265,9 +264,52 @@ fn render_dev_rume_dependency(rume_dependency: &str) -> String {
     }
 }
 
+/// Rewrites the base dependency to select exactly the scaffolded SQL dialect.
+///
+/// SQLite keeps the default features; Postgres/MySQL turn defaults off so a
+/// generated project does not pull every backend driver.
+fn render_dialect_rume_dependency(rume_dependency: &str, dialect: NewProjectDialect) -> String {
+    // `model` powers the `#[derive(Model)]` models the model generator emits.
+    let mut features = vec!["model"];
+    let keep_default_features = match dialect {
+        NewProjectDialect::Sqlite => true,
+        NewProjectDialect::Postgres => {
+            features.push("postgres");
+            false
+        }
+        NewProjectDialect::Mysql => {
+            features.push("mysql");
+            false
+        }
+    };
+    let features = features
+        .iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = if keep_default_features {
+        format!("features = [{features}]")
+    } else {
+        format!("default-features = false, features = [{features}]")
+    };
+    if let Some(prefix) = rume_dependency.strip_suffix(" }") {
+        format!("{prefix}, {extra} }}")
+    } else if let Some(ver) = rume_dependency
+        .strip_prefix("rume = \"")
+        .and_then(|s| s.strip_suffix('"'))
+    {
+        format!("rume = {{ version = \"{ver}\", {extra} }}")
+    } else {
+        rume_dependency.to_string()
+    }
+}
+
 fn render(template: &str, context: &TemplateContext<'_>) -> String {
     let crate_name = context.name.replace('-', "_");
+    // The dev dependency keeps default features (the smoke test uses the
+    // SQLite fixture) and only adds `testing`.
     let rume_dev_dependency = render_dev_rume_dependency(context.rume_dependency);
+    let rume_dependency = render_dialect_rume_dependency(context.rume_dependency, context.dialect);
     // Why: Keep `sql/items/*.sql` un-dialected (`dialect: None`) while substituting `?` vs
     // `$1`/`$2`/`$3` placeholders per `--dialect` so `sql_assets!` preserves flat
     // `queries::items::*` bindings and `tests/smoke.rs`'s `SqliteTestFixture` continues to pass
@@ -282,7 +324,7 @@ fn render(template: &str, context: &TemplateContext<'_>) -> String {
     template
         .replace("{{name}}", context.name)
         .replace("{{crate_name}}", &crate_name)
-        .replace("{{rume_dependency}}", context.rume_dependency)
+        .replace("{{rume_dependency}}", &rume_dependency)
         .replace("{{rume_dev_dependency}}", &rume_dev_dependency)
         .replace("{{dialect}}", dialect_name)
         .replace("{{p1}}", &p1)
@@ -349,7 +391,10 @@ mod tests {
             "name={{name}} dep={{rume_dependency}} d={{dialect}} ({{p1}},{{p2}},{{p3}})",
             &context,
         );
-        assert_eq!(rendered, "name=demo dep=rume = \"0.1.0\" d=sqlite (?,?,?)");
+        assert_eq!(
+            rendered,
+            "name=demo dep=rume = { version = \"0.1.0\", features = [\"model\"] } d=sqlite (?,?,?)"
+        );
 
         let pg_context = TemplateContext {
             name: "demo",

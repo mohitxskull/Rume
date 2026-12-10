@@ -40,7 +40,8 @@ impl From<ResilienceError> for AppError {
     fn from(err: ResilienceError) -> Self {
         match err {
             ResilienceError::Backend(msg) => {
-                AppError::internal(format!("Resilience backend error: {msg}"))
+                tracing::error!(error = %msg, "resilience backend error");
+                AppError::internal("rate limiter backend unavailable")
             }
             ResilienceError::CircuitOpen => AppError::Public {
                 status: axum::http::StatusCode::SERVICE_UNAVAILABLE,

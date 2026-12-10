@@ -1,10 +1,10 @@
 //! Read/write replica pool routing with health-aware round-robin and RYOW fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
@@ -23,6 +23,9 @@ pub struct ReadWriteConfig {
     pub ryow_window: Duration,
     /// Whether closed/unhealthy replicas should be skipped during round-robin selection.
     pub skip_unhealthy_replicas: bool,
+    /// How long a replica that failed a read and a health probe stays out of rotation before
+    /// it is probed again (by the next read or an explicit [`ReadWritePool::probe_replicas`]).
+    pub replica_probe_interval: Duration,
 }
 
 impl Default for ReadWriteConfig {
@@ -30,6 +33,7 @@ impl Default for ReadWriteConfig {
         Self {
             ryow_window: Duration::from_secs(2),
             skip_unhealthy_replicas: true,
+            replica_probe_interval: Duration::from_secs(30),
         }
     }
 }
@@ -44,6 +48,12 @@ impl ReadWriteConfig {
     /// Sets whether closed/unhealthy replicas are skipped during read routing.
     pub fn with_skip_unhealthy_replicas(mut self, skip_unhealthy_replicas: bool) -> Self {
         self.skip_unhealthy_replicas = skip_unhealthy_replicas;
+        self
+    }
+
+    /// Sets how long a failed replica stays out of rotation before it is probed again.
+    pub fn with_replica_probe_interval(mut self, replica_probe_interval: Duration) -> Self {
+        self.replica_probe_interval = replica_probe_interval;
         self
     }
 }
@@ -61,6 +71,25 @@ pub struct ReadWritePoolStatus {
     pub within_ryow_window: bool,
 }
 
+/// Token used by the token-less convenience methods (`record_write`, `read_pool`, ...).
+const GLOBAL_RYOW_TOKEN: &str = "";
+
+/// Per-caller-token last-write timestamps backing read-your-own-writes routing.
+#[derive(Debug, Default)]
+struct RyowTracker {
+    // Why: 0 encodes "no write recorded yet" while any recorded write stores
+    // `elapsed_nanos + 1`. This avoids an `Instant::now()` colliding with 0ns at pool
+    // creation and keeps the timestamps monotonically non-decreasing.
+    writes: Mutex<HashMap<Box<str>, u64>>,
+}
+
+/// Health state of one replica, used to keep a dead replica out of rotation temporarily.
+#[derive(Debug, Default)]
+struct ReplicaHealth {
+    // 0 means healthy; otherwise `elapsed_nanos_of_next_probe + 1`.
+    unhealthy_until_plus_one: AtomicU64,
+}
+
 /// Connection pool router that sends writes to a primary pool and round-robins reads
 /// across healthy replica pools, falling back to primary when no healthy replicas are
 /// available or within the configured read-your-own-writes (`ryow_window`) period.
@@ -71,10 +100,8 @@ pub struct ReadWritePool<B: DatabaseBackend> {
     config: ReadWriteConfig,
     next_replica: Arc<AtomicUsize>,
     created_at: MonotonicInstant,
-    // Why: 0 encodes "no write recorded yet" while any recorded write stores
-    // `elapsed_nanos + 1`. This avoids an `Instant::now()` colliding with 0ns at pool
-    // creation and keeps `fetch_max` lock-free and monotonically non-decreasing.
-    last_write_nanos_plus_one: Arc<AtomicU64>,
+    ryow: Arc<RyowTracker>,
+    replica_health: Arc<Vec<ReplicaHealth>>,
 }
 
 impl<B: DatabaseBackend> Clone for ReadWritePool<B> {
@@ -85,7 +112,8 @@ impl<B: DatabaseBackend> Clone for ReadWritePool<B> {
             config: self.config.clone(),
             next_replica: Arc::clone(&self.next_replica),
             created_at: self.created_at,
-            last_write_nanos_plus_one: Arc::clone(&self.last_write_nanos_plus_one),
+            ryow: Arc::clone(&self.ryow),
+            replica_health: Arc::clone(&self.replica_health),
         }
     }
 }
@@ -97,14 +125,28 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         replicas: Vec<DatabasePool<B>>,
         config: ReadWriteConfig,
     ) -> Self {
+        let replica_health = Arc::new(
+            replicas
+                .iter()
+                .map(|_| ReplicaHealth::default())
+                .collect::<Vec<_>>(),
+        );
         Self {
             primary,
             replicas,
             config,
             next_replica: Arc::new(AtomicUsize::new(0)),
             created_at: monotonic_now(),
-            last_write_nanos_plus_one: Arc::new(AtomicU64::new(0)),
+            ryow: Arc::new(RyowTracker::default()),
+            replica_health,
         }
+    }
+
+    fn elapsed_nanos(&self) -> u64 {
+        monotonic_now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
     }
 
     /// Returns a reference to the primary pool.
@@ -122,33 +164,44 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         &self.config
     }
 
-    /// Records that a write occurred now, pinning subsequent reads to the primary pool
-    /// for [`ReadWriteConfig::ryow_window`].
+    /// Records that a write occurred now for the token-less global context, pinning
+    /// subsequent token-less reads to the primary pool for [`ReadWriteConfig::ryow_window`].
     pub fn record_write(&self) {
-        let elapsed_ns = monotonic_now()
-            .saturating_duration_since(self.created_at)
-            .as_nanos()
-            .min(u64::MAX as u128 - 1) as u64;
-        self.last_write_nanos_plus_one
-            .fetch_max(elapsed_ns.saturating_add(1), Ordering::Release);
+        self.record_write_for(GLOBAL_RYOW_TOKEN);
     }
 
-    /// Returns `true` if a write was recorded within [`ReadWriteConfig::ryow_window`].
+    /// Records that a write occurred now for `token`.
+    ///
+    /// Why: read-your-own-writes only needs to hold for the caller that performed the write.
+    /// Tracking writes per caller token keeps one request's write from pinning every other
+    /// request's reads to the primary pool.
+    pub fn record_write_for(&self, token: &str) {
+        let now = self.elapsed_nanos();
+        let window = self.config.ryow_window.as_nanos().min(u64::MAX as u128) as u64;
+        let mut writes = self.ryow.writes.lock().unwrap_or_else(|p| p.into_inner());
+        writes.insert(token.into(), now.saturating_add(1));
+        // Prune expired tokens so per-caller state stays bounded by the active request count.
+        writes.retain(|_, last| now.saturating_sub(last.saturating_sub(1)) < window);
+    }
+
+    /// Returns `true` if a write was recorded for the global context within
+    /// [`ReadWriteConfig::ryow_window`].
     pub fn is_within_ryow_window(&self) -> bool {
-        if self.config.ryow_window.is_zero() {
+        self.is_within_ryow_window_for(GLOBAL_RYOW_TOKEN)
+    }
+
+    /// Returns `true` if a write was recorded for `token` within
+    /// [`ReadWriteConfig::ryow_window`].
+    pub fn is_within_ryow_window_for(&self, token: &str) -> bool {
+        let window = self.config.ryow_window.as_nanos().min(u64::MAX as u128) as u64;
+        if window == 0 {
             return false;
         }
-        let last = self.last_write_nanos_plus_one.load(Ordering::Acquire);
-        if last == 0 {
-            return false;
-        }
-        let last_elapsed_ns = last - 1;
-        let now_elapsed_ns = monotonic_now()
-            .saturating_duration_since(self.created_at)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let since_write = Duration::from_nanos(now_elapsed_ns.saturating_sub(last_elapsed_ns));
-        since_write < self.config.ryow_window
+        let now = self.elapsed_nanos();
+        let writes = self.ryow.writes.lock().unwrap_or_else(|p| p.into_inner());
+        writes
+            .get(token)
+            .is_some_and(|last| now.saturating_sub(last.saturating_sub(1)) < window)
     }
 
     /// Selects a replica pool via round-robin (skipping closed replicas when configured),
@@ -164,25 +217,117 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             return &self.replicas[start];
         }
 
+        let now = self.elapsed_nanos();
         for offset in 0..len {
             let idx = (start + offset) % len;
             let candidate = &self.replicas[idx];
-            if !candidate.status().is_closed {
-                return candidate;
+            if candidate.status().is_closed {
+                continue;
             }
+            // A replica that failed a read and its probe stays out of rotation until the
+            // probe interval elapses; the next read then doubles as its health probe.
+            let until_plus_one = self.replica_health[idx]
+                .unhealthy_until_plus_one
+                .load(Ordering::Acquire);
+            if until_plus_one != 0 && until_plus_one - 1 > now {
+                continue;
+            }
+            return candidate;
         }
 
         &self.primary
     }
 
-    /// Selects the pool to use for a read operation: primary if no replicas exist,
-    /// all replicas are closed/unhealthy, or a write occurred within `ryow_window`;
-    /// otherwise round-robins across healthy replicas.
+    /// Selects the pool to use for a token-less read: see [`Self::read_pool_for`].
     pub fn read_pool(&self) -> &DatabasePool<B> {
-        if self.replicas.is_empty() || self.is_within_ryow_window() {
+        self.read_pool_for(GLOBAL_RYOW_TOKEN)
+    }
+
+    /// Selects the pool to use for a read in `token`'s context: primary if no replicas exist,
+    /// all replicas are closed/unhealthy, or `token` wrote within `ryow_window`; otherwise
+    /// round-robins across healthy replicas.
+    pub fn read_pool_for(&self, token: &str) -> &DatabasePool<B> {
+        if self.replicas.is_empty() || self.is_within_ryow_window_for(token) {
             return &self.primary;
         }
         self.replica_or_primary()
+    }
+
+    fn replica_index(&self, replica: &DatabasePool<B>) -> Option<usize> {
+        self.replicas
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, replica))
+    }
+
+    fn mark_replica_unhealthy(&self, replica: &DatabasePool<B>) {
+        if let Some(idx) = self.replica_index(replica) {
+            let interval = self
+                .config
+                .replica_probe_interval
+                .as_nanos()
+                .min(u64::MAX as u128 - 1) as u64;
+            let until = self.elapsed_nanos().saturating_add(interval);
+            self.replica_health[idx]
+                .unhealthy_until_plus_one
+                .store(until.saturating_add(1), Ordering::Release);
+        }
+    }
+
+    fn mark_replica_healthy(&self, replica: &DatabasePool<B>) {
+        if let Some(idx) = self.replica_index(replica) {
+            self.replica_health[idx]
+                .unhealthy_until_plus_one
+                .store(0, Ordering::Release);
+        }
+    }
+
+    /// Probes one replica with `SELECT 1`, updating its health marker.
+    async fn probe_replica(&self, replica: &DatabasePool<B>) -> Result<(), PersistenceError> {
+        match replica.query_scalar("SELECT 1").await {
+            Ok(_) => {
+                self.mark_replica_healthy(replica);
+                Ok(())
+            }
+            Err(err) => {
+                self.mark_replica_unhealthy(replica);
+                Err(err)
+            }
+        }
+    }
+
+    /// Probes every open replica, restoring healthy ones to rotation and extending the
+    /// back-off of failed ones.
+    ///
+    /// Call this periodically (for example from a background task) to recover replicas
+    /// without waiting for a user read to hit them.
+    pub async fn probe_replicas(&self) {
+        for replica in &self.replicas {
+            if !replica.status().is_closed {
+                let _ = self.probe_replica(replica).await;
+            }
+        }
+    }
+
+    /// Runs a read against the selected replica, falling back to the primary on error.
+    async fn read_with_fallback<'a, T: 'a, F>(&'a self, op: F) -> Result<T, PersistenceError>
+    where
+        F: Fn(
+            &'a DatabasePool<B>,
+        ) -> Pin<Box<dyn Future<Output = Result<T, PersistenceError>> + Send + 'a>>,
+    {
+        let replica = self.read_pool();
+        if std::ptr::eq(replica, &self.primary) {
+            return op(&self.primary).await;
+        }
+        match op(replica).await {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                // Why: probe before pinning the replica out of rotation. A query-level error
+                // on an otherwise reachable replica must not remove it from round-robin.
+                let _ = self.probe_replica(replica).await;
+                op(&self.primary).await
+            }
+        }
     }
 
     /// Executes a SQL or DDL statement on the primary pool and records a write.
@@ -221,7 +366,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<Vec<DbRow>, PersistenceError> {
-        self.read_pool().fetch_all(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_all(statement, params)))
+            .await
     }
 
     /// Fetches all matching rows from [`Self::read_pool`] and maps them into `R` via [`FromRow`].
@@ -230,7 +376,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<Vec<R>, PersistenceError> {
-        self.read_pool().fetch_all_as(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_all_as(statement, params)))
+            .await
     }
 
     /// Fetches an optional single row as [`DbRow`] from [`Self::read_pool`].
@@ -239,7 +386,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<Option<DbRow>, PersistenceError> {
-        self.read_pool().fetch_optional(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_optional(statement, params)))
+            .await
     }
 
     /// Fetches an optional single row from [`Self::read_pool`] and maps it into `R` via [`FromRow`].
@@ -248,7 +396,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<Option<R>, PersistenceError> {
-        self.read_pool().fetch_optional_as(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_optional_as(statement, params)))
+            .await
     }
 
     /// Fetches exactly one row as [`DbRow`] from [`Self::read_pool`].
@@ -257,7 +406,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<DbRow, PersistenceError> {
-        self.read_pool().fetch_one(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_one(statement, params)))
+            .await
     }
 
     /// Fetches exactly one row from [`Self::read_pool`] and maps it into `R` via [`FromRow`].
@@ -266,7 +416,8 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         statement: &str,
         params: &[DbValue],
     ) -> Result<R, PersistenceError> {
-        self.read_pool().fetch_one_as(statement, params).await
+        self.read_with_fallback(|pool| Box::pin(pool.fetch_one_as(statement, params)))
+            .await
     }
 
     /// Returns a combined status snapshot for the primary and all replica pools.
@@ -527,6 +678,7 @@ mod tests {
         let config = ReadWriteConfig {
             ryow_window: Duration::from_millis(80),
             skip_unhealthy_replicas: true,
+            replica_probe_interval: Duration::from_secs(30),
         };
         let pool = ReadWritePool::new(primary, vec![replica], config);
 
@@ -554,5 +706,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.0, "replica");
+    }
+
+    #[tokio::test]
+    async fn read_write_pool_scopes_ryow_per_caller_token() {
+        let primary = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("primary"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let replica = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("replica"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        primary
+            .execute("CREATE TABLE tag (name TEXT NOT NULL); INSERT INTO tag VALUES ('primary');")
+            .await
+            .unwrap();
+        replica
+            .execute("CREATE TABLE tag (name TEXT NOT NULL); INSERT INTO tag VALUES ('replica');")
+            .await
+            .unwrap();
+        let pool = ReadWritePool::new(
+            primary,
+            vec![replica],
+            ReadWriteConfig::default().with_ryow_window(Duration::from_secs(30)),
+        );
+
+        pool.record_write_for("request-a");
+        assert!(pool.is_within_ryow_window_for("request-a"));
+        assert!(
+            !pool.is_within_ryow_window_for("request-b"),
+            "one caller's write must not pin another caller's reads"
+        );
+        assert!(!pool.is_within_ryow_window());
+
+        let a = pool
+            .read_pool_for("request-a")
+            .fetch_one_as::<TagRow>("SELECT name FROM tag LIMIT 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(a.0, "primary");
+        let b = pool
+            .read_pool_for("request-b")
+            .fetch_one_as::<TagRow>("SELECT name FROM tag LIMIT 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(b.0, "replica");
+    }
+
+    #[tokio::test]
+    async fn read_write_pool_falls_back_to_primary_when_replica_read_fails() {
+        let primary = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("primary"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let replica = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("replica"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        primary
+            .execute("CREATE TABLE tag (name TEXT NOT NULL); INSERT INTO tag VALUES ('primary');")
+            .await
+            .unwrap();
+        // The replica is reachable but lacks the table, so the read fails while the probe
+        // (`SELECT 1`) succeeds: the read must retry on the primary without pinning the
+        // replica out of rotation.
+        let pool = ReadWritePool::new(primary, vec![replica], ReadWriteConfig::default());
+
+        let row = pool
+            .fetch_one_as::<TagRow>("SELECT name FROM tag LIMIT 1", &[])
+            .await
+            .expect("fallback to primary");
+        assert_eq!(row.0, "primary");
+
+        pool.probe_replicas().await;
     }
 }

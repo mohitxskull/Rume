@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rume::auth::{RedisSessionStore, Session, SessionStore};
+use rume::auth::{RedisSessionStore, Session, SessionStore, hash_session_id};
 use rume::cache::redis::RedisCacheBackend;
 use rume::cache::{Cache, CacheBackend, CacheConfig, CacheError};
 use rume::coordination::{
@@ -26,23 +26,16 @@ use rume::resilience::{RateLimitConfig, RedisRateLimiter, ResilienceError};
 use rume::tenant::{RedisTenantQuotaStore, TenantScopedCache};
 use serde::{Deserialize, Serialize};
 
-use testcontainers_modules::redis::Redis;
-
 use crate::common;
 
-/// Helper to start a Redis alpine container and construct a connected backend.
-async fn setup_redis_backend() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    RedisCacheBackend,
-) {
-    let node = common::containers::shared_redis().await;
-    let backend = common::containers::create_isolated_redis_backend().await;
-    (node, backend)
+/// Connects a Redis backend with a unique keyspace prefix.
+async fn setup_redis_backend() -> RedisCacheBackend {
+    common::containers::create_isolated_redis_backend().await
 }
 
 #[tokio::test]
 async fn test_redis_pool_lifecycle_and_ping() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Verify connectivity via PING command
     backend.ping().await.expect("ping failed");
@@ -50,7 +43,7 @@ async fn test_redis_pool_lifecycle_and_ping() {
 
 #[tokio::test]
 async fn test_redis_cache_get_set_and_delete() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // 1. Set key
     backend
@@ -89,7 +82,7 @@ async fn test_redis_cache_get_set_and_delete() {
 
 #[tokio::test]
 async fn test_redis_cache_ttl_expiration() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Set with short 150ms TTL
     backend
@@ -125,7 +118,7 @@ async fn test_redis_cache_ttl_expiration() {
 
 #[tokio::test]
 async fn test_redis_cache_tag_invalidation() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Associate posts with author and category tags
     backend
@@ -185,7 +178,7 @@ struct UserProfile {
 
 #[tokio::test]
 async fn test_redis_cache_typed_wrapper_cache_aside() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let cache = Cache::new(backend, rume::cache::CacheConfig::default());
 
     let fetch_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -239,7 +232,7 @@ async fn test_redis_cache_typed_wrapper_cache_aside() {
 
 #[tokio::test]
 async fn test_redis_cluster_wide_tenant_quota_coordination() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     // Two independent app server instances sharing the same distributed Redis quota store
@@ -308,7 +301,7 @@ async fn test_redis_cluster_wide_tenant_quota_coordination() {
 
 #[tokio::test]
 async fn test_redis_sliding_window_rate_limiter() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let config = RateLimitConfig {
@@ -368,25 +361,27 @@ async fn test_redis_sliding_window_rate_limiter() {
 
 #[tokio::test]
 async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let node_a = RedisDistributedLock::new(pool.clone());
     let node_b = RedisDistributedLock::new(pool.clone());
+    // Why unique: one shared Redis server, and fencing tokens must start at 1.
+    let resource = format!("report-generator-{}", uuid::Uuid::new_v4().simple());
 
-    // 1. Node A acquires lock on "report-generator"
+    // 1. Node A acquires lock
     let mut guard_a = node_a
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_a")
         .expect("should acquire guard");
 
-    assert_eq!(guard_a.resource, "report-generator");
+    assert_eq!(guard_a.resource, resource);
     assert_eq!(guard_a.fencing_token, 1);
 
     // 2. Node B attempts acquisition on same resource -> returns None
     let guard_b = node_b
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_b");
     assert!(guard_b.is_none());
@@ -403,7 +398,7 @@ async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
 
     // 5. Node B can now acquire, receiving monotonically increased fencing token
     let guard_b_new = node_b
-        .acquire("report-generator", Duration::from_secs(5))
+        .acquire(&resource, Duration::from_secs(5))
         .await
         .expect("acquire node_b after release")
         .expect("guard present");
@@ -414,33 +409,35 @@ async fn test_redis_distributed_lock_mutual_exclusion_and_fencing() {
 
 #[tokio::test]
 async fn test_redis_leader_election_failover_and_terms() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let elector_a = RedisLeaderElector::new(pool.clone());
     let elector_b = RedisLeaderElector::new(pool.clone());
+    // Why unique: one shared Redis server, and terms must start at 1.
+    let role = format!("scheduler-{}", uuid::Uuid::new_v4().simple());
 
-    // 1. Elector A acquires leadership for "scheduler"
+    // 1. Elector A acquires leadership
     let lease_a = elector_a
-        .try_acquire("scheduler", "worker-1", Duration::from_secs(5))
+        .try_acquire(&role, "worker-1", Duration::from_secs(5))
         .await
         .expect("acquire a")
         .expect("lease present");
 
-    assert_eq!(lease_a.role, "scheduler");
+    assert_eq!(lease_a.role, role);
     assert_eq!(lease_a.candidate_id, "worker-1");
     assert_eq!(lease_a.term, 1);
 
     // 2. Elector B fails to acquire active leadership
     let lease_b = elector_b
-        .try_acquire("scheduler", "worker-2", Duration::from_secs(5))
+        .try_acquire(&role, "worker-2", Duration::from_secs(5))
         .await
         .expect("acquire b");
     assert!(lease_b.is_none());
 
     // 3. Query active leader returns Elector A
     let leader = elector_b
-        .get_leader("scheduler")
+        .get_leader(&role)
         .await
         .expect("get leader")
         .expect("leader present");
@@ -449,7 +446,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 4. Elector A renews
     let renewed = elector_a
-        .renew("scheduler", "worker-1", Duration::from_secs(5))
+        .renew(&role, "worker-1", leader.term, Duration::from_secs(5))
         .await
         .expect("renew")
         .expect("renewed lease");
@@ -457,14 +454,14 @@ async fn test_redis_leader_election_failover_and_terms() {
 
     // 5. Elector A resigns
     let resigned = elector_a
-        .resign("scheduler", "worker-1")
+        .resign(&role, "worker-1", leader.term)
         .await
         .expect("resign");
     assert!(resigned);
 
     // 6. Elector B acquires with next term
     let lease_b_new = elector_b
-        .try_acquire("scheduler", "worker-2", Duration::from_secs(5))
+        .try_acquire(&role, "worker-2", Duration::from_secs(5))
         .await
         .expect("acquire b new")
         .expect("lease b present");
@@ -472,18 +469,51 @@ async fn test_redis_leader_election_failover_and_terms() {
     assert_eq!(lease_b_new.candidate_id, "worker-2");
     assert_eq!(lease_b_new.term, 2);
 
+    // 6b. A delayed renew/resign from worker-1's old term must be rejected.
+    assert!(
+        elector_a
+            .renew("scheduler", "worker-1", 1, Duration::from_secs(5))
+            .await
+            .expect("stale renew")
+            .is_none()
+    );
+    assert!(
+        !elector_a
+            .resign("scheduler", "worker-1", 1)
+            .await
+            .expect("stale resign")
+    );
+
     // 7. Leadership auto-fails over on crash (TTL expiry), not just on resign
+    let expiring_role = format!("expiring-role-{}", uuid::Uuid::new_v4().simple());
     let expiring = elector_a
-        .try_acquire("expiring-role", "worker-a", Duration::from_millis(200))
+        .try_acquire(&expiring_role, "worker-a", Duration::from_secs(5))
         .await
         .expect("acquire expiring")
         .expect("expiring lease");
     assert_eq!(expiring.term, 1);
 
+    // Simulate the crash by expiring the leader key instead of waiting out a
+    // short wall-clock lease.
+    let leader_key = rume::redis::RedisNamespace::new("rume:leader")
+        .expect("default leader namespace")
+        .key(
+            rume::redis::HashTagMode::EntityScoped,
+            &expiring_role,
+            "leader",
+        );
+    let mut conn = pool.get().await.expect("redis connection");
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&leader_key)
+        .arg(1)
+        .query_async(&mut *conn)
+        .await
+        .expect("expire leader key");
+
     let mut successor = None;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if let Ok(Some(lease)) = elector_b
-            .try_acquire("expiring-role", "worker-b", Duration::from_millis(200))
+            .try_acquire(&expiring_role, "worker-b", Duration::from_secs(5))
             .await
         {
             successor = Some(lease);
@@ -498,7 +528,7 @@ async fn test_redis_leader_election_failover_and_terms() {
 
 #[tokio::test]
 async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let registry = RedisHeartbeatRegistry::new(pool).with_namespace(
@@ -540,10 +570,13 @@ async fn test_redis_heartbeat_registry_and_dead_worker_reaping() {
 
 #[tokio::test]
 async fn test_redis_idempotency_store() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
-    let store = RedisIdempotencyStore::new(pool);
+    let store = RedisIdempotencyStore::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:idemp:{}", uuid::Uuid::new_v4().simple()))
+            .expect("valid namespace"),
+    );
 
     // 1. Initial attempt -> New
     let s1 = store
@@ -586,9 +619,12 @@ async fn test_redis_idempotency_store() {
 
 #[tokio::test]
 async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
-    let store = RedisIdempotencyStore::new(pool);
+    let store = RedisIdempotencyStore::new(pool).with_namespace(
+        rume::redis::RedisNamespace::new(format!("test:idemp:{}", uuid::Uuid::new_v4().simple()))
+            .expect("valid namespace"),
+    );
     let key = "fencing-test-key-42";
 
     // 1. Worker A acquires key with token-A
@@ -656,7 +692,7 @@ async fn test_redis_idempotency_store_token_fencing_and_heartbeat_renewal() {
 
 #[tokio::test]
 async fn test_redis_session_store_save_load_ttl_and_destroy() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     let server_1 = RedisSessionStore::new(pool.clone());
@@ -701,8 +737,19 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     {
         let mut conn = pool.get().await.expect("redis conn");
+        let key = format!("{{rume:session}}:{}", hash_session_id("session_temp"));
+        assert!(!key.contains("session_temp"), "raw ID must never be a key");
+        let stored: Vec<u8> = deadpool_redis::redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut *conn)
+            .await
+            .expect("GET");
+        assert!(
+            !String::from_utf8_lossy(&stored).contains("session_temp"),
+            "raw ID must never be stored in the session value"
+        );
         let pttl: i64 = deadpool_redis::redis::cmd("PTTL")
-            .arg("{rume:session}:session_temp")
+            .arg(&key)
             .query_async(&mut *conn)
             .await
             .expect("PTTL");
@@ -711,7 +758,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
             "expected positive session TTL <= 60_000ms, got {pttl}"
         );
         let expired: i64 = deadpool_redis::redis::cmd("PEXPIREAT")
-            .arg("{rume:session}:session_temp")
+            .arg(&key)
             .arg(1_i64)
             .query_async(&mut *conn)
             .await
@@ -827,7 +874,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         ),
     ] {
         let _: () = redis::cmd("SET")
-            .arg(format!("{{rume:session}}:{bad_id}"))
+            .arg(format!("{{rume:session}}:{}", hash_session_id(bad_id)))
             .arg(bad_payload)
             .arg("EX")
             .arg(60)
@@ -844,7 +891,7 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
 #[tokio::test]
 async fn test_redis_cache_clear_does_not_wipe_sessions() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
     let pool = backend.pool().clone();
 
     // Session store on the same Redis logical database
@@ -883,7 +930,7 @@ async fn test_redis_cache_clear_does_not_wipe_sessions() {
 
 #[tokio::test]
 async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     // Write A with 1-hour TTL
     backend
@@ -949,7 +996,7 @@ async fn test_redis_cache_tag_invalidation_does_not_shrink_longer_ttl() {
 
 #[tokio::test]
 async fn test_redis_tag_invalidation_preserves_overwritten_values() {
-    let (_container, backend) = setup_redis_backend().await;
+    let backend = setup_redis_backend().await;
 
     backend
         .set_with_tags("key", b"old".to_vec(), &["old_tag"], None)
@@ -984,8 +1031,6 @@ async fn test_redis_tag_invalidation_preserves_overwritten_values() {
 #[tokio::test]
 async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
     use rume::enterprise::{AsyncSamlReplayCache, RedisSamlReplayCache};
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let cache = RedisSamlReplayCache::new(rume::redis::RedisPool::new(pool.clone()))
         .with_max_clock_skew_secs(30);
@@ -1023,8 +1068,6 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     use rume_foundation::time::{TestClock, scope};
     use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool))
         .try_with_prefix(format!(
@@ -1137,8 +1180,6 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
 async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
     use rume_realtime::broadcast::{Member, PresenceStore, RedisPresenceStore};
     use serde_json::json;
-
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     let prefix = format!("rume:test:presence:{}:", uuid::Uuid::new_v4().simple());
     let store = RedisPresenceStore::new(rume::redis::RedisPool::new(pool.clone()))
@@ -1183,7 +1224,7 @@ async fn container_redis_presence_rejoin_replaces_the_superseded_payload() {
 
 #[tokio::test]
 async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() {
-    let (_container, redis) = setup_redis_backend().await;
+    let redis = setup_redis_backend().await;
     let memory = rume::cache::InMemoryCacheBackend::new();
     let keys = ["a", "b", "c", "d", "e"];
     let tags = ["x", "y"];
@@ -1239,11 +1280,20 @@ async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() 
                 redis.clear_prefix(key).await.unwrap();
                 memory.clear_prefix(key).await.unwrap();
             }
-            _ => {
+            7 => {
                 assert_eq!(
                     redis.invalidate_tag(tag).await.unwrap(),
                     memory.invalidate_tag(tag).await.unwrap()
                 );
+            }
+            _ => {
+                // A zero TTL expires immediately in both backends, so the
+                // per-step comparison below never races a real clock.
+                redis
+                    .set(key, value.clone(), Some(Duration::ZERO))
+                    .await
+                    .unwrap();
+                memory.set(key, value, Some(Duration::ZERO)).await.unwrap();
             }
         }
 
@@ -1255,4 +1305,24 @@ async fn test_redis_cache_matches_in_memory_model_under_randomized_operations() 
             );
         }
     }
+
+    // Real TTL expiry transition: poll until both backends have dropped the
+    // key, then confirm it never becomes visible again.
+    let ttl_key = "ttl-transition";
+    let ttl = Duration::from_millis(250);
+    redis
+        .set(ttl_key, b"expiring".to_vec(), Some(ttl))
+        .await
+        .unwrap();
+    memory
+        .set(ttl_key, b"expiring".to_vec(), Some(ttl))
+        .await
+        .unwrap();
+    let expired = common::containers::wait_until(Duration::from_secs(5), || async {
+        redis.get(ttl_key).await.unwrap().is_none() && memory.get(ttl_key).await.unwrap().is_none()
+    })
+    .await;
+    assert!(expired, "both backends must expire the key");
+    assert_eq!(redis.get(ttl_key).await.unwrap(), None);
+    assert_eq!(memory.get(ttl_key).await.unwrap(), None);
 }

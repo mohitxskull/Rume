@@ -15,7 +15,8 @@ use rume_security::tenant::Tenant;
 
 /// Configuration for [`graphql_routes_from_builder`] and [`GraphQlConfig::apply_limits`].
 ///
-/// Enforces `max_depth`, `max_complexity`, and `introspection` limits on a [`SchemaBuilder`].
+/// Enforces `max_depth`, `max_complexity`, `max_directives`, `max_recursive_depth`, and
+/// `introspection` limits on a [`SchemaBuilder`].
 #[derive(Debug, Clone)]
 pub struct GraphQlConfig {
     /// Endpoint path (default `/graphql`).
@@ -28,6 +29,10 @@ pub struct GraphQlConfig {
     pub max_depth: Option<usize>,
     /// Maximum query complexity, when limited.
     pub max_complexity: Option<usize>,
+    /// Maximum directives on a single field, when limited.
+    pub max_directives: Option<usize>,
+    /// Maximum recursive depth (fragments), when limited.
+    pub max_recursive_depth: Option<usize>,
 }
 
 impl Default for GraphQlConfig {
@@ -38,6 +43,8 @@ impl Default for GraphQlConfig {
             introspection: false,
             max_depth: Some(16),
             max_complexity: Some(256),
+            max_directives: Some(32),
+            max_recursive_depth: Some(16),
         }
     }
 }
@@ -84,20 +91,41 @@ impl GraphQlConfig {
         self
     }
 
-    /// Applies configured `max_depth`, `max_complexity`, and `introspection` limits to an
+    /// Configures the maximum number of directives on a single field.
+    pub fn with_max_directives(mut self, max_directives: Option<usize>) -> Self {
+        self.max_directives = max_directives;
+        self
+    }
+
+    /// Configures the maximum recursive depth (fragments).
+    pub fn with_max_recursive_depth(mut self, max_recursive_depth: Option<usize>) -> Self {
+        self.max_recursive_depth = max_recursive_depth;
+        self
+    }
+
+    /// Applies configured `max_depth`, `max_complexity`, `max_directives`,
+    /// `max_recursive_depth`, and `introspection` limits to an
     /// `async-graphql` [`SchemaBuilder`].
     pub fn apply_limits<Q, M, S>(
         &self,
         mut builder: SchemaBuilder<Q, M, S>,
     ) -> SchemaBuilder<Q, M, S> {
         if !self.introspection {
-            builder = builder.disable_introspection();
+            // Why: field suggestions expose schema shape even when
+            // introspection itself is disabled.
+            builder = builder.disable_introspection().disable_suggestions();
         }
         if let Some(max_depth) = self.max_depth {
             builder = builder.limit_depth(max_depth);
         }
         if let Some(max_complexity) = self.max_complexity {
             builder = builder.limit_complexity(max_complexity);
+        }
+        if let Some(max_directives) = self.max_directives {
+            builder = builder.limit_directives(max_directives);
+        }
+        if let Some(max_recursive_depth) = self.max_recursive_depth {
+            builder = builder.limit_recursive_depth(max_recursive_depth);
         }
         builder
     }
@@ -159,7 +187,8 @@ where
 }
 
 /// Builds an Axum [`Router`] from a [`SchemaBuilder`], applying
-/// [`GraphQlConfig::max_depth`], [`GraphQlConfig::max_complexity`], and
+/// [`GraphQlConfig::max_depth`], [`GraphQlConfig::max_complexity`],
+/// [`GraphQlConfig::max_directives`], [`GraphQlConfig::max_recursive_depth`], and
 /// [`GraphQlConfig::introspection`] via [`GraphQlConfig::apply_limits`] before
 /// finishing the schema.
 pub fn graphql_routes_from_builder<Q, M, S>(

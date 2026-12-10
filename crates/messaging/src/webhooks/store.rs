@@ -12,6 +12,12 @@ use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValu
 use super::WebhookError;
 use crate::outbox::repository::BoxFuture;
 
+/// Hard cap on delivery attempts before a reclaimed webhook is dead-lettered.
+///
+/// The dispatcher's [`RetryPolicy`](crate::jobs::RetryPolicy) normally fails a
+/// delivery earlier; this bound only stops an expired lease from looping forever.
+pub const WEBHOOK_MAX_DELIVERY_ATTEMPTS: u32 = 5;
+
 /// Lifecycle status of an outbound webhook delivery attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookDeliveryStatus {
@@ -69,6 +75,8 @@ pub struct WebhookDeliveryRecord {
     pub next_attempt_at: Option<DateTime<Utc>>,
     /// Summary of the most recent HTTP response or transport error.
     pub last_response: Option<String>,
+    /// Token identifying which worker currently holds this delivery's lease.
+    pub lease_token: Option<String>,
     /// Record creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Record last-update timestamp.
@@ -104,6 +112,16 @@ pub trait WebhookDeliveryStore: std::fmt::Debug + Send + Sync + 'static {
         limit: usize,
         lease_duration: Duration,
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>>;
+
+    /// Extends the lease of an in-flight delivery held by `lease_token`.
+    ///
+    /// Returns `false` when the token no longer owns an in-flight record.
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>>;
 
     /// Conditionally updates a webhook delivery record only if its persisted status is still
     /// [`WebhookDeliveryStatus::InFlight`] AND its persisted lease timestamp (`next_attempt_at`)
@@ -227,13 +245,51 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             let mut claimed = Vec::with_capacity(due_ids.len());
             for (_, id) in due_ids {
                 if let Some(record) = guard.get_mut(&id) {
+                    if record.status == WebhookDeliveryStatus::InFlight {
+                        record.attempt = record.attempt.saturating_add(1);
+                        if record.attempt >= WEBHOOK_MAX_DELIVERY_ATTEMPTS {
+                            record.status = WebhookDeliveryStatus::Failed;
+                            record.next_attempt_at = None;
+                            record.lease_token = None;
+                            record.updated_at = now;
+                            continue;
+                        }
+                    }
                     record.status = WebhookDeliveryStatus::InFlight;
                     record.next_attempt_at = Some(lease_until);
+                    record.lease_token = Some(rume_foundation::id::uuid_v4().to_string());
                     record.updated_at = now;
                     claimed.push(record.clone());
                 }
             }
             Ok(claimed)
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>> {
+        let id = id.to_string();
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let mut guard = self
+                .records
+                .write()
+                .map_err(|e| WebhookError::Store(format!("webhook store lock poisoned: {e}")))?;
+            let Some(record) = guard.get_mut(&id) else {
+                return Ok(false);
+            };
+            if record.status != WebhookDeliveryStatus::InFlight
+                || record.lease_token.as_deref() != Some(lease_token.as_str())
+            {
+                return Ok(false);
+            }
+            let lease_delta = chrono::Duration::from_std(lease_duration).unwrap_or_default();
+            record.next_attempt_at = Some(Utc::now() + lease_delta);
+            Ok(true)
         })
     }
 
@@ -250,7 +306,8 @@ impl WebhookDeliveryStore for InMemoryWebhookDeliveryStore {
             match guard.get_mut(&record.id) {
                 Some(existing)
                     if existing.status == WebhookDeliveryStatus::InFlight
-                        && existing.next_attempt_at == expected_lease =>
+                        && existing.next_attempt_at == expected_lease
+                        && existing.lease_token == record.lease_token =>
                 {
                     *existing = record;
                     Ok(true)
@@ -289,6 +346,7 @@ fn decode_delivery_row(row: &DbRow) -> Result<WebhookDeliveryRecord, WebhookErro
     let attempt_i64: i64 = row.get("attempt").map_err(map_err)?;
     let next_attempt_raw: Option<String> = row.get_opt("next_attempt_at").map_err(map_err)?;
     let last_response: Option<String> = row.get_opt("last_response").map_err(map_err)?;
+    let lease_token: Option<String> = row.get_opt("lease_token").map_err(map_err)?;
     let created_raw: String = row.get("created_at").map_err(map_err)?;
     let updated_raw: String = row.get("updated_at").map_err(map_err)?;
 
@@ -301,6 +359,7 @@ fn decode_delivery_row(row: &DbRow) -> Result<WebhookDeliveryRecord, WebhookErro
         attempt: u32::try_from(attempt_i64.max(0)).unwrap_or(u32::MAX),
         next_attempt_at: next_attempt_raw.as_deref().map(parse_ts).transpose()?,
         last_response,
+        lease_token,
         created_at: parse_ts(&created_raw)?,
         updated_at: parse_ts(&updated_raw)?,
     })
@@ -309,17 +368,36 @@ fn decode_delivery_row(row: &DbRow) -> Result<WebhookDeliveryRecord, WebhookErro
 /// Migration identifier for the webhook deliveries table.
 pub const WEBHOOK_DELIVERIES_MIGRATION_ID: &str = "20261204_102_rume_webhook_deliveries";
 
+/// Migration identifier for the webhook delivery lease columns.
+pub const WEBHOOK_DELIVERY_LEASES_MIGRATION_ID: &str = "20261206_101_rume_webhook_delivery_leases";
+
 /// Returns the webhook-delivery schema migrations for `dialect`.
 pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
-    vec![Migration::from_sql(
-        WEBHOOK_DELIVERIES_MIGRATION_ID,
-        "Initialize Rume webhook deliveries table",
-        dialect.select(
-            sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
-            sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+    vec![
+        Migration::from_sql(
+            WEBHOOK_DELIVERIES_MIGRATION_ID,
+            "Initialize Rume webhook deliveries table",
+            dialect.select(
+                sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
+                sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
+                sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+            ),
         ),
-    )]
+        Migration::from_sql(
+            WEBHOOK_DELIVERY_LEASES_MIGRATION_ID,
+            "Add lease fencing to Rume webhook deliveries",
+            dialect.select(
+                sql::PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+                sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+                sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+            ),
+        )
+        .with_down(dialect.select(
+            sql::PG_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN,
+        )),
+    ]
 }
 
 /// Persistent SQL [`WebhookDeliveryStore`] across SQLite, PostgreSQL, and MySQL.
@@ -371,6 +449,10 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 DbValue::Int(i64::from(record.attempt)),
                 next_attempt_val,
                 last_response_val,
+                match record.lease_token {
+                    Some(token) => DbValue::Text(token),
+                    None => DbValue::Null,
+                },
                 DbValue::Text(format_ts(dialect, record.created_at)),
                 DbValue::Text(format_ts(dialect, record.updated_at)),
             ];
@@ -449,7 +531,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
 
     fn claim_due(
         &self,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
         limit: usize,
         lease_duration: Duration,
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
@@ -458,85 +540,157 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 return Ok(Vec::new());
             }
             let dialect = self.backend.dialect();
-            let lease_delta = chrono::Duration::from_std(lease_duration).unwrap_or_default();
-            let lease_until = now + lease_delta;
-            let now_str = format_ts(dialect, now);
-            let lease_until_str = format_ts(dialect, lease_until);
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let lease_ms = i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX);
+            let lease_micros = i64::try_from(lease_duration.as_micros()).unwrap_or(i64::MAX);
 
-            if dialect == SqlDialect::MySql {
-                let tx = self
-                    .backend
-                    .begin_transaction()
-                    .await
-                    .map_err(|e| WebhookError::Store(e.to_string()))?;
-                let rows = tx
-                    .fetch_all(
-                        sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
-                        &[
-                            DbValue::Text(now_str.clone()),
-                            DbValue::Text(now_str.clone()),
-                            DbValue::Int(limit_i64),
-                        ],
-                    )
-                    .await
-                    .map_err(|e| WebhookError::Store(e.to_string()))?;
-                let mut claimed = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    let mut record = decode_delivery_row(row)?;
-                    tx.execute_params(
-                        sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
-                        &[
-                            DbValue::Text(lease_until_str.clone()),
-                            DbValue::Text(now_str.clone()),
+            // Why: select and stamp share one transaction with row locks, and
+            // the database clock decides what is due. A skewed worker cannot
+            // claim a live lease or leave an expired one stuck.
+            let tx = match dialect {
+                SqlDialect::MySql => self.backend.begin_transaction().await,
+                _ => self.backend.begin_immediate_transaction().await,
+            }
+            .map_err(|e| WebhookError::Store(e.to_string()))?;
+
+            let (select, update, fail) = match dialect {
+                SqlDialect::Postgres => (
+                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
+                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+                ),
+                SqlDialect::MySql => (
+                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
+                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+                ),
+                SqlDialect::Sqlite => (
+                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE,
+                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+                ),
+            };
+
+            let rows = match tx.fetch_all(select, &[DbValue::Int(limit_i64)]).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(WebhookError::Store(err.to_string()));
+                }
+            };
+
+            let mut claimed = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut record = decode_delivery_row(row)?;
+                let reclaiming = record.status == WebhookDeliveryStatus::InFlight;
+                let attempt = if reclaiming {
+                    record.attempt.saturating_add(1)
+                } else {
+                    record.attempt
+                };
+
+                if reclaiming && attempt >= WEBHOOK_MAX_DELIVERY_ATTEMPTS {
+                    let params = match dialect {
+                        SqlDialect::MySql => vec![
+                            DbValue::Text("max delivery attempts exceeded".to_string()),
                             DbValue::Text(record.id.clone()),
                         ],
-                    )
-                    .await
-                    .map_err(|e| WebhookError::Store(e.to_string()))?;
-                    record.status = WebhookDeliveryStatus::InFlight;
-                    record.next_attempt_at = Some(lease_until);
-                    record.updated_at = now;
-                    claimed.push(record);
+                        _ => vec![
+                            DbValue::Text(record.id.clone()),
+                            DbValue::Text("max delivery attempts exceeded".to_string()),
+                        ],
+                    };
+                    if let Err(err) = tx.execute_params(fail, &params).await {
+                        let _ = tx.rollback().await;
+                        return Err(WebhookError::Store(err.to_string()));
+                    }
+                    continue;
                 }
-                tx.commit()
-                    .await
-                    .map_err(|e| WebhookError::Store(e.to_string()))?;
-                return Ok(claimed);
+
+                let token = rume_foundation::id::uuid_v4().to_string();
+                let lease = match dialect {
+                    SqlDialect::MySql => DbValue::Int(lease_micros),
+                    SqlDialect::Sqlite => DbValue::Float(lease_duration.as_secs_f64()),
+                    _ => DbValue::Int(lease_ms),
+                };
+                let params = match dialect {
+                    SqlDialect::MySql => vec![
+                        DbValue::Int(i64::from(attempt)),
+                        DbValue::Text(token.clone()),
+                        lease,
+                        DbValue::Text(record.id.clone()),
+                    ],
+                    _ => vec![
+                        DbValue::Text(record.id.clone()),
+                        DbValue::Int(i64::from(attempt)),
+                        DbValue::Text(token.clone()),
+                        lease,
+                    ],
+                };
+                if let Err(err) = tx.execute_params(update, &params).await {
+                    let _ = tx.rollback().await;
+                    return Err(WebhookError::Store(err.to_string()));
+                }
+
+                record.status = WebhookDeliveryStatus::InFlight;
+                record.attempt = attempt;
+                record.lease_token = Some(token);
+                record.updated_at = rume_foundation::time::now();
+                claimed.push(record);
             }
 
-            // Why: MySQL returned above via the locked-claim transaction path, so
-            // this branch only distinguishes PostgreSQL from SQLite.
-            let stmt = if dialect == SqlDialect::Postgres {
-                sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE
-            } else {
-                sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE
-            };
-            let rows = self
-                .backend
-                .fetch_all(
-                    stmt,
-                    &[
-                        DbValue::Text(now_str),
-                        DbValue::Text(lease_until_str),
-                        DbValue::Int(limit_i64),
-                    ],
-                )
+            tx.commit()
                 .await
                 .map_err(|e| WebhookError::Store(e.to_string()))?;
-            let mut claimed: Vec<WebhookDeliveryRecord> = rows
-                .iter()
-                .map(decode_delivery_row)
-                .collect::<Result<_, _>>()?;
-            claimed.sort_by_key(|r| r.created_at);
             Ok(claimed)
+        })
+    }
+
+    fn renew_lease(
+        &self,
+        id: &str,
+        lease_token: &str,
+        lease_duration: Duration,
+    ) -> BoxFuture<'_, Result<bool, WebhookError>> {
+        let id = id.to_string();
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let dialect = self.backend.dialect();
+            let stmt = dialect.select(
+                sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            );
+            let params = match dialect {
+                SqlDialect::MySql => vec![
+                    DbValue::Int(i64::try_from(lease_duration.as_micros()).unwrap_or(i64::MAX)),
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                ],
+                SqlDialect::Sqlite => vec![
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                    DbValue::Float(lease_duration.as_secs_f64()),
+                ],
+                SqlDialect::Postgres => vec![
+                    DbValue::Text(id.to_string()),
+                    DbValue::Text(lease_token.to_string()),
+                    DbValue::Int(i64::try_from(lease_duration.as_millis()).unwrap_or(i64::MAX)),
+                ],
+            };
+            let affected = self
+                .backend
+                .execute_params(stmt, &params)
+                .await
+                .map_err(|e| WebhookError::Store(e.to_string()))?;
+            Ok(affected > 0)
         })
     }
 
     fn complete_delivery(
         &self,
         record: WebhookDeliveryRecord,
-        expected_lease: Option<DateTime<Utc>>,
+        _expected_lease: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, Result<bool, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
@@ -553,24 +707,19 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 Some(s) => DbValue::Text(s),
                 None => DbValue::Null,
             };
-            let expected_lease_val = match expected_lease {
-                Some(dt) => DbValue::Text(format_ts(dialect, dt)),
+            let lease_token_val = match record.lease_token {
+                Some(token) => DbValue::Text(token),
                 None => DbValue::Null,
             };
-            let mut params = vec![
+            let params = vec![
                 DbValue::Text(record.status.as_str().to_string()),
                 DbValue::Int(i64::from(record.attempt)),
                 next_attempt_val,
                 last_response_val,
                 DbValue::Text(format_ts(dialect, record.updated_at)),
                 DbValue::Text(record.id),
-                expected_lease_val.clone(),
+                lease_token_val,
             ];
-            if dialect == SqlDialect::MySql {
-                // Why: MySQL positional `?` references `expected_lease` twice in
-                // `((? IS NULL AND next_attempt_at IS NULL) OR next_attempt_at = CAST(? AS DATETIME(6)))`.
-                params.push(expected_lease_val);
-            }
             let affected = self
                 .backend
                 .execute_params(stmt, &params)
@@ -587,6 +736,109 @@ mod tests {
     use chrono::TimeZone;
     use rume_data::persistence::{DatabaseConfig, SqliteBackend};
 
+    fn record(id: &str, status: WebhookDeliveryStatus, attempt: u32) -> WebhookDeliveryRecord {
+        let now = Utc::now();
+        WebhookDeliveryRecord {
+            id: id.into(),
+            endpoint_id: "ep-1".into(),
+            event_type: "order.created".into(),
+            payload: "{}".into(),
+            status,
+            attempt,
+            next_attempt_at: Some(now - chrono::Duration::seconds(10)),
+            last_response: Some("HTTP 500".into()),
+            lease_token: Some("old-token".into()),
+            created_at: now - chrono::Duration::seconds(60),
+            updated_at: now - chrono::Duration::seconds(60),
+        }
+    }
+
+    async fn expire_lease<B: DatabaseBackend>(backend: &B, id: &str) {
+        backend
+            .execute_params(
+                "UPDATE rume_webhook_deliveries SET lease_expires_at = ? WHERE id = ?",
+                &[
+                    DbValue::Text(format_ts(
+                        backend.dialect(),
+                        Utc::now() - chrono::Duration::seconds(1),
+                    )),
+                    DbValue::Text(id.to_string()),
+                ],
+            )
+            .await
+            .expect("expire lease");
+    }
+
+    #[tokio::test]
+    async fn expired_in_flight_webhook_increments_attempt_and_dead_letters_poison_pill() {
+        let backend = Arc::new(
+            SqliteBackend::new(&DatabaseConfig::new(":memory:"))
+                .await
+                .expect("sqlite memory"),
+        );
+        let store = SqlWebhookDeliveryStore::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
+        store
+            .upsert(record(
+                "poison",
+                WebhookDeliveryStatus::InFlight,
+                WEBHOOK_MAX_DELIVERY_ATTEMPTS - 1,
+            ))
+            .await
+            .expect("upsert");
+        expire_lease(backend.as_ref(), "poison").await;
+
+        let claimed = store
+            .claim_due(Utc::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim due");
+        assert!(claimed.is_empty(), "poison pill must not be claimed again");
+        let failed = store.get("poison").await.expect("get").expect("present");
+        assert_eq!(failed.status, WebhookDeliveryStatus::Failed);
+        assert!(failed.lease_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_lease_token_cannot_complete_reclaimed_webhook_delivery() {
+        let backend = Arc::new(
+            SqliteBackend::new(&DatabaseConfig::new(":memory:"))
+                .await
+                .expect("sqlite memory"),
+        );
+        let store = SqlWebhookDeliveryStore::from_migrated(Arc::clone(&backend))
+            .await
+            .expect("ensure_schema");
+        let stale = record("del-1", WebhookDeliveryStatus::InFlight, 0);
+        store.upsert(stale.clone()).await.expect("upsert");
+        expire_lease(backend.as_ref(), "del-1").await;
+
+        let claimed = store
+            .claim_due(Utc::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim due");
+        assert_eq!(claimed.len(), 1);
+        let mut fresh = claimed.into_iter().next().unwrap();
+        assert_ne!(fresh.lease_token, stale.lease_token);
+        assert_eq!(fresh.attempt, 1);
+
+        assert!(
+            !store
+                .complete_delivery(stale, None)
+                .await
+                .expect("stale complete"),
+            "the previous worker's token must not finalize the reclaimed delivery"
+        );
+        fresh.status = WebhookDeliveryStatus::Delivered;
+        fresh.next_attempt_at = None;
+        assert!(
+            store
+                .complete_delivery(fresh, None)
+                .await
+                .expect("fresh complete")
+        );
+    }
+
     #[tokio::test]
     async fn sqlite_webhook_timestamps_compare_chronologically_across_whole_and_fractional_seconds()
     {
@@ -602,16 +854,33 @@ mod tests {
         // Whole-second timestamp (12:00:00.000000Z) vs fractional (12:00:00.500000Z).
         // With unpadded RFC 3339, "...00Z" > "...00.250000Z" because ASCII 'Z' (90) > '.' (46),
         // which would falsely hide the whole-second record from `list_due` at 12:00:00.250Z.
-        let t_whole = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
-        let t_query = t_whole + chrono::Duration::milliseconds(250);
-        let t_later = t_whole + chrono::Duration::milliseconds(500);
-
+        let fixed = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
         assert_eq!(
-            format_ts(SqlDialect::Sqlite, t_whole),
+            format_ts(SqlDialect::Sqlite, fixed),
             "2026-11-27T12:00:00.000000Z"
         );
-        assert!(format_ts(SqlDialect::Sqlite, t_whole) < format_ts(SqlDialect::Sqlite, t_query));
-        assert!(format_ts(SqlDialect::Sqlite, t_query) < format_ts(SqlDialect::Sqlite, t_later));
+        assert!(
+            format_ts(SqlDialect::Sqlite, fixed)
+                < format_ts(
+                    SqlDialect::Sqlite,
+                    fixed + chrono::Duration::milliseconds(250)
+                )
+        );
+        assert!(
+            format_ts(
+                SqlDialect::Sqlite,
+                fixed + chrono::Duration::milliseconds(250)
+            ) < format_ts(
+                SqlDialect::Sqlite,
+                fixed + chrono::Duration::milliseconds(500)
+            )
+        );
+
+        // Why: claim_due now uses the database clock, so the fixtures must be
+        // relative to the real clock rather than a fixed past instant.
+        let t_whole = Utc::now() - chrono::Duration::seconds(60);
+        let t_query = Utc::now();
+        let t_later = Utc::now() + chrono::Duration::seconds(60);
 
         let due_record = WebhookDeliveryRecord {
             id: "wh-whole".into(),
@@ -622,6 +891,7 @@ mod tests {
             attempt: 0,
             next_attempt_at: Some(t_whole),
             last_response: None,
+            lease_token: None,
             created_at: t_whole,
             updated_at: t_whole,
         };
@@ -634,6 +904,7 @@ mod tests {
             attempt: 0,
             next_attempt_at: Some(t_later),
             last_response: None,
+            lease_token: None,
             created_at: t_later,
             updated_at: t_later,
         };

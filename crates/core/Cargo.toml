@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Explicit, typed, production-ready application shell for Axum."
 
 [dependencies]
@@ -19,9 +24,9 @@ rume-messaging.workspace = true
 rume-security.workspace = true
 # HTTP routing, OpenAPI, validation, and resilience.
 rume-http.workspace = true
-rume-realtime.workspace = true
+rume-realtime = { workspace = true, optional = true }
 # Enterprise SAML/SCIM and Saga workflows.
-rume-enterprise.workspace = true
+rume-enterprise = { workspace = true, optional = true }
 # Application builder, lifecycle, and module composition.
 rume-app.workspace = true
 # Versioned, redacted application manifest for introspection and tooling.
@@ -42,19 +47,47 @@ rume-graphql = { workspace = true, optional = true }
 axum.workspace = true
 # Serialization (used by `rume::prelude`).
 serde.workspace = true
-rume-macros = { path = "../../crates/macro", version = "=0.1.0" }
+rume-macros.workspace = true
 
 [features]
-default = ["sqlite"]
-model = ["rume-data/model", "rume-http/model"]
-otel = ["rume-observability/otel"]
-testing = ["dep:rume-testing", "rume-testing/testing"]
+default = [
+    "sqlite",
+    "password",
+    "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
+    "realtime",
+    "http-data",
+    "tenancy",
+]
+model = ["rume-data/model", "rume-http/model", "tenancy"]
+otel = [
+    "rume-observability/otel",
+    "rume-data/metrics",
+    "rume-http/metrics",
+    "rume-app/metrics",
+    "rume-app/otel",
+    "rume-testing?/metrics",
+]
+testing = [
+    "dep:rume-testing",
+    "rume-security/test-utils",
+    "http-client",
+    "otel",
+    "realtime",
+    "rume-security/password",
+    "rume-security/jwt-rsa",
+    "rume-security/jwt-ecdsa",
+    "rume-security/mfa",
+    "http-data",
+    "tenancy",
+]
 postgres = [
     "rume-data/postgres",
     "rume-messaging/postgres",
     "rume-security/postgres",
     "rume-http/postgres",
-    "rume-realtime/postgres",
+    "rume-realtime?/postgres",
     "rume-workflow?/postgres",
     "rume-testing?/postgres",
 ]
@@ -63,19 +96,30 @@ redis = [
     "rume-messaging/redis",
     "rume-security/redis",
     "rume-http/redis",
-    "rume-realtime/redis",
-    "rume-enterprise/redis",
+    "rume-realtime?/redis",
+    "rume-enterprise?/redis",
     "rume-workflow?/redis",
 ]
-http-client = ["rume-security/http-client"]
+password = ["rume-security/password"]
+jwt-rsa = ["rume-security/jwt-rsa"]
+jwt-ecdsa = ["rume-security/jwt-ecdsa"]
+mfa = ["rume-security/mfa"]
+http-client = [
+    "rume-security/http-client",
+    "rume-http/http-client",
+    "webhooks",
+    "rume-app/http-client",
+]
 dns-srv = ["rume-http/dns-srv"]
+# Outbound webhook delivery (requires an HTTP transport).
+webhooks = ["rume-messaging/webhooks"]
 nats = ["rume-messaging/nats"]
 rabbitmq = ["rume-messaging/rabbitmq"]
 sqlite = [
     "rume-data/sqlite",
     "rume-messaging/sqlite",
     "rume-security/sqlite",
-    "rume-realtime/sqlite",
+    "rume-realtime?/sqlite",
     "rume-workflow?/sqlite",
     "rume-testing?/sqlite",
 ]
@@ -86,7 +130,12 @@ mysql = [
     "rume-workflow?/mysql",
     "rume-testing?/mysql",
 ]
-saml = ["rume-enterprise/saml"]
+realtime = ["dep:rume-realtime", "rume-app/realtime"]
+# Persistence-backed HTTP helpers (`http_cache`, `pagination`).
+http-data = ["rume-http/data", "rume-app/http-cache"]
+# Tenant-aware HTTP request identity.
+tenancy = ["rume-http/tenancy"]
+saml = ["dep:rume-enterprise", "rume-enterprise/saml"]
 enterprise = ["saml", "rume-enterprise/enterprise"]
 schemars = ["rume-foundation/schemars"]
 s3 = ["rume-data/s3"]
@@ -94,39 +143,76 @@ tls = ["rume-app/tls", "rume-http/tls"]
 acme = ["tls", "rume-app/acme", "rume-http/acme"]
 static-embed = ["rume-app/static-embed", "rume-http/static-embed"]
 mailer = ["rume-messaging/mailer"]
-scim = ["rume-enterprise/scim"]
+scim = ["dep:rume-enterprise", "rume-enterprise/scim"]
 grpc = ["dep:rume-grpc"]
 graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
 ui = ["views", "dep:rume-ui"]
 workflow = ["dep:rume-workflow"]
+# Everything except `testing` (which is test-only by design).
+full = [
+    "model",
+    "otel",
+    "postgres",
+    "mysql",
+    "sqlite",
+    "redis",
+    "http-client",
+    "dns-srv",
+    "nats",
+    "rabbitmq",
+    "saml",
+    "enterprise",
+    "scim",
+    "schemars",
+    "s3",
+    "tls",
+    "acme",
+    "static-embed",
+    "mailer",
+    "grpc",
+    "graphql",
+    "views",
+    "ui",
+    "workflow",
+    "password",
+    "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
+    "realtime",
+    "http-data",
+    "tenancy",
+]
 
 [dev-dependencies]
 # Why: `tokio`, `sqlx`, and `uuid` belong in `[dev-dependencies]` rather than runtime
 # `[dependencies]` after extracting `rume-crash` to `crates/crash`; Cargo
 # feature unification propagates backend `sqlx/*` drivers from `rume-data`/`rume-messaging`
 # when tests enable `postgres`, `sqlite`, or `mysql`.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "process"] }
+# Why: deterministic simulation testing (DST) drives seeded fault injection and
+# simulated networks entirely in-process; both are test-only.
+turmoil = "0.7"
 sqlx.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 deadpool-redis.workspace = true
 futures-util.workspace = true
 garde = { workspace = true, features = ["derive", "email", "url"] }
 redis.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tower = "0.5.3"
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tempfile = "3.27.0"
 chrono.workspace = true
-testcontainers-modules = { workspace = true }
 insta = { version = "1.49.0", features = ["json"] }
 rstest = "0.29.0"
 wiremock = "0.6.5"
 ureq = "3.5.2"
 proptest.workspace = true
 criterion = { version = "0.8.2", features = ["async_tokio"] }
+gungraun = "0.20.1"
 base64.workspace = true
 bergshamra.workspace = true
 rand.workspace = true
@@ -144,14 +230,38 @@ async-graphql.workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-required-features = ["testing"]
+# The integration suite exercises the whole facade; isolated backend legs
+# build it only when these are enabled (the all-features leg does).
+required-features = [
+    "testing",
+    "model",
+    "workflow",
+    "grpc",
+    "graphql",
+    "enterprise",
+    "scim",
+]
 
 [[test]]
 name = "containers"
 path = "tests/containers.rs"
 required-features = ["testing"]
 
+[[test]]
+name = "dst"
+path = "tests/dst.rs"
+required-features = ["testing", "workflow"]
+
 [[bench]]
 name = "hot_path"
 path = "benches/hot_path.rs"
 harness = false
+
+[[bench]]
+name = "full_stack_gungraun"
+path = "benches/full_stack_gungraun.rs"
+harness = false
+required-features = ["testing"]
+
+[lints]
+workspace = true

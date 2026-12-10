@@ -1,0 +1,1 @@
+<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_r3"><saml2:Assertion ID="Cargo.toml"><ds:Signature><ds:SignedInfo><ds:Reference URI="Cargo.toml"/></ds:SignedInfo></ds:Signature></saml2:Assertion></saml2p:Response>

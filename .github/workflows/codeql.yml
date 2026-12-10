@@ -19,6 +19,13 @@ on:
   schedule:
     - cron: '21 6 * * 3'
 
+# No top-level permissions: each job declares exactly what it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})

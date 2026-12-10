@@ -53,7 +53,7 @@ pub use write::{ModelCreate, ModelUpdate};
 pub use crate::persistence::builder::BuiltQuery;
 pub use crate::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, FromDbValue, FromRow, PersistenceError,
-    SqlDialect,
+    QueryExecutor, SqlDialect,
 };
 pub use rume_foundation::error::AppError;
 
@@ -151,6 +151,30 @@ pub(crate) fn tenant_condition<M: Model>(tenant_id: &str) -> Result<Condition, P
 pub fn persistence_to_app_error(err: PersistenceError) -> AppError {
     tracing::error!(error = %err, "model persistence operation failed");
     AppError::internal("model persistence operation failed")
+}
+
+/// Fills a generated create builder from a request/input DTO.
+///
+/// Implemented by `#[derive(Fill)]`:
+///
+/// ```
+/// use rume_data::model::FillFrom;
+///
+/// struct PostCreate { title: String }
+/// struct NewPost { title: String }
+///
+/// impl FillFrom<NewPost> for PostCreate {
+///     fn fill_from(self, input: NewPost) -> Self {
+///         Self { title: input.title }
+///     }
+/// }
+///
+/// let create = PostCreate { title: String::new() }.fill_from(NewPost { title: "hi".into() });
+/// assert_eq!(create.title, "hi");
+/// ```
+pub trait FillFrom<T> {
+    /// Applies `input` to `self`, returning the updated value.
+    fn fill_from(self, input: T) -> Self;
 }
 
 /// A struct-backed database row with a table, columns, and a primary key.

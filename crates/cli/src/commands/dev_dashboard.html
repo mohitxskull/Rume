@@ -300,7 +300,10 @@
     try {
       const names = await get("probes");
       const values = await Promise.all(
-        names.map(async (name) => [name, await get(`probes/${name}`)]),
+        names.map(async (name) => [
+          name,
+          await get(`probes/${encodeURIComponent(name)}`),
+        ]),
       );
       state.probes = Object.fromEntries(values);
     } catch {

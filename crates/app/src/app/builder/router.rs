@@ -302,15 +302,28 @@ where
     pub fn openapi(mut self, path: &str, info: rume_http::openapi::OpenApiInfo) -> Self {
         self.surface.openapi_info = Some(info.clone());
         let registry = Arc::clone(&self.route_registry);
+        // Why: every route is registered before the server binds, so the spec is
+        // immutable once served; serialize it once and hand out cheap `Bytes`
+        // clones instead of rebuilding the whole document per request.
+        let cached = Arc::new(std::sync::OnceLock::<axum::body::Bytes>::new());
         self.get(path, move || {
             let reg = Arc::clone(&registry);
             let inf = info.clone();
+            let cached = Arc::clone(&cached);
             async move {
-                let spec = reg
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_openapi(inf);
-                axum::Json(spec.to_json_value())
+                let body = cached.get_or_init(|| {
+                    let spec = reg
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .to_openapi(inf);
+                    let json = serde_json::to_string(&spec.to_json_value())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    axum::body::Bytes::from(json)
+                });
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body.clone(),
+                )
             }
         })
     }
@@ -342,6 +355,7 @@ where
     /// Open by default so it composes cleanly with user middleware (bearer auth, IP
     /// allowlists, or a dedicated admin listener). Content-negotiates OpenMetrics 1.0
     /// when `Accept` contains `application/openmetrics-text`; defaults to Prometheus 0.0.4.
+    #[cfg(feature = "metrics")]
     pub fn metrics(self, path: &str, registry: rume_observability::MetricsRegistry) -> Self {
         self.get(path, move |headers: axum::http::HeaderMap| {
             let reg = registry.clone();
@@ -374,6 +388,13 @@ where
         // Why: config defaults and health-check registration mutate the context
         // that will be bound as state, so run the shared preflight against the
         // caller-provided context rather than the builder's original clone.
+        // Explicit bindings already made on the builder's context are merged in
+        // (caller entries win) instead of being silently discarded.
+        let mut ctx = ctx;
+        ctx.services
+            .merge_from(std::mem::take(&mut self.ctx.services));
+        ctx.health_checks
+            .merge(std::mem::take(&mut self.ctx.health_checks));
         self.ctx = ctx;
         let resolved = self.prepare_application(false)?;
         let ctx = self.ctx.clone();
@@ -408,8 +429,10 @@ where
                     applied_middleware,
                     applied_groups,
                     layers,
+                    #[cfg(feature = "http-cache")]
                     http_cache,
                 },
+            manifest_extras,
             package_state:
                 PackageState {
                     packages,
@@ -419,6 +442,7 @@ where
                 },
             surface:
                 SurfaceConfig {
+                    #[cfg(feature = "realtime")]
                     realtime,
                     ops,
                     dev,
@@ -441,7 +465,7 @@ where
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
-        let (module_axum, module_routes) =
+        let (module_axum, module_routes, owners) =
             collect_and_validate_routes(startup_modules, &app_routes)?;
 
         let router = merge_module_router(router, module_axum)?;
@@ -517,6 +541,7 @@ where
 
         // 0a. Apply `HttpCacheLayer` strictly inside all user `.layer()` and `.middleware()`
         // layers so `TenantLayer` and auth middleware always run before cache key derivation.
+        #[cfg(feature = "http-cache")]
         if let Some(cache_layer) = http_cache {
             router = router.layer(cache_layer);
         }
@@ -531,7 +556,7 @@ where
         // inside the framework transport layers. Both have their own authentication and
         // must not be gated by tenant/auth middleware.
         if ops.is_some() || dev.is_some() {
-            let modules = super::inspect::module_entries(startup_modules);
+            let modules = super::inspect::module_entries(startup_modules, &owners);
             let tasks = super::inspect::task_entries(&tasks.list());
             let manifest = super::inspect::assemble(
                 &ctx.paths,
@@ -539,6 +564,8 @@ where
                 &packages,
                 &tasks,
                 ctx.route_registry.routes(),
+                &owners,
+                &manifest_extras,
                 &|key| std::env::var(key).ok(),
             )
             .map_err(|err| BuildError::Ops(err.to_string()))?;
@@ -644,6 +671,7 @@ where
         if let Some(compression_cfg) = compression {
             router = router.layer(compression_cfg.build_layer());
         }
+        #[cfg(feature = "realtime")]
         if let Some(hub) = realtime {
             router = router.layer(axum::Extension(hub));
         }
@@ -710,20 +738,28 @@ where
         .iter()
         .any(|route| route.path == base || route.path.starts_with(&format!("{base}/")))
     {
-        return Err(BuildError::Ops(format!(
-            "{surface} path '{base}' collides with a registered route"
-        )));
+        let message = format!("{surface} path '{base}' collides with a registered route");
+        return Err(if surface == "dev" {
+            BuildError::Dev(message)
+        } else {
+            BuildError::Ops(message)
+        });
     }
     Ok(())
 }
 
+/// Route ownership keyed by module name: each entry lists the
+/// `(method, path)` pairs the module registered.
+pub(crate) type ModuleRouteOwners = std::collections::BTreeMap<String, Vec<(String, String)>>;
+
 pub(crate) fn collect_and_validate_routes(
     startup_modules: &[Arc<dyn crate::module::Module>],
     app_routes: &RouteRegistry,
-) -> Result<(axum::Router<()>, RouteRegistry), BuildError> {
+) -> Result<(axum::Router<()>, RouteRegistry, ModuleRouteOwners), BuildError> {
     let mut module_axum = axum::Router::new();
     let mut module_routes = RouteRegistry::new();
     let mut seen_routes: Vec<(String, String)> = Vec::new();
+    let mut owners: ModuleRouteOwners = std::collections::BTreeMap::new();
 
     // Register module routes FIRST: they must occupy `seen_routes` before
     // app routes are read from `route_registry`, so that module routes
@@ -732,8 +768,10 @@ pub(crate) fn collect_and_validate_routes(
     for m in startup_modules {
         let single_mod_router = m.register_routes(rume_http::routing::Router::new());
         let (axum_r, routes) = single_mod_router.into_parts();
+        let owned = owners.entry(m.name().to_string()).or_default();
         for r in routes.routes() {
             check_and_record_route(&mut seen_routes, r)?;
+            owned.push((r.method.as_str().to_string(), r.path.clone()));
         }
         module_axum = merge_module_router(module_axum, axum_r)?;
         module_routes.extend(routes);
@@ -746,7 +784,7 @@ pub(crate) fn collect_and_validate_routes(
         check_and_record_route(&mut seen_routes, r)?;
     }
 
-    Ok((module_axum, module_routes))
+    Ok((module_axum, module_routes, owners))
 }
 
 /// Merge a module router onto a target router, catching Axum's overlapping-route

@@ -43,9 +43,16 @@ docs/
 │   ├── dev-dashboard.md
 │   ├── mcp.md
 │   ├── testing.md
-│   └── observability.md
+│   ├── observability.md
+│   ├── auth-and-security.md
+│   ├── multi-tenancy.md
+│   ├── outbox-and-jobs.md
+│   ├── workflows-and-sagas.md
+│   ├── realtime.md
+│   └── enterprise-and-rpc.md
 └── reference/
-    └── cli.md
+    ├── cli.md
+    └── stability.md
 ```
 
 ## Frontmatter contract

@@ -1,6 +1,8 @@
 //! `OutboxRepository` / `TransactionalOutbox` implementations for [`SqlOutboxRepository`].
 
-use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
+use rume_data::persistence::backend::{
+    DatabaseBackend, DatabaseTransaction, DbValue, TransactionIsolation,
+};
 use rume_foundation::sql::SqlDialect;
 
 use crate::outbox::error::OutboxError;
@@ -11,6 +13,9 @@ use super::{
     OutboxSql, SqlOutboxRepository, outbox_insert_params, parse_outbox_row,
     render_claim_lease_batch, repo_err,
 };
+
+/// Upper bound on any outbox lease/extension in milliseconds (365 days).
+pub(crate) const MAX_OUTBOX_LEASE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
 /// Rows per Postgres lease-batch statement (two bind parameters per row).
 const POSTGRES_CLAIM_LEASE_CHUNK: usize = 30_000;
@@ -53,7 +58,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
     fn claim_pending_with_lease(
         &self,
         limit: usize,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
         let backend = self.backend();
         let dialect = backend.dialect();
@@ -64,13 +69,23 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
             // `SQLITE_BUSY_SNAPSHOT` without waiting on `busy_timeout`).
             let tx = match dialect {
                 SqlDialect::Sqlite => backend.begin_immediate_transaction().await,
-                SqlDialect::Postgres | SqlDialect::MySql => backend.begin_transaction().await,
+                // Why: `FOR UPDATE SKIP LOCKED` under MySQL's default REPEATABLE READ takes
+                // gap locks that serialize unrelated claimers; READ COMMITTED avoids them.
+                SqlDialect::MySql => {
+                    backend
+                        .begin_transaction_with_isolation(TransactionIsolation::ReadCommitted)
+                        .await
+                }
+                SqlDialect::Postgres => backend.begin_transaction().await,
             }
             .map_err(repo_err)?;
 
             // Why: clamp uniformly on every dialect so an oversized `u64` lease never wraps
-            // negative (`i64::MAX` seconds is already beyond any useful lease).
-            let lease_secs = i64::try_from(lease_duration_secs).unwrap_or(i64::MAX);
+            // negative and stays far below BIGINT overflow (365 days is already beyond any
+            // useful lease).
+            let lease_ms = i64::try_from(lease_duration_ms)
+                .unwrap_or(i64::MAX)
+                .min(MAX_OUTBOX_LEASE_MS);
 
             let rows = tx
                 .fetch_all(
@@ -97,7 +112,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                                 sql.claim_lease,
                                 &[
                                     DbValue::from(token.as_str()),
-                                    DbValue::from(lease_secs),
+                                    DbValue::from(lease_ms),
                                     DbValue::from(msg.id.as_str()),
                                 ],
                             )
@@ -131,7 +146,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                                 sql.claim_lease,
                                 &[
                                     DbValue::from(token.as_str()),
-                                    DbValue::from(lease_secs),
+                                    DbValue::from(lease_ms),
                                     DbValue::from(msg.id.as_str()),
                                 ],
                             )
@@ -159,7 +174,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                 for chunk in postgres_leases.chunks(POSTGRES_CLAIM_LEASE_CHUNK) {
                     let statement = render_claim_lease_batch(sql.claim_lease, chunk.len());
                     let mut params = Vec::with_capacity(1 + chunk.len() * 2);
-                    params.push(DbValue::from(lease_secs));
+                    params.push(DbValue::from(lease_ms));
                     for (id, token) in chunk {
                         params.push(DbValue::from(id.as_str()));
                         params.push(DbValue::from(token.as_str()));
@@ -189,7 +204,7 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
         &self,
         id: &str,
         lease_token: &str,
-        extension_secs: u64,
+        extension_ms: u64,
     ) -> BoxFuture<'_, Result<(), OutboxError>> {
         let id = id.to_string();
         let lease_token = lease_token.to_string();
@@ -202,7 +217,11 @@ impl<B: DatabaseBackend> OutboxRepository for SqlOutboxRepository<B> {
                     &[
                         // Why: a `u64` larger than `i64::MAX` would wrap negative and
                         // shorten (or invalidate) the lease instead of extending it.
-                        DbValue::from(i64::try_from(extension_secs).unwrap_or(i64::MAX)),
+                        DbValue::from(
+                            i64::try_from(extension_ms)
+                                .unwrap_or(i64::MAX)
+                                .min(MAX_OUTBOX_LEASE_MS),
+                        ),
                         DbValue::from(id.as_str()),
                         DbValue::from(lease_token.as_str()),
                     ],

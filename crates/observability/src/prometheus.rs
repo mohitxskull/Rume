@@ -630,7 +630,9 @@ mod tests {
             "missing TYPE for http_requests_total:\n{output}"
         );
         assert!(
-            output.contains("http_requests_total{method=\"GET\",status=\"200\"} 2\n"),
+            output.contains(
+                "http_requests_total{method=\"GET\",route=\"<unmatched>\",status=\"200\"} 2\n"
+            ),
             "missing counter sample:\n{output}"
         );
 
@@ -662,32 +664,36 @@ mod tests {
             "missing TYPE for histogram:\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_bucket{method=\"GET\",le=\"0.01\"} 0\n"),
+            output.contains("http_request_duration_seconds_bucket{method=\"GET\",route=\"<unmatched>\",le=\"0.01\"} 0\n"),
             "expected 0 in le=0.01:\n{output}"
         );
         assert!(
             output
-                .contains("http_request_duration_seconds_bucket{method=\"GET\",le=\"0.025\"} 1\n"),
+                .contains("http_request_duration_seconds_bucket{method=\"GET\",route=\"<unmatched>\",le=\"0.025\"} 1\n"),
             "expected 1 in le=0.025:\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_bucket{method=\"GET\",le=\"0.25\"} 1\n"),
+            output.contains("http_request_duration_seconds_bucket{method=\"GET\",route=\"<unmatched>\",le=\"0.25\"} 1\n"),
             "expected cumulative 1 in le=0.25:\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_bucket{method=\"GET\",le=\"0.5\"} 2\n"),
+            output.contains("http_request_duration_seconds_bucket{method=\"GET\",route=\"<unmatched>\",le=\"0.5\"} 2\n"),
             "expected cumulative 2 in le=0.5 (includes earlier 0.012s bucket):\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_bucket{method=\"GET\",le=\"+Inf\"} 2\n"),
+            output.contains("http_request_duration_seconds_bucket{method=\"GET\",route=\"<unmatched>\",le=\"+Inf\"} 2\n"),
             "expected le=+Inf to equal count (2):\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_count{method=\"GET\"} 2\n"),
+            output.contains(
+                "http_request_duration_seconds_count{method=\"GET\",route=\"<unmatched>\"} 2\n"
+            ),
             "expected _count to be 2:\n{output}"
         );
         assert!(
-            output.contains("http_request_duration_seconds_sum{method=\"GET\"} 0.312\n"),
+            output.contains(
+                "http_request_duration_seconds_sum{method=\"GET\",route=\"<unmatched>\"} 0.312\n"
+            ),
             "expected _sum to be 0.312:\n{output}"
         );
     }
@@ -754,7 +760,9 @@ mod tests {
             "OpenMetrics counter TYPE must strip _total:\n{om}"
         );
         assert!(
-            om.contains("http_requests_total{method=\"GET\",status=\"200\"} 1\n"),
+            om.contains(
+                "http_requests_total{method=\"GET\",route=\"<unmatched>\",status=\"200\"} 1\n"
+            ),
             "OpenMetrics counter sample must carry _total:\n{om}"
         );
 

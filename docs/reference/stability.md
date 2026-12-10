@@ -19,8 +19,8 @@ before and after 1.0.
 - **Breaking changes may ship in a minor release** (`0.1.x` → `0.2.0`). Patch
   releases contain fixes and documentation only.
 - There are no deprecation shims before 1.0. Breaking changes are clean,
-  migrated across the workspace, and recorded in the breaking-change ledger in
-  `plans/000-world-class-dx/090-roadmap-breaking-changes.md`.
+  migrated across the workspace, and recorded in `CHANGELOG.md` (and the
+  public roadmap in `docs/roadmap.md`).
 - Raising the MSRV is a minor change.
 
 ## After 1.0

@@ -9,8 +9,8 @@
 
 use axum::http::{Method, StatusCode};
 use axum::routing::{delete, get, post, put};
-use rume::prelude::*;
 use rume::routing::{Matcher, Resource, RouteInfo, RouteRegistry, RouteSpec, Router};
+use rume::testing::TestApp;
 
 async fn dummy_handler() -> &'static str {
     "ok"

@@ -32,19 +32,29 @@ pub(crate) async fn collect_checks() -> DoctorOutput {
     let mut checks: Vec<DoctorCheck> = Vec::new();
 
     // 1. Rust toolchain
-    let toolchain_result = match std::process::Command::new("rustc")
+    let (toolchain_result, toolchain_ok) = match std::process::Command::new("rustc")
         .arg("--version")
         .output()
     {
         Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            match parse_rustc_version(&version) {
+                Some(found) if found >= MIN_RUSTC_VERSION => (version, true),
+                Some(_) => (
+                    format!(
+                        "{version} (requires {}.{}.{}+)",
+                        MIN_RUSTC_VERSION.0, MIN_RUSTC_VERSION.1, MIN_RUSTC_VERSION.2
+                    ),
+                    false,
+                ),
+                None => (format!("{version} (unrecognized version)"), false),
+            }
         }
-        _ => {
-            ok = false;
-            "rustc not found".to_string()
-        }
+        _ => ("rustc not found".to_string(), false),
     };
-    let toolchain_ok = toolchain_result.starts_with("rustc ");
+    if !toolchain_ok {
+        ok = false;
+    }
     checks.push(DoctorCheck {
         label: "rust toolchain".to_string(),
         status: toolchain_result,
@@ -214,6 +224,23 @@ fn render(output: DoctorOutput, format: &str) {
     }
 }
 
+/// Minimum supported Rust toolchain (matches the workspace MSRV).
+const MIN_RUSTC_VERSION: (u64, u64, u64) = (1, 96, 0);
+
+/// Parses `rustc --version` output (`rustc 1.96.1 (hash date)`) into a
+/// comparable `(major, minor, patch)` tuple.
+fn parse_rustc_version(output: &str) -> Option<(u64, u64, u64)> {
+    let version = output.trim().strip_prefix("rustc ")?;
+    let version = version.split_whitespace().next()?;
+    // Drop pre-release/build metadata (`1.99.0-nightly`, `1.96.0+meta`).
+    let version = version.split(['-', '+']).next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
 fn check_migration_safety() -> DoctorCheck {
     use crate::commands::sql_lint::{LintSeverity, lint_dialect_from_url, lint_dialect_label};
 
@@ -305,8 +332,11 @@ async fn check_database_and_migrations() -> (DoctorCheck, DoctorCheck) {
         Ok((handle, dialect)) => {
             use rume::persistence::DatabaseBackend;
             let ping_res = match &handle {
+                #[cfg(feature = "postgres")]
                 crate::commands::db::BackendHandle::Postgres(b) => b.ping().await,
+                #[cfg(feature = "sqlite")]
                 crate::commands::db::BackendHandle::Sqlite(b) => b.ping().await,
+                #[cfg(feature = "mysql")]
                 crate::commands::db::BackendHandle::Mysql(b) => b.ping().await,
             };
 
@@ -328,24 +358,30 @@ async fn check_database_and_migrations() -> (DoctorCheck, DoctorCheck) {
             let total_migrations = migrator.migrations().len();
 
             let applied_res = match &handle {
+                #[cfg(feature = "postgres")]
                 crate::commands::db::BackendHandle::Postgres(b) => {
                     migrator.applied_migrations(b).await
                 }
+                #[cfg(feature = "sqlite")]
                 crate::commands::db::BackendHandle::Sqlite(b) => {
                     migrator.applied_migrations(b).await
                 }
+                #[cfg(feature = "mysql")]
                 crate::commands::db::BackendHandle::Mysql(b) => {
                     migrator.applied_migrations(b).await
                 }
             };
 
             let checksum_res = match &handle {
+                #[cfg(feature = "postgres")]
                 crate::commands::db::BackendHandle::Postgres(b) => {
                     migrator.verify_applied_checksums(b).await
                 }
+                #[cfg(feature = "sqlite")]
                 crate::commands::db::BackendHandle::Sqlite(b) => {
                     migrator.verify_applied_checksums(b).await
                 }
+                #[cfg(feature = "mysql")]
                 crate::commands::db::BackendHandle::Mysql(b) => {
                     migrator.verify_applied_checksums(b).await
                 }
@@ -411,6 +447,7 @@ async fn check_database_and_migrations() -> (DoctorCheck, DoctorCheck) {
     }
 }
 
+#[cfg(feature = "redis")]
 fn check_redis_connectivity() -> DoctorCheck {
     // Why: resolve `REDIS_URL` through `ResolvedEnv::load()` (the single source
     // of truth) so `.env.local` / `.env.{env}` are respected without mutating
@@ -469,7 +506,30 @@ fn check_redis_connectivity() -> DoctorCheck {
     }
 }
 
+#[cfg(not(feature = "redis"))]
+fn check_redis_connectivity() -> DoctorCheck {
+    DoctorCheck {
+        label: "redis connectivity".to_string(),
+        status: "redis support not compiled (skipped)".to_string(),
+        ok: true,
+    }
+}
+
 fn check_module_dag() -> (String, bool) {
+    // Why: the live manifest is the actual runtime module registry, so prefer
+    // it over approximating the graph by parsing source. Fall back to source
+    // parsing when the application binary is not built or does not boot.
+    if let Ok(manifest) = crate::commands::inspect::try_load_manifest(None)
+        && !manifest.modules.is_empty()
+    {
+        let deps_map = manifest
+            .modules
+            .into_iter()
+            .map(|module| (module.name, module.dependencies))
+            .collect();
+        let (status, ok) = verify_module_graph(deps_map);
+        return (format!("{status} (from live manifest)"), ok);
+    }
     check_module_dag_in(Path::new("src"))
 }
 
@@ -538,6 +598,11 @@ fn check_module_dag_in(src_dir: &Path) -> (String, bool) {
         return (diagnostics.join("; "), false);
     }
 
+    verify_module_graph(deps_map)
+}
+
+/// Detects dependency cycles in a module graph and reports a summary.
+fn verify_module_graph(deps_map: BTreeMap<String, Vec<String>>) -> (String, bool) {
     if deps_map.is_empty() {
         return (
             "no module declarations found in src/ (acyclic)".to_string(),
@@ -773,6 +838,22 @@ fn push_dependency_literal(tokens: &[proc_macro2::TokenTree], deps: &mut Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustc_version_parser_extracts_semver_and_compares_to_msrv() {
+        assert_eq!(
+            parse_rustc_version("rustc 1.96.1 (abc 2026-01-01)"),
+            Some((1, 96, 1))
+        );
+        assert_eq!(
+            parse_rustc_version("rustc 1.99.0-nightly"),
+            Some((1, 99, 0))
+        );
+        assert_eq!(parse_rustc_version("rustc 2.0"), Some((2, 0, 0)));
+        assert_eq!(parse_rustc_version("not rustc"), None);
+        assert!(parse_rustc_version("rustc 1.95.0").expect("parsed") < MIN_RUSTC_VERSION);
+        assert!(parse_rustc_version("rustc 1.96.0").expect("parsed") >= MIN_RUSTC_VERSION);
+    }
 
     #[test]
     fn extract_module_info_single_line() {

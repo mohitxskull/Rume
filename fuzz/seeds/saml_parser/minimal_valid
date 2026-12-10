@@ -1,0 +1,1 @@
+<saml2:Assertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a1"><saml2:Issuer>https://idp.example</saml2:Issuer><saml2:Subject><saml2:NameID>a@b.c</saml2:NameID></saml2:Subject></saml2:Assertion>

@@ -18,5 +18,6 @@ WHERE id IN (
     SELECT id FROM rume_jobs
     WHERE status = 'in_flight'
       AND assigned_worker IN (/*IN*/)
+      AND (lease_expires_at IS NULL OR lease_expires_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
     FOR UPDATE SKIP LOCKED
 );

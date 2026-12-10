@@ -260,8 +260,15 @@ impl LiveRegistry {
 
     /// Inserts `fragment`, returning any fragment previously registered for the
     /// same target.
-    pub fn insert(&mut self, fragment: LiveFragment) -> Option<LiveFragment> {
-        self.fragments.insert(fragment.target.clone(), fragment)
+    ///
+    /// Validates the target id and room first: an invalid fragment is never
+    /// stored, even through the raw insertion path.
+    pub fn insert(&mut self, fragment: LiveFragment) -> Result<Option<LiveFragment>, LiveError> {
+        validate_target(fragment.target())?;
+        if fragment.room().is_empty() {
+            return Err(LiveError::EmptyRoom);
+        }
+        Ok(self.fragments.insert(fragment.target.clone(), fragment))
     }
 
     /// Registers `fragment`, rejecting duplicate targets and invalid ids.
@@ -872,6 +879,24 @@ mod tests {
             }))
             .expect_err("invalid target");
         assert_eq!(invalid, LiveError::InvalidTarget("bad target".to_string()));
+
+        // The raw insertion path validates too: nothing invalid is ever stored.
+        assert_eq!(
+            registry
+                .insert(LiveFragment::new("bad target", "orders", || async {
+                    Html::empty()
+                }))
+                .expect_err("invalid target"),
+            LiveError::InvalidTarget("bad target".to_string())
+        );
+        assert_eq!(
+            registry
+                .insert(LiveFragment::new("live", "", || async { Html::empty() }))
+                .expect_err("empty room"),
+            LiveError::EmptyRoom
+        );
+        assert!(registry.get("bad target").is_none());
+        assert!(registry.get("live").is_none());
     }
 
     #[test]

@@ -36,6 +36,10 @@ static RENEW_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
         if current then
             local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
             if string.sub(current, 1, string.len(prefix)) == prefix then
+                local term = string.sub(current, string.len(prefix) + 1)
+                if tonumber(term) ~= tonumber(ARGV[3]) then
+                    return nil
+                end
                 local requested_ttl = tonumber(ARGV[2])
                 local remaining_ttl = redis.call('PTTL', KEYS[1])
                 local effective_ttl = requested_ttl
@@ -44,7 +48,6 @@ static RENEW_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
                 else
                     effective_ttl = remaining_ttl
                 end
-                local term = string.sub(current, string.len(prefix) + 1)
                 return {tonumber(term), effective_ttl}
             end
         end
@@ -60,8 +63,11 @@ static RESIGN_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
         if current then
             local prefix = tostring(string.len(ARGV[1])) .. ':' .. ARGV[1] .. ':'
             if string.sub(current, 1, string.len(prefix)) == prefix then
-                redis.call('DEL', KEYS[1])
-                return 1
+                local term = string.sub(current, string.len(prefix) + 1)
+                if tonumber(term) == tonumber(ARGV[2]) then
+                    redis.call('DEL', KEYS[1])
+                    return 1
+                end
             end
         end
         return 0
@@ -184,10 +190,12 @@ impl LeaderElector for RedisLeaderElector {
         &'a self,
         role: &'a str,
         candidate_id: &'a str,
+        term: u64,
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         let r = role.to_string();
         let c = candidate_id.to_string();
+        let term = i64::try_from(term).unwrap_or(i64::MAX);
         Box::pin(async move {
             // Why: Capture `pre_rtt` before pool checkout and script dispatch (`RC-01`) and return
             // both the election term and the effective retained TTL (`max(PTTL, requested_ttl)`)
@@ -208,6 +216,7 @@ impl LeaderElector for RedisLeaderElector {
                 .key(&leader_key)
                 .arg(&c)
                 .arg(ttl_ms)
+                .arg(term)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| CoordinationError::Backend(e.to_string()))?;
@@ -250,9 +259,15 @@ impl LeaderElector for RedisLeaderElector {
         })
     }
 
-    fn resign<'a>(&'a self, role: &'a str, candidate_id: &'a str) -> CoordinationFuture<'a, bool> {
+    fn resign<'a>(
+        &'a self,
+        role: &'a str,
+        candidate_id: &'a str,
+        term: u64,
+    ) -> CoordinationFuture<'a, bool> {
         let r = role.to_string();
         let c = candidate_id.to_string();
+        let term = i64::try_from(term).unwrap_or(i64::MAX);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -265,6 +280,7 @@ impl LeaderElector for RedisLeaderElector {
             let result: i64 = RESIGN_LEADER_SCRIPT
                 .key(&leader_key)
                 .arg(&c)
+                .arg(term)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| CoordinationError::Backend(e.to_string()))?;

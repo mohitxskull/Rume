@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Durable, replayable workflows for Rume."
 
 [dependencies]
@@ -11,6 +16,7 @@ rume-foundation.workspace = true
 rume-data.workspace = true
 rume-messaging.workspace = true
 rume-observability.workspace = true
+sea-query.workspace = true
 futures-util.workspace = true
 redis = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
@@ -19,10 +25,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+sqlx.workspace = true
 rume-data = { workspace = true, features = ["sqlite"] }
 
 [features]
@@ -31,3 +38,6 @@ redis = ["dep:redis", "rume-data/redis"]
 sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres"]
 mysql = ["rume-data/mysql"]
+
+[lints]
+workspace = true

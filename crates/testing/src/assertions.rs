@@ -6,12 +6,15 @@
 //!
 //! Assertions consume and return the response, so they chain:
 //!
-//! ```ignore
+//! ```no_run
+//! # use rume_testing::TestApp;
+//! # async fn example(app: TestApp) {
 //! app.get_res("/users/1")
 //!     .await
 //!     .assert_ok()
 //!     .assert_header_contains("content-type", "application/json")
 //!     .assert_json(serde_json::json!({ "data": { "name": "Taylor" } }));
+//! # }
 //! ```
 
 use axum::http::{StatusCode, header};
@@ -50,7 +53,7 @@ impl TestResponse {
             self.status().is_success(),
             "expected a 2xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -61,7 +64,7 @@ impl TestResponse {
             self.status().is_client_error(),
             "expected a 4xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -72,7 +75,7 @@ impl TestResponse {
             self.status().is_server_error(),
             "expected a 5xx status, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -83,7 +86,7 @@ impl TestResponse {
             self.status().is_redirection(),
             "expected a redirect, got {} with body: {}",
             self.status(),
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -176,9 +179,9 @@ impl TestResponse {
     /// Asserts the body contains `needle`.
     pub fn assert_see(self, needle: &str) -> Self {
         assert!(
-            self.text().contains(needle),
+            self.text_lossy().contains(needle),
             "expected body to contain {needle:?}, got: {}",
-            self.text()
+            self.text_lossy()
         );
         self
     }
@@ -186,17 +189,17 @@ impl TestResponse {
     /// Asserts the body does not contain `needle`.
     pub fn assert_dont_see(self, needle: &str) -> Self {
         assert!(
-            !self.text().contains(needle),
+            !self.text_lossy().contains(needle),
             "expected body not to contain {needle:?}, got: {}",
-            self.text()
+            self.text_lossy()
         );
         self
     }
 
     /// Asserts each string appears in order in the body.
     pub fn assert_see_in_order(self, needles: &[&str]) -> Self {
-        let body = self.text();
-        let mut rest = body;
+        let body = self.text_lossy();
+        let mut rest: &str = &body;
         for needle in needles {
             let Some(index) = rest.find(needle) else {
                 panic!("expected body to contain {needle:?} in order; body: {body}");
@@ -297,7 +300,9 @@ impl TestResponse {
                 "problem details '{field}' must be a non-empty string: {body}"
             );
         }
-        if let Some(request_id) = object.get("request_id") {
+        // Why: `request_id` is optional and omitted when absent (RFC 9457 §3.1);
+        // a literal `null` is not a valid identifier and must not pass.
+        if let Some(request_id) = object.get("request_id").filter(|value| !value.is_null()) {
             assert!(
                 request_id.as_str().is_some_and(|value| !value.is_empty()),
                 "problem details request_id must be a non-empty string when present: {body}"
@@ -340,6 +345,47 @@ impl TestResponse {
         self
     }
 
+    /// Asserts a validation error is reported for `field`.
+    pub fn assert_validation_error(self, field: &str) -> Self {
+        let body = self.json_body();
+        let details = validation_details(&body);
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.get("field").and_then(Value::as_str) == Some(field)),
+            "expected a validation error for field {field:?}, got: {body}"
+        );
+        self
+    }
+
+    /// Asserts a validation error for `field` whose message contains `needle`.
+    pub fn assert_validation_error_contains(self, field: &str, needle: &str) -> Self {
+        let body = self.json_body();
+        let details = validation_details(&body);
+        assert!(
+            details.iter().any(|detail| {
+                detail.get("field").and_then(Value::as_str) == Some(field)
+                    && detail
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains(needle))
+            }),
+            "expected a validation error for field {field:?} containing {needle:?}, got: {body}"
+        );
+        self
+    }
+
+    /// Asserts a GraphQL response has no `errors` (absent or an empty array).
+    pub fn assert_graphql_no_errors(self) -> Self {
+        let body = self.json_body();
+        let errors = body.get("errors");
+        assert!(
+            errors.is_none_or(|errors| errors.as_array().is_some_and(Vec::is_empty)),
+            "GraphQL response contains errors: {body}"
+        );
+        self
+    }
+
     /// Asserts the response does not leak internal diagnostics.
     pub fn assert_no_internal_leak(self) -> Self {
         const MARKERS: &[&str] = &[
@@ -348,17 +394,30 @@ impl TestResponse {
             "internalsource",
             "sqlx::error",
             "postgres://",
+            "postgresql://",
             "mysql://",
             "redis://",
+            "rediss://",
+            "amqp://",
+            "amqps://",
+            "nats://",
+            "sqlite://",
+            "thread '",
+            ".rs:",
+            "tokio::",
+            "hyper::",
+            "tonic::",
+            "password=",
+            "secret=",
             "-----begin",
         ];
 
-        let body = self.text().to_ascii_lowercase();
+        let body = self.text_lossy().to_ascii_lowercase();
         for marker in MARKERS {
             assert!(
                 !body.contains(marker),
                 "response leaks internal diagnostic marker {marker:?}: {}",
-                self.text()
+                self.text_lossy()
             );
         }
         self
@@ -368,10 +427,18 @@ impl TestResponse {
         serde_json::from_slice(self.bytes()).unwrap_or_else(|err| {
             panic!(
                 "response body is not valid JSON: {err}\nbody was: {}",
-                self.text()
+                self.text_lossy()
             )
         })
     }
+}
+
+/// Returns the `details` array of a problem-details body, panicking when absent.
+fn validation_details(body: &Value) -> &[Value] {
+    body.get("details")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| panic!("problem details missing a 'details' array: {body}"))
 }
 
 fn pretty(value: &Value) -> String {
@@ -444,6 +511,31 @@ mod tests {
         )
     }
 
+    async fn missing() -> rume_foundation::error::AppError {
+        rume_foundation::error::AppError::not_found("widget 7 does not exist")
+    }
+
+    async fn invalid() -> rume_foundation::error::AppError {
+        rume_foundation::error::AppError::Validation {
+            details: vec![rume_foundation::error::ValidationErrorDetail {
+                field: "email".into(),
+                message: "email is invalid".into(),
+            }],
+        }
+    }
+
+    fn error_app(with_observability: bool) -> TestApp {
+        let router = axum::Router::new()
+            .route("/missing", get(missing))
+            .route("/invalid", get(invalid));
+        let router = if with_observability {
+            router.layer(rume_observability::ObservabilityLayer::new())
+        } else {
+            router
+        };
+        TestApp::new(router)
+    }
+
     fn app() -> TestApp {
         TestApp::new(
             axum::Router::new()
@@ -476,6 +568,27 @@ mod tests {
             .assert_problem_status(422)
             .assert_problem_title("Validation failed")
             .assert_problem_code("validation_failed");
+    }
+
+    #[tokio::test]
+    async fn problem_details_pass_for_real_app_errors_with_and_without_observability() {
+        for with_observability in [false, true] {
+            error_app(with_observability)
+                .client()
+                .get("/missing")
+                .await
+                .assert_not_found()
+                .assert_problem_details();
+
+            error_app(with_observability)
+                .client()
+                .get("/invalid")
+                .await
+                .assert_unprocessable()
+                .assert_problem_details()
+                .assert_validation_error("email")
+                .assert_validation_error_contains("email", "invalid");
+        }
     }
 
     #[tokio::test]

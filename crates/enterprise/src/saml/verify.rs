@@ -47,6 +47,13 @@ pub enum SamlError {
     #[error("signature verification required: missing signature verifier")]
     MissingSignatureVerifier,
 
+    /// The distributed replay store could not be reached.
+    ///
+    /// Opaque on purpose: the underlying Redis error may contain host names or
+    /// credentials and is only ever logged.
+    #[error("SAML replay protection is unavailable")]
+    ReplayStoreUnavailable,
+
     /// Identity provider issuer mismatch.
     #[error("issuer mismatch: expected '{expected}', received '{received}'")]
     IssuerMismatch {
@@ -245,6 +252,30 @@ impl SamlReplayCache for InMemorySamlReplayCache {
         Ok(true)
     }
 }
+/// Whether a response must correlate with an SP-initiated AuthnRequest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamlFlowMode<'a> {
+    /// Solicited response: `InResponseTo` must match the request ID.
+    SpInitiated {
+        /// AuthnRequest ID the response must answer.
+        expected_in_response_to: &'a str,
+    },
+    /// Unsolicited IdP-initiated response: no correlation ID is expected.
+    IdpInitiatedUnsolicited,
+}
+
+impl<'a> SamlFlowMode<'a> {
+    /// The expected correlation ID, if this is a solicited flow.
+    pub fn expected_in_response_to(&self) -> Option<&'a str> {
+        match self {
+            Self::SpInitiated {
+                expected_in_response_to,
+            } => Some(expected_in_response_to),
+            Self::IdpInitiatedUnsolicited => None,
+        }
+    }
+}
+
 /// Configuration for full SAML 2.0 Web Browser SSO assertion validation.
 ///
 /// The four inputs that make validation meaningful are mandatory: expected
@@ -256,7 +287,7 @@ pub struct SamlValidationConfig<'a> {
     expected_issuer: &'a str,
     expected_recipient: &'a str,
     expected_destination: Option<&'a str>,
-    expected_in_response_to: Option<&'a str>,
+    flow_mode: SamlFlowMode<'a>,
     clock_skew_secs: u64,
     replay_cache: &'a dyn SamlReplayCache,
     require_bearer_confirmation: bool,
@@ -275,7 +306,7 @@ impl<'a> SamlValidationConfig<'a> {
             expected_issuer,
             expected_recipient,
             expected_destination: None,
-            expected_in_response_to: None,
+            flow_mode: SamlFlowMode::IdpInitiatedUnsolicited,
             clock_skew_secs: 0,
             replay_cache,
             require_bearer_confirmation: true,
@@ -288,9 +319,23 @@ impl<'a> SamlValidationConfig<'a> {
         self
     }
 
-    /// Sets the expected `InResponseTo` AuthnRequest correlation ID.
+    /// Marks the flow as SP-initiated and sets the expected `InResponseTo` ID.
     pub fn with_in_response_to(mut self, id: &'a str) -> Self {
-        self.expected_in_response_to = Some(id);
+        self.flow_mode = SamlFlowMode::SpInitiated {
+            expected_in_response_to: id,
+        };
+        self
+    }
+
+    /// Marks the flow as unsolicited (IdP-initiated).
+    pub fn with_idp_initiated_unsolicited(mut self) -> Self {
+        self.flow_mode = SamlFlowMode::IdpInitiatedUnsolicited;
+        self
+    }
+
+    /// Sets the response-correlation flow mode explicitly.
+    pub fn with_flow_mode(mut self, mode: SamlFlowMode<'a>) -> Self {
+        self.flow_mode = mode;
         self
     }
 
@@ -334,7 +379,7 @@ pub(crate) struct ValidationRequirements<'a> {
     pub(crate) expected_issuer: Option<&'a str>,
     pub(crate) expected_destination: Option<&'a str>,
     pub(crate) expected_recipient: Option<&'a str>,
-    pub(crate) expected_in_response_to: Option<&'a str>,
+    pub(crate) flow_mode: SamlFlowMode<'a>,
     pub(crate) clock_skew_secs: u64,
     pub(crate) replay_cache: Option<&'a dyn SamlReplayCache>,
     pub(crate) require_bearer_confirmation: bool,
@@ -347,20 +392,21 @@ impl<'a> ValidationRequirements<'a> {
             expected_issuer: Some(config.expected_issuer),
             expected_destination: config.expected_destination,
             expected_recipient: Some(config.expected_recipient),
-            expected_in_response_to: config.expected_in_response_to,
+            flow_mode: config.flow_mode,
             clock_skew_secs: config.clock_skew_secs,
             replay_cache: Some(config.replay_cache),
             require_bearer_confirmation: config.require_bearer_confirmation,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn partial() -> Self {
         Self {
             expected_audience: None,
             expected_issuer: None,
             expected_destination: None,
             expected_recipient: None,
-            expected_in_response_to: None,
+            flow_mode: SamlFlowMode::IdpInitiatedUnsolicited,
             clock_skew_secs: 0,
             replay_cache: None,
             require_bearer_confirmation: false,
@@ -388,7 +434,8 @@ impl SamlParser {
     /// This performs a partial assertion check (excluding Web Browser SSO bearer
     /// `<SubjectConfirmation>` enforcement). Use [`Self::validate_with_config`] for
     /// full Web Browser SSO profile validation.
-    pub fn validate(
+    #[cfg(test)]
+    pub(crate) fn validate(
         assertion: &SamlAssertion,
         current_epoch_sec: u64,
         expected_audience: Option<&str>,
@@ -405,7 +452,8 @@ impl SamlParser {
     /// This performs a partial assertion check (excluding Web Browser SSO bearer
     /// `<SubjectConfirmation>` enforcement). Use [`Self::validate_with_config`] for
     /// full Web Browser SSO profile validation.
-    pub fn validate_strict(
+    #[cfg(test)]
+    pub(crate) fn validate_strict(
         assertion: &SamlAssertion,
         current_epoch_sec: u64,
         expected_audience: Option<&str>,
@@ -552,7 +600,7 @@ impl SamlParser {
             }
         }
 
-        if let Some(expected) = config.expected_in_response_to {
+        if let Some(expected) = config.flow_mode.expected_in_response_to() {
             // Why: SAML Core requires a solicited `<Response>` envelope to carry the
             // matching `InResponseTo` attribute in addition to the signed bearer
             // `<SubjectConfirmationData/@InResponseTo>` check below.
@@ -622,7 +670,7 @@ impl SamlParser {
                         }
                     }
                 }
-                if let Some(expected) = config.expected_in_response_to {
+                if let Some(expected) = config.flow_mode.expected_in_response_to() {
                     match scd.in_response_to.as_deref() {
                         Some(r) if r == expected => {}
                         Some(r) => {
@@ -656,7 +704,7 @@ impl SamlParser {
                     received: "<none>".to_string(),
                 });
             }
-            if let Some(expected) = config.expected_in_response_to {
+            if let Some(expected) = config.flow_mode.expected_in_response_to() {
                 return Err(SamlError::InResponseToMismatch {
                     expected: expected.to_string(),
                     received: "<none>".to_string(),

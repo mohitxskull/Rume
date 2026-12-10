@@ -5,12 +5,93 @@ use std::fmt::{self, Display};
 use axum::extract::FromRequestParts;
 use axum::http::header::HeaderName;
 use axum::http::request::Parts;
+#[cfg(feature = "otel")]
 use opentelemetry::Context as OtelContext;
+#[cfg(feature = "otel")]
+use opentelemetry::propagation::text_map_propagator::FieldIter;
+#[cfg(feature = "otel")]
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
+#[cfg(feature = "otel")]
 use opentelemetry::trace::TraceContextExt;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "otel")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// Minimal W3C TraceContext propagator built on the OpenTelemetry API crate.
+///
+/// Equivalent to the SDK's `TraceContextPropagator`, kept local so the SDK
+/// dependency stays behind the `otel` feature.
+#[cfg(feature = "otel")]
+#[derive(Debug, Default, Clone, Copy)]
+struct W3cTraceContextPropagator;
+
+#[cfg(feature = "otel")]
+static W3C_TRACE_CONTEXT_FIELDS: std::sync::LazyLock<[String; 2]> =
+    std::sync::LazyLock::new(|| ["traceparent".to_owned(), "tracestate".to_owned()]);
+
+#[cfg(feature = "otel")]
+impl TextMapPropagator for W3cTraceContextPropagator {
+    fn inject_context(&self, cx: &OtelContext, injector: &mut dyn Injector) {
+        let span_context = cx.span().span_context().clone();
+        if !span_context.is_valid() {
+            return;
+        }
+        injector.set(
+            "traceparent",
+            format!(
+                "00-{}-{}-{:02x}",
+                span_context.trace_id(),
+                span_context.span_id(),
+                span_context.trace_flags() & opentelemetry::trace::TraceFlags::SAMPLED
+            ),
+        );
+        injector.set("tracestate", span_context.trace_state().header());
+    }
+
+    fn extract_with_context(&self, cx: &OtelContext, extractor: &dyn Extractor) -> OtelContext {
+        parse_span_context(extractor)
+            .map(|sc| cx.with_remote_span_context(sc))
+            .unwrap_or_else(|| cx.clone())
+    }
+
+    fn fields(&self) -> FieldIter<'_> {
+        FieldIter::new(&W3C_TRACE_CONTEXT_FIELDS[..])
+    }
+}
+
+/// Parses a W3C `traceparent`/`tracestate` pair, dropping unknown flags.
+#[cfg(feature = "otel")]
+fn parse_span_context(extractor: &dyn Extractor) -> Option<opentelemetry::trace::SpanContext> {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+    use std::str::FromStr as _;
+
+    let header_value = extractor.get("traceparent").unwrap_or("").trim();
+    let parts: Vec<&str> = header_value.split_terminator('-').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let version = u8::from_str_radix(parts[0], 16).ok()?;
+    // Version 0 is exactly 4 fields; 0xff is invalid per the W3C spec.
+    if version == 0xff || (version == 0 && parts.len() != 4) {
+        return None;
+    }
+    if parts[1..=3]
+        .iter()
+        .any(|part| part.chars().any(|c| c.is_ascii_uppercase()))
+    {
+        return None;
+    }
+    let trace_id = TraceId::from_hex(parts[1]).ok()?;
+    let span_id = SpanId::from_hex(parts[2]).ok()?;
+    let flags = u8::from_str_radix(parts[3], 16).ok()?;
+    let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
+    let trace_state = extractor
+        .get("tracestate")
+        .and_then(|value| TraceState::from_str(value).ok())
+        .unwrap_or_default();
+    let span_context = SpanContext::new(trace_id, span_id, trace_flags, true, trace_state);
+    span_context.is_valid().then_some(span_context)
+}
 
 /// Standard W3C TraceContext header name: `traceparent`.
 pub static TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
@@ -18,11 +99,13 @@ pub static TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// Standard W3C TraceContext header name: `tracestate`.
 pub static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
 
+#[cfg(feature = "otel")]
 struct TraceContextInjector {
     traceparent: Option<String>,
     tracestate: Option<String>,
 }
 
+#[cfg(feature = "otel")]
 impl TraceContextInjector {
     fn new() -> Self {
         Self {
@@ -32,6 +115,7 @@ impl TraceContextInjector {
     }
 }
 
+#[cfg(feature = "otel")]
 impl Injector for TraceContextInjector {
     fn set(&mut self, key: &str, value: String) {
         if key.eq_ignore_ascii_case("traceparent") {
@@ -62,6 +146,7 @@ pub struct TraceContext {
     pub tracestate: Option<String>,
 }
 
+#[cfg(feature = "otel")]
 impl Extractor for TraceContext {
     fn get(&self, key: &str) -> Option<&str> {
         if key.eq_ignore_ascii_case("traceparent") {
@@ -82,24 +167,49 @@ impl Extractor for TraceContext {
     }
 }
 
-impl TraceContext {
-    /// Returns the currently active trace context from the active `tracing::Span`
-    /// or `opentelemetry::Context`, if a valid span context is present.
-    pub fn current() -> Option<Self> {
-        let span_cx = tracing::Span::current().context();
-        if let Some(tc) = Self::from_otel_context(&span_cx) {
-            return Some(tc);
-        }
+#[cfg(not(feature = "otel"))]
+tokio::task_local! {
+    // Scoped by the observability layer so `TraceContext::current()` works without the OTel context.
+    static CURRENT_TRACE_CONTEXT: TraceContext;
+}
 
-        // Why: when no OpenTelemetry tracing layer is installed on the global
-        // subscriber (e.g. unit tests or minimal setups), `Span::context()`
-        // returns an empty context. Falling back to `opentelemetry::Context::current()`
-        // preserves W3C propagation attached via `FutureExt::with_context`.
-        let otel_cx = OtelContext::current();
-        Self::from_otel_context(&otel_cx)
+/// Scopes `fut` with `tc` so [`TraceContext::current`] observes it without an OTel context.
+#[cfg(not(feature = "otel"))]
+pub(crate) fn scope_current<F>(
+    tc: TraceContext,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    CURRENT_TRACE_CONTEXT.scope(tc, fut)
+}
+
+impl TraceContext {
+    /// Returns the currently active trace context, if one is in scope.
+    pub fn current() -> Option<Self> {
+        #[cfg(feature = "otel")]
+        {
+            let span_cx = tracing::Span::current().context();
+            if let Some(tc) = Self::from_otel_context(&span_cx) {
+                return Some(tc);
+            }
+
+            // Why: when no OpenTelemetry tracing layer is installed on the global
+            // subscriber (e.g. unit tests or minimal setups), `Span::context()`
+            // returns an empty context. Falling back to `opentelemetry::Context::current()`
+            // preserves W3C propagation attached via `FutureExt::with_context`.
+            let otel_cx = OtelContext::current();
+            Self::from_otel_context(&otel_cx)
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            CURRENT_TRACE_CONTEXT.try_with(Clone::clone).ok()
+        }
     }
 
     /// Converts this `TraceContext` into an [`opentelemetry::Context`] using W3C `TraceContextPropagator`.
+    #[cfg(feature = "otel")]
     pub fn to_otel_context(&self) -> OtelContext {
         // Why: `extract(self)` defaults to `&OtelContext::current()`, which would leak ambient
         // context entries (or fall back to the ambient span) when no global propagator is used.
@@ -108,17 +218,19 @@ impl TraceContext {
 
     /// Layers this `TraceContext`'s span context onto `base`, preserving other entries
     /// (such as propagated baggage) already carried in `base`.
+    #[cfg(feature = "otel")]
     pub fn apply_to_otel_context(&self, base: &OtelContext) -> OtelContext {
-        TraceContextPropagator::new().extract_with_context(base, self)
+        W3cTraceContextPropagator.extract_with_context(base, self)
     }
 
     /// Extracts a `TraceContext` from an [`opentelemetry::Context`] if it carries a valid span context.
+    #[cfg(feature = "otel")]
     pub fn from_otel_context(cx: &OtelContext) -> Option<Self> {
         if !cx.span().span_context().is_valid() {
             return None;
         }
         let mut injector = TraceContextInjector::new();
-        TraceContextPropagator::new().inject_context(cx, &mut injector);
+        W3cTraceContextPropagator.inject_context(cx, &mut injector);
         injector.traceparent.map(|traceparent| Self {
             traceparent,
             tracestate: injector.tracestate,
@@ -127,6 +239,7 @@ impl TraceContext {
 
     /// Attaches this `TraceContext` as the OpenTelemetry parent of `span` and returns the
     /// resulting [`opentelemetry::Context`].
+    #[cfg(feature = "otel")]
     pub fn attach_to_span(&self, span: &tracing::Span) -> OtelContext {
         let cx = self.to_otel_context();
         let _ = span.set_parent(cx.clone());
@@ -135,6 +248,7 @@ impl TraceContext {
 
     /// Attaches this `TraceContext` to `span` and wraps `fut` with the resulting
     /// OpenTelemetry [`opentelemetry::Context`] and `tracing::Instrument`.
+    #[cfg(feature = "otel")]
     pub fn scope_future<F>(
         &self,
         span: tracing::Span,
@@ -147,6 +261,24 @@ impl TraceContext {
         use tracing::Instrument as _;
         let cx = self.attach_to_span(&span);
         fut.with_context(cx).instrument(span)
+    }
+
+    /// Attaches this `TraceContext` to `span` and wraps `fut` with the scoped
+    /// context and `tracing::Instrument`.
+    ///
+    /// Without the `otel` feature the context is carried by a task-local instead
+    /// of an [`opentelemetry::Context`].
+    #[cfg(not(feature = "otel"))]
+    pub fn scope_future<F>(
+        &self,
+        span: tracing::Span,
+        fut: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<F>
+    where
+        F: std::future::Future,
+    {
+        use tracing::Instrument as _;
+        scope_current(self.clone(), fut.instrument(span))
     }
 
     /// Extracts the 32-character hex trace ID from the `traceparent`.
@@ -282,6 +414,7 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(feature = "otel")]
     #[test]
     fn observability_trace_context_validates_and_roundtrips_traceparent_and_tracestate() {
         assert!(!TraceContext::is_valid_traceparent(

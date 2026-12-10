@@ -2,6 +2,7 @@
 name = "workbench"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 publish = false
 license.workspace = true
 
@@ -10,10 +11,10 @@ rume = { path = "../../crates/core", features = ["postgres", "redis"] }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }
 sqlx = { workspace = true }
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
 redis = { workspace = true }
 deadpool-redis = { workspace = true }
 garde = { workspace = true, features = ["derive", "email", "url"] }

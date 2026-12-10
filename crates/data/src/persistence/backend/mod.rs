@@ -190,6 +190,13 @@ macro_rules! params {
     };
 }
 
+/// Isolation level requested for a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionIsolation {
+    /// `READ COMMITTED`: each statement sees only rows committed before it began.
+    ReadCommitted,
+}
+
 /// Generic interface implemented by database drivers and storage backends.
 pub trait DatabaseBackend: Debug + Send + Sync + 'static {
     /// Type of transaction produced by this backend.
@@ -253,6 +260,18 @@ pub trait DatabaseBackend: Debug + Send + Sync + 'static {
 
     /// Begins a new transaction.
     fn begin_transaction(&self) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>>;
+
+    /// Begins a transaction with an explicit isolation level where the dialect supports it.
+    ///
+    /// The default ignores `isolation` and delegates to [`Self::begin_transaction`]; MySQL
+    /// overrides it because its isolation level must be set before the transaction starts.
+    fn begin_transaction_with_isolation(
+        &self,
+        isolation: TransactionIsolation,
+    ) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
+        let _ = isolation;
+        self.begin_transaction()
+    }
 
     /// Begins a write-immediate transaction where the dialect distinguishes
     /// deferred vs immediate locks (e.g. `BEGIN IMMEDIATE` on SQLite).
@@ -471,6 +490,218 @@ pub trait DatabaseTransaction: Debug + Send + Sync {
         })
     }
 }
+
+/// Common execution surface implemented by both a backend and an open
+/// transaction.
+///
+/// Model queries and transaction-scoped queue/workflow operations accept
+/// `&impl QueryExecutor`, so the same code runs standalone or inside a caller's
+/// transaction without duplicating the SQL.
+pub trait QueryExecutor: Send + Sync {
+    /// Returns the SQL dialect of the underlying connection.
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect;
+
+    /// Executes a parameterized statement.
+    fn execute_params<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<u64, PersistenceError>>;
+
+    /// Executes a scalar query with bound parameters.
+    fn query_scalar_params<'a>(
+        &'a self,
+        query: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Option<String>, PersistenceError>>;
+
+    /// Fetches all rows matching the parameterized query.
+    fn fetch_all<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Vec<DbRow>, PersistenceError>>;
+
+    /// Fetches an optional single row matching the parameterized query.
+    fn fetch_optional<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Option<DbRow>, PersistenceError>>;
+
+    /// Fetches exactly one row, failing when none matches.
+    fn fetch_one<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<DbRow, PersistenceError>> {
+        Box::pin(async move {
+            self.fetch_optional(statement, params)
+                .await?
+                .ok_or_else(|| {
+                    PersistenceError::QueryFailed("query returned zero rows, expected one".into())
+                })
+        })
+    }
+
+    /// Returns the open transaction when this executor is one.
+    fn transaction(&self) -> Option<&dyn DatabaseTransaction> {
+        None
+    }
+
+    /// Starts a transaction when this executor is a backend.
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Box<dyn DatabaseTransaction + 'a>, PersistenceError>> {
+        Box::pin(async {
+            Err(PersistenceError::QueryFailed(
+                "executor is already a transaction".into(),
+            ))
+        })
+    }
+}
+
+impl<B: DatabaseBackend + ?Sized> QueryExecutor for &B {
+    fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+        (**self).dialect()
+    }
+    fn execute_params<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<u64, PersistenceError>> {
+        (**self).execute_params(statement, params)
+    }
+
+    fn query_scalar_params<'a>(
+        &'a self,
+        query: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Option<String>, PersistenceError>> {
+        (**self).query_scalar_params(query, params)
+    }
+
+    fn fetch_all<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Vec<DbRow>, PersistenceError>> {
+        (**self).fetch_all(statement, params)
+    }
+
+    fn fetch_optional<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [DbValue],
+    ) -> BoxFuture<'a, Result<Option<DbRow>, PersistenceError>> {
+        (**self).fetch_optional(statement, params)
+    }
+
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Box<dyn DatabaseTransaction + 'a>, PersistenceError>> {
+        Box::pin(async move {
+            let tx = (**self).begin_transaction().await?;
+            Ok(Box::new(tx) as Box<dyn DatabaseTransaction + 'a>)
+        })
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+macro_rules! impl_query_executor_for_transaction {
+    ($ty:ty) => {
+        impl QueryExecutor for &$ty {
+            fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+                DatabaseTransaction::dialect(*self)
+            }
+
+            fn execute_params<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<u64, PersistenceError>> {
+                DatabaseTransaction::execute_params(*self, statement, params)
+            }
+
+            fn query_scalar_params<'a>(
+                &'a self,
+                query: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Option<String>, PersistenceError>> {
+                DatabaseTransaction::query_scalar_params(*self, query, params)
+            }
+
+            fn fetch_all<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Vec<DbRow>, PersistenceError>> {
+                DatabaseTransaction::fetch_all(*self, statement, params)
+            }
+
+            fn fetch_optional<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Option<DbRow>, PersistenceError>> {
+                DatabaseTransaction::fetch_optional(*self, statement, params)
+            }
+
+            fn transaction(&self) -> Option<&dyn DatabaseTransaction> {
+                Some(*self)
+            }
+        }
+
+        impl QueryExecutor for &mut $ty {
+            fn dialect(&self) -> rume_foundation::sql::SqlDialect {
+                DatabaseTransaction::dialect(*self)
+            }
+
+            fn execute_params<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<u64, PersistenceError>> {
+                DatabaseTransaction::execute_params(*self, statement, params)
+            }
+
+            fn query_scalar_params<'a>(
+                &'a self,
+                query: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Option<String>, PersistenceError>> {
+                DatabaseTransaction::query_scalar_params(*self, query, params)
+            }
+
+            fn fetch_all<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Vec<DbRow>, PersistenceError>> {
+                DatabaseTransaction::fetch_all(*self, statement, params)
+            }
+
+            fn fetch_optional<'a>(
+                &'a self,
+                statement: &'a str,
+                params: &'a [DbValue],
+            ) -> BoxFuture<'a, Result<Option<DbRow>, PersistenceError>> {
+                DatabaseTransaction::fetch_optional(*self, statement, params)
+            }
+
+            fn transaction(&self) -> Option<&dyn DatabaseTransaction> {
+                Some(*self)
+            }
+        }
+    };
+}
+
+#[cfg(feature = "sqlite")]
+impl_query_executor_for_transaction!(crate::persistence::SqliteTransaction);
+#[cfg(feature = "postgres")]
+impl_query_executor_for_transaction!(crate::persistence::PostgresTransaction);
+#[cfg(feature = "mysql")]
+impl_query_executor_for_transaction!(crate::persistence::MysqlTransaction);
 
 /// Validates a tenant identifier for safe persistence and RLS context binding.
 pub fn validate_tenant_id(tenant_id: &str) -> Result<(), PersistenceError> {

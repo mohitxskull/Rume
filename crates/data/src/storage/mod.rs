@@ -5,10 +5,12 @@ use std::ops::Deref;
 use std::pin::Pin;
 
 pub mod local;
+pub mod memory;
 #[cfg(feature = "s3")]
 pub mod s3;
 
 pub use local::LocalFsObjectStore;
+pub use memory::InMemoryObjectStore;
 #[cfg(feature = "s3")]
 pub use s3::{S3Config, S3ObjectStore};
 
@@ -152,6 +154,9 @@ pub enum ObjectStoreError {
     /// An I/O error occurred.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The object exceeds the configured maximum read size.
+    #[error("object too large: {0}")]
+    TooLarge(String),
     /// The remote service returned an HTTP error.
     #[error("HTTP error: {0}")]
     Http(String),

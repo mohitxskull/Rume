@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod saml_parser_and_iso8601_proptests {
     use super::super::*;
-    use crate::saml::verify::ValidationRequirements;
+    use crate::saml::verify::{SamlFlowMode, ValidationRequirements};
     use proptest::prelude::*;
 
     proptest! {
@@ -360,6 +360,23 @@ mod saml_parser_and_iso8601_proptests {
         </samlp:Response>"#;
         let err = SamlParser::parse_unverified(xml).unwrap_err();
         assert!(matches!(err, SamlError::SignatureWrappingDetected(_)));
+
+        // SAML/XML-DSig implementations disagree on the ID attribute spelling;
+        // every accepted spelling must participate in the duplicate check.
+        for attr in ["ID", "Id", "id", "AssertionID"] {
+            let xml = xml.replace(
+                "<saml:Assertion ID=\"_dup\">",
+                &format!("<saml:Assertion {attr}=\"_dup\">"),
+            );
+            let err = match SamlParser::parse_unverified(&xml) {
+                Ok(_) => panic!("{attr} duplicate must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, SamlError::SignatureWrappingDetected(_)),
+                "{attr}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -392,7 +409,9 @@ mod saml_parser_and_iso8601_proptests {
             expected_issuer: Some("https://idp.example.com"),
             expected_destination: Some("https://sp.example.com/acs"),
             expected_recipient: Some("https://sp.example.com/acs"),
-            expected_in_response_to: Some("_req_42"),
+            flow_mode: SamlFlowMode::SpInitiated {
+                expected_in_response_to: "_req_42",
+            },
             clock_skew_secs: 30,
             replay_cache: Some(&replay_cache),
             ..ValidationRequirements::partial()
@@ -419,7 +438,9 @@ mod saml_parser_and_iso8601_proptests {
             &assertion,
             now,
             &ValidationRequirements {
-                expected_in_response_to: Some("_req_999"),
+                flow_mode: SamlFlowMode::SpInitiated {
+                    expected_in_response_to: "_req_999",
+                },
                 ..ValidationRequirements::partial()
             },
         )
@@ -479,7 +500,9 @@ mod saml_parser_and_iso8601_proptests {
             now,
             &ValidationRequirements {
                 expected_recipient: Some("https://sp.example/acs"),
-                expected_in_response_to: Some("_req_ok"),
+                flow_mode: SamlFlowMode::SpInitiated {
+                    expected_in_response_to: "_req_ok",
+                },
                 ..ValidationRequirements::partial()
             },
         )
@@ -539,7 +562,9 @@ mod saml_parser_and_iso8601_proptests {
             &assertion,
             now,
             &ValidationRequirements {
-                expected_in_response_to: Some("_req_forged"),
+                flow_mode: SamlFlowMode::SpInitiated {
+                    expected_in_response_to: "_req_forged",
+                },
                 ..ValidationRequirements::partial()
             },
         )
@@ -761,7 +786,9 @@ mod saml_parser_and_iso8601_proptests {
                 &a_missing_outer,
                 now,
                 &ValidationRequirements {
-                    expected_in_response_to: Some("_req_ok"),
+                    flow_mode: SamlFlowMode::SpInitiated {
+                        expected_in_response_to: "_req_ok"
+                    },
                     ..ValidationRequirements::partial()
                 }
             ),
@@ -1237,6 +1264,120 @@ mod xmldsig_and_async_replay_tests {
         )
     }
 
+    fn run_openssl(args: &[&std::ffi::OsStr]) {
+        let output = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl must run");
+        assert!(
+            output.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Returns `(ca_cert_pem, leaf_key_pem, leaf_cert_pem)` for a CA-signed IdP leaf.
+    fn generate_ca_signed_leaf_rsa_pem(expired: bool) -> (String, String, String) {
+        use std::ffi::OsStr;
+
+        let dir = TempKeyDir::new(if expired { "ca-expired" } else { "ca-valid" });
+        let ca_key = dir.path.join("ca.key");
+        let ca_cert = dir.path.join("ca.pem");
+        let leaf_key = dir.path.join("leaf.key");
+        let leaf_csr = dir.path.join("leaf.csr");
+        let leaf_cert = dir.path.join("leaf.pem");
+
+        run_openssl(&[
+            OsStr::new("req"),
+            OsStr::new("-x509"),
+            OsStr::new("-newkey"),
+            OsStr::new("rsa:2048"),
+            OsStr::new("-nodes"),
+            OsStr::new("-subj"),
+            OsStr::new("/CN=Test-Rume-CA"),
+            OsStr::new("-days"),
+            OsStr::new("30"),
+            OsStr::new("-keyout"),
+            ca_key.as_os_str(),
+            OsStr::new("-out"),
+            ca_cert.as_os_str(),
+        ]);
+        run_openssl(&[
+            OsStr::new("req"),
+            OsStr::new("-newkey"),
+            OsStr::new("rsa:2048"),
+            OsStr::new("-nodes"),
+            OsStr::new("-subj"),
+            OsStr::new("/CN=idp.example.test"),
+            OsStr::new("-keyout"),
+            leaf_key.as_os_str(),
+            OsStr::new("-out"),
+            leaf_csr.as_os_str(),
+        ]);
+
+        if expired {
+            // Why `openssl ca`: it accepts explicit start/end dates on every
+            // supported OpenSSL, unlike the newer `x509 -not_after`.
+            let index = dir.path.join("index.txt");
+            let serial = dir.path.join("serial");
+            let newcerts = dir.path.join("newcerts");
+            std::fs::create_dir_all(&newcerts).unwrap();
+            std::fs::write(&index, "").unwrap();
+            std::fs::write(&serial, "1000\n").unwrap();
+            let cnf = dir.path.join("ca.cnf");
+            std::fs::write(
+                &cnf,
+                format!(
+                    "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = {}\nnew_certs_dir = {}\ncertificate = {}\nprivate_key = {}\nserial = {}\ndefault_md = sha256\npolicy = policy_any\n[ policy_any ]\ncommonName = supplied\n",
+                    dir.path.display(),
+                    index.display(),
+                    newcerts.display(),
+                    ca_cert.display(),
+                    ca_key.display(),
+                    serial.display()
+                ),
+            )
+            .unwrap();
+            run_openssl(&[
+                OsStr::new("ca"),
+                OsStr::new("-batch"),
+                OsStr::new("-config"),
+                cnf.as_os_str(),
+                OsStr::new("-in"),
+                leaf_csr.as_os_str(),
+                OsStr::new("-out"),
+                leaf_cert.as_os_str(),
+                OsStr::new("-startdate"),
+                OsStr::new("20200101000000Z"),
+                OsStr::new("-enddate"),
+                OsStr::new("20200102000000Z"),
+            ]);
+        } else {
+            run_openssl(&[
+                OsStr::new("x509"),
+                OsStr::new("-req"),
+                OsStr::new("-in"),
+                leaf_csr.as_os_str(),
+                OsStr::new("-CA"),
+                ca_cert.as_os_str(),
+                OsStr::new("-CAkey"),
+                ca_key.as_os_str(),
+                OsStr::new("-CAcreateserial"),
+                OsStr::new("-days"),
+                OsStr::new("30"),
+                OsStr::new("-out"),
+                leaf_cert.as_os_str(),
+            ]);
+        }
+
+        (
+            std::fs::read_to_string(&ca_cert).unwrap(),
+            std::fs::read_to_string(&leaf_key).unwrap(),
+            std::fs::read_to_string(&leaf_cert).unwrap(),
+        )
+    }
+
     fn pem_cert_body(cert_pem: &str) -> String {
         cert_pem
             .lines()
@@ -1281,6 +1422,7 @@ mod xmldsig_and_async_replay_tests {
         let template = format!(
             r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_1" Version="2.0" IssueInstant="1970-01-01T00:05:00Z" Destination="https://sp.example/acs" InResponseTo="_req_1">
   <saml:Issuer>https://idp.example</saml:Issuer>
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
   <saml:Assertion ID="{assertion_id}" Version="2.0" IssueInstant="1970-01-01T00:05:00Z">
     <saml:Issuer>https://idp.example</saml:Issuer>
     <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
@@ -1330,6 +1472,113 @@ mod xmldsig_and_async_replay_tests {
         km.add_key(key);
         let ctx = bergshamra::DsigContext::new_permissive(km);
         bergshamra::sign(&ctx, &template).expect("bergshamra sign template")
+    }
+
+    #[test]
+    fn rejects_relative_file_reference_uri_before_verification() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_rel_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+
+        for target in ["Cargo.toml", "definitely-not-a-real-file.txt"] {
+            let tampered = signed_xml
+                .replace("URI=\"#_a_rel_1\"", &format!("URI=\"{target}\""))
+                .replace("ID=\"_a_rel_1\"", &format!("ID=\"{target}\""));
+
+            let parse_err = SamlParser::parse_signed(&tampered, &verifier)
+                .expect_err("relative Reference URI must be rejected before verification");
+            let direct_err = verifier
+                .verify_assertion_signature(&tampered, target, &tampered)
+                .expect_err("direct verifier must reject relative Reference URI");
+
+            for err in [parse_err, direct_err] {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("same-document") || msg.contains("NCName"),
+                    "unexpected error for {target}: {msg}"
+                );
+                assert!(!msg.contains("No such file"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_xslt_transform_before_verification() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_xslt_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        let tampered = signed_xml.replace(
+            "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+            "http://www.w3.org/TR/1999/REC-xslt-19991116",
+        );
+
+        let err = verifier
+            .verify_assertion_signature(&tampered, "_a_xslt_1", &tampered)
+            .expect_err("XSLT transform must be rejected");
+        assert!(err.to_string().contains("Transform"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_signature_elements() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_many_sigs",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        let extra = "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"/>".repeat(4);
+        let tampered =
+            signed_xml.replacen("</saml:Assertion>", &format!("{extra}</saml:Assertion>"), 1);
+
+        let err = verifier
+            .verify_assertion_signature(&tampered, "_a_many_sigs", &tampered)
+            .expect_err("more than MAX_SIGNATURES must be rejected");
+        assert!(err.to_string().contains("too many <ds:Signature>"), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_ncname_assertion_id() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed_xml = build_signed_saml_response(
+            "_a_ncname_1",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+
+        for invalid in ["../etc/passwd", "a/b"] {
+            let tampered = signed_xml
+                .replace("URI=\"#_a_ncname_1\"", &format!("URI=\"#{invalid}\""))
+                .replace("ID=\"_a_ncname_1\"", &format!("ID=\"{invalid}\""));
+            let err = verifier
+                .verify_assertion_signature(&tampered, invalid, &tampered)
+                .expect_err("non-NCName Assertion ID must be rejected");
+            assert!(
+                err.to_string().contains("NCName") || err.to_string().contains("same-document"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -1496,9 +1745,10 @@ mod xmldsig_and_async_replay_tests {
         );
 
         // Also reject duplicate ID attributes across the document.
-        let dup_id_xml = decoy_signed_resp.replace(
-            "<saml:Issuer>https://idp.example</saml:Issuer>\n  <saml:Assertion",
-            "<saml:Issuer ID=\"_decoy_signed\">https://idp.example</saml:Issuer>\n  <saml:Assertion",
+        let dup_id_xml = decoy_signed_resp.replacen(
+            "<saml:Issuer>https://idp.example</saml:Issuer>",
+            "<saml:Issuer ID=\"_decoy_signed\">https://idp.example</saml:Issuer>",
+            1,
         );
         let dup_err = SamlParser::parse_signed(&dup_id_xml, &verifier)
             .expect_err("duplicate ID attribute must be rejected");
@@ -1506,6 +1756,167 @@ mod xmldsig_and_async_replay_tests {
             matches!(dup_err, SamlError::SignatureWrappingDetected(_)),
             "expected SignatureWrappingDetected for duplicate ID, got {dup_err:?}"
         );
+    }
+
+    #[test]
+    fn xmldsig_verifier_rejects_xsw1_through_xsw8() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed = build_signed_saml_response(
+            "_legit_signed",
+            "legit@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let start = signed.find("<saml:Assertion ").expect("assertion start");
+        let end =
+            signed.rfind("</saml:Assertion>").expect("assertion end") + "</saml:Assertion>".len();
+        let signed_assertion = &signed[start..end];
+
+        let evil = r#"<saml:Assertion ID="_evil_unsigned" Version="2.0" IssueInstant="1970-01-01T00:05:00Z"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>admin@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="1970-01-01T00:16:40Z"/></saml:Assertion>"#;
+        let wrap = |body: &str| {
+            format!(
+                r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_resp_xsw" Version="2.0" IssueInstant="1970-01-01T00:05:00Z"><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>{body}</samlp:Response>"#
+            )
+        };
+
+        let variants = [
+            (
+                "XSW1 signed-after-evil",
+                wrap(&format!("{evil}{signed_assertion}")),
+            ),
+            (
+                "XSW2 signed-before-evil",
+                wrap(&format!("{signed_assertion}{evil}")),
+            ),
+            (
+                "XSW3 evil-wraps-signed",
+                wrap(&format!(
+                    r#"<saml:Assertion ID="_evil_parent">{signed_assertion}</saml:Assertion>"#
+                )),
+            ),
+            (
+                "XSW4 signed-in-extensions",
+                wrap(&format!(
+                    r#"<samlp:Extensions>{signed_assertion}</samlp:Extensions>{evil}"#
+                )),
+            ),
+            (
+                "XSW5 evil-then-signed-in-advice",
+                wrap(&format!(
+                    r#"{evil}<saml:Advice>{signed_assertion}</saml:Advice>"#
+                )),
+            ),
+            (
+                "XSW6 signed-in-evil-subject",
+                wrap(&format!(
+                    r#"<saml:Assertion ID="_evil_subject"><saml:Subject><saml:NameID>admin@example.com</saml:NameID></saml:Subject>{signed_assertion}</saml:Assertion>"#
+                )),
+            ),
+            (
+                "XSW7 signed-in-ds-object",
+                wrap(&format!(
+                    r#"<saml:Assertion ID="_evil_object"><ds:Object>{signed_assertion}</ds:Object></saml:Assertion>"#
+                )),
+            ),
+            (
+                "XSW8 duplicate-signed-id",
+                wrap(&signed_assertion.replacen("ID=\"_legit_signed\"", "ID=\"_resp_xsw\"", 1)),
+            ),
+        ];
+
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        for (label, xml) in variants {
+            let err = SamlParser::parse_signed(&xml, &verifier)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(err, SamlError::SignatureWrappingDetected(_)),
+                "{label}: expected SignatureWrappingDetected, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xmldsig_verifier_rejects_non_success_response_status() {
+        let (key_pem, cert_pem) = generate_self_signed_rsa_pem();
+        let signed = build_signed_saml_response(
+            "_a_status",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &key_pem,
+            Some(&cert_pem),
+        );
+        let failed = signed.replace(
+            "urn:oasis:names:tc:SAML:2.0:status:Success",
+            "urn:oasis:names:tc:SAML:2.0:status:Requester",
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_cert(&cert_pem).expect("load trusted RSA cert");
+        let err = SamlParser::parse_signed(&failed, &verifier)
+            .expect_err("non-Success StatusCode must be rejected");
+        assert!(
+            matches!(err, SamlError::Malformed(ref m) if m.contains("StatusCode")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn xmldsig_verifier_accepts_ca_signed_leaf_and_rejects_expired_leaf() {
+        let (ca_pem, leaf_key_pem, leaf_cert_pem) = generate_ca_signed_leaf_rsa_pem(false);
+        let chain = format!("{}\n{}", leaf_cert_pem.trim_end(), ca_pem);
+        let signed = build_signed_saml_response(
+            "_a_ca",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &leaf_key_pem,
+            Some(&leaf_cert_pem),
+        );
+        let verifier = XmlDsigSamlVerifier::from_pem_certs(&[&chain])
+            .expect("load CA and leaf certificate chain");
+        let assertion = SamlParser::parse_signed(&signed, &verifier)
+            .expect("a CA-signed IdP leaf must verify through its root");
+        assert_eq!(assertion.id, "_a_ca");
+
+        let (ca_pem, leaf_key_pem, leaf_cert_pem) = generate_ca_signed_leaf_rsa_pem(true);
+        let chain = format!("{}\n{}", leaf_cert_pem.trim_end(), ca_pem);
+        let signed = build_signed_saml_response(
+            "_a_ca_expired",
+            "alice@example.com",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            &leaf_key_pem,
+            Some(&leaf_cert_pem),
+        );
+        let verifier =
+            XmlDsigSamlVerifier::from_pem_certs(&[&chain]).expect("load expired CA chain");
+        let err = SamlParser::parse_signed(&signed, &verifier)
+            .expect_err("an expired leaf certificate must be rejected");
+        assert!(matches!(err, SamlError::InvalidSignature(_)), "{err:?}");
+    }
+
+    #[test]
+    fn saml_parser_rejects_oversized_deeply_nested_and_attribute_heavy_xml() {
+        let oversized = format!("<root>{}</root>", "a".repeat(MAX_SAML_XML_BYTES));
+        assert!(matches!(
+            SamlParser::parse_unverified(&oversized),
+            Err(SamlError::Malformed(_))
+        ));
+
+        let deep = format!("{}{}", "<a>".repeat(65), "</a>".repeat(65));
+        assert!(matches!(
+            SamlParser::parse_unverified(&deep),
+            Err(SamlError::Malformed(_))
+        ));
+
+        let attrs = (0..65)
+            .map(|i| format!("a{i}=\"v\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let heavy = format!("<a {attrs}/>");
+        assert!(matches!(
+            SamlParser::parse_unverified(&heavy),
+            Err(SamlError::Malformed(_))
+        ));
     }
 
     #[tokio::test]
@@ -1620,12 +2031,13 @@ mod xmldsig_and_async_replay_tests {
             }
         ));
 
-        // Unreachable Redis must fail closed with Malformed, never silently returning Ok(true).
+        // Unreachable Redis must fail closed with an opaque store-unavailable error,
+        // never silently returning Ok(true) or leaking the raw Redis error.
         let infra_err = custom_cache
             .record_if_absent_async("_a1", 2000, 1000)
             .await
             .expect_err("unreachable Redis must fail closed");
-        assert!(matches!(infra_err, SamlError::Malformed(_)));
+        assert!(matches!(infra_err, SamlError::ReplayStoreUnavailable));
     }
 }
 

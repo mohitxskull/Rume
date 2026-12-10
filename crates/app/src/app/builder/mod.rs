@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 use crate::app::builder::middleware::{AppliedStep, validate_middleware_config};
-use crate::app::builder::router::{collect_and_validate_routes, merge_module_router};
+use crate::app::builder::router::{
+    ModuleRouteOwners, collect_and_validate_routes, merge_module_router,
+};
 use crate::app::context::AppContext;
 use crate::app::paths::ProjectPaths;
 use crate::app::state::{ApplicationMode, AvailabilityState, LifecycleState};
@@ -65,6 +67,8 @@ pub enum BuildError {
     Service(ServiceError),
     /// Package registration, config-default, or boot error.
     Package(PackageError),
+    /// Invalid process-level configuration (environment or argv).
+    Config(String),
     /// Internal route registry lock was poisoned.
     RouteRegistryPoisoned,
 }
@@ -84,6 +88,7 @@ impl std::fmt::Display for BuildError {
             Self::Dev(msg) => write!(f, "dev instrumentation error: {msg}"),
             Self::Service(err) => write!(f, "{err}"),
             Self::Package(err) => write!(f, "{err}"),
+            Self::Config(msg) => write!(f, "configuration error: {msg}"),
             Self::RouteRegistryPoisoned => write!(f, "route registry lock poisoned"),
         }
     }
@@ -210,11 +215,14 @@ where
 
 /// Process-level configuration read from environment variables and argv.
 ///
-/// Parsed once at the run boundary so [`RumeBuilder::new`] never reads ambient
+/// Parsed once at the run boundary so `RumeBuilder::new` never reads ambient
 /// process state. Explicit builder setters always win over these values.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOverrides {
     role: Option<rume_foundation::runtime::RuntimeRole>,
+    /// Raw invalid role value, kept so the run boundary fails closed instead
+    /// of silently falling back to `RuntimeRole::All`.
+    role_error: Option<String>,
     mode: Option<ApplicationMode>,
     task_name: Option<String>,
     task_list: bool,
@@ -247,10 +255,14 @@ impl ProcessOverrides {
     ) -> Self {
         let has_arg = |name: &str| args.iter().any(|arg| arg == name);
 
-        let inspect = env("RUME_INSPECT");
+        let inspect = env("RUME_INSPECT").filter(|value| !value.is_empty());
         let mode = if inspect.as_deref() == Some("openapi") || has_arg("--rume-inspect-openapi") {
             Some(ApplicationMode::OpenApi)
-        } else if inspect.is_some() || has_arg("--inspect") || has_arg("--rume-inspect-routes") {
+        } else if inspect.is_some()
+            || has_arg("--inspect")
+            || has_arg("--rume-inspect-routes")
+            || has_arg("--rume-inspect-bundle")
+        {
             Some(ApplicationMode::Inspect)
         } else if env("RUME_TASK").is_some_and(|value| !value.is_empty())
             || env("RUME_TASK_LIST").is_some_and(|value| !value.is_empty())
@@ -265,14 +277,26 @@ impl ProcessOverrides {
             None
         };
 
-        let role = env("RUME_ROLE")
-            .and_then(|value| rume_foundation::runtime::RuntimeRole::parse(&value))
-            .or_else(|| {
-                args.iter().find_map(|arg| {
-                    arg.strip_prefix("--rume-role=")
-                        .and_then(rume_foundation::runtime::RuntimeRole::parse)
-                })
-            });
+        let role_value = args
+            .iter()
+            .enumerate()
+            .find_map(|(index, arg)| {
+                arg.strip_prefix("--rume-role=")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (arg == "--rume-role")
+                            .then(|| args.get(index + 1).cloned())
+                            .flatten()
+                    })
+            })
+            .or_else(|| env("RUME_ROLE"));
+        let (role, role_error) = match role_value {
+            Some(value) => match rume_foundation::runtime::RuntimeRole::parse(&value) {
+                Some(role) => (Some(role), None),
+                None => (None, Some(value)),
+            },
+            None => (None, None),
+        };
 
         let task_name = args
             .iter()
@@ -301,6 +325,7 @@ impl ProcessOverrides {
 
         Self {
             role,
+            role_error,
             mode,
             task_name,
             task_list,
@@ -310,8 +335,10 @@ impl ProcessOverrides {
         }
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.role.is_none()
+            && self.role_error.is_none()
             && self.mode.is_none()
             && self.task_name.is_none()
             && !self.task_list
@@ -461,6 +488,7 @@ where
                 + 'static,
         >,
     >,
+    #[cfg(feature = "http-cache")]
     http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
 }
 
@@ -491,6 +519,7 @@ struct SurfaceConfig {
     ops: Option<crate::app::ops::OpsConfig>,
     dev: Option<crate::app::dev::DevConfig>,
     dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
+    #[cfg(feature = "realtime")]
     realtime: Option<rume_realtime::realtime::RealtimeHub>,
     openapi_info: Option<rume_http::openapi::OpenApiInfo>,
 }
@@ -513,7 +542,7 @@ where
     tasks: crate::app::task::TaskRegistry<E, C, S>,
     task_name: Option<String>,
     task_error: Option<crate::app::task::TaskError>,
-    process: ProcessOverrides,
+    process: Option<ProcessOverrides>,
     environment: Option<rume_foundation::state::Environment>,
 }
 
@@ -536,6 +565,7 @@ where
     package_state: PackageState<E, C, S>,
     surface: SurfaceConfig,
     runtime: RuntimeConfig<E, C, S>,
+    manifest_extras: inspect::ManifestExtras,
 }
 
 impl<E, C, S> RumeBuilder<E, C, S>
@@ -568,6 +598,7 @@ where
                 applied_middleware: BTreeSet::new(),
                 applied_groups: BTreeSet::new(),
                 layers: Vec::new(),
+                #[cfg(feature = "http-cache")]
                 http_cache: None,
             },
             package_state: PackageState {
@@ -587,6 +618,7 @@ where
                 // `ProcessOverrides`, never in `new()`.
                 dev: None,
                 dev_probes: Vec::new(),
+                #[cfg(feature = "realtime")]
                 realtime: None,
                 openapi_info: None,
             },
@@ -602,9 +634,10 @@ where
                 tasks: crate::app::task::TaskRegistry::new(),
                 task_name: None,
                 task_error: None,
-                process: ProcessOverrides::default(),
+                process: None,
                 environment: None,
             },
+            manifest_extras: inspect::ManifestExtras::default(),
         }
     }
 
@@ -665,10 +698,13 @@ where
 
     /// Builds and binds a service from a typed [`crate::service::ServiceConfig`].
     ///
+    /// Requires the `http-client` feature.
+    ///
     /// The caller's [`crate::service::ServiceFactory`] chooses the concrete
     /// implementation for the configured transport (`inproc`, `http`, or
     /// `grpc`). Parsing errors are the caller's; binding errors are deferred to
     /// preflight like [`Self::bind_service`].
+    #[cfg(feature = "http-client")]
     pub fn bind_service_from_config<A, F>(
         mut self,
         config: crate::service::ServiceConfig,
@@ -863,21 +899,33 @@ where
     /// environment (the run boundary otherwise calls
     /// [`ProcessOverrides::from_env_and_args`] automatically).
     pub fn process_overrides(mut self, overrides: ProcessOverrides) -> Self {
-        self.runtime.process = overrides;
+        self.runtime.process = Some(overrides);
         self
     }
 
     /// Reads process env/argv once at the run boundary.
-    fn apply_process_overrides(&mut self) {
-        if self.runtime.process.is_empty() {
-            self.runtime.process = ProcessOverrides::from_env_and_args();
+    ///
+    /// Fails closed when a role value is present but unknown instead of
+    /// silently running every role.
+    fn apply_process_overrides(&mut self) -> Result<(), BuildError> {
+        // Why: an explicitly supplied `ProcessOverrides` (even the default) is
+        // hermetic; ambient env/argv is read only when the caller supplied none.
+        if self.runtime.process.is_none() {
+            self.runtime.process = Some(ProcessOverrides::from_env_and_args());
+        }
+        let process = self.runtime.process.as_ref().expect("process set above");
+        if let Some(value) = process.role_error.clone() {
+            return Err(BuildError::Config(format!(
+                "unknown runtime role '{value}' (expected all, server, worker, scheduler or relay)"
+            )));
         }
         if self.surface.dev.is_none() {
-            self.surface.dev = self.runtime.process.dev.clone();
+            self.surface.dev = process.dev.clone();
         }
         if self.runtime.environment.is_none() {
-            self.runtime.environment = self.runtime.process.environment.clone();
+            self.runtime.environment = process.environment.clone();
         }
+        Ok(())
     }
 
     /// Sets the environment used to render error responses.
@@ -893,13 +941,17 @@ where
     pub fn effective_role(&self) -> rume_foundation::runtime::RuntimeRole {
         self.runtime
             .role
-            .or(self.runtime.process.role)
+            .or(self
+                .runtime
+                .process
+                .as_ref()
+                .and_then(|process| process.role))
             .unwrap_or(rume_foundation::runtime::RuntimeRole::All)
     }
 
     /// Decomposes the builder into the parts a test application needs.
     pub fn into_test_parts(mut self) -> Result<TestAppParts<E, C, S>, BuildError> {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         let modules = self.modules.clone();
         let resolved_modules = self.prepare_application(false)?;
         let on_shutdown = std::mem::take(&mut self.runtime.on_shutdown);
@@ -929,13 +981,15 @@ where
     /// tooling and golden tests.
     pub fn build_manifest(self) -> Result<rume_manifest::Manifest, BuildError> {
         let paths = self.ctx.paths.clone();
-        let modules = inspect::module_entries(&self.modules);
+        let all_modules = self.modules.clone();
         let packages = self.package_state.packages.clone();
         let tasks = inspect::task_entries(&self.runtime.tasks.list());
+        let extras = self.manifest_extras.clone();
 
-        let registry = self
+        let (registry, owners) = self
             .inspect_routes_preflight()
             .map_err(|err| BuildError::Manifest(err.to_string()))?;
+        let modules = inspect::module_entries(&all_modules, &owners);
 
         inspect::assemble(
             &paths,
@@ -943,9 +997,35 @@ where
             &packages,
             &tasks,
             registry.routes(),
+            &owners,
+            &extras,
             &|key| std::env::var(key).ok(),
         )
         .map_err(|err| BuildError::Manifest(err.to_string()))
+    }
+
+    /// Contributes a background job to the manifest.
+    pub fn manifest_job(mut self, job: rume_manifest::JobEntry) -> Self {
+        self.manifest_extras.jobs.push(job);
+        self
+    }
+
+    /// Contributes a domain event type to the manifest.
+    pub fn manifest_event(mut self, event: rume_manifest::EventEntry) -> Self {
+        self.manifest_extras.events.push(event);
+        self
+    }
+
+    /// Contributes a durable workflow to the manifest.
+    pub fn manifest_workflow(mut self, workflow: rume_manifest::WorkflowEntry) -> Self {
+        self.manifest_extras.workflows.push(workflow);
+        self
+    }
+
+    /// Contributes a realtime channel to the manifest.
+    pub fn manifest_channel(mut self, channel: rume_manifest::ChannelEntry) -> Self {
+        self.manifest_extras.channels.push(channel);
+        self
     }
 
     /// Replaces the router under test together with its route registry.
@@ -1095,6 +1175,7 @@ where
     }
 
     /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
+    #[cfg(feature = "realtime")]
     pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
         self.surface.realtime = Some(hub);
         self
@@ -1153,6 +1234,7 @@ where
 
     /// Apply an [`rume_http::http_cache::HttpCacheLayer`] strictly inside all user
     /// `.layer()` and `.middleware()` layers so tenant/auth extractors always run first.
+    #[cfg(feature = "http-cache")]
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
         self.middleware_pipeline.http_cache = Some(layer);
         self
@@ -1201,7 +1283,11 @@ where
     }
 
     fn effective_mode(&self) -> ApplicationMode {
-        self.runtime.process.mode.unwrap_or(self.runtime.mode)
+        self.runtime
+            .process
+            .as_ref()
+            .and_then(|process| process.mode)
+            .unwrap_or(self.runtime.mode)
     }
 
     /// One preflight pipeline shared by every entry point.
@@ -1260,7 +1346,9 @@ where
         Ok(resolved)
     }
 
-    fn inspect_routes_preflight(mut self) -> Result<RouteRegistry, std::io::Error> {
+    fn inspect_routes_preflight(
+        mut self,
+    ) -> Result<(RouteRegistry, ModuleRouteOwners), std::io::Error> {
         // Why: `Inspect` and `OpenApi` modes run `ModuleRegistry` DAG validation,
         // middleware validation, CORS config validation, `collect_and_validate_routes`,
         // and the actual Axum router merge so module cycles, misconfigured
@@ -1287,7 +1375,7 @@ where
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
-        let (module_axum, module_routes) =
+        let (module_axum, module_routes, owners) =
             collect_and_validate_routes(&resolved.startup, &app_routes)?;
         let _merged = merge_module_router(self.router, module_axum)?;
 
@@ -1304,19 +1392,26 @@ where
         self.ctx.lifecycle.set(LifecycleState::Booted);
         self.ctx.availability.set(AvailabilityState::Live);
 
-        Ok(final_registry)
+        Ok((final_registry, owners))
     }
 
     pub(crate) fn run_inspect_mode(self) -> Result<(), std::io::Error> {
-        let target = self.runtime.process.inspect_target;
+        let target = self
+            .runtime
+            .process
+            .as_ref()
+            .and_then(|process| process.inspect_target);
         // Why: capture metadata before `inspect_routes_preflight` consumes the
         // builder to resolve modules and build the final route registry.
         let paths = self.ctx.paths.clone();
-        let modules = inspect::module_entries(&self.modules);
+        let all_modules = self.modules.clone();
         let packages = self.package_state.packages.clone();
         let tasks = inspect::task_entries(&self.runtime.tasks.list());
+        let extras = self.manifest_extras.clone();
+        let openapi_info = self.surface.openapi_info.clone();
 
-        let registry = self.inspect_routes_preflight()?;
+        let (registry, owners) = self.inspect_routes_preflight()?;
+        let modules = inspect::module_entries(&all_modules, &owners);
 
         match target {
             Some(inspect::InspectTarget::Routes) => {
@@ -1324,13 +1419,17 @@ where
                     serde_json::to_string(registry.routes()).unwrap_or_else(|_| "[]".to_string());
                 println!("__RUME_ROUTES_JSON_START__\n{json}\n__RUME_ROUTES_JSON_END__");
             }
-            Some(inspect::InspectTarget::Manifest) | None => {
+            Some(inspect::InspectTarget::Manifest)
+            | Some(inspect::InspectTarget::Bundle)
+            | None => {
                 let manifest = inspect::assemble(
                     &paths,
                     &modules,
                     &packages,
                     &tasks,
                     registry.routes(),
+                    &owners,
+                    &extras,
                     &|key| std::env::var(key).ok(),
                 )
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -1342,6 +1441,15 @@ where
                     inspect::MANIFEST_START_TAG,
                     inspect::MANIFEST_END_TAG
                 );
+
+                if target == Some(inspect::InspectTarget::Bundle) {
+                    let info = openapi_info.unwrap_or_else(|| {
+                        rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0")
+                    });
+                    let spec = registry.to_openapi(info);
+                    let json = spec.to_json_string().map_err(std::io::Error::other)?;
+                    println!("__RUME_OPENAPI_JSON_START__\n{json}\n__RUME_OPENAPI_JSON_END__");
+                }
             }
         }
 
@@ -1354,7 +1462,7 @@ where
             .openapi_info
             .take()
             .unwrap_or_else(|| rume_http::openapi::OpenApiInfo::new("Rume API", "0.1.0"));
-        let registry = self.inspect_routes_preflight()?;
+        let (registry, _owners) = self.inspect_routes_preflight()?;
         let spec = registry.to_openapi(info);
         let json = spec.to_json_string().map_err(std::io::Error::other)?;
         println!("__RUME_OPENAPI_JSON_START__\n{json}\n__RUME_OPENAPI_JSON_END__");
@@ -1364,8 +1472,8 @@ where
     fn resolve_cli_task_name(&self) -> Option<String> {
         self.runtime
             .process
-            .task_name
-            .clone()
+            .as_ref()
+            .and_then(|process| process.task_name.clone())
             .or_else(|| self.runtime.task_name.clone())
     }
 
@@ -1377,7 +1485,11 @@ where
             ));
         }
 
-        let list_mode = self.runtime.process.task_list;
+        let list_mode = self
+            .runtime
+            .process
+            .as_ref()
+            .is_some_and(|process| process.task_list);
         let selected_task = self.resolve_cli_task_name();
 
         let resolved = self.prepare_application(false)?;
@@ -1387,6 +1499,35 @@ where
         let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
         let observability_guard = self.runtime.observability_guard.take();
+
+        // Why: list mode and unknown tasks must be resolved before any module
+        // `on_start` runs, so a typo never boots the application.
+        if list_mode {
+            let list = tasks.list();
+            let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+            println!("__RUME_TASKS_JSON_START__\n{json}\n__RUME_TASKS_JSON_END__");
+            shutdown_observability_guard(observability_guard).await;
+            return Ok(());
+        }
+        let selected = match selected_task {
+            None => {
+                shutdown_observability_guard(observability_guard).await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "no task name specified (use --rume-task <name> or RUME_TASK=<name>)",
+                ));
+            }
+            Some(name) => match tasks.take(&name) {
+                None => {
+                    shutdown_observability_guard(observability_guard).await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("unknown task '{name}'"),
+                    ));
+                }
+                Some(handler) => (name, handler),
+            },
+        };
 
         let (_router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1400,28 +1541,10 @@ where
         )
         .await?;
 
-        let result = if list_mode {
-            let list = tasks.list();
-            let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
-            println!("__RUME_TASKS_JSON_START__\n{json}\n__RUME_TASKS_JSON_END__");
-            Ok(())
-        } else {
-            match selected_task {
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "no task name specified (use --rume-task <name> or RUME_TASK=<name>)",
-                )),
-                Some(name) => match tasks.take(&name) {
-                    None => Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("unknown task '{name}'"),
-                    )),
-                    Some(handler) => handler(serve_ctx.clone()).await.map_err(|err| {
-                        std::io::Error::other(format!("task '{name}' failed: {err}"))
-                    }),
-                },
-            }
-        };
+        let (name, handler) = selected;
+        let result = handler(serve_ctx.clone())
+            .await
+            .map_err(|err| std::io::Error::other(format!("task '{name}' failed: {err}")));
 
         // Why: Always execute teardown hooks and module `on_shutdown` even if the
         // selected task was missing or returned an error so DB pools and modules
@@ -1448,6 +1571,7 @@ where
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
         let tls = self.transport.tls.take();
+        #[cfg(feature = "realtime")]
         let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
         let observability_guard = self.runtime.observability_guard.take();
@@ -1467,6 +1591,7 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
+            #[cfg(feature = "realtime")]
             realtime,
             observability_guard,
         })
@@ -1483,7 +1608,7 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1519,7 +1644,7 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.apply_process_overrides();
+        self.apply_process_overrides()?;
         match self.effective_mode() {
             ApplicationMode::Inspect => return self.run_inspect_mode(),
             ApplicationMode::OpenApi => return self.run_openapi_mode(),
@@ -1565,7 +1690,7 @@ mod guard_tests {
     }
 
     #[test]
-    fn process_overrides_parse_precedence_matches_previous_behavior() {
+    fn process_overrides_parse_prefers_argv_over_env() {
         use rume_foundation::runtime::RuntimeRole;
 
         let env = |key: &str| match key {
@@ -1580,11 +1705,58 @@ mod guard_tests {
         ];
         let overrides = ProcessOverrides::parse(env, &args, None);
 
-        // Env wins over argv for the role (previous `effective_role` order).
-        assert_eq!(overrides.role, Some(RuntimeRole::Worker));
+        // Argv wins over env for the role, matching the task-name precedence.
+        assert_eq!(overrides.role, Some(RuntimeRole::Relay));
         // Argv wins over env for the task name (previous `resolve_cli_task_name` order).
         assert_eq!(overrides.task_name.as_deref(), Some("other"));
         assert_eq!(overrides.mode, Some(ApplicationMode::Task));
+    }
+
+    #[test]
+    fn unknown_rume_role_fails_closed() {
+        let overrides = ProcessOverrides::parse(
+            |key| (key == "RUME_ROLE").then(|| "bogus".to_string()),
+            &["app".to_string()],
+            None,
+        );
+        let err = match test_builder()
+            .process_overrides(overrides)
+            .into_test_parts()
+        {
+            Ok(_) => panic!("an unknown role must abort the boot"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("bogus"),
+            "error must name the invalid value: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_process_overrides_ignores_ambient_env() {
+        let mut builder = test_builder().process_overrides(ProcessOverrides::default());
+        builder
+            .apply_process_overrides()
+            .expect("explicit overrides apply");
+        assert!(
+            builder
+                .runtime
+                .process
+                .as_ref()
+                .expect("process")
+                .is_empty(),
+            "an explicitly supplied empty override must not read ambient env/argv"
+        );
+    }
+
+    #[test]
+    fn empty_rume_inspect_does_not_enable_inspect_mode() {
+        let overrides = ProcessOverrides::parse(
+            |key| (key == "RUME_INSPECT").then(String::new),
+            &["app".to_string()],
+            None,
+        );
+        assert_eq!(overrides.mode, None);
     }
 
     #[test]

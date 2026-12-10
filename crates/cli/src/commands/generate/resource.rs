@@ -16,29 +16,19 @@ pub fn run(name: &str) {
     let routes_path = "src/routes.rs";
     let route_lines = [
         format!(
-            "    router = router.get(\"/{name}\", crate::handlers::{module_name}::index);\n",
-            name = name,
-            module_name = module_name
+            "    router = router.get(\"/{module_name}\", crate::handlers::{module_name}::index);\n"
         ),
         format!(
-            "    router = router.get(\"/{name}/{{id}}\", crate::handlers::{module_name}::show);\n",
-            name = name,
-            module_name = module_name
+            "    router = router.get(\"/{module_name}/{{id}}\", crate::handlers::{module_name}::show);\n"
         ),
         format!(
-            "    router = router.post(\"/{name}\", crate::handlers::{module_name}::create);\n",
-            name = name,
-            module_name = module_name
+            "    router = router.post(\"/{module_name}\", crate::handlers::{module_name}::create);\n"
         ),
         format!(
-            "    router = router.put(\"/{name}/{{id}}\", crate::handlers::{module_name}::update);\n",
-            name = name,
-            module_name = module_name
+            "    router = router.put(\"/{module_name}/{{id}}\", crate::handlers::{module_name}::update);\n"
         ),
         format!(
-            "    router = router.delete(\"/{name}/{{id}}\", crate::handlers::{module_name}::destroy);\n",
-            name = name,
-            module_name = module_name
+            "    router = router.delete(\"/{module_name}/{{id}}\", crate::handlers::{module_name}::destroy);\n"
         ),
     ];
     let routes_content = match fs::read_to_string(routes_path) {
@@ -63,74 +53,53 @@ pub fn run(name: &str) {
     };
 
     let content = format!(
-        r#"use axum::Json;
-use axum::extract::Path;
-use serde::{{Deserialize, Serialize}};
+        r#"use rume::prelude::*;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, garde::Validate)]
 pub struct {struct_name}CreateRequest {{
+    #[garde(length(min = 1))]
     pub message: Option<String>,
 }}
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, garde::Validate)]
 pub struct {struct_name}UpdateRequest {{
+    #[garde(length(min = 1))]
     pub message: Option<String>,
 }}
 
 #[derive(Serialize)]
 pub struct {struct_name}IndexResponse {{
-    pub message: &'static str,
+    pub items: Vec<String>,
 }}
 
-#[derive(Serialize)]
-pub struct {struct_name}ShowResponse {{
-    pub message: String,
+pub async fn index() -> Result<Json<{struct_name}IndexResponse>, AppError> {{
+    Ok(Json({struct_name}IndexResponse {{ items: Vec::new() }}))
 }}
 
-#[derive(Serialize)]
-pub struct {struct_name}CreateResponse {{
-    pub message: &'static str,
-}}
-
-#[derive(Serialize)]
-pub struct {struct_name}UpdateResponse {{
-    pub message: String,
-}}
-
-#[derive(Serialize)]
-pub struct {struct_name}DestroyResponse {{
-    pub message: String,
-}}
-
-pub async fn index() -> Json<{struct_name}IndexResponse> {{
-    Json({struct_name}IndexResponse {{ message: "list" }})
-}}
-
-pub async fn show(Path(id): Path<String>) -> Json<{struct_name}ShowResponse> {{
-    Json({struct_name}ShowResponse {{
-        message: format!("show {{id}}")
-    }})
+pub async fn show(Path(id): Path<String>) -> Result<Json<serde_json::Value>, AppError> {{
+    if id.is_empty() {{
+        return Err(AppError::not_found("resource not found"));
+    }}
+    Ok(Json(serde_json::json!({{ "id": id }})))
 }}
 
 pub async fn create(
-    Json(_payload): Json<{struct_name}CreateRequest>,
-) -> Json<{struct_name}CreateResponse> {{
-    Json({struct_name}CreateResponse {{ message: "created" }})
+    ValidatedJson(payload): ValidatedJson<{struct_name}CreateRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {{
+    Ok(Json(serde_json::json!({{ "message": payload.message }})))
 }}
 
 pub async fn update(
     Path(id): Path<String>,
-    Json(_payload): Json<{struct_name}UpdateRequest>,
-) -> Json<{struct_name}UpdateResponse> {{
-    Json({struct_name}UpdateResponse {{
-        message: format!("update {{id}}")
-    }})
+    ValidatedJson(payload): ValidatedJson<{struct_name}UpdateRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {{
+    Ok(Json(
+        serde_json::json!({{ "id": id, "message": payload.message }}),
+    ))
 }}
 
-pub async fn destroy(Path(id): Path<String>) -> Json<{struct_name}DestroyResponse> {{
-    Json({struct_name}DestroyResponse {{
-        message: format!("delete {{id}}")
-    }})
+pub async fn destroy(Path(id): Path<String>) -> Result<Json<serde_json::Value>, AppError> {{
+    Ok(Json(serde_json::json!({{ "deleted": id }})))
 }}
 "#,
         struct_name = struct_name
@@ -184,10 +153,62 @@ pub async fn destroy(Path(id): Path<String>) -> Json<{struct_name}DestroyRespons
         std::process::exit(1);
     }
 
+    let test_path = write_test(&module_name);
+
     println!("Generated resource `{name}`");
     println!("  created {handler_path}");
     println!("  updated {mod_path}");
     println!("  updated {routes_path}");
+    println!("  created {test_path}");
+}
+
+/// Writes `tests/<module>.rs` exercising the generated resource endpoints.
+fn write_test(module_name: &str) -> String {
+    let dir = "tests";
+    if let Err(err) = fs::create_dir_all(dir) {
+        eprintln!("error: failed to create directory {dir}: {err}");
+        std::process::exit(1);
+    }
+    let test_path = format!("{dir}/{module_name}.rs");
+    let crate_name = super::current_crate_name();
+    let content = format!(
+        r#"use rume::testing::TestApp;
+use {crate_name}::handlers::{module_name};
+
+fn app() -> TestApp {{
+    TestApp::new(
+        rume::routing::Router::new()
+            .route("/{module_name}", axum::routing::get({module_name}::index))
+            .route("/{module_name}/{{id}}", axum::routing::get({module_name}::show)),
+    )
+}}
+
+#[tokio::test]
+async fn {module_name}_index_responds() {{
+    app()
+        .client()
+        .get("/{module_name}")
+        .await
+        .assert_ok()
+        .assert_json_fragment(serde_json::json!({{ "items": [] }}));
+}}
+
+#[tokio::test]
+async fn {module_name}_show_returns_the_requested_id() {{
+    app()
+        .client()
+        .get("/{module_name}/42")
+        .await
+        .assert_ok()
+        .assert_json_fragment(serde_json::json!({{ "id": "42" }}));
+}}
+"#
+    );
+    if let Err(err) = fs::write(&test_path, content) {
+        eprintln!("error: failed to create {test_path}: {err}");
+        std::process::exit(1);
+    }
+    test_path
 }
 
 #[cfg(test)]

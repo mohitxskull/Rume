@@ -441,6 +441,7 @@ async fn resume_rejects_mismatched_saga_name_and_unknown_step() {
                 compensated_steps: vec![],
                 updated_at: 1,
                 version: 1,
+                tenant_id: None,
             },
             0,
         )
@@ -467,6 +468,7 @@ async fn resume_rejects_mismatched_saga_name_and_unknown_step() {
                 compensated_steps: vec![],
                 updated_at: 1,
                 version: 1,
+                tenant_id: None,
             },
             0,
         )
@@ -589,6 +591,7 @@ async fn overlapping_resume_is_blocked_by_exclusive_execution_claim() {
                 compensated_steps: vec![],
                 updated_at: 1,
                 version: 1,
+                tenant_id: None,
             },
             0,
         )
@@ -654,6 +657,7 @@ async fn resume_from_handle_rejects_mismatched_saga_name_handle() {
                 compensated_steps: vec![],
                 updated_at: 1,
                 version: 1,
+                tenant_id: None,
             },
             0,
         )
@@ -789,6 +793,7 @@ async fn resume_from_handle_rejects_forward_handle_for_persisted_compensating_sa
                 compensated_steps: vec![],
                 updated_at: 1,
                 version: 3,
+                tenant_id: None,
             },
             0,
         )
@@ -833,4 +838,154 @@ async fn resume_from_handle_rejects_forward_handle_for_persisted_compensating_sa
         .unwrap();
     assert!(matches!(err.error, SagaError::Aborted { .. }));
     assert_eq!(step2_runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn claim_less_save_cannot_overwrite_a_claimed_saga() {
+    let store = InMemorySagaStore::new();
+    let record = SagaRecord {
+        saga_id: "s-claim-fence".into(),
+        saga_name: "order".into(),
+        status: SagaStatus::Pending,
+        completed_steps: vec![],
+        compensated_steps: vec![],
+        updated_at: 1,
+        version: 1,
+        tenant_id: None,
+    };
+    let token = store
+        .create_and_claim_record(&record)
+        .await
+        .expect("create and claim");
+
+    let mut update = record.clone();
+    update.version = 2;
+    update.status = SagaStatus::Running {
+        current_step: "reserve".into(),
+    };
+    let err = store
+        .save_record_cas(&update, 1)
+        .await
+        .expect_err("claim-less save must not overwrite an active claim");
+    assert!(matches!(err, SagaError::Storage { .. }));
+
+    store
+        .save_record_cas_with_claim(&update, 1, Some(&token))
+        .await
+        .expect("save with the matching claim token");
+}
+
+#[tokio::test]
+async fn tenant_scoped_load_and_list_hide_other_tenants() {
+    let store = InMemorySagaStore::new();
+    let record = |id: &str, tenant: &str| SagaRecord {
+        saga_id: id.into(),
+        saga_name: "order".into(),
+        status: SagaStatus::Running {
+            current_step: "reserve".into(),
+        },
+        completed_steps: vec![],
+        compensated_steps: vec![],
+        updated_at: 1,
+        version: 1,
+        tenant_id: Some(tenant.into()),
+    };
+    store
+        .save_record_cas(&record("s-acme", "acme"), 0)
+        .await
+        .expect("save acme");
+    store
+        .save_record_cas(&record("s-globex", "globex"), 0)
+        .await
+        .expect("save globex");
+
+    assert!(
+        store
+            .load_record_scoped(Some("acme"), "s-acme")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .load_record_scoped(Some("globex"), "s-acme")
+            .await
+            .unwrap()
+            .is_none(),
+        "another tenant must not load the record"
+    );
+    assert!(
+        store
+            .load_record_scoped(None, "s-acme")
+            .await
+            .unwrap()
+            .is_none(),
+        "an unscoped caller must not load tenant-owned records"
+    );
+
+    let acme = store.list_incomplete_scoped(Some("acme")).await.unwrap();
+    assert_eq!(acme.len(), 1);
+    assert_eq!(acme[0].saga_id, "s-acme");
+    assert!(
+        store
+            .list_incomplete_scoped(Some("nobody"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn retry_compensation_resumes_a_trapped_compensation_failure() {
+    let store = Arc::new(InMemorySagaStore::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+
+    let saga = Saga::<()>::new("retry_comp")
+        .with_store(store.clone())
+        .step(
+            "reserve",
+            |_| async { Ok(()) },
+            move |_| {
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(SagaError::Aborted {
+                            saga: "retry_comp".into(),
+                            reason: "compensation failed once".into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .step(
+            "charge",
+            |_| async {
+                Err(SagaError::Aborted {
+                    saga: "retry_comp".into(),
+                    reason: "forward failed".into(),
+                })
+            },
+            |_| async { Ok(()) },
+        );
+
+    let report = saga.run_with_id("s-retry", ()).await.expect("run");
+    assert!(
+        matches!(report.status, SagaStatus::CompensationFailed { .. }),
+        "expected a trapped compensation failure, got {:?}",
+        report.status
+    );
+
+    let report = saga
+        .retry_compensation("s-retry", (), std::time::Duration::ZERO)
+        .await
+        .expect("retry compensation");
+    assert!(
+        matches!(report.status, SagaStatus::Compensated { .. }),
+        "expected compensation to succeed on retry, got {:?}",
+        report.status
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

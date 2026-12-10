@@ -23,6 +23,43 @@ use crate::commands::dev_supervisor::{
     DevRole, ProcessSpawner, Supervisor, SupervisorCommand, SupervisorConfig, SupervisorReport,
 };
 
+/// Default application address for `rume dev` when nothing is configured.
+pub const DEFAULT_APP_ADDR: &str = "127.0.0.1:3333";
+
+/// Resolves the application address: an explicit `--app-addr` wins, then
+/// `HOST`/`PORT` from the project's `.env`, then [`DEFAULT_APP_ADDR`].
+fn resolve_app_addr(explicit: Option<SocketAddr>, root: &Path) -> SocketAddr {
+    if let Some(addr) = explicit {
+        return addr;
+    }
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 3333;
+    if let Ok(contents) = std::fs::read_to_string(root.join(".env")) {
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().trim_matches(['"', '\'']);
+            match key.trim() {
+                "HOST" => host = value.to_string(),
+                "PORT" => {
+                    if let Ok(parsed) = value.parse() {
+                        port = parsed;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    format!("{host}:{port}")
+        .parse()
+        .unwrap_or_else(|_| DEFAULT_APP_ADDR.parse().expect("valid default app address"))
+}
+
 const DEFAULT_WATCH_PATHS: &[&str] = &["src", "config", "migrations", "sql", "Cargo.toml"];
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".hg", ".svn"];
 
@@ -39,9 +76,11 @@ pub async fn run(
     stale_after: Option<Duration>,
     no_ui: bool,
     ui_addr: SocketAddr,
-    app_addr: SocketAddr,
+    app_addr: Option<SocketAddr>,
 ) {
     let stale_after = stale_after.unwrap_or(DEFAULT_STALE_AFTER);
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let app_addr = resolve_app_addr(app_addr, &project_root);
     let roles = match parse_roles(&roles) {
         Ok(roles) => roles,
         Err(err) => {
@@ -75,7 +114,6 @@ pub async fn run(
 
     // Provision infrastructure before migrations: the migrator must target the
     // same database the supervised children will use.
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let branch = detect_branch(&project_root);
     let namespace = namespace_for(&project_root, branch.as_deref());
     let plan = match rume::env::ResolvedEnv::load() {
@@ -163,7 +201,7 @@ pub async fn run(
             ui_addr,
             DashboardConfig {
                 app_addr,
-                token: dev_token.clone(),
+                token: dev_token.clone().into(),
                 logs: log_buffer.clone(),
             },
         )
@@ -790,6 +828,27 @@ mod tests {
         assert_eq!(
             parse_cargo_executable_from_json(stdout, Some("build-script-build")),
             None
+        );
+    }
+
+    #[test]
+    fn app_addr_prefers_explicit_then_dotenv_then_default() {
+        let dir = TempDir::new().expect("temp dir");
+        let explicit: SocketAddr = "127.0.0.1:4000".parse().expect("addr");
+        assert_eq!(resolve_app_addr(Some(explicit), dir.path()), explicit);
+        assert_eq!(
+            resolve_app_addr(None, dir.path()),
+            DEFAULT_APP_ADDR.parse::<SocketAddr>().expect("default")
+        );
+
+        fs::write(
+            dir.path().join(".env"),
+            "HOST=0.0.0.0\nPORT=8080\n# PORT=1\n",
+        )
+        .expect("write .env");
+        assert_eq!(
+            resolve_app_addr(None, dir.path()),
+            "0.0.0.0:8080".parse::<SocketAddr>().expect("from .env")
         );
     }
 

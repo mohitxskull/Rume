@@ -78,7 +78,7 @@ mod tests {
     fn cache_config_debug_redacts_url_credentials() {
         let cfg = CacheConfig::new("redis://:my_redis_password@redis.internal:6379/0");
         let dbg = format!("{cfg:?}");
-        assert!(dbg.contains("[redacted]"));
+        assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("my_redis_password"));
     }
 }

@@ -112,7 +112,14 @@ impl<S: Store> WorkflowRecovery<S> {
             }
             match self.scheduler.schedule(job, Duration::ZERO).await {
                 Ok(()) => report.scheduled += 1,
-                Err(_message) => report.failed += 1,
+                Err(message) => {
+                    tracing::warn!(
+                        error = %message,
+                        run_id = %run.id,
+                        "failed to schedule recovered advance job"
+                    );
+                    report.failed += 1;
+                }
             }
         }
 
@@ -190,9 +197,17 @@ impl<S: Store> RuntimeService for WorkflowRecovery<S> {
                 recovery.status.clone(),
                 shutdown_rx.clone(),
             );
+            // Why: `CURRENT_CLOCK` is task-local and is not inherited across
+            // `tokio::spawn`; re-install the clock captured in the caller's task
+            // so a scoped `TestClock` still drives the recovery loop.
+            let clock = rume_foundation::time::try_clock();
             let join = tokio::spawn(async move {
                 let _guard = guard;
-                recovery.run_loop(shutdown_rx).await;
+                if let Some(clock) = clock {
+                    rume_foundation::time::scope(clock, recovery.run_loop(shutdown_rx)).await;
+                } else {
+                    recovery.run_loop(shutdown_rx).await;
+                }
             });
 
             Ok(RuntimeHandle::monitored(
@@ -441,7 +456,6 @@ mod tests {
         seed(&store, "not-due", RunStatus::Sleeping, Some(500), 10).await;
         seed(&store, "completed", RunStatus::Completed, Some(100), 20).await;
         seed(&store, "waiting", RunStatus::Waiting, None, 30).await;
-        seed(&store, "pending", RunStatus::Pending, None, 40).await;
         seed(&store, "pending-wake", RunStatus::Pending, Some(150), 50).await;
         let scheduler = Arc::new(RecordingScheduler::default());
         let recovery = recovery(store, &scheduler).with_lease(Duration::from_secs(3_600));

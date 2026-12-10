@@ -1,6 +1,6 @@
 //! The manifest envelope, builder, validation, and section projection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,49 @@ impl Manifest {
             }
         }
 
+        // Why: a self-edge check misses longer cycles (`a -> b -> a`). Kahn's
+        // algorithm leaves exactly the cyclic nodes unresolved.
+        let mut unresolved: BTreeMap<&str, usize> = self
+            .modules
+            .iter()
+            .map(|module| (module.name.as_str(), module.dependencies.len()))
+            .collect();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for module in &self.modules {
+            for dependency in &module.dependencies {
+                dependents
+                    .entry(dependency.as_str())
+                    .or_default()
+                    .push(module.name.as_str());
+            }
+        }
+        let mut ready: Vec<&str> = unresolved
+            .iter()
+            .filter(|(_, pending)| **pending == 0)
+            .map(|(name, _)| *name)
+            .collect();
+        while let Some(name) = ready.pop() {
+            unresolved.remove(name);
+            if let Some(children) = dependents.get(name) {
+                for child in children {
+                    if let Some(pending) = unresolved.get_mut(child) {
+                        *pending -= 1;
+                        if *pending == 0 {
+                            ready.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        if !unresolved.is_empty() {
+            let mut names: Vec<&str> = unresolved.keys().copied().collect();
+            names.sort_unstable();
+            return Err(ManifestError::Invalid {
+                field: "modules[].dependencies",
+                reason: format!("dependency cycle among modules: {}", names.join(", ")),
+            });
+        }
+
         let mut route_keys = BTreeSet::new();
         let mut route_names = BTreeSet::new();
         for route in &self.routes {
@@ -222,6 +265,17 @@ impl Manifest {
         }
 
         ensure_unique(self.config.iter().map(|e| e.key.as_str()), "config key")?;
+        for entry in &self.config {
+            if entry.secret && entry.default.is_some() {
+                return Err(ManifestError::Invalid {
+                    field: "config[].default",
+                    reason: format!(
+                        "secret config entry '{}' must not carry a default value",
+                        entry.key
+                    ),
+                });
+            }
+        }
         ensure_unique(self.tasks.iter().map(|e| e.name.as_str()), "task")?;
         ensure_unique(self.jobs.iter().map(|e| e.name.as_str()), "job")?;
         ensure_unique(self.events.iter().map(|e| e.r#type.as_str()), "event")?;
@@ -265,6 +319,11 @@ impl Manifest {
 
     /// Parses and validates a manifest from JSON.
     pub fn from_json(json: &str) -> Result<Self, ManifestError> {
+        if json.len() > DEFAULT_MAX_BYTES {
+            return Err(ManifestError::TooLarge {
+                limit: DEFAULT_MAX_BYTES,
+            });
+        }
         let manifest: Self = serde_json::from_str(json)?;
         manifest.validate()?;
         Ok(manifest)
@@ -525,6 +584,24 @@ mod tests {
     }
 
     #[test]
+    fn manifest_validate_rejects_secret_entry_with_default_value() {
+        let result = ManifestBuilder::new(ProjectInfo::new("test-app"))
+            .config(
+                ConfigEntry::new("database.password")
+                    .secret()
+                    .with_default("hunter2"),
+            )
+            .build();
+        assert!(matches!(
+            result,
+            Err(ManifestError::Invalid {
+                field: "config[].default",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn builder_normalizes_every_collection() {
         let manifest = sample();
         assert_eq!(
@@ -634,6 +711,28 @@ mod tests {
             .build()
             .expect_err("self dependency");
         assert!(matches!(err, ManifestError::Invalid { .. }));
+    }
+
+    #[test]
+    fn transitive_dependency_cycle_is_rejected() {
+        let err = ManifestBuilder::new(ProjectInfo::new("app"))
+            .module(ModuleEntry::new("a").depends_on("b"))
+            .module(ModuleEntry::new("b").depends_on("a"))
+            .build()
+            .expect_err("transitive cycle");
+        assert!(matches!(err, ManifestError::Invalid { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn from_json_rejects_oversized_input() {
+        let oversized = " ".repeat(DEFAULT_MAX_BYTES + 1);
+        let err = Manifest::from_json(&oversized).expect_err("oversized");
+        assert!(matches!(
+            err,
+            ManifestError::TooLarge {
+                limit: DEFAULT_MAX_BYTES
+            }
+        ));
     }
 
     #[test]

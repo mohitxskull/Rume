@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Application builder, lifecycle management, and modular composition for Rume."
 
 [dependencies]
@@ -11,12 +16,12 @@ rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data.workspace = true
 rume-http.workspace = true
-rume-realtime.workspace = true
+rume-realtime = { workspace = true, optional = true }
 rume-manifest.workspace = true
 axum.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["catch-panic"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -27,11 +32,25 @@ default = []
 tls = ["rume-http/tls"]
 acme = ["tls", "rume-http/acme"]
 static-embed = ["rume-http/static-embed"]
+# Remote HTTP service transport config (`service::ServiceConfig`).
+http-client = ["rume-http/http-client"]
+# `/metrics` scrape endpoint helper.
+metrics = ["rume-http/metrics"]
+# Realtime hub attachment and graceful drain.
+realtime = ["dep:rume-realtime"]
+# HTTP response cache middleware.
+http-cache = ["rume-http/data", "rume-http/tenancy"]
+# OpenTelemetry SDK-backed observability builder and exporters.
+otel = ["rume-observability/otel"]
 
 [dev-dependencies]
+rume-http = { workspace = true, features = ["http-client"] }
 rume-security.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "signal"] }
 rust-embed.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+
+[lints]
+workspace = true

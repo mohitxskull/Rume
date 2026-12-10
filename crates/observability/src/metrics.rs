@@ -153,6 +153,9 @@ where
     }
 }
 
+/// Route label used when no route template matched (never the raw URI).
+pub const UNMATCHED_ROUTE: &str = "<unmatched>";
+
 /// Standard HTTP, database pool, and health check metrics registry backed by
 /// [`opentelemetry_sdk::metrics::SdkMeterProvider`].
 ///
@@ -477,21 +480,42 @@ impl MetricsRegistry {
     /// The method label is cardinality-bounded: known methods are tracked
     /// individually and everything else is reported under `OTHER`.
     pub fn record_http_request(&self, method: &str, status: u16, duration: Duration) {
+        self.record_http_request_on_route(method, status, duration, None);
+    }
+
+    /// Records an HTTP request completion with an optional route template.
+    ///
+    /// `route` must be the matched route template (Axum `MatchedPath`, e.g.
+    /// `/orders/{id}`), never the raw request path: the label is bounded by
+    /// the number of routes, not by client input.
+    pub fn record_http_request_on_route(
+        &self,
+        method: &str,
+        status: u16,
+        duration: Duration,
+        route: Option<&str>,
+    ) {
         let method = http_method_label(method);
         let status = status.to_string();
+        let route = route.unwrap_or(UNMATCHED_ROUTE);
 
         self.inner.requests_total.add(
             1,
             &[
                 KeyValue::new("method", method),
                 KeyValue::new("status", status),
+                KeyValue::new("route", route.to_string()),
             ],
         );
 
         let secs = duration.as_secs_f64();
-        self.inner
-            .request_duration
-            .record(secs, &[KeyValue::new("method", method)]);
+        self.inner.request_duration.record(
+            secs,
+            &[
+                KeyValue::new("method", method),
+                KeyValue::new("route", route.to_string()),
+            ],
+        );
     }
 
     /// Increments in-flight requests gauge.
@@ -780,6 +804,13 @@ where
 
         let registry = self.registry.clone();
         let method = req.method().to_string();
+        // Why: the matched template (never the raw URI) keeps the route label
+        // bounded by the number of registered routes. It lives in the
+        // *request* extensions (set by the router), not the response.
+        let route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|matched| matched.as_str().to_string());
         let start = rume_foundation::time::monotonic_now();
 
         registry.inc_in_flight();
@@ -793,11 +824,16 @@ where
             match response {
                 Ok(res) => {
                     let status = res.status().as_u16();
-                    registry.record_http_request(&method, status, duration);
+                    registry.record_http_request_on_route(
+                        &method,
+                        status,
+                        duration,
+                        route.as_deref(),
+                    );
                     Ok(res)
                 }
                 Err(err) => {
-                    registry.record_http_request(&method, 500, duration);
+                    registry.record_http_request_on_route(&method, 500, duration, route.as_deref());
                     Err(err)
                 }
             }
@@ -810,6 +846,42 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
     use tower::service_fn;
+
+    #[test]
+    fn http_metrics_attach_the_matched_route_template() {
+        let registry = MetricsRegistry::new();
+        registry.record_http_request_on_route(
+            "GET",
+            200,
+            Duration::from_millis(3),
+            Some("/orders/{id}"),
+        );
+        registry.record_http_request("GET", 200, Duration::from_millis(4));
+
+        let snap = registry.snapshot();
+        assert_eq!(
+            snap.counter_u64(
+                "http_requests_total",
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", "/orders/{id}")
+                ]
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            snap.counter_u64(
+                "http_requests_total",
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE)
+                ]
+            ),
+            Some(1)
+        );
+    }
 
     #[test]
     fn observability_metrics_registry_records_http_and_pool_metrics() {
@@ -836,20 +908,31 @@ mod tests {
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "GET"), ("status", "200")]
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE)
+                ]
             ),
             Some(1)
         );
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "POST"), ("status", "201")]
+                &[
+                    ("method", "POST"),
+                    ("status", "201"),
+                    ("route", UNMATCHED_ROUTE),
+                ]
             ),
             Some(1)
         );
 
         let (count, _sum, bounds, buckets) = snap
-            .histogram_f64("http_request_duration_seconds", &[("method", "GET")])
+            .histogram_f64(
+                "http_request_duration_seconds",
+                &[("method", "GET"), ("route", UNMATCHED_ROUTE)],
+            )
             .expect("histogram recorded for GET");
         assert_eq!(count, 1);
         assert_eq!(bounds, HISTOGRAM_BUCKETS.to_vec());
@@ -979,28 +1062,44 @@ mod tests {
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "GET"), ("status", "200")]
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE)
+                ]
             ),
             Some(2)
         );
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "DELETE"), ("status", "204")]
+                &[
+                    ("method", "DELETE"),
+                    ("status", "204"),
+                    ("route", UNMATCHED_ROUTE),
+                ]
             ),
             Some(1)
         );
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "OTHER"), ("status", "200")]
+                &[
+                    ("method", "OTHER"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE),
+                ]
             ),
             Some(1)
         );
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "GET\x00CUSTOM"), ("status", "200")]
+                &[
+                    ("method", "GET\x00CUSTOM"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE),
+                ]
             ),
             None
         );
@@ -1095,12 +1194,19 @@ mod tests {
         assert_eq!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "GET"), ("status", "200")]
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", UNMATCHED_ROUTE)
+                ]
             ),
             Some(1)
         );
         let (count, _sum, bounds, buckets) = snap
-            .histogram_f64("http_request_duration_seconds", &[("method", "GET")])
+            .histogram_f64(
+                "http_request_duration_seconds",
+                &[("method", "GET"), ("route", UNMATCHED_ROUTE)],
+            )
             .expect("histogram recorded for GET");
         assert_eq!(count, 1);
         assert_eq!(bounds, HISTOGRAM_BUCKETS.to_vec());
@@ -1137,7 +1243,11 @@ mod tests {
                 .snapshot()
                 .counter_u64(
                     "http_requests_total",
-                    &[("method", "GET"), ("status", "200")]
+                    &[
+                        ("method", "GET"),
+                        ("status", "200"),
+                        ("route", UNMATCHED_ROUTE),
+                    ]
                 )
                 .unwrap_or(0)
                 >= 1

@@ -125,9 +125,11 @@ impl BatchStore for InMemoryBatchStore {
                 .batches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let batch = guard
-                .get_mut(&id)
-                .ok_or_else(|| JobError::Fatal(format!("batch {} not found", id.0)))?;
+            // Why: match the SQL store, where an UPDATE on a missing row affects zero rows
+            // and is reported as "not claimed" rather than a fatal error.
+            let Some(batch) = guard.get_mut(&id) else {
+                return Ok(false);
+            };
             if batch.then_dispatched {
                 Ok(false)
             } else {

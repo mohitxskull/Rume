@@ -4,17 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Database persistence, caching, and distributed coordination primitives for Rume."
 
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 sha2.workspace = true
 sea-query.workspace = true
 hmac.workspace = true
@@ -32,8 +37,13 @@ url = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 
+# Why: `O_NOFOLLOW` for the local object store's atomic writes and reads (Unix only).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+chrono.workspace = true
+tokio = { workspace = true, features = ["test-util", "fs"] }
 proptest.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
@@ -44,6 +54,8 @@ rume-macros = { path = "../macro" }
 default = []
 # Optional typed model/query layer (derive support lives in `rume-macros`).
 model = []
+# Metrics export (pool status). Pulls in the OpenTelemetry SDK via `rume-observability/otel`.
+metrics = ["rume-observability/otel"]
 sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:sqlparser"]
 postgres = ["dep:sqlx", "sqlx/postgres", "dep:sqlparser"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:sqlparser"]
@@ -51,3 +63,6 @@ redis = ["dep:deadpool-redis", "dep:redis"]
 s3 = ["dep:reqwest", "dep:hex", "dep:url", "dep:chrono", "dep:quick-xml"]
 # Exposes internal SQL validation entry points for `fuzz/` targets only.
 fuzzing = ["sqlite", "postgres", "mysql"]
+
+[lints]
+workspace = true

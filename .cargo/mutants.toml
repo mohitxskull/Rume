@@ -1,7 +1,7 @@
 # cargo-mutants configuration for Rume.
 #
 # Read by `cargo mutants` from `.cargo/mutants.toml`, the documented default
-# location. The advisory nightly gate in `.github/workflows/ci.yml` (the
+# location. The advisory weekly gate in `.github/workflows/ci.yml` (the
 # `mutants` job) runs this over `rume-security` and `rume-data`, the Tier 1
 # crates from the testing-infrastructure plan, with the SQLite backend enabled.
 
@@ -32,6 +32,6 @@ cap_lints = true
 additional_cargo_test_args = ["--lib", "--tests"]
 
 # Floor for the per-mutant test timeout, in seconds, so a hanging mutant is
-# killed instead of stalling the nightly run. (Timeout multipliers have no
+# killed instead of stalling the weekly run. (Timeout multipliers have no
 # effect together with `--in-place`, which CI uses to avoid copying the tree.)
 minimum_test_timeout = 120.0

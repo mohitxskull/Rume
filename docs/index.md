@@ -67,6 +67,12 @@ async fn main() -> Result<(), std::io::Error> {
 | [MCP servers](guides/mcp.md) | `rume mcp` (stdio or HTTP), AI rule/prompt commands, and the installable skill. |
 | [Testing](guides/testing.md) | `TestApp`, `TestServer`, fluent `TestClient`, assertion suite. |
 | [Observability](guides/observability.md) | Tracing, metrics, health probes. |
+| [Auth and security](guides/auth-and-security.md) | Auth schemes, policies, CSRF, headers, flags, metering. |
+| [Multi-tenancy](guides/multi-tenancy.md) | Tenant resolution, isolation strategies, quotas. |
+| [Outbox and jobs](guides/outbox-and-jobs.md) | Transactional outbox, job worker, retries, cron. |
+| [Workflows and sagas](guides/workflows-and-sagas.md) | Durable runs, leases, recovery, Saga compensation. |
+| [Realtime](guides/realtime.md) | WebSocket/SSE, channels, presence, tickets. |
+| [Enterprise and RPC](guides/enterprise-and-rpc.md) | SAML, SCIM, gRPC, GraphQL. |
 
 ## Reference
 

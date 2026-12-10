@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::component::Component;
 use crate::context::ViewContext;
 use crate::fragment::Fragment;
-use crate::html::{Html, escape_attribute, escape_text};
+use crate::html::{Html, escape_attribute, escape_text, is_safe_href};
 use crate::stream::ViewStream;
 
 /// Typed document metadata rendered into `<head>`.
@@ -107,9 +107,15 @@ impl Head {
             tags.push(meta_tag("name", "description", description));
         }
         if let Some(canonical) = &self.canonical {
+            let href = if is_safe_href(canonical) {
+                canonical.as_str()
+            } else {
+                tracing::warn!("blocked an unsafe canonical URL scheme");
+                "#"
+            };
             tags.push(format!(
                 "<link rel=\"canonical\" href=\"{}\">",
-                escape_attribute(canonical)
+                escape_attribute(href)
             ));
         }
         for (property, value) in [
@@ -295,7 +301,6 @@ impl View {
     /// Suspense boundaries record their errors on the returned
     /// [`ViewStream`] instead of failing the page. Timeouts need a Tokio
     /// runtime with time enabled.
-    /// Renders the page as a stream.
     ///
     /// ```
     /// use rume_views::{View, ViewContext};
@@ -372,6 +377,24 @@ mod tests {
              <meta property=\"og:title\" content=\"Posts\">\n\
              <meta property=\"og:type\" content=\"website\">"
         );
+    }
+
+    #[test]
+    fn head_canonical_blocks_unsafe_schemes() {
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "  JaVaScRiPt:1",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.com",
+            "/\\evil.com",
+        ] {
+            let head = Head::new().canonical(unsafe_url);
+            assert!(
+                head.render().as_str().contains("href=\"#\""),
+                "{unsafe_url:?} must fall back to #"
+            );
+        }
     }
 
     #[test]

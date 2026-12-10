@@ -6,13 +6,16 @@ use std::path::Path;
 
 use comfy_table::Color;
 use console::style;
+#[cfg(feature = "mysql")]
+use rume::persistence::MysqlBackend;
+#[cfg(feature = "postgres")]
+use rume::persistence::PostgresBackend;
+#[cfg(feature = "sqlite")]
+use rume::persistence::SqliteBackend;
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::migration::{Migration, Migrator};
 use rume::persistence::seed::{SeedRegistry, SeedReport, SqlFileSeeder};
-use rume::persistence::{
-    DatabaseBackend, DatabasePool, MysqlBackend, PersistenceError, PostgresBackend, SqlDialect,
-    SqliteBackend,
-};
+use rume::persistence::{DatabaseBackend, DatabasePool, PersistenceError, SqlDialect};
 
 use crate::cli::DbCommands;
 use crate::ui::table::TableBuilder;
@@ -146,10 +149,13 @@ pub async fn seed(path: Option<String>, only: Option<Vec<String>>) {
         .map(|names| names.iter().map(String::as_str).collect());
 
     let report_res: Result<SeedReport, PersistenceError> = match handle {
+        #[cfg(feature = "postgres")]
         BackendHandle::Postgres(b) => {
             run_registry(b, config, &registry, only_refs.as_deref()).await
         }
+        #[cfg(feature = "sqlite")]
         BackendHandle::Sqlite(b) => run_registry(b, config, &registry, only_refs.as_deref()).await,
+        #[cfg(feature = "mysql")]
         BackendHandle::Mysql(b) => run_registry(b, config, &registry, only_refs.as_deref()).await,
     };
 
@@ -377,29 +383,64 @@ where
 }
 
 pub(crate) enum BackendHandle {
+    #[cfg(feature = "postgres")]
     Postgres(PostgresBackend),
+    #[cfg(feature = "sqlite")]
     Sqlite(SqliteBackend),
+    #[cfg(feature = "mysql")]
     Mysql(MysqlBackend),
+}
+
+/// Actionable error for a backend whose Cargo feature is not compiled in.
+#[cfg_attr(
+    any(feature = "postgres", feature = "mysql", feature = "sqlite"),
+    allow(dead_code)
+)]
+fn unsupported_backend(label: &str, feature: &str) -> String {
+    format!(
+        "{label} support is not compiled into this rume binary; rebuild with `--features {feature}` or download a prebuilt binary"
+    )
 }
 
 pub(crate) async fn connect_backend(url: &str) -> Result<(BackendHandle, SqlDialect), String> {
     let config = DatabaseConfig::new(url);
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        let backend = PostgresBackend::new(&config)
-            .map_err(|e| format!("failed to initialize PostgreSQL backend: {e}"))?;
-        Ok((BackendHandle::Postgres(backend), SqlDialect::Postgres))
+        #[cfg(feature = "postgres")]
+        {
+            let backend = PostgresBackend::new(&config)
+                .map_err(|e| format!("failed to initialize PostgreSQL backend: {e}"))?;
+            Ok((BackendHandle::Postgres(backend), SqlDialect::Postgres))
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            Err(unsupported_backend("PostgreSQL", "postgres"))
+        }
     } else if url.starts_with("mysql://") || url.starts_with("mariadb://") {
         // Why: MariaDB speaks the MySQL wire protocol and sqlx-mysql natively
         // accepts `mariadb://` URLs, so routing `mariadb://` to `MysqlBackend`
         // shares the MySQL pool/migrator without duplicating the backend.
-        let backend = MysqlBackend::new(&config)
-            .map_err(|e| format!("failed to initialize MySQL backend: {e}"))?;
-        Ok((BackendHandle::Mysql(backend), SqlDialect::MySql))
+        #[cfg(feature = "mysql")]
+        {
+            let backend = MysqlBackend::new(&config)
+                .map_err(|e| format!("failed to initialize MySQL backend: {e}"))?;
+            Ok((BackendHandle::Mysql(backend), SqlDialect::MySql))
+        }
+        #[cfg(not(feature = "mysql"))]
+        {
+            Err(unsupported_backend("MySQL", "mysql"))
+        }
     } else {
-        let backend = SqliteBackend::new(&config)
-            .await
-            .map_err(|e| format!("failed to initialize SQLite backend: {e}"))?;
-        Ok((BackendHandle::Sqlite(backend), SqlDialect::Sqlite))
+        #[cfg(feature = "sqlite")]
+        {
+            let backend = SqliteBackend::new(&config)
+                .await
+                .map_err(|e| format!("failed to initialize SQLite backend: {e}"))?;
+            Ok((BackendHandle::Sqlite(backend), SqlDialect::Sqlite))
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Err(unsupported_backend("SQLite", "sqlite"))
+        }
     }
 }
 
@@ -426,8 +467,11 @@ pub async fn status() {
     if let Some((handle, dialect)) = conn_res {
         let migrator = local_migrator.with_rume_core(dialect);
         let applied_res = match &handle {
+            #[cfg(feature = "postgres")]
             BackendHandle::Postgres(b) => migrator.applied_migrations(b).await,
+            #[cfg(feature = "sqlite")]
             BackendHandle::Sqlite(b) => migrator.applied_migrations(b).await,
+            #[cfg(feature = "mysql")]
             BackendHandle::Mysql(b) => migrator.applied_migrations(b).await,
         };
 
@@ -537,8 +581,11 @@ pub async fn migrate_checked(url_override: Option<&str>) -> Result<(), String> {
     let migrator = discover_local_migrations().with_rume_core(dialect);
 
     let summary_res = match &handle {
+        #[cfg(feature = "postgres")]
         BackendHandle::Postgres(b) => migrator.run_pending(b).await,
+        #[cfg(feature = "sqlite")]
         BackendHandle::Sqlite(b) => migrator.run_pending(b).await,
+        #[cfg(feature = "mysql")]
         BackendHandle::Mysql(b) => migrator.run_pending(b).await,
     };
 
@@ -593,8 +640,11 @@ pub async fn rollback() {
     let migrator = discover_local_migrations().with_rume_core(dialect);
 
     let rollback_res = match &handle {
+        #[cfg(feature = "postgres")]
         BackendHandle::Postgres(b) => migrator.rollback_last(b).await,
+        #[cfg(feature = "sqlite")]
         BackendHandle::Sqlite(b) => migrator.rollback_last(b).await,
+        #[cfg(feature = "mysql")]
         BackendHandle::Mysql(b) => migrator.rollback_last(b).await,
     };
 
@@ -620,6 +670,7 @@ mod tests {
     };
     use std::path::Path;
 
+    #[cfg(feature = "mysql")]
     #[tokio::test]
     async fn connect_backend_routes_mariadb_to_mysql() {
         let (handle, dialect) = connect_backend("mariadb://user:pass@localhost:3306/app")
@@ -631,23 +682,34 @@ mod tests {
 
     #[tokio::test]
     async fn connect_backend_routes_mysql_postgres_and_sqlite() {
-        let (mysql_handle, mysql_dialect) = connect_backend("mysql://user:pass@localhost:3306/app")
-            .await
-            .expect("mysql:// URL should initialize MySQL backend");
-        assert_eq!(mysql_dialect, SqlDialect::MySql);
-        assert!(matches!(mysql_handle, BackendHandle::Mysql(_)));
+        #[cfg(feature = "mysql")]
+        {
+            let (mysql_handle, mysql_dialect) =
+                connect_backend("mysql://user:pass@localhost:3306/app")
+                    .await
+                    .expect("mysql:// URL should initialize MySQL backend");
+            assert_eq!(mysql_dialect, SqlDialect::MySql);
+            assert!(matches!(mysql_handle, BackendHandle::Mysql(_)));
+        }
 
-        let (pg_handle, pg_dialect) = connect_backend("postgres://user:pass@localhost:5432/app")
-            .await
-            .expect("postgres:// URL should initialize PostgreSQL backend");
-        assert_eq!(pg_dialect, SqlDialect::Postgres);
-        assert!(matches!(pg_handle, BackendHandle::Postgres(_)));
+        #[cfg(feature = "postgres")]
+        {
+            let (pg_handle, pg_dialect) =
+                connect_backend("postgres://user:pass@localhost:5432/app")
+                    .await
+                    .expect("postgres:// URL should initialize PostgreSQL backend");
+            assert_eq!(pg_dialect, SqlDialect::Postgres);
+            assert!(matches!(pg_handle, BackendHandle::Postgres(_)));
+        }
 
-        let (sqlite_handle, sqlite_dialect) = connect_backend("sqlite::memory:")
-            .await
-            .expect("sqlite::memory: should initialize SQLite backend");
-        assert_eq!(sqlite_dialect, SqlDialect::Sqlite);
-        assert!(matches!(sqlite_handle, BackendHandle::Sqlite(_)));
+        #[cfg(feature = "sqlite")]
+        {
+            let (sqlite_handle, sqlite_dialect) = connect_backend("sqlite::memory:")
+                .await
+                .expect("sqlite::memory: should initialize SQLite backend");
+            assert_eq!(sqlite_dialect, SqlDialect::Sqlite);
+            assert!(matches!(sqlite_handle, BackendHandle::Sqlite(_)));
+        }
     }
 
     #[test]

@@ -84,8 +84,10 @@ impl RedisSamlReplayCache {
     ///
     /// Invalid prefixes return an error instead of silently keeping the default.
     pub fn try_with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, SamlError> {
-        self.namespace = rume_data::redis::RedisNamespace::from_prefixed(prefix)
-            .map_err(|e| SamlError::Malformed(e.to_string()))?;
+        self.namespace = rume_data::redis::RedisNamespace::from_prefixed(prefix).map_err(|e| {
+            tracing::error!(error = %e, "invalid SAML replay cache prefix");
+            SamlError::ReplayStoreUnavailable
+        })?;
         Ok(self)
     }
 
@@ -124,7 +126,8 @@ impl AsyncSamlReplayCache for RedisSamlReplayCache {
             let ttl_secs = (expires_at - now_epoch_sec).max(1);
             let key = self.format_key(assertion_id);
             let mut conn = self.pool.get().await.map_err(|e| {
-                SamlError::Malformed(format!("redis replay cache connection failed: {e}"))
+                tracing::error!(error = %e, "redis SAML replay cache connection failed");
+                SamlError::ReplayStoreUnavailable
             })?;
 
             let res: Option<String> = redis::cmd("SET")
@@ -136,7 +139,8 @@ impl AsyncSamlReplayCache for RedisSamlReplayCache {
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| {
-                    SamlError::Malformed(format!("redis replay cache SET NX EX failed: {e}"))
+                    tracing::error!(error = %e, "redis SAML replay cache SET NX EX failed");
+                    SamlError::ReplayStoreUnavailable
                 })?;
 
             Ok(res.is_some())

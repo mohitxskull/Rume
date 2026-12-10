@@ -13,11 +13,36 @@ use crate::saga::error::SagaError;
 
 /// Maximum number of saga record keys fetched per `MGET` round-trip in `list_incomplete` (`RC-23`).
 const MGET_BATCH_SIZE: usize = 500;
+/// `SSCAN` page size when draining the `incomplete` index.
+const INCOMPLETE_SCAN_COUNT: usize = 256;
+/// Upper bound on IDs collected by one `list_incomplete` sweep, so a huge index cannot
+/// be loaded into memory in a single call (the next sweep resumes from the rest).
+const MAX_INCOMPLETE_IDS: usize = 10_000;
+
+/// Clamps a lease TTL in milliseconds so `now_ms + ttl` can never overflow `BIGINT`.
+fn clamp_ttl_ms(ttl: Duration) -> i64 {
+    i64::try_from(conservative_lease_deadline(ttl).0)
+        .unwrap_or(i64::MAX)
+        .min(i64::MAX / 2)
+}
 
 static CAS_SAVE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(CAS_SAVE_LUA));
+static ACQUIRE_CLAIM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ACQUIRE_CLAIM_LUA));
 static RENEW_CLAIM: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RENEW_CLAIM_LUA));
 static RELEASE_CLAIM: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(RELEASE_CLAIM_LUA));
+
+/// Why check the record first: a claim on a non-existent saga must fail, like
+/// the SQL store's `UPDATE ... WHERE saga_id` (which affects zero rows) and the
+/// in-memory store. Otherwise a typo'd or foreign-tenant id silently mints a
+/// claim key.
+const ACQUIRE_CLAIM_LUA: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return nil
+end
+return redis.call('SET', KEYS[2], ARGV[1], 'NX', 'PX', ARGV[2])
+"#;
 
 const CAS_SAVE_LUA: &str = r#"
 local raw = redis.call('GET', KEYS[1])
@@ -42,6 +67,12 @@ if ARGV[5] ~= '' then
         if not redis.call('SET', KEYS[3], ARGV[5], 'NX', 'PX', claim_ttl_ms) then
             return {-2, current_version}
         end
+    end
+else
+    -- Why: a claim-less save must never overwrite a saga that another worker
+    -- currently owns; the claim key only exists while the lease is held.
+    if redis.call('EXISTS', KEYS[3]) == 1 then
+        return {-2, current_version}
     end
 end
 if ARGV[4] == '1' then
@@ -125,6 +156,13 @@ impl RedisSagaStore {
 
     /// Configures an optional TTL applied to terminal (`Success`, `Compensated`,
     /// `CompensationFailed`) saga records so completed history expires automatically.
+    ///
+    /// # Replay risk
+    ///
+    /// Once a terminal record expires, its version history is gone: a later
+    /// `create_and_claim_record` with the same `saga_id` sees a missing record (version 0)
+    /// and can start the saga again. Only enable this when saga IDs are unique per
+    /// execution (e.g. UUIDs) or when re-running a completed saga is acceptable.
     pub fn with_terminal_ttl(mut self, ttl: Duration) -> Self {
         self.terminal_ttl = Some(ttl);
         self
@@ -172,11 +210,8 @@ impl SagaStore for RedisSagaStore {
     ) -> BoxFuture<'_, Result<(), SagaError>> {
         let record = record.clone();
         let claim_token = claim_token.unwrap_or("").to_string();
-        let terminal_ttl_ms = self
-            .terminal_ttl
-            .map(|d| conservative_lease_deadline(d).0)
-            .unwrap_or(0);
-        let claim_ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
+        let terminal_ttl_ms = self.terminal_ttl.map(clamp_ttl_ms).unwrap_or(0);
+        let claim_ttl_ms = clamp_ttl_ms(self.claim_ttl);
         Box::pin(async move {
             let payload = serde_json::to_string(&record)
                 .map_err(|e| storage_err(Some(&record.saga_id), e))?;
@@ -264,11 +299,28 @@ impl SagaStore for RedisSagaStore {
         Box::pin(async move {
             let mut conn = self.pool.get().await.map_err(|e| storage_err(None, e))?;
 
-            let ids: Vec<String> = redis::cmd("SMEMBERS")
-                .arg(self.incomplete_set_key())
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| storage_err(None, e))?;
+            let mut ids: Vec<String> = Vec::new();
+            let mut cursor: u64 = 0;
+            'scan: loop {
+                let (next_cursor, page): (u64, Vec<String>) = redis::cmd("SSCAN")
+                    .arg(self.incomplete_set_key())
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(INCOMPLETE_SCAN_COUNT)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(|e| storage_err(None, e))?;
+                for id in page {
+                    ids.push(id);
+                    if ids.len() >= MAX_INCOMPLETE_IDS {
+                        break 'scan;
+                    }
+                }
+                cursor = next_cursor;
+                if cursor == 0 {
+                    break;
+                }
+            }
 
             if ids.is_empty() {
                 return Ok(Vec::new());
@@ -282,6 +334,25 @@ impl SagaStore for RedisSagaStore {
                     .query_async(&mut conn)
                     .await
                     .map_err(|e| storage_err(None, e))?;
+
+                // Why: a record key can be evicted or expire (terminal TTL, `maxmemory`)
+                // while its ID stays in the index. Prune those zombies so later sweeps do
+                // not keep re-fetching missing keys forever.
+                let zombies: Vec<&String> = id_chunk
+                    .iter()
+                    .zip(values.iter())
+                    .filter(|(_, value)| value.is_none())
+                    .map(|(id, _)| id)
+                    .collect();
+                if !zombies.is_empty()
+                    && let Err(err) = redis::cmd("SREM")
+                        .arg(self.incomplete_set_key())
+                        .arg(&zombies)
+                        .query_async::<i64>(&mut conn)
+                        .await
+                {
+                    tracing::warn!(error = %err, "failed to prune zombie saga ids from incomplete index");
+                }
 
                 records.extend(parse_incomplete_batch(id_chunk, values));
             }
@@ -300,15 +371,14 @@ impl SagaStore for RedisSagaStore {
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
             let token = rume_foundation::id::uuid_v4().to_string();
-            let ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
+            let ttl_ms = clamp_ttl_ms(self.claim_ttl);
 
-            let acquired: Option<String> = redis::cmd("SET")
-                .arg(self.claim_key(&saga_id))
+            let acquired: Option<String> = ACQUIRE_CLAIM
+                .key(self.record_key(&saga_id))
+                .key(self.claim_key(&saga_id))
                 .arg(&token)
-                .arg("NX")
-                .arg("PX")
                 .arg(ttl_ms)
-                .query_async(&mut conn)
+                .invoke_async(&mut conn)
                 .await
                 .map_err(|e| storage_err(Some(&saga_id), e))?;
 
@@ -329,7 +399,7 @@ impl SagaStore for RedisSagaStore {
     ) -> BoxFuture<'_, Result<bool, SagaError>> {
         let saga_id = saga_id.to_string();
         let claim_token = claim_token.to_string();
-        let ttl_ms = conservative_lease_deadline(self.claim_ttl).0;
+        let ttl_ms = clamp_ttl_ms(self.claim_ttl);
         Box::pin(async move {
             let mut conn = self
                 .pool
@@ -450,6 +520,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 100,
             version: 2,
+            tenant_id: None,
         };
         let valid_done = SagaRecord {
             saga_id: "s-done".into(),
@@ -459,6 +530,7 @@ mod tests {
             compensated_steps: vec![],
             updated_at: 101,
             version: 3,
+            tenant_id: None,
         };
 
         let ids = vec![

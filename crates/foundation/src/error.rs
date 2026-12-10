@@ -65,17 +65,19 @@ pub struct ValidationErrorDetail {
 
 /// RFC 9457 Problem Details response body.
 ///
-/// `details` is a Rume extension carrying structured validation errors; it
-/// is omitted entirely when absent. `instance` and `request_id` serialize
-/// as `null` when absent, matching the RFC's optional treatment.
+/// `details` is a Rume extension carrying structured validation errors.
+/// Optional members (`instance`, `request_id`, `details`) are omitted when
+/// absent rather than serialized as `null` (RFC 9457 §3.1).
 #[derive(Serialize)]
 struct ProblemDetails {
     r#type: String,
     title: String,
     status: u16,
     detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     instance: Option<String>,
     code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Vec<ValidationErrorDetail>>,
@@ -704,23 +706,16 @@ mod tests {
     async fn problem_details_has_standard_fields() {
         // Every Problem Details body carries the standard RFC 9457 fields.
         let value = body_json(AppError::NotFound).await;
-        for field in [
-            "type",
-            "title",
-            "status",
-            "detail",
-            "instance",
-            "code",
-            "request_id",
-        ] {
+        for field in ["type", "title", "status", "detail", "code"] {
             assert!(
                 value.get(field).is_some(),
                 "Problem Details body missing field {field}"
             );
         }
         assert_eq!(value["type"].as_str(), Some("about:blank"));
-        assert!(value["instance"].is_null());
-        assert!(value["request_id"].is_null());
+        // Optional members are omitted, never serialized as null (RFC 9457 §3.1).
+        assert!(value.get("instance").is_none(), "{value}");
+        assert!(value.get("request_id").is_none(), "{value}");
     }
 
     #[tokio::test]

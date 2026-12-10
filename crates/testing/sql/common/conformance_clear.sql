@@ -1,1 +1,0 @@
-DELETE FROM rume_conformance

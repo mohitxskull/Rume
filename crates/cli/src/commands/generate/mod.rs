@@ -1,6 +1,7 @@
 mod handler;
 mod middleware;
 mod model;
+mod module;
 mod resource;
 mod service;
 
@@ -65,6 +66,7 @@ pub fn run(kind: Option<&str>, name: Option<&str>) {
         println!("  model <name>       Generate a model struct");
         println!("  middleware <name>  Generate a middleware function");
         println!("  resource <name>    Generate RESTful resource handlers and routes");
+        println!("  module <name>      Generate a Module with its own router and test");
         println!();
         println!("Usage:");
         println!("  rume generate handler users");
@@ -72,6 +74,7 @@ pub fn run(kind: Option<&str>, name: Option<&str>) {
         println!("  rume generate model user");
         println!("  rume generate middleware auth");
         println!("  rume generate resource users");
+        println!("  rume generate module billing");
         return;
     };
 
@@ -103,9 +106,14 @@ pub fn run(kind: Option<&str>, name: Option<&str>) {
         "resource" => {
             resource::run(&name);
         }
+        "module" => {
+            module::run(&name);
+        }
         _ => {
             eprintln!("error: unknown generator `{kind}`");
-            eprintln!("available generators: handler, service, model, middleware, resource");
+            eprintln!(
+                "available generators: handler, service, model, middleware, resource, module"
+            );
             std::process::exit(1);
         }
     }
@@ -149,6 +157,25 @@ pub(crate) fn insert_module_statement(
         }
         None => format!("{mod_stmt}\n{content}"),
     })
+}
+
+/// The current crate's Rust name (`my-app` -> `my_app`), read from
+/// `Cargo.toml`. Generated integration tests live in `tests/` and must refer
+/// to the library through this path. Falls back to `crate` when unavailable.
+pub(crate) fn current_crate_name() -> String {
+    std::fs::read_to_string("Cargo.toml")
+        .ok()
+        .and_then(|manifest| {
+            manifest.parse::<toml::Table>().ok().and_then(|table| {
+                table
+                    .get("package")?
+                    .get("name")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+        })
+        .map(|name| name.replace('-', "_"))
+        .unwrap_or_else(|| "crate".to_string())
 }
 
 pub(crate) fn ensure_main_mod(module_name: &str) {

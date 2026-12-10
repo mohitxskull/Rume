@@ -1,6 +1,6 @@
 //! MySQL-backed durable background job queue.
 //!
-//! [`MysqlJobQueue`] is an alias over the shared [`SqlJobQueue`](super::SqlJobQueue)
+//! [`MysqlJobQueue`] is an alias over the shared [`SqlJobQueue`]
 //! implementation; the MySQL-specific SQL lives in the shared queue module.
 
 use rume_data::sql::MySqlPool;

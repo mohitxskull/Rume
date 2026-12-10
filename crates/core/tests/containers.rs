@@ -42,7 +42,10 @@ pub mod crash_recovery;
 pub mod brokers;
 
 #[path = "containers/saga_conformance.rs"]
-#[cfg(all(feature = "postgres", feature = "workflow"))]
+#[cfg(all(
+    feature = "workflow",
+    any(feature = "postgres", feature = "mysql", feature = "redis")
+))]
 pub mod saga_conformance;
 
 #[path = "containers/tenant_isolation.rs"]
@@ -59,3 +62,19 @@ pub mod milestone_d;
 #[path = "containers/realtime_fanout.rs"]
 #[cfg(feature = "redis")]
 pub mod realtime_fanout;
+
+#[path = "containers/storage_s3.rs"]
+#[cfg(feature = "s3")]
+pub mod storage_s3;
+
+#[path = "containers/mailer_smtp.rs"]
+#[cfg(feature = "mailer")]
+pub mod mailer_smtp;
+
+#[path = "containers/mariadb.rs"]
+#[cfg(feature = "mysql")]
+pub mod mariadb;
+
+#[path = "containers/redis_cluster.rs"]
+#[cfg(feature = "redis")]
+pub mod redis_cluster;

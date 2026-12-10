@@ -1,5 +1,7 @@
 //! `rume-docs`: serve the documentation site or the stdio docs MCP.
 
+#![forbid(unsafe_code)]
+
 use rume::Rume;
 use rume_docs_site::{Command, DocsConfig, DocsSite, IndexConfig, parse_args, print_help};
 

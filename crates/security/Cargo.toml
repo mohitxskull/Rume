@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Authentication, authorization, security hardening, and multi-tenancy primitives for Rume."
 
 [dependencies]
@@ -16,18 +21,18 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
-argon2.workspace = true
+uuid.workspace = true
+argon2 = { workspace = true, optional = true }
 base64.workspace = true
 hex.workspace = true
-sha1.workspace = true
+sha1 = { workspace = true, optional = true }
 sha2.workspace = true
 hmac.workspace = true
 rand.workspace = true
-rsa.workspace = true
-p256.workspace = true
-p384.workspace = true
-ecdsa.workspace = true
+rsa = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+ecdsa = { workspace = true, optional = true }
 signature.workspace = true
 subtle.workspace = true
 secrecy.workspace = true
@@ -42,7 +47,15 @@ rume-data = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-default = []
+default = ["password", "jwt-rsa", "jwt-ecdsa", "mfa"]
+# Argon2id password hashing (`auth::password`).
+password = ["dep:argon2"]
+# RSA JWK parsing and RS256/384/512 JWT verification.
+jwt-rsa = ["dep:rsa"]
+# ECDSA JWK parsing and ES256/ES384 JWT verification.
+jwt-ecdsa = ["dep:p256", "dep:p384", "dep:ecdsa"]
+# TOTP/WebAuthn multi-factor authentication helpers.
+mfa = ["dep:sha1"]
 sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres"]
 mysql = ["rume-data/mysql"]
@@ -50,3 +63,8 @@ redis = ["rume-data/redis", "dep:redis"]
 http-client = ["dep:reqwest"]
 # Exposes internal parsers to the `fuzz/` workspace; never enable in shipped builds.
 fuzzing = []
+# Relaxed schemes/costs for downstream integration tests; never enable in production.
+test-utils = []
+
+[lints]
+workspace = true

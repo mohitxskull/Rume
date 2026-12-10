@@ -53,6 +53,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graphql_defaults_reject_directive_overload_and_disable_suggestions_without_introspection()
+     {
+        let app = graphql_routes_from_builder(
+            Schema::build(QueryRoot, EmptyMutation, EmptySubscription),
+            GraphQlConfig::default(),
+        );
+
+        // 33 directives on one field exceeds the default max_directives = 32.
+        let directives = " @skip(if: false)".repeat(33);
+        let query = format!("{{ hello{directives} }}");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "query": query }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let errors = json["errors"].as_array().expect("directive limit error");
+        assert!(
+            errors.iter().any(|error| {
+                error["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("cannot be greater than"))
+            }),
+            "query exceeding max_directives must be rejected: {json}"
+        );
+
+        // Introspection is disabled by default, so field suggestions are too.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"query":"{ hell }"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["errors"][0]["message"]
+            .as_str()
+            .expect("unknown field error");
+        assert!(
+            !message.contains("Did you mean"),
+            "suggestions must be disabled with introspection: {message}"
+        );
+
+        // Positive control: enabling introspection re-enables suggestions.
+        let intro_app = graphql_routes_from_builder(
+            Schema::build(QueryRoot, EmptyMutation, EmptySubscription),
+            GraphQlConfig::default().with_introspection(true),
+        );
+        let res = intro_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"query":"{ hell }"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = json["errors"][0]["message"]
+            .as_str()
+            .expect("unknown field error");
+        assert!(
+            message.contains("Did you mean"),
+            "suggestions should be enabled with introspection: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn graphql_router_executes_query_and_maps_app_error_extensions() {
         let builder = Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
             .extension(RumeTraceExtension);

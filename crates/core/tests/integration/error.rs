@@ -33,6 +33,10 @@ async fn handler_validation() -> Result<(), AppError> {
     })
 }
 
+fn test_body_json(response: rume::testing::TestResponse) -> Value {
+    serde_json::from_slice(response.bytes()).expect("body is valid JSON")
+}
+
 async fn body_json(response: axum::response::Response) -> Value {
     let bytes = TestApp::body_bytes(response).await;
     let text = String::from_utf8(bytes).expect("body is utf-8");
@@ -52,20 +56,19 @@ async fn bad_request_returns_problem_details() {
     let app =
         TestApp::new(axum::Router::new().route("/bad", axum::routing::get(handler_bad_request)));
 
-    let response = app.get("/bad").await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        content_type(&response),
-        Some("application/problem+json".to_string())
-    );
+    let response = app
+        .client()
+        .get("/bad")
+        .await
+        .assert_bad_request()
+        .assert_problem_details()
+        .assert_no_internal_leak();
 
-    let body = body_json(response).await;
+    let body = test_body_json(response);
     insta::assert_json_snapshot!(body, @r###"
     {
       "code": "INVALID_INPUT",
       "detail": "The request could not be processed.",
-      "instance": null,
-      "request_id": null,
       "status": 400,
       "title": "Bad Request",
       "type": "about:blank"
@@ -81,20 +84,19 @@ async fn not_found_returns_problem_details() {
     let app =
         TestApp::new(axum::Router::new().route("/missing", axum::routing::get(handler_not_found)));
 
-    let response = app.get("/missing").await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        content_type(&response),
-        Some("application/problem+json".to_string())
-    );
+    let response = app
+        .client()
+        .get("/missing")
+        .await
+        .assert_not_found()
+        .assert_problem_details()
+        .assert_no_internal_leak();
 
-    let body = body_json(response).await;
+    let body = test_body_json(response);
     insta::assert_json_snapshot!(body, @r###"
     {
       "code": "NOT_FOUND",
       "detail": "The requested resource was not found.",
-      "instance": null,
-      "request_id": null,
       "status": 404,
       "title": "Not Found",
       "type": "about:blank"
@@ -108,14 +110,16 @@ async fn validation_returns_problem_details_with_details() {
         axum::Router::new().route("/validate", axum::routing::get(handler_validation)),
     );
 
-    let response = app.get("/validate").await;
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        content_type(&response),
-        Some("application/problem+json".to_string())
-    );
+    let response = app
+        .client()
+        .get("/validate")
+        .await
+        .assert_unprocessable()
+        .assert_problem_details()
+        .assert_validation_error("email")
+        .assert_no_internal_leak();
 
-    let body = body_json(response).await;
+    let body = test_body_json(response);
     assert_eq!(body["code"].as_str(), Some("VALIDATION_FAILED"));
     assert_eq!(body["status"].as_u64(), Some(422));
     let details = body["details"].as_array().expect("details array present");

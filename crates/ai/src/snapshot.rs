@@ -85,8 +85,13 @@ fn redact_at(value: &mut Value, path: &str) {
                 } else {
                     format!("{path}.{key}")
                 };
-                if is_secret_key(&full_key) || is_secret_key(key) {
-                    *item = Value::String("[redacted]".to_string());
+                let credential_value = item
+                    .as_str()
+                    .is_some_and(rume_foundation::env::secrets::value_looks_sensitive);
+                if is_secret_key(&full_key) || credential_value {
+                    *item = Value::String(
+                        rume_foundation::env::secrets::REDACTED_PLACEHOLDER.to_string(),
+                    );
                 } else {
                     redact_at(item, &full_key);
                 }
@@ -120,9 +125,22 @@ mod tests {
         assert!(!text.contains("hunter2"));
         assert!(!text.contains("sk_live_secret"));
         assert!(!text.contains("p@ss"));
-        assert_eq!(redacted["database"]["url"], "[redacted]");
+        assert_eq!(redacted["database"]["url"], "[REDACTED]");
         assert_eq!(redacted["database"]["pool_size"], 5);
         assert_eq!(redacted["app"]["name"], "demo");
         assert_eq!(redacted["servers"][1]["host"], "localhost");
+    }
+
+    #[test]
+    fn ai_snapshot_redacts_credential_url_even_under_neutral_key() {
+        let redacted = redact_secrets(json!({
+            "endpoint": "postgres://admin:hunter2@db.internal/app",
+            "public": "https://example.com/docs",
+        }));
+        assert_eq!(
+            redacted["endpoint"],
+            rume_foundation::env::secrets::REDACTED_PLACEHOLDER
+        );
+        assert_eq!(redacted["public"], "https://example.com/docs");
     }
 }

@@ -3,6 +3,7 @@ use std::pin::Pin;
 
 use serde_json::Value;
 
+use crate::snapshot::ProjectSnapshot;
 use crate::tools::{RunTaskArgs, SqlCheckArgs};
 
 /// Future returned by host-provided tools.
@@ -23,5 +24,17 @@ pub trait HostTools: Send + Sync {
     fn run_task<'a>(&'a self, args: &'a RunTaskArgs) -> HostFuture<'a> {
         let _ = args;
         Box::pin(async { Err("run_task is not supported by this host".to_string()) })
+    }
+
+    /// Whether this host can reload the project snapshot.
+    fn supports_refresh_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Reloads the project snapshot from the application.
+    fn refresh_snapshot(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<ProjectSnapshot, String>> + Send + '_>> {
+        Box::pin(async { Err("refresh_snapshot is not supported by this host".to_string()) })
     }
 }

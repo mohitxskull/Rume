@@ -12,11 +12,15 @@ use rume_data::persistence::{
     DatabaseBackend, DatabaseTransaction, DbRow, DbValue, Migration, Migrator, PersistenceError,
     SqlDialect,
 };
+use sea_query::{
+    Alias, Cond, Expr, ExprTrait, LockType, MysqlQueryBuilder, Order, PostgresQueryBuilder, Query,
+    SelectStatement, SqliteQueryBuilder,
+};
 
 use crate::entry::Entry;
 use crate::store::{
-    BoxFuture, Commit, NewRun, RunFilter, RunId, RunRecord, RunStatus, Store, StoreError,
-    lease_deadline,
+    BoxFuture, CLAIM_PENDING_GRACE_MS, Commit, NewRun, RunFilter, RunId, RunRecord, RunStatus,
+    Store, StoreError, lease_deadline,
 };
 
 /// Migration ID for the workflow journal schema.
@@ -27,6 +31,9 @@ pub const WORKFLOW_LEASE_MIGRATION_ID: &str = "20261204_001_rume_workflow_run_le
 
 /// Migration ID for run tenant ownership.
 pub const WORKFLOW_TENANT_MIGRATION_ID: &str = "20261205_001_rume_workflow_run_tenants";
+
+/// Migration ID for the normalized workflow journal.
+pub const WORKFLOW_ENTRIES_MIGRATION_ID: &str = "20261206_001_rume_workflow_entries";
 
 const WORKFLOW_MIGRATION_DOWN: &str =
     include_str!("../sql/common/workflow_runs_migration_down.sql");
@@ -42,6 +49,39 @@ const SQLITE_WORKFLOW_LEASE_SCHEMA: &str =
 const PG_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/postgres/workflow_runs_lease_down.sql");
 const MYSQL_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/mysql/workflow_runs_lease_down.sql");
 const SQLITE_WORKFLOW_LEASE_DOWN: &str = include_str!("../sql/sqlite/workflow_runs_lease_down.sql");
+const PG_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/postgres/workflow_entries_schema.sql");
+const MYSQL_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/mysql/workflow_entries_schema.sql");
+const SQLITE_WORKFLOW_ENTRIES_SCHEMA: &str =
+    include_str!("../sql/sqlite/workflow_entries_schema.sql");
+const PG_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/postgres/workflow_entries_down.sql");
+const MYSQL_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/mysql/workflow_entries_down.sql");
+const SQLITE_WORKFLOW_ENTRIES_DOWN: &str = include_str!("../sql/sqlite/workflow_entries_down.sql");
+const PG_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/postgres/workflow_runs_fence_lease.sql");
+const PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/postgres/workflow_runs_fence_lease_tenant.sql");
+const MYSQL_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/mysql/workflow_runs_fence_lease.sql");
+const MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/mysql/workflow_runs_fence_lease_tenant.sql");
+const SQLITE_WORKFLOW_RUNS_FENCE_LEASE: &str =
+    include_str!("../sql/sqlite/workflow_runs_fence_lease.sql");
+const SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT: &str =
+    include_str!("../sql/sqlite/workflow_runs_fence_lease_tenant.sql");
+const PG_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/postgres/workflow_entries_append.sql");
+const MYSQL_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/mysql/workflow_entries_append.sql");
+const SQLITE_WORKFLOW_ENTRIES_APPEND: &str =
+    include_str!("../sql/sqlite/workflow_entries_append.sql");
+const PG_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/postgres/workflow_entries_select.sql");
+const MYSQL_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/mysql/workflow_entries_select.sql");
+const SQLITE_WORKFLOW_ENTRIES_SELECT: &str =
+    include_str!("../sql/sqlite/workflow_entries_select.sql");
 const PG_WORKFLOW_TENANT_SCHEMA: &str =
     include_str!("../sql/postgres/workflow_runs_tenant_schema.sql");
 const MYSQL_WORKFLOW_TENANT_SCHEMA: &str =
@@ -63,15 +103,15 @@ const PG_WORKFLOW_UPDATE: &str = include_str!("../sql/postgres/workflow_runs_upd
 const WORKFLOW_UPDATE: &str = include_str!("../sql/common/workflow_runs_update.sql");
 const PG_WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/postgres/workflow_runs_renew_lease.sql");
 const WORKFLOW_RENEW_LEASE: &str = include_str!("../sql/common/workflow_runs_renew_lease.sql");
+const PG_WORKFLOW_RELEASE_LEASE: &str =
+    include_str!("../sql/postgres/workflow_runs_release_lease.sql");
+const WORKFLOW_RELEASE_LEASE: &str = include_str!("../sql/common/workflow_runs_release_lease.sql");
 const PG_WORKFLOW_CANCEL: &str = include_str!("../sql/postgres/workflow_runs_cancel.sql");
 const WORKFLOW_CANCEL: &str = include_str!("../sql/common/workflow_runs_cancel.sql");
 const PG_WORKFLOW_RETRY: &str = include_str!("../sql/postgres/workflow_runs_retry.sql");
 const WORKFLOW_RETRY: &str = include_str!("../sql/common/workflow_runs_retry.sql");
 const PG_WORKFLOW_PRUNE: &str = include_str!("../sql/postgres/workflow_runs_prune.sql");
 const WORKFLOW_PRUNE: &str = include_str!("../sql/common/workflow_runs_prune.sql");
-const PG_WORKFLOW_CLAIM_UPDATE: &str =
-    include_str!("../sql/postgres/workflow_runs_claim_update.sql");
-const WORKFLOW_CLAIM_UPDATE: &str = include_str!("../sql/common/workflow_runs_claim_update.sql");
 const PG_WORKFLOW_CLAIM_LEASE_UPDATE: &str =
     include_str!("../sql/postgres/workflow_runs_claim_lease_update.sql");
 const WORKFLOW_CLAIM_LEASE_UPDATE: &str =
@@ -97,12 +137,34 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
             "Add tenant ownership to Rume workflow runs",
             tenant_schema_sql(dialect),
         ),
+        Migration::from_sql(
+            WORKFLOW_ENTRIES_MIGRATION_ID,
+            "Add the normalized Rume workflow journal",
+            entries_schema_sql(dialect),
+        )
+        .with_down(entries_down_sql(dialect)),
     ]
 }
 
 /// Migration registry for the workflow tables, selected by dialect.
 pub fn migrator(dialect: SqlDialect) -> Migrator {
     Migrator::new().add_migrations(migrations(dialect))
+}
+
+fn entries_schema_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_SCHEMA,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_SCHEMA,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_SCHEMA,
+    }
+}
+
+fn entries_down_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_DOWN,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_DOWN,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_DOWN,
+    }
 }
 
 fn schema_sql(dialect: SqlDialect) -> &'static str {
@@ -163,9 +225,32 @@ fn insert_tenant_sql(dialect: SqlDialect) -> &'static str {
 /// `next_index` is the 1-based placeholder index the predicate would use; only
 /// PostgreSQL numbers placeholders, so MySQL/SQLite ignore it.
 fn tenant_clause(dialect: SqlDialect, next_index: usize, tenant: Option<&str>) -> String {
+    let condition = tenant_condition(dialect, next_index, tenant);
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust("1")).cond_where(condition);
+    let rendered = render_select(&stmt, dialect);
+    rendered
+        .split_once(" WHERE ")
+        .map(|(_, predicate)| predicate.to_string())
+        .unwrap_or_default()
+}
+
+/// Tenant predicate as a `sea-query` condition.
+fn tenant_condition(dialect: SqlDialect, next_index: usize, tenant: Option<&str>) -> Cond {
     match tenant {
-        Some(_) => format!("AND tenant_id = {}", dialect.placeholder(next_index)),
-        None => "AND tenant_id IS NULL".to_string(),
+        Some(_) => Cond::all().add(Expr::cust(format!(
+            "tenant_id = {}",
+            dialect.placeholder(next_index)
+        ))),
+        None => Cond::all().add(Expr::cust("tenant_id IS NULL")),
+    }
+}
+
+fn render_select(stmt: &SelectStatement, dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Postgres => stmt.to_string(PostgresQueryBuilder),
+        SqlDialect::MySql => stmt.to_string(MysqlQueryBuilder),
+        SqlDialect::Sqlite => stmt.to_string(SqliteQueryBuilder),
     }
 }
 
@@ -177,6 +262,11 @@ fn with_tenant_clause(
     tenant: Option<&str>,
 ) -> String {
     let clause = tenant_clause(dialect, next_index, tenant);
+    let clause = if clause.is_empty() {
+        clause
+    } else {
+        format!("AND {clause}")
+    };
     match sql.find(" FOR UPDATE") {
         Some(pos) => format!("{} {} {}", &sql[..pos], clause, &sql[pos..]),
         None => format!("{sql} {clause}"),
@@ -184,21 +274,24 @@ fn with_tenant_clause(
 }
 
 fn select_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE id = {}",
-        dialect.placeholder(1)
-    );
-    sql.push(' ');
-    sql.push_str(&tenant_clause(dialect, 2, tenant));
-    sql
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant));
+    render_select(&stmt, dialect)
 }
 
 fn select_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let mut sql = select_sql(dialect, tenant);
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant));
     if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
-        sql.push_str(" FOR UPDATE");
+        stmt.lock(LockType::Update);
     }
-    sql
+    render_select(&stmt, dialect)
 }
 
 fn select_commit_state_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -215,7 +308,8 @@ fn update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_UPDATE,
     };
-    with_tenant_clause(dialect, base, 8, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 8, tenant)
 }
 
 fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -223,7 +317,16 @@ fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_RENEW_LEASE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RENEW_LEASE,
     };
-    with_tenant_clause(dialect, base, 5, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 4, tenant)
+}
+
+fn release_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
+    let base = match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_RELEASE_LEASE,
+        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RELEASE_LEASE,
+    };
+    with_tenant_clause(dialect, base, 3, tenant)
 }
 
 fn list_sql(dialect: SqlDialect, filter: &RunFilter) -> (String, Vec<DbValue>) {
@@ -262,15 +365,18 @@ fn list_sql_scoped(
         None => clauses.push("tenant_id IS NULL".to_string()),
     }
 
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE {}",
-        clauses.join(" AND ")
-    );
-    sql.push_str(" ORDER BY created_at DESC, id DESC");
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust(clauses.join(" AND ")))
+        .order_by_expr(Expr::cust("created_at"), Order::Desc)
+        .order_by_expr(Expr::cust("id"), Order::Desc);
+    let mut sql = render_select(&stmt, dialect);
 
     if let Some(limit) = filter.limit {
         params.push(DbValue::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
-        sql.push_str(&format!(" LIMIT {}", dialect.placeholder(params.len())));
+        sql.push_str(" LIMIT ");
+        sql.push_str(&dialect.placeholder(params.len()));
     }
 
     (sql, params)
@@ -289,7 +395,7 @@ fn retry_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_RETRY,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
     };
-    with_tenant_clause(dialect, base, 3, tenant)
+    with_tenant_clause(dialect, base, 4, tenant)
 }
 
 fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -301,23 +407,58 @@ fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
 }
 
 fn overdue_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= {}",
-        dialect.placeholder(1)
-    );
-    let mut sql = with_tenant_clause(dialect, &base, 2, tenant);
-    sql.push_str(" ORDER BY wake_at ASC, id ASC");
-    sql
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust("status = 'sleeping'"))
+        .and_where(Expr::cust("wake_at IS NOT NULL"))
+        .and_where(Expr::cust(format!("wake_at <= {}", dialect.placeholder(1))))
+        .cond_where(tenant_condition(dialect, 2, tenant))
+        .order_by_expr(Expr::cust("wake_at"), Order::Asc)
+        .order_by_expr(Expr::cust("id"), Order::Asc);
+    render_select(&stmt, dialect)
+}
+
+/// Database-server wall clock in epoch milliseconds.
+fn db_now_expr(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
+        SqlDialect::MySql => "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
+        SqlDialect::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+    }
 }
 
 // Why: the recovery claim is system-wide and must see runs of every tenant;
 // each row's tenant_id is returned so the advance runs under that scope.
+//
+// Selection uses the database clock, never the caller's: a skewed recovery
+// host must not strand crashed `pending` runs (`wake_at IS NULL`), retried runs,
+// or expired advance leases. `leased_until` only decides eligibility when
+// `wake_at` is absent, because a recovery claim leases through `wake_at`
+// without touching the advance lease columns.
 fn claim_select_sql(dialect: SqlDialect) -> String {
-    let mut sql = format!(
-        "SELECT {COLUMNS} FROM rume_workflow_runs WHERE status NOT IN ('completed', 'failed', 'cancelled') AND wake_at IS NOT NULL AND wake_at <= {} ORDER BY wake_at ASC, id ASC LIMIT {}",
-        dialect.placeholder(1),
-        dialect.placeholder(2)
+    let db_now = db_now_expr(dialect);
+    let predicate = format!(
+        "status NOT IN ('completed', 'failed', 'cancelled') \
+         AND ( \
+           (wake_at IS NOT NULL AND wake_at <= {db_now}) \
+           OR (wake_at IS NULL AND leased_until IS NOT NULL AND leased_until <= {db_now}) \
+           OR (status = 'pending' AND wake_at IS NULL \
+               AND (leased_until IS NULL OR leased_until <= {db_now}) \
+               AND updated_at <= {db_now} - {CLAIM_PENDING_GRACE_MS}) \
+         )"
     );
+    let mut stmt = Query::select();
+    stmt.expr(Expr::cust(COLUMNS))
+        .from(Alias::new("rume_workflow_runs"))
+        .and_where(Expr::cust(predicate))
+        .order_by_expr(Expr::cust("COALESCE(wake_at, updated_at)"), Order::Asc)
+        .order_by_expr(Expr::cust("id"), Order::Asc);
+    let mut sql = render_select(&stmt, dialect);
+    sql.push_str(" LIMIT ");
+    sql.push_str(&dialect.placeholder(1));
+    // Why: `LIMIT` must precede the row lock, so the lock is appended after
+    // rendering rather than set on the `sea-query` statement.
     if matches!(dialect, SqlDialect::Postgres | SqlDialect::MySql) {
         sql.push_str(" FOR UPDATE SKIP LOCKED");
     }
@@ -325,10 +466,67 @@ fn claim_select_sql(dialect: SqlDialect) -> String {
 }
 
 fn claim_update_sql(dialect: SqlDialect) -> String {
+    let db_now = db_now_expr(dialect);
+    let mut stmt = Query::update();
+    stmt.table(Alias::new("rume_workflow_runs"))
+        .value(
+            Alias::new("wake_at"),
+            Expr::cust(format!("{db_now} + {}", dialect.placeholder(1))),
+        )
+        .and_where(Expr::cust("id").eq(Expr::cust(dialect.placeholder(2))))
+        .cond_where(Expr::cust(format!(
+            "wake_at IS NULL OR wake_at <= {db_now}"
+        )));
     match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_UPDATE.to_string(),
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_UPDATE.to_string(),
+        SqlDialect::Postgres => stmt.to_string(PostgresQueryBuilder),
+        SqlDialect::MySql => stmt.to_string(MysqlQueryBuilder),
+        SqlDialect::Sqlite => stmt.to_string(SqliteQueryBuilder),
     }
+}
+
+fn fence_lease_sql(dialect: SqlDialect, tenant: bool) -> &'static str {
+    match (dialect, tenant) {
+        (SqlDialect::Postgres, false) => PG_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::Postgres, true) => PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+        (SqlDialect::MySql, false) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::MySql, true) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+        (SqlDialect::Sqlite, false) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE,
+        (SqlDialect::Sqlite, true) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    }
+}
+
+fn entries_append_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_APPEND,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_APPEND,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_APPEND,
+    }
+}
+
+fn entries_select_sql(dialect: SqlDialect) -> &'static str {
+    match dialect {
+        SqlDialect::Postgres => PG_WORKFLOW_ENTRIES_SELECT,
+        SqlDialect::MySql => MYSQL_WORKFLOW_ENTRIES_SELECT,
+        SqlDialect::Sqlite => SQLITE_WORKFLOW_ENTRIES_SELECT,
+    }
+}
+
+fn entry_columns(
+    entry: &Entry,
+) -> Result<(&'static str, String, &'static str, String, Option<String>), StoreError> {
+    let (status, error) = match entry {
+        Entry::Step { status, error, .. } => (
+            match status {
+                crate::entry::StepStatus::Completed => "completed",
+                crate::entry::StepStatus::Failed => "failed",
+            },
+            error.clone(),
+        ),
+        _ => ("recorded", None),
+    };
+    let payload = serde_json::to_string(entry)
+        .map_err(|err| StoreError::Backend(format!("serialize workflow entry: {err}")))?;
+    Ok((entry.kind(), entry.key(), status, payload, error))
 }
 
 fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
@@ -336,7 +534,8 @@ fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
         SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
         SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_LEASE_UPDATE,
     };
-    with_tenant_clause(dialect, base, 5, tenant)
+    let base = base.replace("{db_now}", db_now_expr(dialect));
+    with_tenant_clause(dialect, &base, 4, tenant)
 }
 
 fn persistence_error(err: PersistenceError) -> StoreError {
@@ -364,17 +563,23 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
     let error = row
         .get::<Option<String>>("error")
         .map_err(persistence_error)?;
-    let wake_at = row
+    let wake_at = match row
         .get::<Option<i64>>("wake_at")
         .map_err(persistence_error)?
-        .and_then(DateTime::from_timestamp_millis);
+    {
+        Some(ms) => Some(from_millis(ms)?),
+        None => None,
+    };
     let lease_token = row
         .get::<Option<String>>("lease_token")
         .map_err(persistence_error)?;
-    let leased_until = row
+    let leased_until = match row
         .get::<Option<i64>>("leased_until")
         .map_err(persistence_error)?
-        .and_then(DateTime::from_timestamp_millis);
+    {
+        Some(ms) => Some(from_millis(ms)?),
+        None => None,
+    };
     let created_at = from_millis(row.get::<i64>("created_at").map_err(persistence_error)?)?;
     let updated_at = from_millis(row.get::<i64>("updated_at").map_err(persistence_error)?)?;
 
@@ -427,6 +632,38 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
 impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
     fn create(&self, run: NewRun) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move { self.create_scoped(run, None).await })
+    }
+
+    fn create_in_tx<'a>(
+        &'a self,
+        tx: &'a mut dyn DatabaseTransaction,
+        run: NewRun,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let created_ms = run.created_at.timestamp_millis();
+            let dialect = tx.dialect();
+            let params = vec![
+                DbValue::Text(run.id.as_str().to_string()),
+                DbValue::Text(run.name),
+                DbValue::Bytes(run.input),
+                DbValue::Text(RunStatus::Pending.as_str().to_string()),
+                DbValue::Text("[]".to_string()),
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Null,
+                DbValue::Int(created_ms),
+                DbValue::Int(created_ms),
+            ];
+            // Why: a run created inside a caller transaction uses the
+            // single-tenant insert; tenant-scoped transactional starts are not
+            // part of this contract.
+            tx.execute_params(insert_sql(dialect), &params)
+                .await
+                .map_err(persistence_error)?;
+            Ok(())
+        })
     }
 
     fn create_for_tenant(
@@ -504,6 +741,24 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         })
     }
 
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move { self.release_lease_scoped(&id, None, &token).await })
+    }
+
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        let token = token.to_string();
+        Box::pin(async move { self.release_lease_scoped(&id, Some(&tenant), &token).await })
+    }
+
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
         let id = id.clone();
         Box::pin(async move { self.commit_scoped(&id, None, commit).await })
@@ -551,6 +806,93 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
         let id = id.clone();
         let tenant = tenant.to_string();
         Box::pin(async move { self.cancel_scoped(&id, Some(&tenant), reason).await })
+    }
+
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.map(str::to_string);
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let dialect = self.backend.dialect();
+            let tx = self
+                .backend
+                .begin_immediate_transaction()
+                .await
+                .map_err(persistence_error)?;
+
+            let fence_params = match &tenant {
+                Some(tenant) => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(lease_token.as_str()),
+                    DbValue::from(tenant.as_str()),
+                ],
+                None => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(lease_token.as_str()),
+                ],
+            };
+            // Why reorder for MySQL/SQLite: their fence SQL scopes tenant before token.
+            let fence_params = if matches!(dialect, SqlDialect::Postgres) || tenant.is_none() {
+                fence_params
+            } else {
+                vec![
+                    fence_params[0].clone(),
+                    fence_params[2].clone(),
+                    fence_params[1].clone(),
+                ]
+            };
+            match tx
+                .fetch_optional(fence_lease_sql(dialect, tenant.is_some()), &fence_params)
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::LeaseLost(id));
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            }
+
+            let (kind, key, status, payload, error) = entry_columns(&entry)?;
+            let error = error.map_or(DbValue::Null, DbValue::from);
+            let params = match dialect {
+                SqlDialect::Postgres => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(kind),
+                    DbValue::from(key),
+                    DbValue::from(status),
+                    DbValue::from(payload),
+                    error,
+                ],
+                SqlDialect::MySql | SqlDialect::Sqlite => vec![
+                    DbValue::from(id.as_str()),
+                    DbValue::from(kind),
+                    DbValue::from(key),
+                    DbValue::from(status),
+                    DbValue::from(payload),
+                    error,
+                    DbValue::from(id.as_str()),
+                ],
+            };
+            if let Err(err) = tx
+                .execute_params(entries_append_sql(dialect), &params)
+                .await
+            {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+
+            tx.commit().await.map_err(persistence_error)
+        })
     }
 
     fn retry(&self, id: &RunId) -> BoxFuture<'_, Result<bool, StoreError>> {
@@ -605,14 +947,18 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                 return Ok(Vec::new());
             }
             let dialect = self.backend.dialect();
-            let now_ms = now.timestamp_millis();
             let claimed_wake = lease_deadline(now, lease);
+            let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
 
             // Why: the select and the wake-time push share one transaction. On
             // PostgreSQL/MySQL `FOR UPDATE SKIP LOCKED` hands each due row to a
             // single recovery worker; SQLite's `BEGIN IMMEDIATE` serializes the
             // writers instead.
+            // Why no explicit isolation level: sqlx's pooled transaction API
+            // starts `START TRANSACTION` before any statement can run, and MySQL
+            // only honours `SET TRANSACTION ISOLATION LEVEL` for the *next*
+            // transaction. `SKIP LOCKED` already prevents double claims.
             let tx = self
                 .backend
                 .begin_immediate_transaction()
@@ -620,10 +966,7 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                 .map_err(persistence_error)?;
 
             let rows = match tx
-                .fetch_all(
-                    &claim_select_sql(dialect),
-                    &[DbValue::Int(now_ms), DbValue::Int(limit)],
-                )
+                .fetch_all(&claim_select_sql(dialect), &[DbValue::Int(limit)])
                 .await
             {
                 Ok(rows) => rows,
@@ -643,9 +986,8 @@ impl<B: DatabaseBackend> Store for SqlWorkflowStore<B> {
                     }
                 };
                 let params = [
-                    DbValue::Int(claimed_wake.timestamp_millis()),
+                    DbValue::Int(lease_ms),
                     DbValue::Text(record.id.as_str().to_string()),
-                    DbValue::Int(now_ms),
                 ];
                 if let Err(err) = tx.execute_params(&claim_update_sql(dialect), &params).await {
                     let _ = tx.rollback().await;
@@ -716,16 +1058,18 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         id: &RunId,
         tenant: Option<&str>,
         lease: Duration,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<Option<RunRecord>, StoreError> {
         let dialect = self.backend.dialect();
-        let now_ms = now.timestamp_millis();
-        let leased_until = lease_deadline(now, lease);
+        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let token = rume_foundation::id::uuid_v4().to_string();
 
         // Why: the read and the lease stamp share one transaction. On
         // PostgreSQL/MySQL the row lock serializes competing claims;
-        // SQLite's `BEGIN IMMEDIATE` serializes writers instead.
+        // SQLite's `BEGIN IMMEDIATE` serializes writers instead. Both the
+        // expiry check and the new deadline use the database clock, so a
+        // skewed worker can neither steal a live lease nor strand an
+        // expired one.
         let tx = self
             .backend
             .begin_immediate_transaction()
@@ -751,23 +1095,22 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             let _ = tx.rollback().await;
             return Ok(None);
         };
-        let mut record = match row_to_record(row) {
+        let record = match row_to_record(row) {
             Ok(record) => record,
             Err(err) => {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
         };
-        if record.status.is_terminal() || record.leased_until.is_some_and(|until| until > now) {
+        if record.status.is_terminal() {
             let _ = tx.rollback().await;
             return Ok(None);
         }
 
         let mut params = vec![
-            DbValue::Text(token.clone()),
-            DbValue::Int(leased_until.timestamp_millis()),
+            DbValue::Text(token),
+            DbValue::Int(lease_ms),
             DbValue::Text(id.as_str().to_string()),
-            DbValue::Int(now_ms),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
@@ -787,9 +1130,67 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             return Ok(None);
         }
 
+        // Re-read so the returned lease deadline is the database's, not the
+        // caller's.
+        let row = match tx
+            .fetch_optional(&select_for_update_sql(dialect, tenant), &select_params)
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let mut record = match row_to_record(row) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+
+        // Why: per-step entries are journaled to `rume_workflow_entries`
+        // instead of the run's `entries` column, so replay after a crash must
+        // merge them back in recorded order or every completed step would
+        // re-execute.
+        let journal_rows = match tx
+            .fetch_all(
+                entries_select_sql(dialect),
+                &[DbValue::Text(id.as_str().to_string())],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        for row in journal_rows {
+            let payload = match row.get_by_index::<String>(0) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(persistence_error(err));
+                }
+            };
+            match serde_json::from_str::<Entry>(&payload) {
+                Ok(entry) => record.entries.push(entry),
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::Backend(format!(
+                        "corrupt workflow journal entry: {err}"
+                    )));
+                }
+            }
+        }
+
         tx.commit().await.map_err(persistence_error)?;
-        record.lease_token = Some(token);
-        record.leased_until = Some(leased_until);
         Ok(Some(record))
     }
 
@@ -799,13 +1200,13 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         tenant: Option<&str>,
         token: &str,
         lease: Duration,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
         let mut params = vec![
-            DbValue::Int(lease_deadline(now, lease).timestamp_millis()),
+            DbValue::Int(lease_ms),
             DbValue::Text(id.as_str().to_string()),
             DbValue::Text(token.to_string()),
-            DbValue::Int(now.timestamp_millis()),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
@@ -816,6 +1217,26 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             .await
             .map_err(persistence_error)?;
         Ok(affected > 0)
+    }
+
+    async fn release_lease_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        token: &str,
+    ) -> Result<(), StoreError> {
+        let mut params = vec![
+            DbValue::Text(id.as_str().to_string()),
+            DbValue::Text(token.to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            params.push(DbValue::Text(tenant.to_string()));
+        }
+        self.backend
+            .execute_params(&release_lease_sql(self.backend.dialect(), tenant), &params)
+            .await
+            .map_err(persistence_error)?;
+        Ok(())
     }
 
     async fn commit_scoped(
@@ -909,12 +1330,21 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             params.push(DbValue::Text(tenant.to_string()));
         }
 
-        if let Err(err) = tx
+        let affected = match tx
             .execute_params(&update_sql(dialect, tenant), &params)
             .await
         {
+            Ok(affected) => affected,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if affected == 0 {
+            // The row was selected under its lock, so a zero update means the
+            // lease expired on the database clock or the run turned terminal.
             let _ = tx.rollback().await;
-            return Err(persistence_error(err));
+            return Err(StoreError::LeaseLost(id.clone()));
         }
 
         tx.commit().await.map_err(persistence_error)
@@ -962,19 +1392,86 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
     }
 
     async fn retry_scoped(&self, id: &RunId, tenant: Option<&str>) -> Result<bool, StoreError> {
+        let dialect = self.backend.dialect();
+        let tx = self
+            .backend
+            .begin_immediate_transaction()
+            .await
+            .map_err(persistence_error)?;
+
+        let mut select_params = vec![DbValue::Text(id.as_str().to_string())];
+        if let Some(tenant) = tenant {
+            select_params.push(DbValue::Text(tenant.to_string()));
+        }
+        let row = match tx
+            .fetch_optional(
+                &select_commit_state_for_update_sql(dialect, tenant),
+                &select_params,
+            )
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        };
+        let existing = match row.get::<String>("entries") {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        let mut entries: Vec<Entry> = match serde_json::from_str(&existing) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "corrupt workflow entries: {err}"
+                )));
+            }
+        };
+        crate::store::strip_failed_tail(&mut entries);
+        let entries = match serde_json::to_string(&entries) {
+            Ok(entries) => entries,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(StoreError::Backend(format!(
+                    "failed to serialize workflow entries: {err}"
+                )));
+            }
+        };
+
         let mut params = vec![
+            DbValue::Text(entries),
             DbValue::Int(rume_foundation::time::now().timestamp_millis()),
             DbValue::Text(id.as_str().to_string()),
         ];
         if let Some(tenant) = tenant {
             params.push(DbValue::Text(tenant.to_string()));
         }
-        let affected = self
-            .backend
-            .execute_params(&retry_sql(self.backend.dialect(), tenant), &params)
+        let affected = match tx
+            .execute_params(&retry_sql(dialect, tenant), &params)
             .await
-            .map_err(persistence_error)?;
-        Ok(affected > 0)
+        {
+            Ok(affected) => affected,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(persistence_error(err));
+            }
+        };
+        if affected == 0 {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+
+        tx.commit().await.map_err(persistence_error)?;
+        Ok(true)
     }
 
     async fn prune_scoped(
@@ -1021,6 +1518,11 @@ pub(crate) const MYSQL_SAGA_RELEASE_CLAIM: &str =
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const SQLITE_SAGA_SCHEMA: &str = include_str!("../sql/sqlite/saga_schema.sql");
 
+/// Additive `tenant_id` column and index migration for `rume_sagas` in sqlite.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const SQLITE_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/sqlite/saga_tenant_migration.sql");
+
 /// Insert a new saga record in SQLite.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const SQLITE_SAGA_INSERT: &str = include_str!("../sql/sqlite/saga_insert.sql");
@@ -1056,6 +1558,11 @@ pub(crate) const SQLITE_SAGA_RELEASE_CLAIM: &str =
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const PG_SAGA_SCHEMA: &str = include_str!("../sql/postgres/saga_schema.sql");
 
+/// Additive `tenant_id` column and index migration for `rume_sagas` in postgres.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const PG_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/postgres/saga_tenant_migration.sql");
+
 /// Insert a new saga record in PostgreSQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const PG_SAGA_INSERT: &str = include_str!("../sql/postgres/saga_insert.sql");
@@ -1090,6 +1597,11 @@ pub(crate) const PG_SAGA_RELEASE_CLAIM: &str =
 /// Schema DDL for `rume_sagas` in MySQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) const MYSQL_SAGA_SCHEMA: &str = include_str!("../sql/mysql/saga_schema.sql");
+
+/// Additive `tenant_id` column and index migration for `rume_sagas` in mysql.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) const MYSQL_SAGA_TENANT_MIGRATION: &str =
+    include_str!("../sql/mysql/saga_tenant_migration.sql");
 
 /// Insert a new saga record in MySQL.
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -1163,10 +1675,11 @@ mod tests {
         assert!(lease_schema_sql(SqlDialect::Sqlite).contains("leased_until INTEGER"));
         assert!(lease_down_sql(SqlDialect::Sqlite).contains("DROP COLUMN"));
 
-        // The tenant column is an append-only third migration for every dialect.
+        // Tenant ownership and the normalized journal are append-only
+        // migrations for every dialect.
         for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
             let registered = migrations(dialect);
-            assert_eq!(registered.len(), 3);
+            assert_eq!(registered.len(), 4);
             assert_eq!(registered[2].id, WORKFLOW_TENANT_MIGRATION_ID);
             assert!(
                 registered[2]
@@ -1175,6 +1688,15 @@ mod tests {
                     .unwrap_or_default()
                     .contains("tenant_id")
             );
+            assert_eq!(registered[3].id, WORKFLOW_ENTRIES_MIGRATION_ID);
+            assert!(
+                registered[3]
+                    .up_sql
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("rume_workflow_entries")
+            );
+            assert!(registered[3].down_sql.is_some());
         }
         assert!(
             tenant_schema_sql(SqlDialect::Postgres)
@@ -1189,8 +1711,10 @@ mod tests {
         assert!(update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
         assert!(update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $8"));
         assert!(
-            update_sql(SqlDialect::Sqlite, None).ends_with("WHERE id = ? AND tenant_id IS NULL")
+            update_sql(SqlDialect::Sqlite, None)
+                .contains("WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')")
         );
+        assert!(update_sql(SqlDialect::Sqlite, None).ends_with("AND tenant_id IS NULL"));
 
         let filter = RunFilter::new()
             .status(RunStatus::Failed)
@@ -1216,8 +1740,8 @@ mod tests {
         assert!(cancel_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5"));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains('?'));
         assert!(cancel_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
-        assert!(retry_sql(SqlDialect::Postgres, None).contains("$2"));
-        assert!(retry_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $3"));
+        assert!(retry_sql(SqlDialect::Postgres, None).contains("$3"));
+        assert!(retry_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4"));
         assert!(
             prune_sql(SqlDialect::MySql, None).ends_with("updated_at < ? AND tenant_id IS NULL")
         );
@@ -1230,28 +1754,43 @@ mod tests {
         assert!(overdue_sql(SqlDialect::Sqlite, None).contains("wake_at <= ?"));
         assert!(overdue_sql(SqlDialect::Sqlite, None).ends_with("ORDER BY wake_at ASC, id ASC"));
 
-        assert!(claim_select_sql(SqlDialect::Postgres).contains("wake_at <= $1"));
+        assert!(claim_select_sql(SqlDialect::Postgres)
+            .contains("wake_at IS NOT NULL AND wake_at <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT"));
+        assert!(
+            claim_select_sql(SqlDialect::Postgres)
+                .contains("leased_until <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT")
+        );
+        assert!(claim_select_sql(SqlDialect::Postgres).contains("status = 'pending'"));
         assert!(claim_select_sql(SqlDialect::Postgres).ends_with("FOR UPDATE SKIP LOCKED"));
         assert!(claim_select_sql(SqlDialect::MySql).ends_with("FOR UPDATE SKIP LOCKED"));
         assert!(!claim_select_sql(SqlDialect::Sqlite).contains("FOR UPDATE"));
         assert!(claim_select_sql(SqlDialect::Sqlite).contains("LIMIT ?"));
-        assert!(claim_update_sql(SqlDialect::Postgres).contains("$3"));
-        assert!(claim_update_sql(SqlDialect::Sqlite).ends_with("wake_at <= ?"));
+        assert!(claim_update_sql(SqlDialect::Postgres).contains("$1"));
+        assert!(claim_update_sql(SqlDialect::Postgres).contains("$2"));
+        assert!(
+            claim_update_sql(SqlDialect::Sqlite)
+                .contains("wake_at <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)")
+        );
         // Why: the recovery claim is system-wide, so it must not filter a tenant
         // (tenant_id is only selected, never restricted).
         assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id IS NULL"));
         assert!(!claim_select_sql(SqlDialect::Postgres).contains("tenant_id ="));
         assert!(!claim_update_sql(SqlDialect::Postgres).contains("tenant_id"));
-        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$4"));
+        assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("$3"));
         assert!(claim_lease_update_sql(SqlDialect::Postgres, None).contains("tenant_id IS NULL"));
         assert!(
-            claim_lease_update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $5")
+            claim_lease_update_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4")
         );
+        assert!(claim_lease_update_sql(SqlDialect::Sqlite, None).contains(
+            "leased_until <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+        ));
         assert!(
-            claim_lease_update_sql(SqlDialect::Sqlite, None)
-                .ends_with("leased_until <= ?) AND tenant_id IS NULL")
+            renew_lease_sql(SqlDialect::Postgres, None)
+                .contains("leased_until > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT")
         );
+        assert!(renew_lease_sql(SqlDialect::Postgres, Some("acme")).contains("tenant_id = $4"));
         assert!(update_sql(SqlDialect::Sqlite, None).contains("lease_token = NULL"));
+        assert!(update_sql(SqlDialect::Sqlite, Some("acme")).ends_with("tenant_id = ?"));
         assert!(update_sql(SqlDialect::Postgres, None).contains("leased_until = NULL"));
     }
 
@@ -1503,8 +2042,23 @@ mod tests {
         assert_eq!(store.list(RunFilter::new()).await.expect("list").len(), 2);
     }
 
+    async fn set_lease(
+        store: &SqlWorkflowStore<rume_data::persistence::SqliteBackend>,
+        id: &str,
+        leased_until: i64,
+    ) {
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ?",
+                &[DbValue::from(leased_until), DbValue::from(id)],
+            )
+            .await
+            .expect("seed leased_until");
+    }
+
     #[tokio::test]
-    async fn sqlite_claim_due_leases_runs_and_ignores_ineligible_ones() {
+    async fn sqlite_claim_due_uses_db_clock_and_recovers_null_wakes_and_expired_leases() {
         use rume_data::persistence::SqliteBackend;
 
         let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
@@ -1512,12 +2066,17 @@ mod tests {
             .await
             .expect("schema");
 
+        let now = Utc::now().timestamp();
         for (id, created) in [
-            ("sleeping", 100),
-            ("pending-wake", 110),
-            ("waiting", 120),
-            ("completed", 130),
-            ("future", 140),
+            ("sleeping", now - 400),
+            ("pending-wake", now - 390),
+            ("waiting", now - 380),
+            ("completed", now - 370),
+            ("future", now - 360),
+            ("pending-old", now - 350),
+            ("pending-new", now - 340),
+            ("lease-expired", now - 330),
+            ("lease-active", now - 320),
         ] {
             store
                 .create(NewRun {
@@ -1529,83 +2088,354 @@ mod tests {
                 .await
                 .expect("create");
         }
+
         set_status(
             &store,
             "sleeping",
             RunStatus::Sleeping,
-            Some(200),
+            Some(now - 100),
             None,
-            150,
+            now - 100,
         )
         .await;
         set_status(
             &store,
             "pending-wake",
             RunStatus::Pending,
-            Some(210),
+            Some(now - 50),
             None,
-            160,
+            now - 50,
         )
         .await;
-        set_status(&store, "waiting", RunStatus::Waiting, None, None, 170).await;
+        set_status(&store, "waiting", RunStatus::Waiting, None, None, now - 100).await;
         set_status(
             &store,
             "completed",
             RunStatus::Completed,
-            Some(100),
+            Some(now - 200),
             None,
-            180,
+            now - 200,
         )
         .await;
-        set_status(&store, "future", RunStatus::Sleeping, Some(500), None, 190).await;
+        set_status(
+            &store,
+            "future",
+            RunStatus::Sleeping,
+            Some(now + 500),
+            None,
+            now - 100,
+        )
+        .await;
+        set_status(
+            &store,
+            "pending-old",
+            RunStatus::Pending,
+            None,
+            None,
+            now - 1_000,
+        )
+        .await;
+        set_status(&store, "pending-new", RunStatus::Pending, None, None, now).await;
+        set_status(
+            &store,
+            "lease-expired",
+            RunStatus::Sleeping,
+            None,
+            None,
+            now - 100,
+        )
+        .await;
+        set_lease(&store, "lease-expired", (now - 50) * 1000).await;
+        set_status(
+            &store,
+            "lease-active",
+            RunStatus::Pending,
+            None,
+            None,
+            now - 100,
+        )
+        .await;
+        set_lease(&store, "lease-active", (now + 500) * 1000).await;
 
         let lease = Duration::from_secs(60);
-        let claimed = store.claim_due(at(300), lease, 10).await.expect("claim");
-        assert_eq!(
-            claimed
-                .iter()
-                .map(|run| run.id.as_str())
-                .collect::<Vec<_>>(),
-            ["sleeping", "pending-wake"]
-        );
-        assert!(claimed.iter().all(|run| run.wake_at == Some(at(360))));
+        let claimed = store.claim_due(Utc::now(), lease, 20).await.expect("claim");
+        let ids: Vec<&str> = claimed.iter().map(|run| run.id.as_str()).collect();
+        for expected in ["sleeping", "pending-wake", "pending-old", "lease-expired"] {
+            assert!(
+                ids.contains(&expected),
+                "{expected} must be claimed: {ids:?}"
+            );
+        }
+        for excluded in [
+            "waiting",
+            "completed",
+            "future",
+            "pending-new",
+            "lease-active",
+        ] {
+            assert!(
+                !ids.contains(&excluded),
+                "{excluded} must not be claimed: {ids:?}"
+            );
+        }
 
-        let stored = store
-            .load(&RunId::from("sleeping"))
-            .await
-            .expect("load")
-            .expect("exists");
-        assert_eq!(stored.wake_at, Some(at(360)));
-
+        // The claim pushed every wake time into the future, so a second pass at
+        // the same instant finds nothing (no double scheduling).
         assert!(
             store
-                .claim_due(at(300), lease, 10)
+                .claim_due(Utc::now(), lease, 20)
                 .await
                 .expect("claim")
                 .is_empty()
         );
 
-        let after_lease = store.claim_due(at(360), lease, 10).await.expect("claim");
-        assert_eq!(
-            after_lease
-                .iter()
-                .map(|run| run.id.as_str())
-                .collect::<Vec<_>>(),
-            ["pending-wake", "sleeping"]
-        );
-
-        let limited = store.claim_due(at(420), lease, 1).await.expect("claim");
-        assert_eq!(limited.len(), 1);
-        assert_eq!(limited[0].id.as_str(), "pending-wake");
-
-        assert!(
+        // Once the recovery lease expires, the same runs are claimable again.
+        // The SQL predicate reads the database clock, so backdate the claimed
+        // wake times instead of passing a future caller timestamp.
+        for id in ["sleeping", "pending-wake", "pending-old", "lease-expired"] {
             store
-                .claim_due(at(420), lease, 0)
+                .backend
+                .execute_params(
+                    "UPDATE rume_workflow_runs SET wake_at = ? WHERE id = ?",
+                    &[DbValue::from((now - 1) * 1000), DbValue::from(id)],
+                )
                 .await
-                .expect("claim")
-                .is_empty()
-        );
+                .expect("expire recovery lease");
+        }
+        let after = store.claim_due(Utc::now(), lease, 20).await.expect("claim");
+        let after_ids: Vec<&str> = after.iter().map(|run| run.id.as_str()).collect();
+        for expected in ["sleeping", "pending-wake", "pending-old", "lease-expired"] {
+            assert!(
+                after_ids.contains(&expected),
+                "{expected} must be reclaimed: {after_ids:?}"
+            );
+        }
     }
+
+    #[tokio::test]
+    async fn sqlite_append_entry_is_fenced_by_lease_token_and_expiry() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("append-run");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        let claimed = store
+            .claim_run(&id, Duration::from_secs(30), Utc::now())
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let token = claimed.lease_token.expect("lease token");
+
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("a", vec![1]))
+            .await
+            .expect("append under lease");
+        store
+            .append_entry_scoped(
+                &id,
+                None,
+                "wrong-token",
+                Entry::completed_step("b", vec![2]),
+            )
+            .await
+            .expect_err("wrong lease token must be rejected");
+
+        let rows = store
+            .backend
+            .fetch_all(
+                "SELECT seq, kind, entry_key FROM rume_workflow_entries WHERE run_id = ? ORDER BY seq",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("read entries");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<i64>("seq").unwrap(), 1);
+        assert_eq!(rows[0].get::<String>("kind").unwrap(), "step");
+        assert_eq!(rows[0].get::<String>("entry_key").unwrap(), "step:a");
+
+        // An expired lease can never append, even with the right token.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ?",
+                &[DbValue::from(1_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire lease");
+        store
+            .append_entry_scoped(&id, None, &token, Entry::completed_step("c", vec![3]))
+            .await
+            .expect_err("expired lease must be rejected");
+    }
+
+    #[tokio::test]
+    async fn sqlite_corrupt_timestamps_fail_closed_instead_of_reading_as_unleased() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("corrupt-ts");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        for column in ["wake_at", "leased_until"] {
+            store
+                .backend
+                .execute_params(
+                    &format!(
+                        "UPDATE rume_workflow_runs SET wake_at = NULL, leased_until = NULL, {column} = ? WHERE id = ?"
+                    ),
+                    &[DbValue::from(i64::MAX), DbValue::from(id.as_str())],
+                )
+                .await
+                .expect("corrupt timestamp");
+            let err = store
+                .load(&id)
+                .await
+                .expect_err("corrupt timestamp must fail");
+            assert!(matches!(err, StoreError::Backend(_)), "{column}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_lease_operations_use_the_database_clock() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema");
+        let id = RunId::from("db-clock");
+        store
+            .create(NewRun {
+                id: id.clone(),
+                name: "wf".to_string(),
+                input: b"input".to_vec(),
+                created_at: Utc::now(),
+            })
+            .await
+            .expect("create");
+
+        let lease = Duration::from_secs(60);
+        // A wildly skewed caller clock must not decide the lease deadline.
+        let claimed = store
+            .claim_run(&id, lease, DateTime::<Utc>::MAX_UTC)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let leased_until = claimed.leased_until.expect("leased");
+        assert!(
+            (Utc::now() - leased_until).num_seconds().abs() < 120,
+            "leased_until must come from the database clock: {leased_until}"
+        );
+        let token = claimed.lease_token.expect("token");
+
+        // The caller saying the lease expired does not free it early.
+        assert!(
+            store
+                .claim_run(&id, lease, DateTime::<Utc>::MAX_UTC)
+                .await
+                .expect("claim")
+                .is_none(),
+            "database clock still holds the lease"
+        );
+
+        // Renewal succeeds against the database clock even with a skewed caller.
+        assert!(
+            store
+                .renew_lease(&id, &token, lease, DateTime::<Utc>::MAX_UTC)
+                .await
+                .expect("renew")
+        );
+
+        // A terminal run rejects the commit even while its lease is valid.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'completed' WHERE id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("terminal status");
+        let err = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token.clone()),
+                    updated_at: Utc::now(),
+                },
+            )
+            .await
+            .expect_err("terminal run must not commit");
+        assert_eq!(err, StoreError::LeaseLost(id.clone()));
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET status = 'pending' WHERE id = ?",
+                &[DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("restore status");
+
+        // Expire the lease in the database: renew and commit must both fence.
+        store
+            .backend
+            .execute_params(
+                "UPDATE rume_workflow_runs SET leased_until = ? WHERE id = ?",
+                &[DbValue::from(0_i64), DbValue::from(id.as_str())],
+            )
+            .await
+            .expect("expire");
+        assert!(
+            !store
+                .renew_lease(&id, &token, lease, Utc::now())
+                .await
+                .expect("renew expired")
+        );
+        let err = store
+            .commit(
+                &id,
+                Commit {
+                    entries: Vec::new(),
+                    status: RunStatus::Completed,
+                    wake_at: None,
+                    output: None,
+                    error: None,
+                    lease_token: Some(token),
+                    updated_at: Utc::now(),
+                },
+            )
+            .await
+            .expect_err("expired lease must not commit");
+        assert_eq!(err, StoreError::LeaseLost(id));
+    }
+
     #[tokio::test]
     async fn sqlite_tenant_scoped_runs_are_isolated() {
         use rume_data::persistence::SqliteBackend;

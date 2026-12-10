@@ -1,8 +1,30 @@
+use std::collections::HashSet;
+
 use super::super::{
     SCIM_PATCH_SCHEMA, ScimEmail, ScimGroup, ScimMember, ScimName, ScimRole, ScimUser,
 };
 use super::error::ScimStoreError;
-use super::query::ScimPatchOp;
+use super::query::{MAX_MULTI_VALUED, ScimPatchOp};
+
+pub(super) fn validate_user_bounds(user: &ScimUser) -> Result<(), ScimStoreError> {
+    if user.emails.len() > MAX_MULTI_VALUED || user.roles.len() > MAX_MULTI_VALUED {
+        return Err(ScimStoreError::BadRequest {
+            scim_type: Some("invalidValue"),
+            detail: format!("multi-valued attribute exceeds {MAX_MULTI_VALUED} entries"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_group_bounds(group: &ScimGroup) -> Result<(), ScimStoreError> {
+    if group.members.len() > MAX_MULTI_VALUED {
+        return Err(ScimStoreError::BadRequest {
+            scim_type: Some("invalidValue"),
+            detail: format!("members exceeds {MAX_MULTI_VALUED} entries"),
+        });
+    }
+    Ok(())
+}
 
 pub(super) fn validate_patch_schemas(schemas: &[String]) -> Result<(), ScimStoreError> {
     if !schemas.iter().any(|s| s == SCIM_PATCH_SCHEMA) {
@@ -256,17 +278,20 @@ pub(super) fn apply_user_patch_op(
                         })
                     })?;
                 if verb == "add" {
+                    let mut seen: HashSet<String> = user
+                        .emails
+                        .iter()
+                        .map(|existing| existing.value.to_ascii_lowercase())
+                        .collect();
                     for email in emails {
-                        if !user
-                            .emails
-                            .iter()
-                            .any(|existing| existing.value.eq_ignore_ascii_case(&email.value))
-                        {
+                        if seen.insert(email.value.to_ascii_lowercase()) {
                             user.emails.push(email);
                         }
                     }
+                    validate_user_bounds(user)?;
                 } else {
                     user.emails = emails;
+                    validate_user_bounds(user)?;
                 }
             }
             Ok(())
@@ -289,17 +314,20 @@ pub(super) fn apply_user_patch_op(
                         })
                     })?;
                 if verb == "add" {
+                    let mut seen: HashSet<Option<String>> = user
+                        .roles
+                        .iter()
+                        .map(|existing| existing.value.clone())
+                        .collect();
                     for role in roles {
-                        if !user
-                            .roles
-                            .iter()
-                            .any(|existing| existing.value == role.value)
-                        {
+                        if seen.insert(role.value.clone()) {
                             user.roles.push(role);
                         }
                     }
+                    validate_user_bounds(user)?;
                 } else {
                     user.roles = roles;
+                    validate_user_bounds(user)?;
                 }
             }
             Ok(())
@@ -411,17 +439,20 @@ pub(super) fn apply_group_patch_op(
                         })
                     })?;
                 if verb == "add" {
+                    let mut seen: HashSet<String> = group
+                        .members
+                        .iter()
+                        .map(|existing| existing.value.clone())
+                        .collect();
                     for member in members {
-                        if !group
-                            .members
-                            .iter()
-                            .any(|existing| existing.value == member.value)
-                        {
+                        if seen.insert(member.value.clone()) {
                             group.members.push(member);
                         }
                     }
+                    validate_group_bounds(group)?;
                 } else {
                     group.members = dedup_members(members);
+                    validate_group_bounds(group)?;
                 }
             }
             Ok(())
@@ -434,14 +465,9 @@ pub(super) fn apply_group_patch_op(
 }
 
 pub(super) fn dedup_members(members: Vec<ScimMember>) -> Vec<ScimMember> {
-    let mut deduped: Vec<ScimMember> = Vec::with_capacity(members.len());
-    for member in members {
-        if !deduped
-            .iter()
-            .any(|existing| existing.value == member.value)
-        {
-            deduped.push(member);
-        }
-    }
-    deduped
+    let mut seen: HashSet<String> = HashSet::with_capacity(members.len());
+    members
+        .into_iter()
+        .filter(|member| seen.insert(member.value.clone()))
+        .collect()
 }

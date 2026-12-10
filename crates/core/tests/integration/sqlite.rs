@@ -13,12 +13,22 @@ async fn test_sqlite_unified_database_conformance_suite() {
     let fixture = rume::testing::SqliteTestFixture::create()
         .await
         .expect("create sqlite fixture");
-    rume::testing::verify_database_conformance(
+    crate::common::db_conformance::verify_database_conformance(
         fixture.pool(),
         rume::persistence::SqlDialect::Sqlite,
     )
     .await
     .expect("sqlite database conformance suite must pass");
+    fixture.close().await.expect("close sqlite fixture");
+}
+
+#[tokio::test]
+async fn sqlite_security_sql_stores_conformance() {
+    let fixture = rume::testing::SqliteTestFixture::create()
+        .await
+        .expect("create sqlite fixture");
+    crate::common::security_stores::run_security_store_conformance(fixture.pool().backend_arc())
+        .await;
     fixture.close().await.expect("close sqlite fixture");
 }
 
@@ -585,4 +595,105 @@ async fn sqlite_query_scalar_reports_unsupported_types_and_nulls() {
         None,
         "a real NULL still maps to Ok(None)"
     );
+}
+
+#[derive(Debug, rume::model::Model)]
+#[model(table = "executor_rows", crate = "rume::model")]
+struct ExecutorRow {
+    #[key]
+    id: i64,
+    label: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ExecutorWorkflow;
+
+impl rume::workflow::Workflow for ExecutorWorkflow {
+    const NAME: &'static str = "executor-workflow";
+    type Output = ();
+
+    async fn run(self, _run: &rume::workflow::Run) -> Result<Self::Output, rume::workflow::Error> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ExecutorJob;
+
+impl rume::jobs::Job for ExecutorJob {
+    const NAME: &'static str = "executor-job";
+}
+
+#[tokio::test]
+async fn model_job_and_workflow_roll_back_or_commit_together() {
+    use rume::jobs::{JobQueue, SqliteJobQueue};
+    use rume::workflow::{Engine, SqlWorkflowStore};
+
+    let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+    backend
+        .execute("CREATE TABLE executor_rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+        .await
+        .expect("model schema");
+    let queue = SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+        .await
+        .expect("jobs schema");
+    let store = SqlWorkflowStore::from_migrated(Arc::clone(&backend))
+        .await
+        .expect("workflow schema");
+    let engine = Engine::new(store);
+
+    let counts = || async {
+        let rows = backend
+            .query_scalar("SELECT COUNT(*) FROM executor_rows")
+            .await
+            .expect("model count")
+            .unwrap_or_default();
+        let jobs = queue.pending_count().await.expect("job count");
+        let runs = backend
+            .query_scalar("SELECT COUNT(*) FROM rume_workflow_runs")
+            .await
+            .expect("run count")
+            .unwrap_or_default();
+        (rows, jobs, runs)
+    };
+
+    {
+        let mut tx = backend.begin_transaction().await.expect("tx");
+        ExecutorRow::create()
+            .id(1_i64)
+            .label("rolled-back".to_string())
+            .execute(&mut tx)
+            .await
+            .expect("model create");
+        queue
+            .enqueue_tx(&mut tx, ExecutorJob)
+            .await
+            .expect("enqueue tx");
+        engine
+            .start_tx(&mut tx, &ExecutorWorkflow)
+            .await
+            .expect("start tx");
+        tx.rollback().await.expect("rollback");
+    }
+    assert_eq!(counts().await, ("0".to_string(), 0, "0".to_string()));
+
+    {
+        let mut tx = backend.begin_transaction().await.expect("tx");
+        ExecutorRow::create()
+            .id(2_i64)
+            .label("committed".to_string())
+            .execute(&mut tx)
+            .await
+            .expect("model create");
+        queue
+            .enqueue_tx(&mut tx, ExecutorJob)
+            .await
+            .expect("enqueue tx");
+        engine
+            .start_tx(&mut tx, &ExecutorWorkflow)
+            .await
+            .expect("start tx");
+        tx.commit().await.expect("commit");
+    }
+    assert_eq!(counts().await, ("1".to_string(), 1, "1".to_string()));
 }

@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rume_foundation::error::{ExposeSecret, SecretString};
 use rume_foundation::health::{HealthChecks, HealthReport};
 use rume_foundation::runtime::RuntimeRole;
 use rume_foundation::state::{Availability, Environment, Lifecycle};
@@ -38,7 +39,7 @@ pub const DEFAULT_TRACE_CAPACITY: usize = 500;
 #[derive(Clone)]
 pub struct DevConfig {
     path: String,
-    token: String,
+    token: SecretString,
     trace_capacity: usize,
 }
 
@@ -57,14 +58,14 @@ impl DevConfig {
     pub fn at(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
-            token: String::new(),
+            token: SecretString::from(String::new()),
             trace_capacity: DEFAULT_TRACE_CAPACITY,
         }
     }
 
     /// Requires `Authorization: Bearer <token>`.
     pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.token = token.into();
+        self.token = SecretString::from(token.into());
         self
     }
 
@@ -99,15 +100,29 @@ impl DevConfig {
 
     /// Validates the path, token, and environment.
     pub fn validate(&self, environment: &Environment) -> Result<(), DevConfigError> {
-        if environment.in_production() {
-            return Err(DevConfigError::Production);
+        // Why: an explicit allowlist; a typo like "stagging" must not enable the
+        // developer surface, and production is only one of the rejected names.
+        if !matches!(
+            environment.name(),
+            "development" | "dev" | "develop" | "local" | "test" | "testing"
+        ) {
+            return Err(if environment.in_production() {
+                DevConfigError::Production
+            } else {
+                DevConfigError::Environment {
+                    name: environment.name().to_string(),
+                }
+            });
         }
-        if self.token.is_empty() {
+        if self.token.expose_secret().trim().is_empty() {
             return Err(DevConfigError::MissingToken);
         }
         if !self.path.starts_with('/')
             || self.path.contains("..")
             || self.path.contains(':')
+            || self.path.contains('{')
+            || self.path.contains('}')
+            || self.path.contains('*')
             || self.path == "/"
         {
             return Err(DevConfigError::InvalidPath {
@@ -123,6 +138,12 @@ impl DevConfig {
 pub enum DevConfigError {
     /// The dev surface was requested in production.
     Production,
+    /// The dev surface was requested in an environment that is not
+    /// development, local or test.
+    Environment {
+        /// Offending environment name.
+        name: String,
+    },
     /// No bearer token was configured.
     MissingToken,
     /// The base path is invalid.
@@ -138,6 +159,10 @@ impl std::fmt::Display for DevConfigError {
             Self::Production => {
                 f.write_str("dev instrumentation must not be mounted in production")
             }
+            Self::Environment { name } => write!(
+                f,
+                "dev instrumentation is only allowed in development, local or test (got '{name}')"
+            ),
             Self::MissingToken => {
                 f.write_str("dev instrumentation requires a token: call DevConfig::token(...)")
             }
@@ -346,7 +371,7 @@ struct TraceQuery {
 
 #[derive(Clone)]
 struct DevAuth {
-    token: String,
+    token: SecretString,
 }
 
 impl std::fmt::Debug for DevAuth {
@@ -357,13 +382,17 @@ impl std::fmt::Debug for DevAuth {
 
 impl DevAuth {
     fn authorized(&self, headers: &HeaderMap) -> bool {
+        if headers.get_all(AUTHORIZATION).iter().count() > 1 {
+            return false;
+        }
         let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
             return false;
         };
         let Some((scheme, token)) = value.split_once(' ') else {
             return false;
         };
-        scheme.eq_ignore_ascii_case("bearer") && safe_equal(token.as_bytes(), self.token.as_bytes())
+        scheme.eq_ignore_ascii_case("bearer")
+            && safe_equal(token.as_bytes(), self.token.expose_secret().as_bytes())
     }
 }
 
@@ -416,7 +445,10 @@ pub async fn record_request(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if path.starts_with(state.path()) {
+    // Why: enforce a path-segment boundary so a dev mount at `/_dev` does not
+    // swallow an application route like `/_devices`.
+    let dev_base = state.path().trim_end_matches('/');
+    if path == dev_base || path.starts_with(&format!("{dev_base}/")) {
         return next.run(request).await;
     }
 
@@ -618,6 +650,83 @@ mod tests {
             DevSurfaceConfig::new(RuntimeRole::Server, DEFAULT_PATH).with_probes(registry),
             Environment::new("test"),
         )
+    }
+
+    #[test]
+    fn validate_rejects_non_allowlisted_environments_blank_tokens_and_template_paths() {
+        let config = DevConfig::at(DEFAULT_PATH).token("token");
+        assert_eq!(
+            config.validate(&Environment::new("staging")),
+            Err(DevConfigError::Environment {
+                name: "staging".to_string()
+            })
+        );
+        assert_eq!(
+            DevConfig::at(DEFAULT_PATH)
+                .token("   ")
+                .validate(&Environment::new("test")),
+            Err(DevConfigError::MissingToken)
+        );
+        assert!(matches!(
+            DevConfig::at("/_dev/{id}")
+                .token("token")
+                .validate(&Environment::new("test")),
+            Err(DevConfigError::InvalidPath { .. })
+        ));
+        assert!(config.validate(&Environment::new("local")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_headers_are_rejected() {
+        let app = app(DevConfig::at(DEFAULT_PATH).token("dev-token"), state());
+        let request = Request::builder()
+            .uri(DEFAULT_PATH)
+            .header(AUTHORIZATION, "Bearer dev-token")
+            .header(AUTHORIZATION, "Bearer dev-token")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn record_request_uses_a_path_segment_boundary() {
+        let state = DevState::new(
+            ManifestBuilder::new(ProjectInfo::new("test-app"))
+                .build()
+                .expect("manifest"),
+            Availability::new(),
+            Lifecycle::new(),
+            HealthChecks::new(),
+            DevSurfaceConfig::new(RuntimeRole::Server, "/_dev"),
+            Environment::new("test"),
+        );
+        let app: Router<()> = Router::new()
+            .route("/_devices", route_get(|| async { "app" }))
+            .route("/_dev/traces", route_get(|| async { "dev" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                record_request,
+            ));
+
+        for uri in ["/_devices", "/_dev/traces"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let traces = state.traces(10).await;
+        assert!(
+            traces.iter().any(|trace| trace.path == "/_devices"),
+            "a sibling prefix must be recorded: {traces:?}"
+        );
+        assert!(
+            !traces.iter().any(|trace| trace.path.starts_with("/_dev/")),
+            "the dev surface itself must not be recorded: {traces:?}"
+        );
     }
 
     fn authorized(uri: &str) -> Request<Body> {

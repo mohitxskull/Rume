@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use testcontainers_modules::mysql::Mysql;
-
 use rume::outbox::{OutboxMessage, OutboxRepository, OutboxStatus, TransactionalOutbox};
 use rume::persistence::{
     DatabaseBackend, DatabaseConfig, DatabasePool, DatabaseTransaction, Migration, Migrator,
@@ -12,19 +10,14 @@ use rume::persistence::{
 
 use crate::common;
 
-// Why: Tests in this module share one MySQL server container (`shared_mysql()`), and
+// Why: Tests in this module share one MySQL server (`TEST_MYSQL_URL`), and
 // `GET_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'), 60)` is server-global across databases; serializing tests
 // that acquire or inspect `rume_migrations_lock` prevents parallel test runs from racing on
-// `IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))` (revisit if tests use per-test containers or
-// schema-scoped lock names).
+// `IS_FREE_LOCK(CONCAT(DATABASE(), ':rume_migrations_lock'))`. The nextest
+// `mysql-migrations` test group adds the same guarantee across processes.
 static MYSQL_MIGRATION_TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn start_mysql_node() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Mysql>,
-    MysqlBackend,
-    DatabaseConfig,
-) {
-    let node = common::containers::shared_mysql().await;
+async fn start_mysql_node() -> (MysqlBackend, DatabaseConfig) {
     let (_db_name, mut config) = common::containers::create_isolated_mysql_db().await;
     config.max_connections = 5;
     let backend = MysqlBackend::new(&config).expect("create mysql backend");
@@ -35,24 +28,27 @@ async fn start_mysql_node() -> (
         .await
         .expect("init outbox schema");
 
-    (node, backend, config)
+    (backend, config)
 }
 
 #[tokio::test]
 async fn test_mysql_unified_database_conformance_suite() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
     let pool = DatabasePool::new(backend, config.with_max_connections(16));
-    rume::testing::verify_database_conformance(&pool, rume::persistence::SqlDialect::MySql)
-        .await
-        .expect("mysql database conformance suite must pass");
+    crate::common::db_conformance::verify_database_conformance(
+        &pool,
+        rume::persistence::SqlDialect::MySql,
+    )
+    .await
+    .expect("mysql database conformance suite must pass");
     pool.close_async().await;
 }
 
 #[tokio::test]
 async fn test_mysql_pool_lifecycle_and_ping() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     backend.ping().await.expect("ping successful");
 
@@ -64,7 +60,7 @@ async fn test_mysql_pool_lifecycle_and_ping() {
 #[tokio::test]
 async fn test_mysql_execute_and_query_scalar() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute(
@@ -97,7 +93,7 @@ async fn test_mysql_execute_and_query_scalar() {
 #[tokio::test]
 async fn test_mysql_transaction_commit_and_rollback() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE accounts (id VARCHAR(32) PRIMARY KEY, balance INT NOT NULL)")
@@ -156,7 +152,7 @@ async fn test_mysql_transaction_commit_and_rollback() {
 #[tokio::test]
 async fn test_mysql_transaction_drop_auto_rollback() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE audit_log (msg VARCHAR(255) NOT NULL)")
@@ -185,7 +181,7 @@ async fn test_mysql_transaction_drop_auto_rollback() {
 #[tokio::test]
 async fn test_mysql_transactional_outbox_atomicity() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE orders (id VARCHAR(64) PRIMARY KEY, status VARCHAR(32) NOT NULL)")
@@ -232,7 +228,7 @@ async fn test_mysql_transactional_outbox_atomicity() {
 #[tokio::test]
 async fn test_mysql_outbox_claims_skip_locked_and_lease() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     let backend = Arc::new(backend);
 
@@ -285,7 +281,7 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
 #[tokio::test]
 async fn test_mysql_outbox_expired_claim_recovery() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     let msg = OutboxMessage::new(
         "msg_timeout".to_string(),
@@ -326,7 +322,7 @@ async fn test_mysql_outbox_expired_claim_recovery() {
 #[tokio::test]
 async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     backend
         .init_outbox_table()
         .await
@@ -365,7 +361,7 @@ async fn test_mysql_outbox_lease_expiry_rejects_completion_before_another_claims
 #[tokio::test]
 async fn test_mysql_parameterized_transaction_and_native_escape_hatch() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     backend
         .execute("CREATE TABLE test_mysql_params (id VARCHAR(64) PRIMARY KEY, title VARCHAR(255) NOT NULL, amount BIGINT, note TEXT);")
@@ -440,7 +436,7 @@ async fn test_mysql_parameterized_transaction_and_native_escape_hatch() {
 #[tokio::test]
 async fn test_mysql_migration_lock_ordering_and_durability() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     let migrator = Migrator::new().add_migration(
         Migration::from_sql(
@@ -548,7 +544,7 @@ async fn test_mysql_migration_lock_ordering_and_durability() {
 #[tokio::test]
 async fn mysql_per_migration_records_prior_migration_when_later_migration_fails() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
 
     let migrator = Migrator::new()
         .add_migration(
@@ -624,7 +620,7 @@ async fn test_mysql_transaction_raw_no_param_and_error_classification() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
     use rume::persistence::PersistenceError;
 
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
 
     // 1. Implicit-commit DDL must be rejected inside a managed MySQL transaction (#20),
     // while non-transactional DDL on the backend and raw no-param DML inside the transaction succeed.
@@ -731,7 +727,7 @@ async fn test_mysql_job_queue_enqueue_dequeue_ack_defer_and_retry() {
     use rume::jobs::{JobQueue, MysqlJobQueue};
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, config) = start_mysql_node().await;
+    let (backend, config) = start_mysql_node().await;
     backend
         .execute(MysqlJobQueue::SCHEMA)
         .await
@@ -797,7 +793,7 @@ async fn test_mysql_null_bind_into_non_text_columns() {
     use rume::persistence::DbValue;
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     backend
         .execute(
             "CREATE TABLE IF NOT EXISTS null_bind_test (
@@ -847,7 +843,7 @@ async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
     use rume::workflow::{Commit, Entry, NewRun, RunId, RunStatus, SqlWorkflowStore, Store};
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     let store = SqlWorkflowStore::from_migrated(Arc::new(backend))
         .await
         .expect("workflow schema");
@@ -928,184 +924,15 @@ async fn test_mysql_workflow_store_round_trip_and_tenant_isolation() {
 #[tokio::test]
 async fn test_mysql_security_sql_stores_conformance() {
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     crate::common::security_stores::run_security_store_conformance(Arc::new(backend)).await;
 }
 
 #[tokio::test]
 async fn test_mysql_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_isolation() {
-    use std::time::Duration;
-
-    use rume::webhooks::{
-        SqlWebhookDeliveryStore, WebhookDeliveryRecord, WebhookDeliveryStatus, WebhookDeliveryStore,
-    };
-
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
-    let store = SqlWebhookDeliveryStore::from_migrated(Arc::new(backend.clone()))
-        .await
-        .expect("webhook schema");
-
-    let at = |secs: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).unwrap();
-    // Why: MySQL stores `payload` as JSON and canonicalizes it on read, so keep the
-    // payload canonical to make record round-trips comparable field-for-field.
-    let record = |id: &str, endpoint: &str, next: i64, created: i64| WebhookDeliveryRecord {
-        id: id.to_string(),
-        endpoint_id: endpoint.to_string(),
-        event_type: "invoice.paid".to_string(),
-        payload: "{}".to_string(),
-        status: WebhookDeliveryStatus::Pending,
-        attempt: 0,
-        next_attempt_at: Some(at(next)),
-        last_response: None,
-        created_at: at(created),
-        updated_at: at(created),
-    };
-
-    let wh1 = record("wh-1", "ep-a", 900, 1_000);
-    let wh2 = record("wh-2", "ep-a", 950, 1_001);
-    let future = record("wh-future", "ep-a", 5_000, 1_002);
-    let wh_b = record("wh-b", "ep-b", 900, 1_003);
-    for item in [wh1.clone(), wh2.clone(), future.clone(), wh_b.clone()] {
-        store.upsert(item).await.expect("seed delivery");
-    }
-
-    // Get round-trips every persisted field.
-    assert_eq!(
-        store.get("wh-1").await.expect("get wh-1"),
-        Some(wh1.clone())
-    );
-    assert_eq!(store.get("missing").await.expect("get missing"), None);
-
-    // Endpoint-scoped listing never leaks across endpoints.
-    let ep_a: Vec<String> = store
-        .list_by_endpoint("ep-a")
-        .await
-        .expect("list ep-a")
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(ep_a, vec!["wh-1", "wh-2", "wh-future"]);
-    let ep_b: Vec<String> = store
-        .list_by_endpoint("ep-b")
-        .await
-        .expect("list ep-b")
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(ep_b, vec!["wh-b"]);
-
-    // Only pending records due at or before `now` are listed.
-    let due: Vec<String> = store
-        .list_due(at(1_000), 10)
-        .await
-        .expect("list due")
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(due, vec!["wh-1", "wh-2", "wh-b"]);
-
-    // Claim leases the two oldest due records and moves them InFlight.
-    let claimed = store
-        .claim_due(at(1_000), 2, Duration::from_secs(30))
-        .await
-        .expect("claim due");
-    assert_eq!(claimed.len(), 2);
-    assert_eq!(claimed[0].id, "wh-1");
-    assert_eq!(claimed[1].id, "wh-2");
-    for item in &claimed {
-        assert_eq!(item.status, WebhookDeliveryStatus::InFlight);
-        assert_eq!(item.next_attempt_at, Some(at(1_030)));
-    }
-
-    // A live claim is no longer listed as due.
-    let due_after_claim: Vec<String> = store
-        .list_due(at(1_000), 10)
-        .await
-        .expect("list due after claim")
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(due_after_claim, vec!["wh-b"]);
-
-    // Completing with the matching lease succeeds exactly once.
-    let mut done = claimed[1].clone();
-    let lease = done.next_attempt_at;
-    done.status = WebhookDeliveryStatus::Delivered;
-    done.attempt = 1;
-    done.next_attempt_at = None;
-    done.last_response = Some("HTTP 200".into());
-    done.updated_at = at(1_005);
-    assert!(
-        store
-            .complete_delivery(done.clone(), lease)
-            .await
-            .expect("complete delivered"),
-        "matching lease must finalize the record"
-    );
-    assert!(
-        !store
-            .complete_delivery(done, lease)
-            .await
-            .expect("complete delivered again"),
-        "a finalized record is no longer InFlight"
-    );
-
-    // Expire wh-1's lease directly in storage, then reclaim it at a later `now`.
-    backend
-        .execute(
-            "UPDATE rume_webhook_deliveries \
-             SET next_attempt_at = CAST('1970-01-01 00:08:20.000000' AS DATETIME(6)) \
-             WHERE id = 'wh-1'",
-        )
-        .await
-        .expect("expire wh-1 lease");
-
-    let reclaimed = store
-        .claim_due(at(1_100), 1, Duration::from_secs(30))
-        .await
-        .expect("reclaim expired lease");
-    assert_eq!(reclaimed.len(), 1);
-    let mut reclaimed = reclaimed.into_iter().next().unwrap();
-    assert_eq!(reclaimed.id, "wh-1");
-    let fresh_lease = reclaimed.next_attempt_at;
-    assert_eq!(fresh_lease, Some(at(1_130)));
-
-    // The stale worker's old lease can no longer overwrite the reclaimed claim.
-    let mut stale = reclaimed.clone();
-    stale.status = WebhookDeliveryStatus::Pending;
-    stale.attempt = 1;
-    stale.next_attempt_at = Some(at(1_330));
-    stale.last_response = Some("HTTP 500".into());
-    assert!(
-        !store
-            .complete_delivery(stale, Some(at(1_030)))
-            .await
-            .expect("stale complete"),
-        "a superseded lease must not overwrite the active claim"
-    );
-
-    reclaimed.status = WebhookDeliveryStatus::Delivered;
-    reclaimed.attempt = 1;
-    reclaimed.next_attempt_at = None;
-    reclaimed.last_response = Some("HTTP 200".into());
-    reclaimed.updated_at = at(1_105);
-    assert!(
-        store
-            .complete_delivery(reclaimed, fresh_lease)
-            .await
-            .expect("complete reclaimed"),
-        "the active lease must finalize the reclaimed record"
-    );
-    assert_eq!(
-        store
-            .get("wh-1")
-            .await
-            .expect("get wh-1 final")
-            .expect("wh-1 exists")
-            .status,
-        WebhookDeliveryStatus::Delivered
-    );
+    let (backend, _config) = start_mysql_node().await;
+    crate::common::webhooks::run_webhook_delivery_store_conformance(Arc::new(backend)).await;
 }
 
 #[tokio::test]
@@ -1119,7 +946,7 @@ async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolatio
     use serde_json::json;
 
     let _migration_lock_guard = MYSQL_MIGRATION_TEST_GUARD.lock().await;
-    let (_node, backend, _config) = start_mysql_node().await;
+    let (backend, _config) = start_mysql_node().await;
     Migrator::new()
         .add_migration(presence_migration(rume::persistence::SqlDialect::MySql))
         .run_pending_backend(&backend)

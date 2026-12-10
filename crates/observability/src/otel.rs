@@ -130,6 +130,7 @@ impl Drop for ObservabilityGuard {
 #[derive(Debug, Clone)]
 pub struct ObservabilityBuilder {
     service_name: String,
+    json_logs: bool,
     #[cfg(feature = "otel")]
     otlp_endpoint: Option<String>,
 }
@@ -145,6 +146,7 @@ impl ObservabilityBuilder {
     pub fn new() -> Self {
         Self {
             service_name: "rume".to_string(),
+            json_logs: false,
             #[cfg(feature = "otel")]
             otlp_endpoint: None,
         }
@@ -172,6 +174,12 @@ impl ObservabilityBuilder {
         self
     }
 
+    /// Emits logs as JSON lines instead of the human-readable format.
+    pub fn with_json_logs(mut self, enabled: bool) -> Self {
+        self.json_logs = enabled;
+        self
+    }
+
     /// Configures an explicit OTLP HTTP endpoint for traces, metrics, and logs.
     #[cfg(feature = "otel")]
     pub fn with_otlp_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -189,6 +197,13 @@ impl ObservabilityBuilder {
     ///
     /// Returns an [`Err`] without panicking if a global `tracing` subscriber is already installed.
     pub fn try_init(self) -> Result<ObservabilityGuard, Box<dyn std::error::Error + Send + Sync>> {
+        // Why: building OTLP providers is expensive and side-effecting (batch
+        // exporters, network clients). If a global subscriber already exists,
+        // `try_init` can only fail, so fail fast without constructing them.
+        if tracing::dispatcher::has_been_set() {
+            return Err("a global tracing subscriber is already installed".into());
+        }
+
         let resource = Resource::builder()
             .with_service_name(self.service_name.clone())
             .build();
@@ -196,22 +211,31 @@ impl ObservabilityBuilder {
         let (tracer_provider, meter_provider, logger_provider, manual_reader) =
             self.build_providers(resource)?;
 
-        let tracer = tracer_provider.tracer("rume");
-        let otel_trace_layer = tracing_opentelemetry::layer().with_tracer(tracer);
-        let otel_log_layer = OpenTelemetryTracingBridge::new(&logger_provider);
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
         // Why: install the global `tracing` subscriber BEFORE mutating global
         // OpenTelemetry propagators/providers. If a subscriber is already
         // registered, mutating globals first would clobber custom propagators
         // or providers and violate the "safely ignored" contract of `init_tracing`.
-        if let Err(err) = tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer())
-            .with(otel_trace_layer)
-            .with(otel_log_layer)
-            .try_init()
-        {
+        //
+        // Each branch rebuilds its layers: the JSON fmt layer changes the
+        // subscriber type, and the OTel layers are generic over it.
+        let init = if self.json_logs {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().json())
+                .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("rume")))
+                .with(OpenTelemetryTracingBridge::new(&logger_provider))
+                .try_init()
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer())
+                .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("rume")))
+                .with(OpenTelemetryTracingBridge::new(&logger_provider))
+                .try_init()
+        };
+        if let Err(err) = init {
             if tokio::runtime::Handle::try_current().is_ok() {
                 std::thread::spawn(move || {
                     let _ = tracer_provider.shutdown();
@@ -364,12 +388,22 @@ impl ObservabilityBuilder {
 #[cfg(feature = "otel")]
 pub(crate) fn normalize_otlp_http_endpoint(base: &str, signal_path: &str) -> String {
     let trimmed = base.trim().trim_end_matches('/');
+    // Why: a query string is part of the configured endpoint; path matching
+    // must ignore it and it must survive normalization.
+    let (path, query) = match trimmed.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (trimmed, None),
+    };
     let suffix = signal_path.trim_start_matches('/');
     let full_suffix = format!("/{suffix}");
-    if trimmed.ends_with(&full_suffix) {
-        trimmed.to_string()
+    let path = if path.ends_with(&full_suffix) {
+        path.to_string()
     } else {
-        format!("{trimmed}{full_suffix}")
+        format!("{path}{full_suffix}")
+    };
+    match query {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
     }
 }
 
@@ -509,7 +543,11 @@ mod tests {
         assert!(
             snap.counter_u64(
                 "http_requests_total",
-                &[("method", "GET"), ("status", "200")]
+                &[
+                    ("method", "GET"),
+                    ("status", "200"),
+                    ("route", crate::metrics::UNMATCHED_ROUTE),
+                ]
             )
             .unwrap_or(0)
                 >= 1
@@ -553,6 +591,16 @@ mod tests {
         assert_eq!(
             normalize_otlp_http_endpoint("http://127.0.0.1:4318/v1/traces", "/v1/traces"),
             "http://127.0.0.1:4318/v1/traces"
+        );
+        // A query string must not be mistaken for part of the signal path and
+        // must survive normalization.
+        assert_eq!(
+            normalize_otlp_http_endpoint("http://127.0.0.1:4318/v1/traces?tenant=a", "/v1/traces"),
+            "http://127.0.0.1:4318/v1/traces?tenant=a"
+        );
+        assert_eq!(
+            normalize_otlp_http_endpoint("http://127.0.0.1:4318?tenant=a", "/v1/traces"),
+            "http://127.0.0.1:4318/v1/traces?tenant=a"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -225,16 +225,22 @@ pub fn status_to_app_error(status: &Status) -> AppError {
             code: "TOO_MANY_REQUESTS",
             message: "The upstream service is rate limited.".to_string(),
         },
-        Code::FailedPrecondition => AppError::Public {
-            status: StatusCode::PRECONDITION_FAILED,
-            code: "PRECONDITION_FAILED",
-            message: message.to_string(),
-        },
-        Code::Aborted => AppError::Public {
-            status: StatusCode::CONFLICT,
-            code: "ABORTED",
-            message: message.to_string(),
-        },
+        Code::FailedPrecondition => {
+            tracing::warn!(grpc.message = message, "upstream gRPC precondition failed");
+            AppError::Public {
+                status: StatusCode::PRECONDITION_FAILED,
+                code: "PRECONDITION_FAILED",
+                message: "The upstream service rejected the request state.".to_string(),
+            }
+        }
+        Code::Aborted => {
+            tracing::warn!(grpc.message = message, "upstream gRPC call aborted");
+            AppError::Public {
+                status: StatusCode::CONFLICT,
+                code: "ABORTED",
+                message: "The upstream service aborted the request.".to_string(),
+            }
+        }
         Code::OutOfRange => AppError::bad_request(message),
         Code::Unimplemented => AppError::Public {
             status: StatusCode::NOT_IMPLEMENTED,

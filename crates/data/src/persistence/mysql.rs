@@ -7,7 +7,7 @@ use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, MySqlPool, Row};
 
 use crate::persistence::backend::{
-    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, map_sqlx_error,
+    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, TransactionIsolation, map_sqlx_error,
 };
 use crate::persistence::config::DatabaseConfig;
 use crate::persistence::error::PersistenceError;
@@ -284,6 +284,32 @@ impl DatabaseBackend for MysqlBackend {
     fn begin_transaction(&self) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
         Box::pin(async move {
             let tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+            Ok(MysqlTransaction {
+                tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+            })
+        })
+    }
+
+    fn begin_transaction_with_isolation(
+        &self,
+        isolation: TransactionIsolation,
+    ) -> BoxFuture<'_, Result<Self::Transaction, PersistenceError>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+            // Why: MySQL only applies `SET TRANSACTION` to the next transaction, so it must
+            // run on the same pinned connection before `BEGIN`.
+            let statement = match isolation {
+                TransactionIsolation::ReadCommitted => {
+                    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                }
+            };
+            sqlx::raw_sql(AssertSqlSafe(statement))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            let tx = sqlx::Transaction::begin(conn, None)
+                .await
+                .map_err(map_sqlx_error)?;
             Ok(MysqlTransaction {
                 tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
             })

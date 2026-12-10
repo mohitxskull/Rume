@@ -53,10 +53,10 @@ impl From<TenantError> for AppError {
                 code: "INVALID_TENANT_IDENTIFIER",
                 message: msg,
             },
-            TenantError::Internal(msg) => AppError::Internal {
-                source: msg.into(),
-                request_id: None,
-            },
+            TenantError::Internal(msg) => {
+                tracing::error!(error = %msg, "tenant service error");
+                AppError::internal("tenant service unavailable")
+            }
             TenantError::Conflict(msg) => AppError::Public {
                 status: axum::http::StatusCode::CONFLICT,
                 code: "TENANT_CONFLICT",

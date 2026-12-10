@@ -15,7 +15,7 @@ pub fn run(name: &str) {
     // Pre-flight check: ensure routes.rs is present and has the marker BEFORE creating files
     let routes_path = "src/routes.rs";
     let route_lines = [format!(
-        "    router = router.get(\"/{name}\", crate::handlers::{module_name}::index);\n"
+        "    router = router.get(\"/{module_name}\", crate::handlers::{module_name}::index);\n"
     )];
     let routes_content = match fs::read_to_string(routes_path) {
         Ok(existing) => {
@@ -39,16 +39,17 @@ pub fn run(name: &str) {
     };
 
     let content = format!(
-        r#"use axum::Json;
-use serde::Serialize;
+        r#"use rume::prelude::*;
 
 #[derive(Serialize)]
 pub struct {struct_name}Response {{
     pub message: &'static str,
 }}
 
-pub async fn index() -> Json<{struct_name}Response> {{
-    Json({struct_name}Response {{ message: "ok" }})
+/// Returns a typed payload; failures go through `AppError` so clients always
+/// receive RFC 9457 Problem Details.
+pub async fn index() -> Result<Json<{struct_name}Response>, AppError> {{
+    Ok(Json({struct_name}Response {{ message: "ok" }}))
 }}
 "#
     );
@@ -101,8 +102,49 @@ pub async fn index() -> Json<{struct_name}Response> {{
         std::process::exit(1);
     }
 
+    let test_path = write_test(&module_name, &struct_name, "index", "ok");
+
     println!("Generated handler `{name}`");
     println!("  created {handler_path}");
     println!("  updated {mod_path}");
     println!("  updated {routes_path}");
+    println!("  created {test_path}");
+}
+
+/// Writes `tests/<module>.rs` asserting the generated handler responds, and
+/// returns its path.
+fn write_test(module_name: &str, struct_name: &str, handler: &str, message: &str) -> String {
+    let dir = "tests";
+    if let Err(err) = fs::create_dir_all(dir) {
+        eprintln!("error: failed to create directory {dir}: {err}");
+        std::process::exit(1);
+    }
+    let test_path = format!("{dir}/{module_name}.rs");
+    let crate_name = super::current_crate_name();
+    let content = format!(
+        r#"use rume::prelude::*;
+use rume::testing::TestApp;
+use {crate_name}::handlers::{module_name}::{handler};
+
+fn app() -> TestApp {{
+    TestApp::new(Router::new().route("/{module_name}", axum::routing::get({handler})))
+}}
+
+#[tokio::test]
+async fn {module_name}_{handler}_responds() {{
+    app()
+        .client()
+        .get("/{module_name}")
+        .await
+        .assert_ok()
+        .assert_json_fragment(serde_json::json!({{ "message": "{message}" }}));
+}}
+"#
+    );
+    if let Err(err) = fs::write(&test_path, content) {
+        eprintln!("error: failed to create {test_path}: {err}");
+        std::process::exit(1);
+    }
+    let _ = struct_name;
+    test_path
 }

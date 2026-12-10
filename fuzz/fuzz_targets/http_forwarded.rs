@@ -1,9 +1,15 @@
 #![no_main]
 
+//! Invariant: when the socket peer is not a trusted proxy, forwarding headers
+//! can never change the resolved client IP.
+
 use std::net::IpAddr;
 
 use libfuzzer_sys::fuzz_target;
 
+fn is_untrusted(socket: IpAddr, trusted: &[IpAddr]) -> bool {
+    !trusted.iter().any(|proxy| *proxy == socket)
+}
 
 fuzz_target!(|data: &[u8]| {
     let Ok(input) = std::str::from_utf8(data) else {
@@ -22,5 +28,16 @@ fuzz_target!(|data: &[u8]| {
             header = Some(line);
         }
     }
-    rume_http::fuzz_support::fuzz_resolve_forwarded(socket_ip, header, &trusted);
+
+    let resolved = rume_http::fuzz_support::fuzz_resolve_forwarded(socket_ip, header, &trusted);
+    if let Some(socket) = socket_ip
+        && is_untrusted(socket, &trusted)
+        && !socket.is_ipv6()
+    {
+        assert_eq!(
+            resolved,
+            format!("ip:{socket}"),
+            "untrusted proxy headers must not spoof the client IP"
+        );
+    }
 });

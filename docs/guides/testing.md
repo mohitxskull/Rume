@@ -110,8 +110,8 @@ topological order.
 
 ## Test harnesses
 
-The `rume::module` re-exports include `ModuleHarness`, `ModuleTestHarness`, and
-`RumeTestHarness` for database-backed modules. Container-backed suites live
+The `rume::module` re-exports include `ModuleHarness` and `RumeTestHarness`
+for database-backed modules. Container-backed suites live
 under `crates/core/tests/containers/` in this repository and run in CI.
 
 ## Determinism rules

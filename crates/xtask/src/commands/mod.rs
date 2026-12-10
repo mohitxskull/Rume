@@ -4,5 +4,6 @@ pub mod audit;
 pub mod ci;
 pub mod doc;
 pub mod features;
+pub mod lint;
 pub mod quick;
 pub mod test;

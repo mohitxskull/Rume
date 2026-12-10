@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 description = "Documentation site for Rume, served by Rume."
 
 [[bin]]
@@ -19,10 +22,14 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false }
+tokio = { workspace = true, features = ["fs", "io-std"] }
 toml.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
+
+[lints]
+workspace = true

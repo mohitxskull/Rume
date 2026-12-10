@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::entry::Entry;
+use crate::entry::{Entry, StepStatus};
 
 /// Pinned boxed future used by store and workflow contracts.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -239,6 +239,24 @@ pub trait Store: Send + Sync + 'static {
     /// Creates a run.
     fn create(&self, run: NewRun) -> BoxFuture<'_, Result<(), StoreError>>;
 
+    /// Creates a run inside an existing database transaction.
+    ///
+    /// Used by [`Engine::start_tx`](crate::Engine::start_tx) so a workflow run
+    /// commits or rolls back with the caller's other writes. Stores without
+    /// SQL transaction support fail with a backend error.
+    fn create_in_tx<'a>(
+        &'a self,
+        tx: &'a mut dyn rume_data::persistence::DatabaseTransaction,
+        run: NewRun,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        let _ = (tx, run);
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "store does not support external transactions".to_string(),
+            ))
+        })
+    }
+
     /// Loads a run by ID.
     fn load(&self, id: &RunId) -> BoxFuture<'_, Result<Option<RunRecord>, StoreError>>;
 
@@ -274,6 +292,40 @@ pub trait Store: Send + Sync + 'static {
     /// leased) with [`StoreError::LeaseLost`], and releases the lease on
     /// success.
     fn commit(&self, id: &RunId, commit: Commit) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Appends one journal entry while fencing on the advance lease.
+    ///
+    /// The append is rejected with [`StoreError::LeaseLost`] unless
+    /// `lease_token` still owns the run, the lease has not expired by the
+    /// backend's clock, and the run is non-terminal. `tenant` scopes the run
+    /// exactly like the other `*_scoped` operations.
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Releases the advance lease held by `token`, leaving the run unchanged.
+    ///
+    /// Used when an advance aborts before committing (panic, decode or replay
+    /// failure) so the run is reclaimable immediately instead of after the
+    /// lease expires. Releasing a stale token is a no-op.
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    /// Releases `tenant`'s advance lease held by `token`.
+    ///
+    /// Default: fail closed with [`StoreError::TenantRequired`].
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let _ = (id, tenant, token);
+        Box::pin(async { Err(StoreError::TenantRequired) })
+    }
 
     /// Lists runs matching `filter`, newest first.
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>>;
@@ -450,6 +502,24 @@ pub trait Store: Send + Sync + 'static {
 }
 
 /// Lease deadline: `now` pushed forward by `lease`.
+/// Drops the trailing failed step entries so a retry re-executes them.
+///
+/// A failed step is the terminal journal entry of a failed run; replaying it
+/// would deterministically return the recorded failure without running the
+/// step again. Entries before the failed tail stay untouched so completed work
+/// is still replayed.
+pub(crate) fn strip_failed_tail(entries: &mut Vec<Entry>) {
+    while matches!(
+        entries.last(),
+        Some(Entry::Step {
+            status: StepStatus::Failed,
+            ..
+        })
+    ) {
+        entries.pop();
+    }
+}
+
 pub(crate) fn lease_deadline(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
     let millis = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
     now.checked_add_signed(chrono::Duration::milliseconds(millis))
@@ -468,6 +538,10 @@ impl StoredRun {
         self.tenant.as_deref() == tenant
     }
 }
+
+/// Pending runs younger than this are not recovered: a worker may have
+/// created the run and not yet enqueued its advance job.
+pub(crate) const CLAIM_PENDING_GRACE_MS: i64 = 5_000;
 
 /// In-memory store for tests and local tooling.
 ///
@@ -623,7 +697,7 @@ impl InMemoryStore {
             .filter(|stored| stored.visible_to(tenant))
             .ok_or_else(|| StoreError::NotFound(id.clone()))?;
         let run = &mut stored.record;
-        if run.lease_token != commit.lease_token {
+        if run.status.is_terminal() || run.lease_token != commit.lease_token {
             return Err(StoreError::LeaseLost(id.clone()));
         }
         run.entries.extend(commit.entries);
@@ -635,6 +709,26 @@ impl InMemoryStore {
         run.leased_until = None;
         run.updated_at = commit.updated_at;
         Ok(())
+    }
+
+    fn release_lease_scoped(&self, id: &RunId, tenant: Option<&str>, token: &str) -> bool {
+        let mut runs = self
+            .runs
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(stored) = runs.get_mut(id) else {
+            return false;
+        };
+        if !stored.visible_to(tenant) {
+            return false;
+        }
+        let run = &mut stored.record;
+        if run.lease_token.as_deref() != Some(token) {
+            return false;
+        }
+        run.lease_token = None;
+        run.leased_until = None;
+        true
     }
 
     fn cancel_scoped(&self, id: &RunId, tenant: Option<&str>, reason: Option<String>) -> bool {
@@ -701,6 +795,7 @@ impl InMemoryStore {
         run.wake_at = None;
         run.error = None;
         run.updated_at = rume_foundation::time::now();
+        strip_failed_tail(&mut run.entries);
         true
     }
 
@@ -829,6 +924,62 @@ impl Store for InMemoryStore {
         Box::pin(async move { self.commit_scoped(&id, Some(&tenant), commit) })
     }
 
+    fn append_entry_scoped(
+        &self,
+        id: &RunId,
+        tenant: Option<&str>,
+        lease_token: &str,
+        entry: Entry,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.map(str::to_string);
+        let lease_token = lease_token.to_string();
+        Box::pin(async move {
+            let now = rume_foundation::time::now();
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let stored = runs
+                .get_mut(&id)
+                .filter(|stored| stored.visible_to(tenant.as_deref()))
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            let run = &mut stored.record;
+            if run.status.is_terminal()
+                || run.lease_token.as_deref() != Some(&lease_token)
+                || run.leased_until.is_none_or(|until| until <= now)
+            {
+                return Err(StoreError::LeaseLost(id));
+            }
+            run.entries.push(entry);
+            Ok(())
+        })
+    }
+
+    fn release_lease(&self, id: &RunId, token: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let token = token.to_string();
+        Box::pin(async move {
+            self.release_lease_scoped(&id, None, &token);
+            Ok(())
+        })
+    }
+
+    fn release_lease_for_tenant(
+        &self,
+        id: &RunId,
+        tenant: &str,
+        token: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let id = id.clone();
+        let tenant = tenant.to_string();
+        let token = token.to_string();
+        Box::pin(async move {
+            self.release_lease_scoped(&id, Some(&tenant), &token);
+            Ok(())
+        })
+    }
+
     fn list(&self, filter: RunFilter) -> BoxFuture<'_, Result<Vec<RunRecord>, StoreError>> {
         Box::pin(async move { Ok(self.list_scoped(&filter, None)) })
     }
@@ -921,15 +1072,34 @@ impl Store for InMemoryStore {
 
             // Why: recovery is system-wide, so it deliberately claims due runs
             // from every tenant instead of the unscoped NULL-tenant view.
+            //
+            // Mirrors the SQL predicate: a due wake time, an expired advance
+            // lease when no wake time is set, or an old pending run that has no
+            // wake time at all (crashed before enqueueing its advance job).
+            let grace_cutoff = now - chrono::Duration::milliseconds(CLAIM_PENDING_GRACE_MS);
             let mut due: Vec<(DateTime<Utc>, RunId)> = runs
                 .values()
                 .filter(|stored| !stored.record.status.is_terminal())
                 .filter_map(|stored| {
-                    stored
-                        .record
-                        .wake_at
-                        .filter(|wake_at| *wake_at <= now)
-                        .map(|wake_at| (wake_at, stored.record.id.clone()))
+                    let record = &stored.record;
+                    let lease_expired = record
+                        .leased_until
+                        .is_none_or(|leased_until| leased_until <= now);
+                    let due_wake = record.wake_at.is_some_and(|wake_at| wake_at <= now);
+                    let expired_lease = record.wake_at.is_none()
+                        && record
+                            .leased_until
+                            .is_some_and(|leased_until| leased_until <= now);
+                    let pending_grace = record.status == RunStatus::Pending
+                        && record.wake_at.is_none()
+                        && lease_expired
+                        && record.updated_at <= grace_cutoff;
+                    (due_wake || expired_lease || pending_grace).then(|| {
+                        (
+                            record.wake_at.unwrap_or(record.updated_at),
+                            record.id.clone(),
+                        )
+                    })
                 })
                 .collect();
             due.sort();
@@ -1270,6 +1440,63 @@ mod tests {
                 .expect("claim")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn claim_due_recovers_null_wakes_and_expired_leases_but_not_active_ones() {
+        fn set_lease(store: &InMemoryStore, id: &str, leased_until: i64) {
+            let mut runs = store.runs.write().unwrap();
+            runs.get_mut(&RunId::from(id))
+                .expect("seeded run")
+                .record
+                .leased_until = Some(at(leased_until));
+        }
+
+        let store = InMemoryStore::new();
+        for id in [
+            "sleeping",
+            "pending-old",
+            "pending-new",
+            "lease-expired",
+            "lease-active",
+        ] {
+            seed(&store, id, "wf", 100).await;
+        }
+
+        set_status(
+            &store,
+            "sleeping",
+            RunStatus::Sleeping,
+            Some(100),
+            None,
+            100,
+        )
+        .await;
+        set_status(&store, "pending-old", RunStatus::Pending, None, None, 100).await;
+        set_status(&store, "pending-new", RunStatus::Pending, None, None, 199).await;
+        set_status(
+            &store,
+            "lease-expired",
+            RunStatus::Sleeping,
+            None,
+            None,
+            100,
+        )
+        .await;
+        set_lease(&store, "lease-expired", 150);
+        set_status(&store, "lease-active", RunStatus::Pending, None, None, 100).await;
+        set_lease(&store, "lease-active", 250);
+
+        let claimed = store
+            .claim_due(at(200), Duration::from_secs(60), 10)
+            .await
+            .expect("claim");
+        let ids: Vec<&str> = claimed.iter().map(|run| run.id.as_str()).collect();
+        assert!(ids.contains(&"sleeping"), "{ids:?}");
+        assert!(ids.contains(&"pending-old"), "{ids:?}");
+        assert!(ids.contains(&"lease-expired"), "{ids:?}");
+        assert!(!ids.contains(&"pending-new"), "inside grace: {ids:?}");
+        assert!(!ids.contains(&"lease-active"), "active lease: {ids:?}");
     }
 
     #[tokio::test]
@@ -1620,6 +1847,24 @@ mod tests {
         }
 
         fn commit(&self, _id: &RunId, _commit: Commit) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn append_entry_scoped(
+            &self,
+            _id: &RunId,
+            _tenant: Option<&str>,
+            _lease_token: &str,
+            _entry: Entry,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn release_lease(
+            &self,
+            _id: &RunId,
+            _token: &str,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
             Box::pin(async { Ok(()) })
         }
 

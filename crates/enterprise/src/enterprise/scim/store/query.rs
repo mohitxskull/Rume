@@ -1,9 +1,19 @@
 use serde::{Deserialize, Serialize};
 
 use super::super::SCIM_PATCH_SCHEMA;
+use super::error::ScimStoreError;
 
 /// Default page size when `count` is omitted from a SCIM list query.
 pub(super) const DEFAULT_LIST_COUNT: usize = 100;
+
+/// Maximum accepted `count` page size (RFC 7644 leaves it server-defined).
+pub const MAX_LIST_COUNT: usize = 200;
+
+/// Maximum number of operations accepted in a single RFC 7644 §3.5.2 PATCH request.
+pub const MAX_PATCH_OPERATIONS: usize = 100;
+
+/// Maximum number of entries accepted in a per-resource multi-valued attribute.
+pub const MAX_MULTI_VALUED: usize = 1000;
 
 /// Pagination and filtering query parameters for SCIM list endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +33,19 @@ impl Default for ScimListQuery {
             start_index: 1,
             count: None,
         }
+    }
+}
+
+impl ScimListQuery {
+    /// Validates server-defined pagination bounds.
+    pub fn validate(&self) -> Result<(), ScimStoreError> {
+        if self.count.is_some_and(|count| count > MAX_LIST_COUNT) {
+            return Err(ScimStoreError::BadRequest {
+                scim_type: Some("invalidValue"),
+                detail: format!("count must not exceed {MAX_LIST_COUNT}"),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -50,6 +73,21 @@ pub struct ScimPatchRequest {
     /// Patch operations to apply.
     #[serde(rename = "Operations")]
     pub operations: Vec<ScimPatchOp>,
+}
+
+impl ScimPatchRequest {
+    /// Validates server-defined PATCH bounds before any operation is applied.
+    pub fn validate(&self) -> Result<(), ScimStoreError> {
+        if self.operations.len() > MAX_PATCH_OPERATIONS {
+            return Err(ScimStoreError::BadRequest {
+                scim_type: Some("invalidValue"),
+                detail: format!(
+                    "PATCH must not contain more than {MAX_PATCH_OPERATIONS} operations"
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn default_patch_schemas() -> Vec<String> {

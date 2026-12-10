@@ -856,15 +856,32 @@ async fn reqwest_jwks_fetcher_rejects_ssrf_and_redirects() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let fetcher = ReqwestJwksFetcher::new(format!("http://{addr}/jwks.json"))
-        .unwrap()
-        .allow_http_for_tests();
+    let fetcher =
+        ReqwestJwksFetcher::new_http_for_tests(format!("http://{addr}/jwks.json")).unwrap();
     let err = fetcher
         .fetch_jwks()
         .await
         .expect_err("expected 302 redirect to be rejected");
     assert!(matches!(err, AuthError::ProviderError(ref msg) if msg.contains("redirect")));
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "http-client")]
+#[test]
+fn reqwest_jwks_fetcher_rejects_http_userinfo_and_non_443_port() {
+    assert!(ReqwestJwksFetcher::new("http://example.com/jwks.json").is_err());
+    assert!(ReqwestJwksFetcher::new("https://user:pass@example.com/jwks.json").is_err());
+    assert!(ReqwestJwksFetcher::new("https://example.com/jwks.json").is_ok());
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fetcher = ReqwestJwksFetcher::new("https://example.com:8443/jwks.json").unwrap();
+    let err = runtime
+        .block_on(fetcher.fetch_jwks())
+        .expect_err("non-443 port must be rejected before any request");
+    assert!(
+        matches!(err, AuthError::InvalidCredentials(ref msg) if msg.contains("port")),
+        "{err:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

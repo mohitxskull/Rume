@@ -9,22 +9,27 @@ use crate::util::{run, workspace_root};
 pub fn run_features() -> Result<(), Box<dyn std::error::Error>> {
     let core_manifest = core_manifest_path()?;
     let manifest = std::fs::read_to_string(&core_manifest)?;
-    let features = parse_core_features(&manifest);
+    let features = parse_core_features(&manifest)?;
 
     run(
         "cargo",
-        &["check", "-j", "2", "-p", "rume", "--no-default-features"],
+        &[
+            "check",
+            "-p",
+            "rume",
+            "--no-default-features",
+            "--all-targets",
+        ],
     )?;
     for feature in &features {
         run(
             "cargo",
             &[
                 "check",
-                "-j",
-                "2",
                 "-p",
                 "rume",
                 "--no-default-features",
+                "--all-targets",
                 "--features",
                 feature.as_str(),
             ],
@@ -32,7 +37,13 @@ pub fn run_features() -> Result<(), Box<dyn std::error::Error>> {
     }
     run(
         "cargo",
-        &["check", "-j", "2", "-p", "rume", "--all-features"],
+        &["check", "-p", "rume", "--all-features", "--all-targets"],
+    )?;
+    // `live` is not in the facade's feature table; it is the views crate's
+    // optional realtime bridge.
+    run(
+        "cargo",
+        &["check", "-p", "rume-views", "--features", "live"],
     )?;
     Ok(())
 }
@@ -44,52 +55,27 @@ fn core_manifest_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .join("Cargo.toml"))
 }
 
-/// Extracts the feature names declared in a Cargo manifest's `[features]` table.
+/// Extracts the non-`default` feature names from a Cargo manifest.
 ///
-/// Handles inline and multi-line arrays, comments, and stops at the next table
-/// header. Values are irrelevant here; only the keys are returned in declaration
-/// order.
-fn parse_core_features(manifest: &str) -> Vec<String> {
-    let mut features: Vec<String> = Vec::new();
-    let mut in_features = false;
-    let mut array_depth = 0usize;
-
-    for raw in manifest.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if array_depth == 0 {
-            if line.starts_with('[') {
-                in_features = line == "[features]";
-                continue;
-            }
-            if !in_features {
-                continue;
-            }
-            if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                if !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
-                    && !features.iter().any(|existing| existing == key)
-                {
-                    features.push(key.to_string());
-                }
-                array_depth = array_depth
-                    .saturating_add(value.matches('[').count())
-                    .saturating_sub(value.matches(']').count());
-            }
-        } else {
-            array_depth = array_depth
-                .saturating_add(line.matches('[').count())
-                .saturating_sub(line.matches(']').count());
-        }
-    }
-
-    features
+/// Parsed with the workspace `toml` crate rather than a hand-rolled scanner so
+/// inline arrays, multi-line arrays, comments, and future syntax are handled by
+/// the TOML parser. `default` is skipped: it is checked by the plain
+/// `--no-default-features` run and would otherwise duplicate `sqlite`.
+fn parse_core_features(manifest: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let value: toml::Value = toml::from_str(manifest)?;
+    let mut features: Vec<String> = value
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .map(|table| {
+            table
+                .keys()
+                .filter(|key| key.as_str() != "default")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    features.sort();
+    Ok(features)
 }
 
 #[cfg(test)]
@@ -118,8 +104,9 @@ tokio = { workspace = true }
 "#;
 
         assert_eq!(
-            parse_core_features(manifest),
-            ["default", "model", "postgres", "views", "workflow"]
+            parse_core_features(manifest).unwrap(),
+            ["model", "postgres", "views", "workflow"],
+            "default is skipped and keys are sorted"
         );
     }
 
@@ -134,6 +121,11 @@ sqlite = ["rume-data/sqlite"]
 [dependencies]
 serde = "1"
 "#;
-        assert_eq!(parse_core_features(manifest), ["sqlite"]);
+        assert_eq!(parse_core_features(manifest).unwrap(), ["sqlite"]);
+    }
+
+    #[test]
+    fn rejects_invalid_toml() {
+        assert!(parse_core_features("[features\nbroken").is_err());
     }
 }

@@ -208,6 +208,16 @@ impl ServiceRegistry {
         Ok(())
     }
 
+    /// Merges `other` into this registry, keeping existing bindings on conflict.
+    ///
+    /// Used when a pre-bound context is combined with a caller-supplied one so
+    /// composition never silently drops an explicit service binding.
+    pub(crate) fn merge_from(&mut self, other: ServiceRegistry) {
+        for (type_id, service) in other.entries {
+            self.entries.entry(type_id).or_insert(service);
+        }
+    }
+
     /// Resolves the implementation bound for the API trait `A`.
     ///
     /// # Errors
@@ -336,7 +346,9 @@ where
     }
 }
 
+#[cfg(any(test, feature = "http-client"))]
 mod config;
+#[cfg(any(test, feature = "http-client"))]
 pub use config::{
     GrpcServiceConfig, ServiceConfig, ServiceConfigError, ServiceFactory, ServiceTransport,
 };

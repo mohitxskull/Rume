@@ -11,11 +11,17 @@ use std::time::Duration;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use garde::Validate;
+use rume::app::Availability;
+use rume::app::BuildError;
+use rume::app::ProjectPaths;
 use rume::metrics::{MetricsLayer, MetricsRegistry};
 use rume::openapi::{OpenApiDocsConfig, OpenApiInfo, OpenApiUi};
 use rume::prelude::*;
 use rume::prometheus::{OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE};
 use rume::redaction::RedactionConfig;
+use rume::routing::HealthChecks;
+use rume::routing::RouteSpec;
+use rume::testing::{RumeTestingExt, TestApp};
 use rume::transport::{CompressionConfig, CorsConfig, DEFAULT_BODY_LIMIT_BYTES};
 use tower::{Layer, ServiceExt};
 use tower_http::decompression::DecompressionLayer;
@@ -316,7 +322,7 @@ async fn e2e_metrics_endpoint_exposes_prometheus_and_openmetrics_from_live_reque
     assert_eq!(
         snap.counter_u64(
             "http_requests_total",
-            &[("method", "GET"), ("status", "200")]
+            &[("method", "GET"), ("status", "200"), ("route", "/hello")]
         ),
         Some(2),
         "/metrics scrapes must be bypassed by MetricsLayer"

@@ -3,6 +3,12 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+/// Safety horizon before expired coordination rows are pruned.
+///
+/// Released locks and resigned leaders keep `expires_at = 0` tombstones and
+/// are never pruned, so this only bounds rows that genuinely expired.
+pub const DEFAULT_COORDINATION_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
 use sqlx::{PgPool, Row};
 
 use crate::coordination::error::CoordinationError;
@@ -58,9 +64,24 @@ impl PostgresDistributedLock {
         }
     }
 
-    /// Prunes expired locks from the database to prevent unbounded table bloat.
+    /// Prunes locks that expired beyond the default retention horizon.
     pub async fn prune_expired(&self) -> Result<usize, CoordinationError> {
+        self.prune_expired_with_retention(DEFAULT_COORDINATION_RETENTION)
+            .await
+    }
+
+    /// Prunes locks that expired more than `retention` ago.
+    ///
+    /// Released rows keep `expires_at = 0` as fencing-token tombstones and are
+    /// never pruned; the horizon keeps recently active rows available for
+    /// delayed renew/resign calls.
+    pub async fn prune_expired_with_retention(
+        &self,
+        retention: Duration,
+    ) -> Result<usize, CoordinationError> {
+        let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let res = sqlx::query(COORD_PRUNE_LOCKS_SQL)
+            .bind(retention_ms)
             .execute(&self.pool)
             .await
             .map_err(|e| CoordinationError::Backend(e.to_string()))?;
@@ -177,9 +198,23 @@ impl PostgresLeaderElector {
         }
     }
 
-    /// Prunes expired leader leases from the database.
+    /// Prunes leader leases that expired beyond the default retention horizon.
     pub async fn prune_expired(&self) -> Result<usize, CoordinationError> {
+        self.prune_expired_with_retention(DEFAULT_COORDINATION_RETENTION)
+            .await
+    }
+
+    /// Prunes leader leases that expired more than `retention` ago.
+    ///
+    /// Resigned rows keep `expires_at = 0` as term tombstones and are never
+    /// pruned.
+    pub async fn prune_expired_with_retention(
+        &self,
+        retention: Duration,
+    ) -> Result<usize, CoordinationError> {
+        let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let res = sqlx::query(COORD_PRUNE_LEADERS_SQL)
+            .bind(retention_ms)
             .execute(&self.pool)
             .await
             .map_err(|e| CoordinationError::Backend(e.to_string()))?;
@@ -230,10 +265,12 @@ impl LeaderElector for PostgresLeaderElector {
         &'a self,
         role: &'a str,
         candidate_id: &'a str,
+        term: u64,
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         let r = role.to_string();
         let cid = candidate_id.to_string();
+        let term = i64::try_from(term).unwrap_or(i64::MAX);
         Box::pin(async move {
             // Why: Capture `pre_rtt` before dispatching `LEADER_RENEW_SQL` (`RC-01`) and read the
             // retained `remaining_ms` from `RETURNING term, remaining_ms` so `expires_at` reflects
@@ -246,6 +283,7 @@ impl LeaderElector for PostgresLeaderElector {
                 .bind(ttl_ms)
                 .bind(&r)
                 .bind(&cid)
+                .bind(term)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| CoordinationError::Backend(e.to_string()))?;
@@ -303,14 +341,21 @@ impl LeaderElector for PostgresLeaderElector {
         })
     }
 
-    fn resign<'a>(&'a self, role: &'a str, candidate_id: &'a str) -> CoordinationFuture<'a, bool> {
+    fn resign<'a>(
+        &'a self,
+        role: &'a str,
+        candidate_id: &'a str,
+        term: u64,
+    ) -> CoordinationFuture<'a, bool> {
         let r = role.to_string();
         let cid = candidate_id.to_string();
+        let term = i64::try_from(term).unwrap_or(i64::MAX);
         Box::pin(async move {
             let stmt = COORD_RESIGN_LEADER_SQL;
             let res = sqlx::query(stmt)
                 .bind(&r)
                 .bind(&cid)
+                .bind(term)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| CoordinationError::Backend(e.to_string()))?;

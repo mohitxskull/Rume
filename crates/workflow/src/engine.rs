@@ -1,16 +1,17 @@
 //! The replay engine.
 
-use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
 
 use crate::entry::Entry;
 use crate::error::Error;
 use crate::lease::{LeaseHeartbeatGuard, LeaseRenewer, run_cancellable};
-use crate::run::Run;
-use crate::store::{Commit, NewRun, RunId, RunStatus, Store, StoreError};
+use crate::run::{Run, RunJournal};
+use crate::store::{BoxFuture, Commit, NewRun, RunId, RunStatus, Store, StoreError};
 use crate::workflow::Workflow;
 
 /// Default lease held by one advance before another worker may reclaim it.
@@ -20,6 +21,38 @@ use crate::workflow::Workflow;
 /// are still at-least-once (a crashed worker's step can run again), so make
 /// them idempotent.
 pub const DEFAULT_ADVANCE_LEASE: Duration = Duration::from_secs(300);
+
+/// Tuning for an [`Engine`].
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    advance_lease: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            advance_lease: DEFAULT_ADVANCE_LEASE,
+        }
+    }
+}
+
+impl EngineConfig {
+    /// Creates the default configuration.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets how long an advance holds a run before another worker may reclaim it.
+    pub fn advance_lease(mut self, lease: Duration) -> Self {
+        self.advance_lease = lease;
+        self
+    }
+
+    /// Lease held by one advance.
+    pub fn lease(&self) -> Duration {
+        self.advance_lease
+    }
+}
 
 /// Renews an advance's lease through its [`Store`].
 struct StoreLeaseRenewer<S> {
@@ -83,12 +116,23 @@ pub enum Advance<O> {
 /// Drives workflows against a [`Store`].
 pub struct Engine<S> {
     store: S,
+    config: EngineConfig,
 }
 
 impl<S: Store> Engine<S> {
-    /// Creates an engine over `store`.
+    /// Creates an engine over `store` with the default configuration.
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self::with_config(store, EngineConfig::default())
+    }
+
+    /// Creates an engine over `store` with explicit tuning.
+    pub fn with_config(store: S, config: EngineConfig) -> Self {
+        Self { store, config }
+    }
+
+    /// Returns the engine configuration.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
     }
 
     /// Returns the backing store.
@@ -131,6 +175,30 @@ impl<S: Store> Engine<S> {
         }
         .map_err(store_error)?;
 
+        Ok(id)
+    }
+
+    /// Persists a new run inside an existing database transaction.
+    ///
+    /// The run commits or rolls back with the caller's transaction, so a
+    /// workflow can be started atomically with other writes.
+    pub async fn start_tx<W: Workflow, T: rume_data::persistence::DatabaseTransaction>(
+        &self,
+        tx: &mut T,
+        workflow: &W,
+    ) -> Result<RunId, Error> {
+        let id = RunId::generate();
+        let input = serde_json::to_vec(workflow)?;
+        let run = NewRun {
+            id: id.clone(),
+            name: W::NAME.to_string(),
+            input,
+            created_at: rume_foundation::time::now(),
+        };
+        self.store
+            .create_in_tx(tx, run)
+            .await
+            .map_err(store_error)?;
         Ok(id)
     }
 
@@ -178,14 +246,15 @@ impl<S: Store> Engine<S> {
     where
         S: Clone,
     {
+        let lease = self.config.advance_lease;
         let now = rume_foundation::time::now();
         let claimed = match tenant {
             Some(tenant) => {
                 self.store
-                    .claim_run_for_tenant(id, tenant, DEFAULT_ADVANCE_LEASE, now)
+                    .claim_run_for_tenant(id, tenant, lease, now)
                     .await
             }
-            None => self.store.claim_run(id, DEFAULT_ADVANCE_LEASE, now).await,
+            None => self.store.claim_run(id, lease, now).await,
         }
         .map_err(store_error)?;
         let Some(record) = claimed else {
@@ -209,33 +278,89 @@ impl<S: Store> Engine<S> {
             .clone()
             .ok_or_else(|| Error::Store(format!("claimed run '{id}' has no lease token")))?;
 
-        let workflow: W = serde_json::from_slice(&record.input).map_err(Error::from)?;
-        let recorded = index_entries(&record.entries)?;
-        let run = Run::new(id.clone(), now, recorded);
+        // Why: a run stores only its input, so advancing it as the wrong
+        // workflow type would decode into the wrong shape (or silently succeed
+        // for structurally similar types) and corrupt its journal.
+        if record.name != W::NAME {
+            self.release_lease(id, tenant, &lease_token).await;
+            return Err(Error::WorkflowMismatch {
+                expected: record.name.clone(),
+                actual: W::NAME.to_string(),
+            });
+        }
+
+        let workflow: W = match serde_json::from_slice(&record.input) {
+            Ok(workflow) => workflow,
+            Err(err) => {
+                self.release_lease(id, tenant, &lease_token).await;
+                return Err(Error::from(err));
+            }
+        };
+        let recorded = record.entries.clone();
+        let journal = Arc::new(StoreJournal {
+            store: self.store.clone(),
+            id: id.clone(),
+            tenant: tenant.map(str::to_string),
+            lease_token: lease_token.clone(),
+        });
+        let run = Run::new(id.clone(), now, recorded).with_journal(journal);
 
         // Why: hold the advance lease with a heartbeat while the workflow runs;
         // a long step must not be reclaimed by recovery mid-flight. The guard
-        // aborts its renewal task when dropped.
+        // aborts its renewal task when dropped, and stays alive through the
+        // final commit so the commit itself is still under the lease.
         let lease_guard = LeaseHeartbeatGuard::spawn(StoreLeaseRenewer {
             store: self.store.clone(),
             id: id.clone(),
             tenant: tenant.map(|tenant| tenant.to_string()),
             token: lease_token.clone(),
-            lease: DEFAULT_ADVANCE_LEASE,
+            lease,
         });
         let lost = lease_guard.lost();
 
-        let outcome = run_cancellable(workflow.run(&run), Some(&lost)).await;
+        let outcome = {
+            let guarded = std::panic::AssertUnwindSafe(workflow.run(&run)).catch_unwind();
+            run_cancellable(guarded, Some(&lost)).await
+        };
+        let flush = run.flush_pending().await;
+        let replay_check = run.finish_replay();
         let entries = run.take_new_entries();
         let Some(outcome) = outcome else {
             drop(lease_guard);
+            self.release_lease(id, tenant, &lease_token).await;
             return Err(Error::Store(format!(
                 "workflow run '{id}' lease lost during advance; in-flight step cancelled"
             )));
         };
-        drop(lease_guard);
+        let result = match outcome {
+            Ok(result) => result,
+            Err(panic) => {
+                drop(lease_guard);
+                self.release_lease(id, tenant, &lease_token).await;
+                std::panic::resume_unwind(panic);
+            }
+        };
+        if let Err(err) = flush {
+            drop(lease_guard);
+            self.release_lease(id, tenant, &lease_token).await;
+            return Err(err);
+        }
+        if let Err(err) = replay_check {
+            drop(lease_guard);
+            self.release_lease(id, tenant, &lease_token).await;
+            return Err(err);
+        }
 
-        match outcome {
+        // Why: a workflow may swallow the suspension error from `sleep`; the
+        // recorded sleep still means the run must suspend, never complete.
+        let result = match result {
+            Ok(_) if run.suspension().is_some() => {
+                Err(run.suspension().expect("checked suspension"))
+            }
+            other => other,
+        };
+
+        let committed = match result {
             Ok(output) => {
                 let bytes = serde_json::to_vec(&output)?;
                 self.commit_run(
@@ -247,15 +372,15 @@ impl<S: Store> Engine<S> {
                         wake_at: None,
                         output: Some(bytes),
                         error: None,
-                        lease_token: Some(lease_token),
+                        lease_token: Some(lease_token.clone()),
                         updated_at: now,
                     },
                 )
-                .await?;
-                Ok(Advance::Completed(output))
+                .await
+                .map(|()| Advance::Completed(output))
             }
-            Err(Error::Suspended { wake_at }) => {
-                self.commit_run(
+            Err(Error::Suspended { wake_at }) => self
+                .commit_run(
                     id,
                     tenant,
                     Commit {
@@ -264,15 +389,14 @@ impl<S: Store> Engine<S> {
                         wake_at,
                         output: None,
                         error: None,
-                        lease_token: Some(lease_token),
+                        lease_token: Some(lease_token.clone()),
                         updated_at: now,
                     },
                 )
-                .await?;
-                Ok(Advance::Suspended { wake_at })
-            }
-            Err(err) => {
-                self.commit_run(
+                .await
+                .map(|()| Advance::Suspended { wake_at }),
+            Err(err) => self
+                .commit_run(
                     id,
                     tenant,
                     Commit {
@@ -281,14 +405,27 @@ impl<S: Store> Engine<S> {
                         wake_at: None,
                         output: None,
                         error: Some(err.to_string()),
-                        lease_token: Some(lease_token),
+                        lease_token: Some(lease_token.clone()),
                         updated_at: now,
                     },
                 )
-                .await?;
-                Err(err)
-            }
+                .await
+                .and_then(|()| Err(err)),
+        };
+
+        if committed.is_err() {
+            self.release_lease(id, tenant, &lease_token).await;
         }
+        drop(lease_guard);
+        committed
+    }
+
+    /// Best-effort lease release after an aborted advance.
+    async fn release_lease(&self, id: &RunId, tenant: Option<&str>, token: &str) {
+        let _ = match tenant {
+            Some(tenant) => self.store.release_lease_for_tenant(id, tenant, token).await,
+            None => self.store.release_lease(id, token).await,
+        };
     }
 
     async fn commit_run(
@@ -335,17 +472,23 @@ impl<S: Store> Engine<S> {
     }
 }
 
-fn index_entries(entries: &[Entry]) -> Result<BTreeMap<String, Entry>, Error> {
-    let mut map = BTreeMap::new();
-    for entry in entries {
-        let key = entry.key();
-        if map.insert(key.clone(), entry.clone()).is_some() {
-            return Err(Error::NonDeterministic(format!(
-                "duplicate recorded entry '{key}'"
-            )));
-        }
+/// Commits journal entries through the run's advance lease.
+struct StoreJournal<S: Store> {
+    store: S,
+    id: RunId,
+    tenant: Option<String>,
+    lease_token: String,
+}
+
+impl<S: Store> RunJournal for StoreJournal<S> {
+    fn append<'a>(&'a self, entry: Entry) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.store
+                .append_entry_scoped(&self.id, self.tenant.as_deref(), &self.lease_token, entry)
+                .await
+                .map_err(store_error)
+        })
     }
-    Ok(map)
 }
 
 fn store_error(err: StoreError) -> Error {
@@ -369,6 +512,170 @@ mod tests {
         async fn run(self, _run: &Run) -> Result<u8, Error> {
             Ok(7)
         }
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct TwoSteps;
+
+    impl Workflow for TwoSteps {
+        const NAME: &'static str = "two-steps";
+        type Output = u8;
+
+        async fn run(self, run: &Run) -> Result<u8, Error> {
+            let first: u32 = run.step("first", async { Ok(1u32) }).await?;
+            let _second: u32 = run
+                .step("second", async { panic!("step two boom") })
+                .await?;
+            Ok(first as u8)
+        }
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct SwallowSleep;
+
+    impl Workflow for SwallowSleep {
+        const NAME: &'static str = "swallow-sleep";
+        type Output = u8;
+
+        async fn run(self, run: &Run) -> Result<u8, Error> {
+            let _ = run.sleep(std::time::Duration::from_secs(60)).await;
+            Ok(7)
+        }
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct Wrong;
+
+    impl Workflow for Wrong {
+        const NAME: &'static str = "wrong";
+        type Output = u8;
+
+        async fn run(self, _run: &Run) -> Result<u8, Error> {
+            Ok(0)
+        }
+    }
+
+    static FLAKY_ATTEMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct Flaky;
+
+    impl Workflow for Flaky {
+        const NAME: &'static str = "flaky";
+        type Output = u8;
+
+        async fn run(self, run: &Run) -> Result<u8, Error> {
+            run.step("flaky", async {
+                let attempt = FLAKY_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    Err(Error::msg("transient failure"))
+                } else {
+                    Ok(7u8)
+                }
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn step1_persisted_immediately_when_step2_panics() {
+        use futures_util::FutureExt;
+
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&TwoSteps).await.expect("start");
+
+        let result = std::panic::AssertUnwindSafe(engine.advance::<TwoSteps>(&id))
+            .catch_unwind()
+            .await;
+        assert!(result.is_err(), "the second step panics");
+
+        let record = engine.store().record(&id).expect("record");
+        let keys: Vec<String> = record.entries.iter().map(Entry::key).collect();
+        assert!(
+            keys.contains(&"step:first".to_string()),
+            "first step must be durable before the panic: {keys:?}"
+        );
+        assert!(record.lease_token.is_none(), "panic must release the lease");
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct SleepThenStep;
+
+    impl Workflow for SleepThenStep {
+        const NAME: &'static str = "sleep-then-step";
+        type Output = u8;
+
+        async fn run(self, run: &Run) -> Result<u8, Error> {
+            run.sleep(std::time::Duration::ZERO).await?;
+            let value: u32 = run.step("after", async { Ok(5u32) }).await?;
+            Ok(value as u8)
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_after_sleep_runs_next_step_without_duplicating_the_journal() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&SleepThenStep).await.expect("start");
+        let first = engine.advance::<SleepThenStep>(&id).await.expect("first");
+        assert!(matches!(first, Advance::Suspended { .. }), "{first:?}");
+        let second = engine.advance::<SleepThenStep>(&id).await;
+        assert!(matches!(second, Ok(Advance::Completed(5))), "{second:?}");
+        // The sleep was journaled once, not once per advance plus commit.
+        let entries = engine.store().record(&id).expect("record").entries;
+        assert_eq!(
+            entries.iter().filter(|e| e.kind() == "sleep").count(),
+            1,
+            "sleep entry must be journaled exactly once: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn swallowed_sleep_does_not_complete_workflow() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&SwallowSleep).await.expect("start");
+        let advance = engine
+            .advance::<SwallowSleep>(&id)
+            .await
+            .expect("advance suspends");
+        assert!(matches!(advance, Advance::Suspended { .. }), "{advance:?}");
+        assert_eq!(
+            engine.store().record(&id).expect("record").status,
+            RunStatus::Sleeping
+        );
+    }
+
+    #[tokio::test]
+    async fn advance_with_wrong_workflow_type_fails_and_releases_the_lease() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&Counter).await.expect("start");
+
+        let err = engine
+            .advance::<Wrong>(&id)
+            .await
+            .expect_err("wrong workflow type");
+        assert!(matches!(err, Error::WorkflowMismatch { .. }), "{err:?}");
+        let record = engine.store().record(&id).expect("record");
+        assert!(
+            record.lease_token.is_none(),
+            "mismatch must release the lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_reexecutes_previously_failed_transient_step() {
+        let engine = Engine::new(InMemoryStore::new());
+        let id = engine.start(&Flaky).await.expect("start");
+        let first = engine.advance::<Flaky>(&id).await;
+        assert!(first.is_err(), "first attempt fails");
+
+        assert!(engine.store().retry(&id).await.expect("retry"));
+        let second = engine.advance::<Flaky>(&id).await.expect("advance");
+        assert_eq!(second, Advance::Completed(7));
+        assert_eq!(
+            FLAKY_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the failed step must run again after retry"
+        );
     }
 
     #[tokio::test]

@@ -90,44 +90,32 @@ where
         let json =
             axum::Json::<T>::from_request(req, state)
                 .await
-                .map_err(|err: JsonRejection| AppError::BadRequest {
-                    code: "BAD_REQUEST",
-                    message: err.to_string(),
+                .map_err(|err: JsonRejection| {
+                    // Why: preserve the transport-level statuses (413 too
+                    // large, 415 wrong media type) while keeping the existing
+                    // 400 contract for malformed or incomplete JSON data.
+                    let status = match err.status() {
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                        | axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE => err.status(),
+                        _ => axum::http::StatusCode::BAD_REQUEST,
+                    };
+                    AppError::Public {
+                        status,
+                        code: match status {
+                            axum::http::StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+                            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                                "UNSUPPORTED_MEDIA_TYPE"
+                            }
+                            axum::http::StatusCode::UNPROCESSABLE_ENTITY => "UNPROCESSABLE_ENTITY",
+                            _ => "BAD_REQUEST",
+                        },
+                        message: err.body_text(),
+                    }
                 })?;
 
         json.0.validate().map_err(map_validation_report)?;
 
         Ok(ValidatedJson(json.0))
-    }
-}
-
-/// An extractor that validates a JSON request body before handing it to a handler.
-///
-/// Equivalent to [`ValidatedJson`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Validated<T>(pub T);
-
-impl_wrapper_traits!(Validated);
-
-/// Alias for [`Validated`] used by model/input documentation.
-///
-/// Validates a JSON body with `#[derive(Validate)]` from
-/// [`garde`](https://docs.rs/garde) before the handler runs.
-pub type Valid<T> = Validated<T>;
-
-impl<T, S> FromRequest<S> for Validated<T>
-where
-    T: serde::de::DeserializeOwned + Validate<Context = ()>,
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request(
-        req: Request<axum::body::Body>,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let validated = ValidatedJson::<T>::from_request(req, state).await?;
-        Ok(Validated(validated.0))
     }
 }
 
@@ -225,12 +213,6 @@ where
 }
 
 impl<T: HasOpenApiSchema> HasOpenApiSchema for ValidatedJson<T> {
-    fn schema() -> OpenApiSchema {
-        T::schema()
-    }
-}
-
-impl<T: HasOpenApiSchema> HasOpenApiSchema for Validated<T> {
     fn schema() -> OpenApiSchema {
         T::schema()
     }
@@ -397,7 +379,7 @@ mod tests {
     }
 
     async fn create_user_json(
-        Validated(_payload): Validated<CreateUser>,
+        ValidatedJson(_payload): ValidatedJson<CreateUser>,
     ) -> Json<serde_json::Value> {
         Json(serde_json::json!({ "status": "ok" }))
     }
@@ -462,6 +444,31 @@ mod tests {
         for detail in details {
             assert!(!detail["message"].as_str().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn wrong_content_type_keeps_415() {
+        let app = build_app();
+        let response = app
+            .request(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/users")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(axum::body::Body::from("not json"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn oversized_body_keeps_413() {
+        let app = build_app();
+        // A JSON string larger than the default 2 MiB body limit.
+        let body = format!(r#"{{"username":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+        let response = app.post_json("/users", &body).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

@@ -1,0 +1,53 @@
+name: Feature request
+description: Propose a capability or improvement.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Rume favors explicit composition over runtime magic. Describe the problem before the solution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what blocks it today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: API sketch, configuration, or command shape.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing crates, workarounds, or other designs.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - App / modules / lifecycle
+        - HTTP / routing / validation
+        - Persistence / migrations
+        - Messaging / outbox / jobs
+        - Security / auth / tenancy
+        - Workflow / Saga
+        - Realtime
+        - Views / UI
+        - CLI / dev dashboard / MCP
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: This can be implemented without a runtime IoC/DI container or hidden model callbacks.
+          required: true

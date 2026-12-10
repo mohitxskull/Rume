@@ -5,16 +5,23 @@
 //! one node must cross the wire to a subscriber on the other, and presence registered on
 //! one node must be visible from the other.
 
-#![cfg(feature = "redis")]
+#![cfg(any(feature = "redis", feature = "postgres"))]
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "redis")]
+use std::sync::Arc;
+
+#[cfg(feature = "redis")]
 use rume::events::{DistributedEventBus, Event, EventBus};
+#[cfg(feature = "redis")]
 use rume::pubsub::RedisPubSub;
+#[cfg(feature = "redis")]
 use rume::realtime::{RealtimeConfig, RealtimeEvent, RealtimeHub, RealtimeRecv};
+#[cfg(feature = "redis")]
 use rume_realtime::broadcast::{Member, PresenceStore, RedisPresenceStore};
+#[cfg(feature = "redis")]
 use serde::{Deserialize, Serialize};
 
 use crate::common;
@@ -31,9 +38,10 @@ where
         .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn realtime_hub_fans_out_across_two_nodes_sharing_redis() {
-    let url = common::containers::shared_redis_url().await;
+    let url = common::containers::redis_base_url().await;
     // Why unique: the shared Redis instance is reused by every container test, and room
     // topics are global (`realtime:{tenant}:{room}`), so a fixed tenant would cross-talk.
     let tenant = format!("fanout-{}", uuid::Uuid::new_v4().simple());
@@ -78,20 +86,23 @@ async fn realtime_hub_fans_out_across_two_nodes_sharing_redis() {
     node_b.initiate_shutdown();
 }
 
+#[cfg(feature = "redis")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FanoutProbe {
     seq: u64,
 }
 
+#[cfg(feature = "redis")]
 impl Event for FanoutProbe {
     // Why unique topic: `DistributedEventBus` publishes on `E::TYPE`, a global Redis
     // topic, so the name must not collide with any other test's event type.
     const TYPE: &'static str = "rume.test.realtime_fanout.probe";
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn distributed_event_bus_fans_out_across_two_nodes_sharing_redis() {
-    let url = common::containers::shared_redis_url().await;
+    let url = common::containers::redis_base_url().await;
 
     let node_a = DistributedEventBus::new(
         EventBus::new(),
@@ -139,9 +150,9 @@ async fn distributed_event_bus_fans_out_across_two_nodes_sharing_redis() {
     bridge_b.shutdown().await;
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn presence_registered_on_one_node_is_visible_from_another() {
-    let _node = common::containers::shared_redis().await;
     let pool = common::containers::create_isolated_redis_pool().await;
     // Both nodes must use the same namespace to represent one cluster.
     let prefix = format!(
@@ -190,4 +201,80 @@ async fn presence_registered_on_one_node_is_visible_from_another() {
         other_tenant.is_empty(),
         "presence must not leak across tenants, got {other_tenant:?}"
     );
+}
+
+/// Two independent Postgres pools share only the server: a message published
+/// through one must reach a listener on the other, and the listener must
+/// recover after its backend connection is terminated.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_pubsub_fans_out_across_pools_and_reconnects() {
+    use rume::pubsub::{PostgresPubSub, PubSub};
+    use sqlx::postgres::PgConnectOptions;
+
+    let base = common::containers::postgres_base_url().await;
+    let connect_options = |application_name: &str| {
+        base.parse::<PgConnectOptions>()
+            .expect("valid postgres URL")
+            .application_name(application_name)
+    };
+
+    let pool_a = sqlx::PgPool::connect_with(connect_options("rume-pubsub-fanout-a"))
+        .await
+        .expect("node A pool");
+    let pool_b = sqlx::PgPool::connect_with(connect_options("rume-pubsub-fanout-b"))
+        .await
+        .expect("node B pool");
+    let publisher_a = PostgresPubSub::new(pool_a.clone());
+    let publisher_b = PostgresPubSub::new(pool_b.clone());
+
+    let topic = format!("rume_test_pg_fanout_{}", uuid::Uuid::new_v4().simple());
+    // Subscribe first: LISTEN is established before the publish below.
+    let mut subscriber_b = within("node B subscribe", publisher_b.subscribe(&topic))
+        .await
+        .expect("subscribe on node B");
+
+    within("node A publish", publisher_a.publish(&topic, b"hello"))
+        .await
+        .expect("publish on node A");
+    let message = within("node B receive", subscriber_b.recv())
+        .await
+        .expect("node B recv")
+        .expect("node B message");
+    assert_eq!(message.payload, b"hello");
+
+    // Why terminate the backend: a real network drop must not wedge the
+    // listener. `PgListener` reconnects (and re-LISTENs) on the next poll.
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE application_name = 'rume-pubsub-fanout-b'",
+    )
+    .execute(&pool_a)
+    .await
+    .expect("terminate node B backends");
+
+    // NOTIFY is fire-and-forget, so republish until the reconnected listener
+    // observes one: a single publish could race the reconnect and be lost.
+    let message = within("node B receive after reconnect", async {
+        for _ in 0..20 {
+            publisher_a
+                .publish(&topic, b"after-reconnect")
+                .await
+                .expect("republish on node A");
+            match tokio::time::timeout(Duration::from_millis(250), subscriber_b.recv()).await {
+                Ok(Ok(Some(message))) => return message,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+        panic!("listener never recovered after its connection was terminated");
+    })
+    .await;
+    assert_eq!(message.payload, b"after-reconnect");
+    assert_eq!(message.topic, topic);
+
+    // Why drop first: the listener holds a pool connection, and `close()` waits
+    // for every connection to return.
+    drop(subscriber_b);
+    pool_a.close().await;
+    pool_b.close().await;
 }

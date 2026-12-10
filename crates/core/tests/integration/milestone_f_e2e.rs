@@ -10,9 +10,14 @@
 use std::sync::{Arc, Mutex};
 
 use garde::Validate;
+use rume::app::ApplicationMode;
+use rume::app::AvailabilityState;
 use rume::module::{BoxFuture, ModuleContext, ModuleHookResult};
 use rume::openapi::OpenApiInfo;
 use rume::prelude::*;
+use rume::routing::Matcher;
+use rume::routing::RouteSpec;
+use rume::testing::TestApp;
 use serde::Deserialize;
 
 struct LifecycleTrackerModule {
@@ -83,7 +88,9 @@ async fn milestone_f_task_mode_executes_with_context_and_clean_shutdown() {
 
     let err = err_res.expect_err("unknown task must return an error");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    assert_eq!(*err_events.lock().unwrap(), vec!["on_start", "on_shutdown"]);
+    // An unknown task is rejected before module startup, so no lifecycle hook
+    // runs at all (there is nothing to roll back).
+    assert_eq!(*err_events.lock().unwrap(), Vec::<&'static str>::new());
 }
 
 #[derive(Debug, Deserialize, Validate, rume::HasOpenApiSchema)]

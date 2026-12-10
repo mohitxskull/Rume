@@ -1,1 +1,1 @@
-UPDATE rume_workflow_runs SET lease_token = $1, leased_until = $2 WHERE id = $3 AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= $4)
+UPDATE rume_workflow_runs SET lease_token = $1, leased_until = {db_now} + $2 WHERE id = $3 AND status NOT IN ('completed', 'failed', 'cancelled') AND (leased_until IS NULL OR leased_until <= {db_now})

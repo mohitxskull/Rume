@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
 use super::{
@@ -12,10 +12,11 @@ use super::{
 };
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{OriginalUri, Path, Query, State};
+use axum::extract::{Extension, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{Route, get};
+use rume_security::tenant::Tenant;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -173,37 +174,156 @@ fn build_created_location(original_uri: &Uri, id: &str) -> String {
     }
 }
 
-/// Bearer-token authentication [`Layer`] for [`scim_routes`], validating
-/// `Authorization: Bearer <token>` in constant time and returning RFC 7644 `401 Unauthorized`
-/// responses on missing or invalid credentials.
+/// Verifies a presented SCIM bearer token and resolves the tenant it is bound to.
+///
+/// Implementations must perform constant-time token comparison and must never return a
+/// tenant for an unknown token.
+pub trait ScimTokenVerifier: Send + Sync {
+    /// Returns the verified tenant for `presented_token`, or `None` when it is invalid.
+    fn verify(&self, presented_token: &str) -> Option<Tenant>;
+}
+
+#[derive(Clone)]
+struct TokenEntry {
+    token: SecretString,
+    tenant: Tenant,
+}
+
+/// Default rotatable, tenant-bound [`ScimTokenVerifier`].
+///
+/// Multiple tokens may be active at once (for rotation) and each token maps to exactly one
+/// tenant. Tokens are compared in constant time and never exposed through `Debug`.
+#[derive(Clone, Default)]
+pub struct ScimTokenRegistry {
+    entries: Arc<RwLock<Vec<TokenEntry>>>,
+}
+
+impl std::fmt::Debug for ScimTokenRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .entries
+            .read()
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        f.debug_struct("ScimTokenRegistry")
+            .field("tokens", &format!("[{count} REDACTED]"))
+            .finish()
+    }
+}
+
+impl ScimTokenRegistry {
+    /// Creates an empty token registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds (or rotates in) a token bound to `tenant`. An empty token is ignored.
+    pub fn insert(&self, token: impl Into<String>, tenant: Tenant) {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut entries) = self.entries.write() {
+            entries.retain(|entry| {
+                !bool::from(
+                    token
+                        .as_bytes()
+                        .ct_eq(entry.token.expose_secret().as_bytes()),
+                )
+            });
+            entries.push(TokenEntry {
+                token: SecretString::from(token),
+                tenant,
+            });
+        }
+    }
+
+    /// Removes a token (rotation out). Returns whether a matching token was present.
+    pub fn remove(&self, token: &str) -> bool {
+        let Ok(mut entries) = self.entries.write() else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|entry| {
+            !bool::from(
+                token
+                    .as_bytes()
+                    .ct_eq(entry.token.expose_secret().as_bytes()),
+            )
+        });
+        entries.len() != before
+    }
+}
+
+impl ScimTokenVerifier for ScimTokenRegistry {
+    fn verify(&self, presented_token: &str) -> Option<Tenant> {
+        let entries = self.entries.read().ok()?;
+        let mut verified = None;
+        // Scan every entry without early return so timing does not reveal which token matched.
+        for entry in entries.iter() {
+            if bool::from(
+                presented_token
+                    .as_bytes()
+                    .ct_eq(entry.token.expose_secret().as_bytes()),
+            ) {
+                verified = Some(entry.tenant.clone());
+            }
+        }
+        verified
+    }
+}
+
+/// Bearer-token authentication [`Layer`] for [`scim_routes`].
+///
+/// On success it attaches the verified [`Tenant`] to the request extensions, which the
+/// SCIM handlers require. Credentials are validated in constant time and missing or invalid
+/// credentials produce an RFC 7644 `401 Unauthorized` response.
 #[derive(Clone)]
 pub struct ScimBearerAuthLayer {
-    token: Arc<SecretString>,
+    verifier: Arc<dyn ScimTokenVerifier>,
 }
 
 impl std::fmt::Debug for ScimBearerAuthLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScimBearerAuthLayer")
-            .field("token", &"[REDACTED]")
+            .field("verifier", &"[REDACTED]")
             .finish()
     }
 }
 
 impl ScimBearerAuthLayer {
-    /// Creates a new bearer-token auth layer requiring `Authorization: Bearer <token>`.
+    /// Creates a single-tenant auth layer requiring `Authorization: Bearer <token>`.
+    ///
+    /// The default tenant identifier is `"default"`; use [`Self::with_tenant`] when the
+    /// deployment needs a different tenant scope.
     ///
     /// # Panics
     ///
     /// Panics if `token` is empty or whitespace-only.
     pub fn new(token: impl Into<String>) -> Self {
+        Self::with_tenant(token, "default")
+    }
+
+    /// Creates a single-tenant auth layer bound to an explicit tenant identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `token` is empty or whitespace-only.
+    pub fn with_tenant(token: impl Into<String>, tenant_id: impl Into<String>) -> Self {
         let token = token.into();
         assert!(
             !token.trim().is_empty(),
             "ScimBearerAuthLayer token must be non-empty"
         );
-        Self {
-            token: Arc::new(SecretString::from(token)),
-        }
+        let registry = ScimTokenRegistry::new();
+        let tenant_id = tenant_id.into();
+        registry.insert(token, Tenant::new(tenant_id.clone(), tenant_id));
+        Self::from_verifier(Arc::new(registry))
+    }
+
+    /// Creates an auth layer backed by any [`ScimTokenVerifier`].
+    pub fn from_verifier(verifier: Arc<dyn ScimTokenVerifier>) -> Self {
+        Self { verifier }
     }
 }
 
@@ -213,7 +333,7 @@ impl<S> Layer<S> for ScimBearerAuthLayer {
     fn layer(&self, inner: S) -> Self::Service {
         ScimBearerAuthService {
             inner,
-            token: Arc::clone(&self.token),
+            verifier: Arc::clone(&self.verifier),
         }
     }
 }
@@ -222,7 +342,7 @@ impl<S> Layer<S> for ScimBearerAuthLayer {
 #[derive(Clone)]
 pub struct ScimBearerAuthService<S> {
     inner: S,
-    token: Arc<SecretString>,
+    verifier: Arc<dyn ScimTokenVerifier>,
 }
 
 impl<S> Service<Request<Body>> for ScimBearerAuthService<S>
@@ -238,27 +358,21 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         let mut auth_headers = req.headers().get_all(header::AUTHORIZATION).iter();
-        let authorized = match (auth_headers.next(), auth_headers.next()) {
+        let presented = match (auth_headers.next(), auth_headers.next()) {
             (Some(val), None) => val
                 .to_str()
                 .ok()
                 .and_then(|s| s.split_once(' '))
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
                 .map(|(_, token)| token.trim())
-                .filter(|token| !token.is_empty())
-                .is_some_and(|presented| {
-                    bool::from(
-                        presented
-                            .as_bytes()
-                            .ct_eq(self.token.expose_secret().as_bytes()),
-                    )
-                }),
-            _ => false,
+                .filter(|token| !token.is_empty()),
+            _ => None,
         };
+        let tenant = presented.and_then(|token| self.verifier.verify(token));
 
-        if !authorized {
+        let Some(tenant) = tenant else {
             let mut res = scim_status_error(
                 StatusCode::UNAUTHORIZED,
                 None,
@@ -269,8 +383,9 @@ where
                 HeaderValue::from_static("Bearer realm=\"scim\""),
             );
             return Box::pin(async move { Ok(res) });
-        }
+        };
 
+        req.extensions_mut().insert(tenant);
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move { inner.call(req).await })
@@ -286,9 +401,14 @@ fn parse_scim_body<T: serde::de::DeserializeOwned>(bytes: &Bytes) -> Result<T, S
 
 async fn list_users<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Query(params): Query<ListParams>,
 ) -> Response {
-    match store.list_users(params.into()).await {
+    let query: ScimListQuery = params.into();
+    if let Err(err) = query.validate() {
+        return scim_error(err);
+    }
+    match store.list_users(tenant.id.as_str(), query).await {
         Ok(list) => scim_json(StatusCode::OK, &list, None, None),
         Err(err) => scim_error(err),
     }
@@ -296,6 +416,7 @@ async fn list_users<S: ScimStore>(
 
 async fn create_user<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     OriginalUri(original_uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
@@ -307,7 +428,7 @@ async fn create_user<S: ScimStore>(
         Ok(u) => u,
         Err(err) => return scim_error(err),
     };
-    match store.create_user(user).await {
+    match store.create_user(tenant.id.as_str(), user).await {
         Ok(created) => {
             let etag = created.meta.as_ref().and_then(|m| m.version.as_deref());
             let location = build_created_location(&original_uri, &created.id);
@@ -317,8 +438,12 @@ async fn create_user<S: ScimStore>(
     }
 }
 
-async fn get_user<S: ScimStore>(State(store): State<S>, Path(id): Path<String>) -> Response {
-    match store.get_user(&id).await {
+async fn get_user<S: ScimStore>(
+    State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+) -> Response {
+    match store.get_user(tenant.id.as_str(), &id).await {
         Ok(user) => {
             let etag = user.meta.as_ref().and_then(|m| m.version.as_deref());
             scim_json(StatusCode::OK, &user, etag, None)
@@ -329,6 +454,7 @@ async fn get_user<S: ScimStore>(State(store): State<S>, Path(id): Path<String>) 
 
 async fn replace_user<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -345,7 +471,7 @@ async fn replace_user<S: ScimStore>(
         Err(err) => return scim_error(err),
     };
     match store
-        .replace_user(&id, user, expected_version.as_deref())
+        .replace_user(tenant.id.as_str(), &id, user, expected_version.as_deref())
         .await
     {
         Ok(updated) => {
@@ -358,6 +484,7 @@ async fn replace_user<S: ScimStore>(
 
 async fn patch_user<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -373,8 +500,11 @@ async fn patch_user<S: ScimStore>(
         Ok(p) => p,
         Err(err) => return scim_error(err),
     };
+    if let Err(err) = patch.validate() {
+        return scim_error(err);
+    }
     match store
-        .patch_user(&id, patch, expected_version.as_deref())
+        .patch_user(tenant.id.as_str(), &id, patch, expected_version.as_deref())
         .await
     {
         Ok(updated) => {
@@ -387,6 +517,7 @@ async fn patch_user<S: ScimStore>(
 
 async fn delete_user<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -394,7 +525,10 @@ async fn delete_user<S: ScimStore>(
         Ok(v) => v,
         Err(err) => return scim_error(err),
     };
-    match store.delete_user(&id, expected_version.as_deref()).await {
+    match store
+        .delete_user(tenant.id.as_str(), &id, expected_version.as_deref())
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => scim_error(err),
     }
@@ -402,9 +536,14 @@ async fn delete_user<S: ScimStore>(
 
 async fn list_groups<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Query(params): Query<ListParams>,
 ) -> Response {
-    match store.list_groups(params.into()).await {
+    let query: ScimListQuery = params.into();
+    if let Err(err) = query.validate() {
+        return scim_error(err);
+    }
+    match store.list_groups(tenant.id.as_str(), query).await {
         Ok(list) => scim_json(StatusCode::OK, &list, None, None),
         Err(err) => scim_error(err),
     }
@@ -412,6 +551,7 @@ async fn list_groups<S: ScimStore>(
 
 async fn create_group<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     OriginalUri(original_uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
@@ -423,7 +563,7 @@ async fn create_group<S: ScimStore>(
         Ok(g) => g,
         Err(err) => return scim_error(err),
     };
-    match store.create_group(group).await {
+    match store.create_group(tenant.id.as_str(), group).await {
         Ok(created) => {
             let etag = created.meta.as_ref().and_then(|m| m.version.as_deref());
             let location = build_created_location(&original_uri, &created.id);
@@ -433,8 +573,12 @@ async fn create_group<S: ScimStore>(
     }
 }
 
-async fn get_group<S: ScimStore>(State(store): State<S>, Path(id): Path<String>) -> Response {
-    match store.get_group(&id).await {
+async fn get_group<S: ScimStore>(
+    State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+) -> Response {
+    match store.get_group(tenant.id.as_str(), &id).await {
         Ok(group) => {
             let etag = group.meta.as_ref().and_then(|m| m.version.as_deref());
             scim_json(StatusCode::OK, &group, etag, None)
@@ -445,6 +589,7 @@ async fn get_group<S: ScimStore>(State(store): State<S>, Path(id): Path<String>)
 
 async fn replace_group<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -461,7 +606,7 @@ async fn replace_group<S: ScimStore>(
         Err(err) => return scim_error(err),
     };
     match store
-        .replace_group(&id, group, expected_version.as_deref())
+        .replace_group(tenant.id.as_str(), &id, group, expected_version.as_deref())
         .await
     {
         Ok(updated) => {
@@ -474,6 +619,7 @@ async fn replace_group<S: ScimStore>(
 
 async fn patch_group<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -489,8 +635,11 @@ async fn patch_group<S: ScimStore>(
         Ok(p) => p,
         Err(err) => return scim_error(err),
     };
+    if let Err(err) = patch.validate() {
+        return scim_error(err);
+    }
     match store
-        .patch_group(&id, patch, expected_version.as_deref())
+        .patch_group(tenant.id.as_str(), &id, patch, expected_version.as_deref())
         .await
     {
         Ok(updated) => {
@@ -503,6 +652,7 @@ async fn patch_group<S: ScimStore>(
 
 async fn delete_group<S: ScimStore>(
     State(store): State<S>,
+    Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -510,7 +660,10 @@ async fn delete_group<S: ScimStore>(
         Ok(v) => v,
         Err(err) => return scim_error(err),
     };
-    match store.delete_group(&id, expected_version.as_deref()).await {
+    match store
+        .delete_group(tenant.id.as_str(), &id, expected_version.as_deref())
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => scim_error(err),
     }
@@ -838,7 +991,7 @@ mod tests {
                     .uri(format!("/scim/v2/Users/{}", created.id))
                     .header(header::AUTHORIZATION, TEST_AUTH)
                     .header(header::CONTENT_TYPE, SCIM_JSON_MEDIA_TYPE)
-                    .header(header::IF_MATCH, "W/\"v999\"")
+                    .header(header::IF_MATCH, "W/\"v0\"")
                     .body(Body::from(serde_json::to_vec(&patch_body).unwrap()))
                     .unwrap(),
             )
@@ -901,7 +1054,7 @@ mod tests {
             "/tenant/acme",
             scim_routes(store.clone(), ScimBearerAuthLayer::new(TEST_TOKEN)),
         );
-        let special_user = ScimUser::new("user/a b?c#d", "charlie");
+        let special_user = ScimUser::new("", "charlie");
         let res_created = nested
             .clone()
             .oneshot(
@@ -916,12 +1069,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_created.status(), StatusCode::CREATED);
+        let special_location = res_created
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let created_special: ScimUser =
+            serde_json::from_slice(&to_bytes(res_created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
         assert_eq!(
-            res_created
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("/tenant/acme/scim/v2/Users/user%2Fa%20b%3Fc%23d")
+            special_location.as_deref(),
+            Some(format!("/tenant/acme/scim/v2/Users/{}", created_special.id).as_str())
+        );
+        // Percent-encoding of identifiers is still exercised directly.
+        assert_eq!(
+            build_created_location(
+                &"/tenant/acme/scim/v2/Users".parse::<Uri>().unwrap(),
+                "user/a b?c#d"
+            ),
+            "/tenant/acme/scim/v2/Users/user%2Fa%20b%3Fc%23d"
         );
 
         // 3. Multi-header `If-Match` folding: second header line carries the matching ETag.
@@ -995,6 +1161,283 @@ mod tests {
             build_created_location(&abs_uri, "id with space"),
             "https://api.example.com/scim/v2/Users/id%20with%20space"
         );
+    }
+
+    fn version_number(etag: &str) -> u64 {
+        etag.trim()
+            .trim_start_matches("W/\"v")
+            .trim_end_matches('"')
+            .parse()
+            .expect("version etag must be W/\"v<n>\"")
+    }
+
+    async fn request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        if_match: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(tag) = if_match {
+            builder = builder.header(header::IF_MATCH, tag);
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, SCIM_JSON_MEDIA_TYPE);
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn two_tenant_app() -> Router {
+        let registry = ScimTokenRegistry::new();
+        registry.insert("token-a", Tenant::new("tenant-a", "tenant-a"));
+        registry.insert("token-b", Tenant::new("tenant-b", "tenant-b"));
+        scim_routes(
+            InMemoryScimStore::new(),
+            ScimBearerAuthLayer::from_verifier(Arc::new(registry)),
+        )
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_get_put_patch_delete_return_404() {
+        let app = two_tenant_app();
+        let created = request(
+            &app,
+            "POST",
+            "/scim/v2/Users",
+            "token-a",
+            None,
+            Some(serde_json::to_value(ScimUser::new("", "alice")).unwrap()),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let user: ScimUser =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let uri = format!("/scim/v2/Users/{}", user.id);
+
+        let get = request(&app, "GET", &uri, "token-b", None, None).await;
+        assert_eq!(get.status(), StatusCode::NOT_FOUND);
+
+        let put = request(
+            &app,
+            "PUT",
+            &uri,
+            "token-b",
+            None,
+            Some(serde_json::to_value(ScimUser::new("", "alice")).unwrap()),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::NOT_FOUND);
+
+        let patch = request(
+            &app,
+            "PATCH",
+            &uri,
+            "token-b",
+            None,
+            Some(serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{ "op": "replace", "path": "active", "value": false }]
+            })),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::NOT_FOUND);
+
+        let delete = request(&app, "DELETE", &uri, "token-b", None, None).await;
+        assert_eq!(delete.status(), StatusCode::NOT_FOUND);
+
+        // The owning tenant still sees the untouched resource.
+        let owner_get = request(&app, "GET", &uri, "token-a", None, None).await;
+        assert_eq!(owner_get.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn post_ignores_client_supplied_id_and_meta() {
+        let app = scim_routes(
+            InMemoryScimStore::new(),
+            ScimBearerAuthLayer::new(TEST_TOKEN),
+        );
+        let mut payload = ScimUser::new("client-id", "zoe");
+        payload.meta = Some(crate::enterprise::scim::ScimMeta {
+            resource_type: "Hacker".into(),
+            created: Some("1970-01-01T00:00:00Z".into()),
+            last_modified: Some("1970-01-01T00:00:00Z".into()),
+            location: Some("/evil".into()),
+            version: Some("W/\"v999999\"".into()),
+        });
+        let res = request(
+            &app,
+            "POST",
+            "/scim/v2/Users",
+            TEST_TOKEN,
+            None,
+            Some(serde_json::to_value(payload).unwrap()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: ScimUser =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_ne!(created.id, "client-id");
+        let meta = created.meta.as_ref().unwrap();
+        assert_eq!(meta.resource_type, "User");
+        assert_ne!(meta.created.as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_ne!(meta.location.as_deref(), Some("/evil"));
+        assert_ne!(meta.version.as_deref(), Some("W/\"v999999\""));
+        assert!(
+            meta.version
+                .as_deref()
+                .is_some_and(|v| v.starts_with("W/\"v"))
+        );
+
+        let mut group_payload = ScimGroup::new("client-group-id", "Ops");
+        group_payload.meta = Some(crate::enterprise::scim::ScimMeta {
+            resource_type: "Hacker".into(),
+            version: Some("W/\"v999999\"".into()),
+            ..crate::enterprise::scim::ScimMeta::default()
+        });
+        let res = request(
+            &app,
+            "POST",
+            "/scim/v2/Groups",
+            TEST_TOKEN,
+            None,
+            Some(serde_json::to_value(group_payload).unwrap()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created_group: ScimGroup =
+            serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_ne!(created_group.id, "client-group-id");
+        let group_meta = created_group.meta.as_ref().unwrap();
+        assert_eq!(group_meta.resource_type, "Group");
+        assert_ne!(group_meta.version.as_deref(), Some("W/\"v999999\""));
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_yields_strictly_greater_etag_and_stale_if_match_is_412() {
+        let app = scim_routes(
+            InMemoryScimStore::new(),
+            ScimBearerAuthLayer::new(TEST_TOKEN),
+        );
+        let first = request(
+            &app,
+            "POST",
+            "/scim/v2/Users",
+            TEST_TOKEN,
+            None,
+            Some(serde_json::to_value(ScimUser::new("", "erin")).unwrap()),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first_etag = first
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let first_user: ScimUser =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let uri = format!("/scim/v2/Users/{}", first_user.id);
+        let deleted = request(&app, "DELETE", &uri, TEST_TOKEN, Some(&first_etag), None).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        let second = request(
+            &app,
+            "POST",
+            "/scim/v2/Users",
+            TEST_TOKEN,
+            None,
+            Some(serde_json::to_value(ScimUser::new("", "erin")).unwrap()),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::CREATED);
+        let second_etag = second
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let second_user: ScimUser =
+            serde_json::from_slice(&to_bytes(second.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(version_number(&second_etag) > version_number(&first_etag));
+
+        let stale_patch = request(
+            &app,
+            "PATCH",
+            &format!("/scim/v2/Users/{}", second_user.id),
+            TEST_TOKEN,
+            Some(&first_etag),
+            Some(serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{ "op": "replace", "path": "active", "value": false }]
+            })),
+        )
+        .await;
+        assert_eq!(stale_patch.status(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[tokio::test]
+    async fn oversized_count_and_patch_operations_are_rejected_with_400() {
+        let app = scim_routes(
+            InMemoryScimStore::new(),
+            ScimBearerAuthLayer::new(TEST_TOKEN),
+        );
+
+        let oversized_count = request(
+            &app,
+            "GET",
+            "/scim/v2/Users?count=201",
+            TEST_TOKEN,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(oversized_count.status(), StatusCode::BAD_REQUEST);
+
+        let created = request(
+            &app,
+            "POST",
+            "/scim/v2/Users",
+            TEST_TOKEN,
+            None,
+            Some(serde_json::to_value(ScimUser::new("", "frank")).unwrap()),
+        )
+        .await;
+        let user: ScimUser =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let operations: Vec<serde_json::Value> = (0..=100)
+            .map(|_| serde_json::json!({ "op": "replace", "path": "active", "value": true }))
+            .collect();
+        let oversized_patch = request(
+            &app,
+            "PATCH",
+            &format!("/scim/v2/Users/{}", user.id),
+            TEST_TOKEN,
+            None,
+            Some(serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": operations
+            })),
+        )
+        .await;
+        assert_eq!(oversized_patch.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

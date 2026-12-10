@@ -220,7 +220,7 @@ async fn audit_logger_round_trip<B: DatabaseBackend + Clone>(backend: Arc<B>) {
         "non-secret metadata keys must be preserved: {metadata}"
     );
     assert!(
-        metadata.contains("[redacted]"),
+        metadata.contains("[REDACTED]"),
         "the secret value must be replaced by the redaction marker: {metadata}"
     );
     assert!(

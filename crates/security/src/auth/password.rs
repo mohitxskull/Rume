@@ -51,6 +51,7 @@ impl Default for PasswordHasherConfig {
 
 impl PasswordHasherConfig {
     /// Low-cost Argon2id configuration intended **only** for fast unit tests.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn low_cost_for_tests() -> Self {
         Self {
             m_cost: 1024,

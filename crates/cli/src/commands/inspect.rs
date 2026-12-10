@@ -62,40 +62,66 @@ pub fn run(bin: Option<&str>, section: Option<&str>, compact: bool) {
 /// Shared by `rume inspect` and `rume mcp` so both speak the exact same
 /// tagged-stdout protocol.
 pub(crate) fn load_manifest(bin: Option<&str>) -> Manifest {
-    let mut args = vec!["run", "--quiet"];
-    if let Some(bin) = bin {
-        args.push("--bin");
-        args.push(bin);
-    }
-    args.extend(["--", "--rume-inspect=manifest"]);
-
-    let output = match Command::new("cargo")
-        .args(&args)
-        .env("RUME_INSPECT", "manifest")
-        .output()
-    {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!("error: failed to execute cargo to inspect the application: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("error: failed to inspect the application.\n{stderr}\n{stdout}");
-        std::process::exit(output.status.code().unwrap_or(1));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_manifest_json(&stdout) {
+    match try_load_manifest(bin) {
         Ok(manifest) => manifest,
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(1);
         }
     }
+}
+
+/// Fallible variant of [`load_manifest`] for callers that can degrade
+/// gracefully (for example `rume doctor` falling back to source parsing when
+/// the application binary is not built yet).
+pub(crate) fn try_load_manifest(bin: Option<&str>) -> Result<Manifest, String> {
+    let stdout = run_inspect(bin, "manifest", "--rume-inspect=manifest")?;
+    parse_manifest_json(&stdout)
+}
+
+/// A manifest plus the OpenAPI spec, captured from one application boot.
+pub(crate) struct InspectBundle {
+    /// The application manifest.
+    pub manifest: Manifest,
+    /// The OpenAPI spec, when the application exposes one.
+    pub openapi: Option<serde_json::Value>,
+}
+
+/// Loads the manifest and OpenAPI spec by booting the application once.
+///
+/// A `None` OpenAPI spec is not an error: the manifest is still usable and
+/// OpenAPI is an optional capability for `rume mcp`.
+pub(crate) fn try_load_bundle(bin: Option<&str>) -> Result<InspectBundle, String> {
+    let stdout = run_inspect(bin, "bundle", "--rume-inspect=bundle")?;
+    let manifest = parse_manifest_json(&stdout)?;
+    let openapi = crate::commands::openapi::parse_openapi_json(&stdout).ok();
+    Ok(InspectBundle { manifest, openapi })
+}
+
+/// Boots the application in inspect mode and returns its raw stdout.
+fn run_inspect(bin: Option<&str>, mode: &str, flag: &str) -> Result<String, String> {
+    let mut args = vec!["run", "--quiet"];
+    if let Some(bin) = bin {
+        args.push("--bin");
+        args.push(bin);
+    }
+    args.extend(["--", flag]);
+
+    let output = Command::new("cargo")
+        .args(&args)
+        .env("RUME_INSPECT", mode)
+        .output()
+        .map_err(|err| format!("failed to execute cargo to inspect the application: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "failed to inspect the application.\n{stderr}\n{stdout}"
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub(crate) fn parse_manifest_json(stdout: &str) -> Result<Manifest, String> {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::http::HeaderMap;
 
 /// Default replacement placeholder emitted for redacted values.
-pub const DEFAULT_REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+pub const DEFAULT_REDACTED_PLACEHOLDER: &str = rume_foundation::env::secrets::REDACTED_PLACEHOLDER;
 
 /// Default maximum JSON nesting depth inspected before failing closed.
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 32;
@@ -186,7 +186,9 @@ impl RedactionConfig {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, val) in map.iter_mut() {
-                    if self.sensitive_json_keys.contains(&key.to_lowercase()) {
+                    if self.sensitive_json_keys.contains(&key.to_lowercase())
+                        || rume_foundation::env::secrets::is_secret_key(key)
+                    {
                         *val = serde_json::Value::String(self.placeholder.clone());
                     } else {
                         self.redact_json_value_at_depth(val, depth + 1);
@@ -226,6 +228,28 @@ mod tests {
     use serde_json::json;
 
     use crate::redaction::{DEFAULT_REDACTED_PLACEHOLDER, RedactionConfig};
+
+    #[test]
+    fn observability_redacts_client_secret_db_password_auth_token_stripe_api_key() {
+        let config = RedactionConfig::new();
+        let mut value = serde_json::json!({
+            "client_secret": "a",
+            "db_password": "b",
+            "auth_token": "c",
+            "stripe_api_key": "d",
+            "safe": "keep",
+        });
+        config.redact_json_value(&mut value);
+        for key in [
+            "client_secret",
+            "db_password",
+            "auth_token",
+            "stripe_api_key",
+        ] {
+            assert_eq!(value[key], DEFAULT_REDACTED_PLACEHOLDER, "{key}");
+        }
+        assert_eq!(value["safe"], "keep");
+    }
 
     #[test]
     fn redact_headers_masks_default_sensitive_headers_case_insensitively() {
@@ -360,11 +384,9 @@ mod tests {
         assert_eq!(payload["password"], DEFAULT_REDACTED_PLACEHOLDER);
         assert_eq!(payload["Access_Token"], DEFAULT_REDACTED_PLACEHOLDER);
         assert_eq!(payload["user"]["display_name"], "Alice");
-        assert_eq!(
-            payload["user"]["credentials"]["api_key"],
-            DEFAULT_REDACTED_PLACEHOLDER
-        );
-        assert_eq!(payload["user"]["credentials"]["scope"], "read");
+        // A `credentials` object is itself sensitive, so the whole subtree is
+        // replaced rather than only its leaf keys.
+        assert_eq!(payload["user"]["credentials"], DEFAULT_REDACTED_PLACEHOLDER);
         assert_eq!(payload["sessions"][0]["id"], "sess-1");
         assert_eq!(
             payload["sessions"][0]["refresh_token"],

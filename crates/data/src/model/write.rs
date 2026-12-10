@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 
 use sea_query::{BinOper, Expr, ExprTrait, InsertStatement, Query};
 
-use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
+use crate::persistence::backend::{DatabaseTransaction, DbValue, QueryExecutor};
 use crate::persistence::builder::{
     BuiltQuery, DynamicInsert, DynamicSelect, DynamicUpdate, SqlDialect, db_value_to_sea_value,
 };
@@ -172,10 +172,10 @@ impl<M: Model> ModelCreate<M> {
     }
 
     /// Executes the insert and hydrates the stored row.
-    pub async fn execute<B: DatabaseBackend + ?Sized>(
-        &self,
-        backend: &B,
-    ) -> Result<M, PersistenceError> {
+    ///
+    /// Accepts a backend or an open transaction through
+    /// [`QueryExecutor`](crate::persistence::QueryExecutor).
+    pub async fn execute<E: QueryExecutor>(&self, executor: E) -> Result<M, PersistenceError> {
         let missing = self.missing();
         if !missing.is_empty() {
             return Err(PersistenceError::QueryFailed(format!(
@@ -185,11 +185,11 @@ impl<M: Model> ModelCreate<M> {
             )));
         }
 
-        let dialect = backend.dialect();
+        let dialect = executor.dialect();
 
         if dialect != SqlDialect::MySql {
             let query = DynamicInsert::new(self.insert_statement(true)?).build(dialect);
-            let row = backend
+            let row = executor
                 .fetch_optional(&query.sql, &query.params)
                 .await?
                 .ok_or_else(|| {
@@ -200,48 +200,59 @@ impl<M: Model> ModelCreate<M> {
             return M::from_row(&row);
         }
 
+        let tenant_id = M::TENANT_COLUMN
+            .and_then(|column| self.values.get(column))
+            .and_then(|value| match value {
+                DbValue::Text(tenant_id) => Some(tenant_id.as_str()),
+                _ => None,
+            });
+
         // Why: MySQL's `LAST_INSERT_ID()` is session-scoped. The INSERT, the id
-        // lookup, and the reload must share one pinned connection; on a pool the
-        // lookup could otherwise read another task's id and hydrate its row.
-        let tx = backend.begin_transaction().await?;
-        let result = async {
-            let query = self.build_insert(dialect)?;
-            tx.execute_params(&query.sql, &query.params).await?;
-
-            let key = match self.values.get(M::PRIMARY_KEY) {
-                Some(value) => value.clone(),
-                None => {
-                    let generated =
-                        tx.query_scalar(MYSQL_LAST_INSERT_ID)
-                            .await?
-                            .ok_or_else(|| {
-                                PersistenceError::QueryFailed(
-                                    "MySQL did not return LAST_INSERT_ID()".to_string(),
-                                )
-                            })?;
-                    DbValue::Text(generated)
-                }
-            };
-
-            let tenant_id = M::TENANT_COLUMN
-                .and_then(|column| self.values.get(column))
-                .and_then(|value| match value {
-                    DbValue::Text(tenant_id) => Some(tenant_id.as_str()),
-                    _ => None,
-                });
-            let row = fetch_by_key_in_tx::<M, _>(&tx, key, tenant_id)
-                .await?
-                .ok_or_else(|| {
-                    PersistenceError::QueryFailed("inserted row not found".to_string())
-                })?;
-            tx.commit().await?;
-            Ok(row)
+        // lookup, and the reload must share one pinned connection; inside a
+        // caller transaction we reuse it, otherwise we open (and own) one.
+        if let Some(tx) = executor.transaction() {
+            return self.insert_and_reload_mysql(tx, tenant_id).await;
         }
-        .await;
-        if result.is_err() {
-            let _ = tx.rollback().await;
+
+        let tx = executor.begin().await?;
+        let result = self.insert_and_reload_mysql(tx.as_ref(), tenant_id).await;
+        match &result {
+            Ok(_) => {
+                tx.commit().await?;
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+            }
         }
         result
+    }
+
+    async fn insert_and_reload_mysql<T: DatabaseTransaction + ?Sized>(
+        &self,
+        tx: &T,
+        tenant_id: Option<&str>,
+    ) -> Result<M, PersistenceError> {
+        let query = self.build_insert(SqlDialect::MySql)?;
+        tx.execute_params(&query.sql, &query.params).await?;
+
+        let key = match self.values.get(M::PRIMARY_KEY) {
+            Some(value) => value.clone(),
+            None => {
+                let generated = tx
+                    .query_scalar(MYSQL_LAST_INSERT_ID)
+                    .await?
+                    .ok_or_else(|| {
+                        PersistenceError::QueryFailed(
+                            "MySQL did not return LAST_INSERT_ID()".to_string(),
+                        )
+                    })?;
+                DbValue::Text(generated)
+            }
+        };
+
+        fetch_by_key_in_tx::<M, T>(tx, key, tenant_id)
+            .await?
+            .ok_or_else(|| PersistenceError::QueryFailed("inserted row not found".to_string()))
     }
 }
 
@@ -356,13 +367,10 @@ impl<M: Model> ModelUpdate<M> {
     }
 
     /// Executes the update and reloads the row.
-    pub async fn execute<B: DatabaseBackend + ?Sized>(
-        &self,
-        backend: &B,
-    ) -> Result<M, PersistenceError> {
-        let dialect = backend.dialect();
+    pub async fn execute<E: QueryExecutor>(&self, executor: E) -> Result<M, PersistenceError> {
+        let dialect = executor.dialect();
         let query = self.build_update(dialect)?;
-        backend.execute_params(&query.sql, &query.params).await?;
+        executor.execute_params(&query.sql, &query.params).await?;
 
         let row = match &self.tenant_id {
             Some(tenant_id) => {
@@ -371,12 +379,12 @@ impl<M: Model> ModelUpdate<M> {
                 M::query()
                     .with_tenant_id(tenant_id)?
                     .filter(key)
-                    .first(backend)
+                    .first(executor)
                     .await?
             }
             // Why: reload by the column the UPDATE targeted; the primary key is
             // only correct when `key_column` happens to be it.
-            None => fetch_by_column::<M, B>(backend, self.key_column, self.key.clone()).await?,
+            None => fetch_by_column::<M, E>(executor, self.key_column, self.key.clone()).await?,
         };
         row.ok_or_else(|| PersistenceError::QueryFailed("updated row not found".to_string()))
     }
@@ -393,8 +401,8 @@ impl<M: Model> core::fmt::Debug for ModelUpdate<M> {
 }
 
 /// Fetches a row by an arbitrary key column.
-async fn fetch_by_column<M: Model, B: DatabaseBackend + ?Sized>(
-    backend: &B,
+async fn fetch_by_column<M: Model, E: QueryExecutor>(
+    executor: E,
     key_column: &'static str,
     key: DbValue,
 ) -> Result<Option<M>, PersistenceError> {
@@ -408,8 +416,8 @@ async fn fetch_by_column<M: Model, B: DatabaseBackend + ?Sized>(
             .binary(BinOper::Equal, Expr::value(db_value_to_sea_value(&key))),
     );
 
-    let query = DynamicSelect::new(stmt).build(backend.dialect());
-    match backend.fetch_optional(&query.sql, &query.params).await? {
+    let query = DynamicSelect::new(stmt).build(executor.dialect());
+    match executor.fetch_optional(&query.sql, &query.params).await? {
         Some(row) => M::from_row(&row).map(Some),
         None => Ok(None),
     }

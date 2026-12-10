@@ -4,19 +4,25 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Enterprise SAML 2.0 and SCIM 2.0 integrations for Rume."
 
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data = { workspace = true, optional = true }
+rume-security = { workspace = true, optional = true }
 tokio.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid.workspace = true
 axum = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"], optional = true }
 secrecy = { workspace = true, optional = true }
@@ -36,7 +42,10 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle"]
+scim = ["dep:axum", "dep:tower", "dep:secrecy", "dep:subtle", "dep:rume-security"]
 saml = ["dep:quick-xml", "dep:saml-rs", "dep:chrono", "dep:bergshamra"]
 redis = ["dep:rume-data", "rume-data/redis", "dep:redis"]
 enterprise = ["saml"]
+
+[lints]
+workspace = true

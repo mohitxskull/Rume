@@ -24,8 +24,8 @@ pub mod sqlite;
 pub mod tenancy;
 
 pub use backend::{
-    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, validate_sql_identifier,
-    validate_tenant_id,
+    BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue, QueryExecutor, TransactionIsolation,
+    validate_sql_identifier, validate_tenant_id,
 };
 pub use builder::{
     BuiltQuery, DynamicDelete, DynamicInsert, DynamicSelect, DynamicUpdate, SqlDialect,
@@ -41,9 +41,9 @@ pub use migration::{Migration, MigrationSummary, Migrator, RUME_AUTH_MIGRATION_I
 #[cfg(feature = "mysql")]
 pub use mysql::{MariadbBackend, MariadbTransaction, MysqlBackend, MysqlTransaction};
 pub use pagination::{CursorCodec, CursorPage, CursorPageRequest, OffsetPage, OffsetPageRequest};
-pub use pool::{
-    ConnectionLease, DatabaseHealthCheck, DatabasePool, MetricsRegistryPoolExt, PoolStatus,
-};
+#[cfg(feature = "metrics")]
+pub use pool::MetricsRegistryPoolExt;
+pub use pool::{ConnectionLease, DatabaseHealthCheck, DatabasePool, PoolStatus};
 #[cfg(feature = "postgres")]
 pub use postgres::{PostgresBackend, PostgresTransaction};
 pub use query::SqlQuery;

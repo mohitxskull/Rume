@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use rume_foundation::util::html::escape_html;
+pub use rume_foundation::util::html::is_safe_href;
 
 /// A fragment of trusted, already-valid HTML markup.
 ///
@@ -99,7 +100,7 @@ pub fn escape_attribute(input: &str) -> Cow<'_, str> {
 pub mod __private {
     use std::fmt;
 
-    use super::{Html, escape_attribute, escape_text};
+    use super::{Html, escape_attribute, escape_text, is_safe_href};
 
     /// Wrapper used by the auto-ref specialization that decides whether an
     /// interpolated value is already trusted [`Html`] or needs escaping.
@@ -121,15 +122,28 @@ pub mod __private {
         }
     }
 
-    impl RenderContent for Content<&Html> {
-        fn render_content(self) -> Html {
-            self.0.clone()
+    /// Recursively unwraps arbitrarily borrowed [`Html`] so a `&&Html` never
+    /// falls through to the `Display` fallback and gets escaped twice.
+    pub trait AsHtml {
+        /// Returns the trusted markup.
+        fn as_html(&self) -> Html;
+    }
+
+    impl AsHtml for Html {
+        fn as_html(&self) -> Html {
+            self.clone()
         }
     }
 
-    impl RenderContent for Content<&&Html> {
+    impl<T: AsHtml + ?Sized> AsHtml for &T {
+        fn as_html(&self) -> Html {
+            (*self).as_html()
+        }
+    }
+
+    impl<T: AsHtml> RenderContent for Content<&T> {
         fn render_content(self) -> Html {
-            (*self.0).clone()
+            self.0.as_html()
         }
     }
 
@@ -172,6 +186,32 @@ pub mod __private {
             self.out.push_str(&escape_attribute(&value.to_string()));
         }
 
+        /// Appends a URL-valued attribute after scheme validation.
+        ///
+        /// Unsafe schemes never reach the output: `href`/`action`/`formaction`
+        /// fall back to `#` and `src` to the empty string, with a warning.
+        pub fn url_attr(&mut self, name: &str, value: impl fmt::Display) {
+            let value = value.to_string();
+            let safe = if is_safe_href(&value) {
+                value.as_str()
+            } else {
+                tracing::warn!(
+                    attribute = name,
+                    "blocked an unsafe URL scheme in an html! attribute"
+                );
+                if name.eq_ignore_ascii_case("src") {
+                    ""
+                } else {
+                    "#"
+                }
+            };
+            self.out.push(' ');
+            self.out.push_str(name);
+            self.out.push_str("=\"");
+            self.attr(safe);
+            self.out.push('"');
+        }
+
         /// Appends an already-rendered fragment.
         pub fn html(&mut self, html: Html) {
             self.out.push_str(html.as_str());
@@ -190,6 +230,37 @@ mod tests {
     use super::{Html, escape_attribute, escape_text};
 
     const PAYLOAD: &str = r#"<script>alert("xss") & 'more'</script>"#;
+
+    #[test]
+    fn double_borrowed_html_is_not_double_escaped() {
+        let leaf = Html::raw("<b>x</b>");
+        let refs = [&leaf];
+        let rendered = refs
+            .iter()
+            .map(|h: &&Html| crate::html! { crate = crate; { h } })
+            .collect::<Vec<_>>();
+        assert_eq!(rendered[0].as_str(), "<b>x</b>");
+    }
+
+    #[test]
+    fn url_attr_blocks_unsafe_schemes() {
+        for (name, value, expected) in [
+            ("href", "javascript:alert(1)", "#"),
+            ("action", "  JaVaScRiPt:1", "#"),
+            ("formaction", "//evil.com", "#"),
+            ("src", "data:text/html,x", ""),
+            ("href", "https://example.com/x", "https://example.com/x"),
+            ("src", "/img.png", "/img.png"),
+        ] {
+            let mut builder = super::__private::HtmlBuilder::new();
+            builder.url_attr(name, value);
+            assert_eq!(
+                builder.finish().as_str(),
+                format!(" {name}=\"{expected}\""),
+                "{name}={value}"
+            );
+        }
+    }
 
     #[test]
     fn text_escaping_neutralizes_markup_and_entities() {

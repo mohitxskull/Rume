@@ -10,6 +10,7 @@ mod common;
 
 use crate::common::framework_path;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -22,6 +23,26 @@ fn rume_binary() -> String {
 fn run_command(cmd: &mut Command) -> bool {
     let status = cmd.status().expect("failed to spawn command");
     status.success()
+}
+
+/// Shared build directory for generated projects.
+///
+/// Each generated project builds the whole framework dependency tree while
+/// the project itself lives under `TMPDIR`, which is often a small tmpfs: two
+/// tests building in parallel can exhaust it mid-link. Keep the artifacts next
+/// to the workspace target directory instead, where parallel projects also
+/// reuse each other's compiled dependencies.
+fn generated_target_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/generated-projects")
+}
+
+fn cargo_run(dir: &Path, args: &[&str]) -> bool {
+    run_command(
+        Command::new("cargo")
+            .args(args)
+            .env("CARGO_TARGET_DIR", generated_target_dir())
+            .current_dir(dir),
+    )
 }
 
 #[test]
@@ -43,7 +64,7 @@ fn new_project_defaults_to_portable_dependency() {
 
     // Must depend on published version without local path
     assert!(
-        content.contains("rume = \"0.1.0\""),
+        content.contains("version = \"0.1.0\""),
         "Generated Cargo.toml should contain portable version dependency, got:\n{content}"
     );
     assert!(
@@ -89,16 +110,17 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
         "`cargo fmt --check` should pass in generated project"
     );
 
-    // 3. Run `cargo check` in the generated project
-    let check_ok = run_command(
-        Command::new("cargo")
-            .arg("check")
-            .current_dir(&project_path),
+    // 3. Run `cargo clippy -- -D warnings` and `cargo check`
+    let clippy_ok = cargo_run(&project_path, &["clippy", "--", "-D", "warnings"]);
+    assert!(
+        clippy_ok,
+        "`cargo clippy -- -D warnings` should pass in generated project"
     );
+    let check_ok = cargo_run(&project_path, &["check"]);
     assert!(check_ok, "`cargo check` should pass in generated project");
 
     // 4. Run `cargo test` in the generated project
-    let test_ok = run_command(Command::new("cargo").arg("test").current_dir(&project_path));
+    let test_ok = cargo_run(&project_path, &["test"]);
     assert!(test_ok, "`cargo test` should pass in generated project");
 
     // 5. Exercise ALL supported generators:
@@ -109,6 +131,7 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
         ("middleware", "auth"),
         ("model", "user"),
         ("service", "billing"),
+        ("module", "payments"),
     ] {
         let gen_ok = run_command(
             Command::new(rume_binary())
@@ -137,18 +160,19 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
     );
 
     // 7. Check that all generated components compile cleanly with no errors
-    let check_after_gen = run_command(
-        Command::new("cargo")
-            .arg("check")
-            .current_dir(&project_path),
-    );
+    let check_after_gen = cargo_run(&project_path, &["check"]);
     assert!(
         check_after_gen,
         "`cargo check` should pass after running all generators"
     );
 
-    // 8. Run tests in the generated project after running all generators
-    let test_after_gen = run_command(Command::new("cargo").arg("test").current_dir(&project_path));
+    // 8. Clippy and tests after running all generators
+    let clippy_after_gen = cargo_run(&project_path, &["clippy", "--", "-D", "warnings"]);
+    assert!(
+        clippy_after_gen,
+        "`cargo clippy -- -D warnings` should pass after running all generators"
+    );
+    let test_after_gen = cargo_run(&project_path, &["test"]);
     assert!(
         test_after_gen,
         "`cargo test` should pass after running all generators"
@@ -325,6 +349,69 @@ fn generated_project_compiles_and_tests_pass_with_all_generators() {
             .current_dir(&project_path),
     );
     assert!(codegen_ok, "`rume codegen --dry-run` should succeed");
+
+    // 11. Every inspection command boots the generated app and emits its
+    //     machine-readable artifact.
+    let rume = |args: &[&str]| -> std::process::Output {
+        let output = Command::new(rume_binary())
+            .args(args)
+            .current_dir(&project_path)
+            .output()
+            .unwrap_or_else(|err| panic!("execute `rume {}`: {err}", args.join(" ")));
+        assert!(
+            output.status.success(),
+            "`rume {}` failed:\nstdout: {}\nstderr: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+
+    let inspect = rume(&["inspect", "--compact"]);
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("`rume inspect` must emit JSON");
+    assert!(
+        inspect_json.get("project").is_some(),
+        "inspect JSON must describe the project: {inspect_json}"
+    );
+
+    let mcp = rume(&["mcp", "--json", "--no-openapi"]);
+    let mcp_json: serde_json::Value =
+        serde_json::from_slice(&mcp.stdout).expect("`rume mcp --json` must emit JSON");
+    assert!(
+        mcp_json.get("tools").is_some() || mcp_json.is_array(),
+        "mcp JSON must list tools/resources: {mcp_json}"
+    );
+
+    for command in ["ai:rules", "ai:context"] {
+        let output = rume(&[command]);
+        assert!(
+            !output.stdout.is_empty(),
+            "`rume {command}` should print guidance"
+        );
+    }
+    let prompt = rume(&["ai:prompt", "add a users endpoint"]);
+    assert!(
+        !prompt.stdout.is_empty(),
+        "`rume ai:prompt` should print a rendered prompt"
+    );
+
+    let openapi = rume(&["openapi", "export"]);
+    let openapi_json: serde_json::Value =
+        serde_json::from_slice(&openapi.stdout).expect("`rume openapi export` must emit JSON");
+    assert!(
+        openapi_json.get("paths").is_some(),
+        "OpenAPI export must include paths: {openapi_json}"
+    );
+
+    rume(&["sql:check", "--production", "--strict"]);
+
+    let completions = rume(&["completions", "bash"]);
+    assert!(
+        String::from_utf8_lossy(&completions.stdout).contains("rume"),
+        "`rume completions bash` must emit a rume completion script"
+    );
 }
 
 #[test]
@@ -493,7 +580,7 @@ fn new_project_passes_rume_sql_check_across_dialects() {
         String::from_utf8_lossy(&sqlite_sql_check.stderr)
     );
 
-    let sqlite_test_ok = run_command(Command::new("cargo").arg("test").current_dir(&sqlite_dir));
+    let sqlite_test_ok = cargo_run(&sqlite_dir, &["test"]);
     assert!(sqlite_test_ok, "`cargo test` must pass on default project");
 
     // 2. `--dialect postgres` scaffold uses `$1, $2, $3` placeholders and passes both sql:check and smoke tests.
@@ -536,7 +623,7 @@ fn new_project_passes_rume_sql_check_across_dialects() {
         "postgres `$N` templates must be rejected when checked with `--dialect sqlite`"
     );
 
-    let pg_test_ok = run_command(Command::new("cargo").arg("test").current_dir(&pg_dir));
+    let pg_test_ok = cargo_run(&pg_dir, &["test"]);
     assert!(
         pg_test_ok,
         "`cargo test` must pass on `--dialect postgres` project"
@@ -570,5 +657,145 @@ fn new_project_passes_rume_sql_check_across_dialects() {
         "`rume sql:check --dialect mysql` failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&mysql_sql_check.stdout),
         String::from_utf8_lossy(&mysql_sql_check.stderr)
+    );
+
+    let mysql_check_ok = cargo_run(&mysql_dir, &["check"]);
+    assert!(
+        mysql_check_ok,
+        "`cargo check` must pass on `--dialect mysql` project"
+    );
+    let mysql_test_ok = cargo_run(&mysql_dir, &["test"]);
+    assert!(
+        mysql_test_ok,
+        "`cargo test` must pass on `--dialect mysql` project"
+    );
+}
+
+/// Reserves an ephemeral port by binding and immediately releasing it.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port()
+}
+
+/// Sends a minimal HTTP/1.1 GET and returns `(status, body)`.
+fn http_get(
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: Option<&str>,
+) -> std::io::Result<(u16, String)> {
+    use std::io::{Read, Write};
+
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+/// Why this is an end-to-end test and not a router test: it proves the
+/// scaffold actually boots as a binary, serves `/health` over TCP, exposes the
+/// dev surface when `rume dev`'s token is present, and drains on SIGTERM.
+#[test]
+fn generated_server_boots_serves_health_and_exits_cleanly_on_sigterm() {
+    let tmp_dir = TempDir::new().expect("temp dir");
+    let project_name = "rume-live-server";
+    let status = Command::new(rume_binary())
+        .arg("new")
+        .arg(project_name)
+        .arg("--path")
+        .arg(framework_path())
+        .current_dir(tmp_dir.path())
+        .status()
+        .expect("run rume new");
+    assert!(status.success(), "`rume new` should succeed");
+    let project_path = tmp_dir.path().join(project_name);
+
+    assert!(
+        cargo_run(&project_path, &["build"]),
+        "`cargo build` should succeed"
+    );
+    let binary = generated_target_dir().join("debug").join(project_name);
+
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let mut child = Command::new(&binary)
+        .env("HOST", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("RUME_ENV", "development")
+        .env("RUME_DEV_TOKEN", "generated-project-token")
+        .current_dir(&project_path)
+        .spawn()
+        .expect("spawn generated server");
+
+    // Poll until the server accepts connections (bounded, no fixed sleep).
+    let started = std::time::Instant::now();
+    let health = loop {
+        match http_get(addr, "/health", None) {
+            Ok((200, body)) => break Ok(body),
+            Ok((status, _)) => break Err(format!("unexpected health status {status}")),
+            Err(err) if started.elapsed() < std::time::Duration::from_secs(30) => {
+                let _ = err;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => break Err(format!("server did not start: {err}")),
+        }
+    };
+
+    let health_body = match health {
+        Ok(body) => body,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{err}");
+        }
+    };
+    assert!(
+        health_body.contains("\"status\":\"ok\""),
+        "health body: {health_body}"
+    );
+
+    // The dev surface is only mounted with the token `rume dev` exports.
+    let (dev_status, _) = http_get(addr, "/_rume/dev/health", Some("generated-project-token"))
+        .expect("dev health request");
+    assert_eq!(
+        dev_status, 200,
+        "dev surface should require and accept the token"
+    );
+    let (unauthorized, _) =
+        http_get(addr, "/_rume/dev/health", None).expect("unauthenticated dev request");
+    assert_eq!(unauthorized, 401, "dev surface must reject a missing token");
+
+    // SIGTERM must trigger the graceful shutdown path and a clean exit.
+    let pid = child.id();
+    let term = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .expect("send SIGTERM");
+    assert!(term.success(), "kill -TERM should succeed");
+    let exit = child.wait().expect("wait for generated server");
+    assert!(
+        exit.success(),
+        "server should exit cleanly after SIGTERM, got {exit:?}"
     );
 }

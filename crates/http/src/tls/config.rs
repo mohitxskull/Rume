@@ -58,7 +58,8 @@ impl TlsConfig {
         key_path: impl AsRef<Path>,
     ) -> Result<Self, TlsError> {
         let cert_pem = std::fs::read(cert_path)?;
-        let key_pem = std::fs::read(key_path)?;
+        // Why: wipe the private key bytes from memory when they go out of scope.
+        let key_pem = zeroize::Zeroizing::new(std::fs::read(key_path)?);
         Self::from_pem_bytes(&cert_pem, &key_pem)
     }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::future::BoxFuture;
@@ -11,35 +12,64 @@ use super::api::ScimStore;
 use super::error::ScimStoreError;
 use super::etag::check_expected_version;
 use super::patch::{
-    apply_group_patch_op, apply_user_patch_op, dedup_members, validate_patch_schemas,
+    apply_group_patch_op, apply_user_patch_op, dedup_members, validate_group_bounds,
+    validate_patch_schemas, validate_user_bounds,
 };
 use super::query::{DEFAULT_LIST_COUNT, ScimListQuery, ScimPatchRequest};
 
-#[derive(Debug, Default)]
-struct StoreInner {
-    users: HashMap<String, ScimUser>,
-    groups: HashMap<String, ScimGroup>,
-    versions: HashMap<String, u64>,
+/// Default maximum number of resources held by an [`InMemoryScimStore`].
+pub const DEFAULT_SCIM_CAPACITY: usize = 10_000;
+
+/// Process-wide monotonic version source for SCIM ETags.
+///
+/// This counter is deliberately global and never reset when a resource is deleted: the
+/// ETag of a recreated resource is always strictly greater than the ETag of the resource
+/// it replaced, closing the ABA window where a stale `If-Match` could match a newer
+/// resource that reused an old identifier (`ENT-08`).
+static SCIM_VERSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_version() -> String {
+    let n = SCIM_VERSION_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("W/\"v{n}\"")
 }
 
-impl StoreInner {
-    fn next_version(&mut self, key: &str) -> String {
-        let entry = self.versions.entry(key.to_string()).or_insert(0);
-        *entry += 1;
-        format!("W/\"v{}\"", *entry)
+type ResourceKey = (String, String);
+
+fn resource_key(tenant_id: &str, id: &str) -> ResourceKey {
+    (tenant_id.to_string(), id.to_string())
+}
+
+#[derive(Debug, Default)]
+struct StoreInner {
+    users: HashMap<ResourceKey, ScimUser>,
+    groups: HashMap<ResourceKey, ScimGroup>,
+}
+
+/// Thread-safe, tenant-isolated in-memory [`ScimStore`] for testing and embedded provisioning.
+#[derive(Debug, Clone)]
+pub struct InMemoryScimStore {
+    inner: Arc<RwLock<StoreInner>>,
+    capacity: usize,
+}
+
+impl Default for InMemoryScimStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_SCIM_CAPACITY)
     }
 }
 
-/// Thread-safe in-memory [`ScimStore`] for testing and embedded provisioning.
-#[derive(Debug, Clone, Default)]
-pub struct InMemoryScimStore {
-    inner: Arc<RwLock<StoreInner>>,
-}
-
 impl InMemoryScimStore {
-    /// Creates an empty in-memory SCIM store.
+    /// Creates an empty in-memory SCIM store with the default capacity.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty in-memory SCIM store with an explicit resource capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner::default())),
+            capacity,
+        }
     }
 }
 
@@ -72,30 +102,38 @@ fn paginate<T>(mut items: Vec<T>, query: &ScimListQuery) -> ScimListResponse<T> 
 }
 
 fn stamp_meta(
-    meta: Option<ScimMeta>,
     resource_type: &str,
-    location: String,
+    id: &str,
+    created: Option<&str>,
     version: String,
 ) -> Option<ScimMeta> {
-    let mut m = meta.unwrap_or_else(|| ScimMeta {
+    let now = rume_foundation::time::now().to_rfc3339();
+    Some(ScimMeta {
         resource_type: resource_type.to_string(),
-        ..Default::default()
-    });
-    if m.resource_type.is_empty() {
-        m.resource_type = resource_type.to_string();
-    }
-    m.location = Some(location);
-    m.version = Some(version);
-    Some(m)
+        created: Some(created.unwrap_or(&now).to_string()),
+        last_modified: Some(now),
+        location: Some(format!("/scim/v2/{resource_type}s/{id}")),
+        version: Some(version),
+    })
 }
 
 impl ScimStore for InMemoryScimStore {
-    fn create_user(&self, mut user: ScimUser) -> BoxFuture<'_, Result<ScimUser, ScimStoreError>> {
+    fn create_user<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        mut user: ScimUser,
+    ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>> {
         Box::pin(async move {
             let mut inner = self
                 .inner
                 .write()
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
+
+            if inner.users.len() + inner.groups.len() >= self.capacity {
+                return Err(ScimStoreError::Conflict {
+                    detail: "SCIM store capacity exceeded".into(),
+                });
+            }
 
             user.user_name = user.user_name.trim().to_string();
             if user.user_name.is_empty() {
@@ -104,40 +142,33 @@ impl ScimStore for InMemoryScimStore {
                     detail: "userName cannot be empty".into(),
                 });
             }
-            if user.id.is_empty() {
-                user.id = rume_foundation::id::uuid_v4().to_string();
+            // Server-assigned identifiers and metadata: client input is always ignored.
+            user.id = rume_foundation::id::uuid_v4().to_string();
+            if user.schemas.is_empty() {
+                user.schemas.push(SCIM_USER_SCHEMA.to_string());
             }
-            if inner.users.contains_key(&user.id) {
-                return Err(ScimStoreError::Conflict {
-                    detail: format!("User with id '{}' already exists", user.id),
-                });
-            }
-            if inner
-                .users
-                .values()
-                .any(|u| u.user_name.eq_ignore_ascii_case(&user.user_name))
-            {
+            validate_user_bounds(&user)?;
+            if inner.users.iter().any(|((t, _), u)| {
+                t.as_str() == tenant_id && u.user_name.eq_ignore_ascii_case(&user.user_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!("User with userName '{}' already exists", user.user_name),
                 });
             }
-            if user.schemas.is_empty() {
-                user.schemas.push(SCIM_USER_SCHEMA.to_string());
-            }
-            let ver = inner.next_version(&format!("user:{}", user.id));
-            user.meta = stamp_meta(
-                user.meta.take(),
-                "User",
-                format!("/scim/v2/Users/{}", user.id),
-                ver,
-            );
-            inner.users.insert(user.id.clone(), user.clone());
+            user.meta = stamp_meta("User", &user.id, None, next_version());
+            inner
+                .users
+                .insert(resource_key(tenant_id, &user.id), user.clone());
             Ok(user)
         })
     }
 
-    fn get_user(&self, id: &str) -> BoxFuture<'_, Result<ScimUser, ScimStoreError>> {
-        let id = id.to_string();
+    fn get_user<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>> {
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let inner = self
                 .inner
@@ -145,22 +176,23 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             inner
                 .users
-                .get(&id)
+                .get(&key)
                 .cloned()
                 .ok_or(ScimStoreError::NotFound {
                     resource_type: "User",
-                    id,
+                    id: key.1,
                 })
         })
     }
 
     fn replace_user<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         mut user: ScimUser,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let mut inner = self
                 .inner
@@ -175,49 +207,47 @@ impl ScimStore for InMemoryScimStore {
             }
             let existing = inner
                 .users
-                .get(&id)
+                .get(&key)
                 .ok_or_else(|| ScimStoreError::NotFound {
                     resource_type: "User",
-                    id: id.clone(),
+                    id: key.1.clone(),
                 })?;
             check_expected_version(
                 expected_version,
                 existing.meta.as_ref().and_then(|m| m.version.as_deref()),
             )?;
-            if inner
-                .users
-                .values()
-                .any(|u| u.id != id && u.user_name.eq_ignore_ascii_case(&user.user_name))
-            {
+            let created = existing.meta.as_ref().and_then(|m| m.created.clone());
+            if inner.users.iter().any(|((t, k), u)| {
+                t.as_str() == tenant_id
+                    && k != &key.1
+                    && u.user_name.eq_ignore_ascii_case(&user.user_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!("User with userName '{}' already exists", user.user_name),
                 });
             }
-            user.id = id.clone();
+            user.id = key.1.clone();
             if user.schemas.is_empty() {
                 user.schemas.push(SCIM_USER_SCHEMA.to_string());
             }
-            let ver = inner.next_version(&format!("user:{id}"));
-            user.meta = stamp_meta(
-                user.meta.take(),
-                "User",
-                format!("/scim/v2/Users/{id}"),
-                ver,
-            );
-            inner.users.insert(id, user.clone());
+            validate_user_bounds(&user)?;
+            user.meta = stamp_meta("User", &key.1, created.as_deref(), next_version());
+            inner.users.insert(key, user.clone());
             Ok(user)
         })
     }
 
     fn patch_user<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         patch: ScimPatchRequest,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimUser, ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             validate_patch_schemas(&patch.schemas)?;
+            patch.validate()?;
             let mut inner = self
                 .inner
                 .write()
@@ -225,11 +255,11 @@ impl ScimStore for InMemoryScimStore {
             let mut user =
                 inner
                     .users
-                    .get(&id)
+                    .get(&key)
                     .cloned()
                     .ok_or_else(|| ScimStoreError::NotFound {
                         resource_type: "User",
-                        id: id.clone(),
+                        id: key.1.clone(),
                     })?;
             check_expected_version(
                 expected_version,
@@ -238,33 +268,30 @@ impl ScimStore for InMemoryScimStore {
             for op in &patch.operations {
                 apply_user_patch_op(&mut user, op)?;
             }
-            if inner
-                .users
-                .values()
-                .any(|u| u.id != id && u.user_name.eq_ignore_ascii_case(&user.user_name))
-            {
+            validate_user_bounds(&user)?;
+            if inner.users.iter().any(|((t, k), u)| {
+                t.as_str() == tenant_id
+                    && k != &key.1
+                    && u.user_name.eq_ignore_ascii_case(&user.user_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!("User with userName '{}' already exists", user.user_name),
                 });
             }
-            let ver = inner.next_version(&format!("user:{id}"));
-            user.meta = stamp_meta(
-                user.meta.take(),
-                "User",
-                format!("/scim/v2/Users/{id}"),
-                ver,
-            );
-            inner.users.insert(id, user.clone());
+            let created = user.meta.as_ref().and_then(|m| m.created.clone());
+            user.meta = stamp_meta("User", &key.1, created.as_deref(), next_version());
+            inner.users.insert(key, user.clone());
             Ok(user)
         })
     }
 
     fn delete_user<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let mut inner = self
                 .inner
@@ -272,45 +299,45 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             let existing = inner
                 .users
-                .get(&id)
+                .get(&key)
                 .ok_or_else(|| ScimStoreError::NotFound {
                     resource_type: "User",
-                    id: id.clone(),
+                    id: key.1.clone(),
                 })?;
             check_expected_version(
                 expected_version,
                 existing.meta.as_ref().and_then(|m| m.version.as_deref()),
             )?;
-            inner.users.remove(&id);
-            inner.versions.remove(&format!("user:{id}"));
+            inner.users.remove(&key);
             let mut affected_groups = Vec::new();
-            for (group_id, group) in &mut inner.groups {
+            for ((t, group_id), group) in &mut inner.groups {
+                if t.as_str() != tenant_id {
+                    continue;
+                }
                 let before = group.members.len();
-                group.members.retain(|m| m.value != id);
+                group.members.retain(|m| m.value != key.1);
                 if group.members.len() != before {
                     affected_groups.push(group_id.clone());
                 }
             }
             for group_id in affected_groups {
-                let ver = inner.next_version(&format!("group:{group_id}"));
-                if let Some(group) = inner.groups.get_mut(&group_id) {
-                    group.meta = stamp_meta(
-                        group.meta.take(),
-                        "Group",
-                        format!("/scim/v2/Groups/{group_id}"),
-                        ver,
-                    );
+                let group_key = resource_key(tenant_id, &group_id);
+                if let Some(group) = inner.groups.get_mut(&group_key) {
+                    let created = group.meta.as_ref().and_then(|m| m.created.clone());
+                    group.meta = stamp_meta("Group", &group_id, created.as_deref(), next_version());
                 }
             }
             Ok(())
         })
     }
 
-    fn list_users(
-        &self,
+    fn list_users<'a>(
+        &'a self,
+        tenant_id: &'a str,
         query: ScimListQuery,
-    ) -> BoxFuture<'_, Result<ScimListResponse<ScimUser>, ScimStoreError>> {
+    ) -> BoxFuture<'a, Result<ScimListResponse<ScimUser>, ScimStoreError>> {
         Box::pin(async move {
+            query.validate()?;
             let parsed = parse_optional_filter(query.filter.as_deref())?;
             let inner = self
                 .inner
@@ -318,7 +345,9 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             let mut matched: Vec<ScimUser> = inner
                 .users
-                .values()
+                .iter()
+                .filter(|((t, _), _)| t.as_str() == tenant_id)
+                .map(|(_, u)| u)
                 .filter(|u| parsed.as_ref().is_none_or(|f| f.matches_user(u)))
                 .cloned()
                 .collect();
@@ -327,15 +356,22 @@ impl ScimStore for InMemoryScimStore {
         })
     }
 
-    fn create_group(
-        &self,
+    fn create_group<'a>(
+        &'a self,
+        tenant_id: &'a str,
         mut group: ScimGroup,
-    ) -> BoxFuture<'_, Result<ScimGroup, ScimStoreError>> {
+    ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>> {
         Box::pin(async move {
             let mut inner = self
                 .inner
                 .write()
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
+
+            if inner.users.len() + inner.groups.len() >= self.capacity {
+                return Err(ScimStoreError::Conflict {
+                    detail: "SCIM store capacity exceeded".into(),
+                });
+            }
 
             group.display_name = group.display_name.trim().to_string();
             if group.display_name.is_empty() {
@@ -344,19 +380,16 @@ impl ScimStore for InMemoryScimStore {
                     detail: "displayName cannot be empty".into(),
                 });
             }
-            if group.id.is_empty() {
-                group.id = rume_foundation::id::uuid_v4().to_string();
+            // Server-assigned identifiers and metadata: client input is always ignored.
+            group.id = rume_foundation::id::uuid_v4().to_string();
+            if group.schemas.is_empty() {
+                group.schemas.push(SCIM_GROUP_SCHEMA.to_string());
             }
-            if inner.groups.contains_key(&group.id) {
-                return Err(ScimStoreError::Conflict {
-                    detail: format!("Group with id '{}' already exists", group.id),
-                });
-            }
-            if inner
-                .groups
-                .values()
-                .any(|g| g.display_name.eq_ignore_ascii_case(&group.display_name))
-            {
+            group.members = dedup_members(group.members);
+            validate_group_bounds(&group)?;
+            if inner.groups.iter().any(|((t, _), g)| {
+                t.as_str() == tenant_id && g.display_name.eq_ignore_ascii_case(&group.display_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!(
                         "Group with displayName '{}' already exists",
@@ -364,24 +397,20 @@ impl ScimStore for InMemoryScimStore {
                     ),
                 });
             }
-            if group.schemas.is_empty() {
-                group.schemas.push(SCIM_GROUP_SCHEMA.to_string());
-            }
-            group.members = dedup_members(group.members);
-            let ver = inner.next_version(&format!("group:{}", group.id));
-            group.meta = stamp_meta(
-                group.meta.take(),
-                "Group",
-                format!("/scim/v2/Groups/{}", group.id),
-                ver,
-            );
-            inner.groups.insert(group.id.clone(), group.clone());
+            group.meta = stamp_meta("Group", &group.id, None, next_version());
+            inner
+                .groups
+                .insert(resource_key(tenant_id, &group.id), group.clone());
             Ok(group)
         })
     }
 
-    fn get_group(&self, id: &str) -> BoxFuture<'_, Result<ScimGroup, ScimStoreError>> {
-        let id = id.to_string();
+    fn get_group<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>> {
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let inner = self
                 .inner
@@ -389,22 +418,23 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             inner
                 .groups
-                .get(&id)
+                .get(&key)
                 .cloned()
                 .ok_or(ScimStoreError::NotFound {
                     resource_type: "Group",
-                    id,
+                    id: key.1,
                 })
         })
     }
 
     fn replace_group<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         mut group: ScimGroup,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let mut inner = self
                 .inner
@@ -419,20 +449,21 @@ impl ScimStore for InMemoryScimStore {
             }
             let existing = inner
                 .groups
-                .get(&id)
+                .get(&key)
                 .ok_or_else(|| ScimStoreError::NotFound {
                     resource_type: "Group",
-                    id: id.clone(),
+                    id: key.1.clone(),
                 })?;
             check_expected_version(
                 expected_version,
                 existing.meta.as_ref().and_then(|m| m.version.as_deref()),
             )?;
-            if inner
-                .groups
-                .values()
-                .any(|g| g.id != id && g.display_name.eq_ignore_ascii_case(&group.display_name))
-            {
+            let created = existing.meta.as_ref().and_then(|m| m.created.clone());
+            if inner.groups.iter().any(|((t, k), g)| {
+                t.as_str() == tenant_id
+                    && k != &key.1
+                    && g.display_name.eq_ignore_ascii_case(&group.display_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!(
                         "Group with displayName '{}' already exists",
@@ -440,32 +471,29 @@ impl ScimStore for InMemoryScimStore {
                     ),
                 });
             }
-            group.id = id.clone();
+            group.id = key.1.clone();
             if group.schemas.is_empty() {
                 group.schemas.push(SCIM_GROUP_SCHEMA.to_string());
             }
             group.members = dedup_members(group.members);
-            let ver = inner.next_version(&format!("group:{id}"));
-            group.meta = stamp_meta(
-                group.meta.take(),
-                "Group",
-                format!("/scim/v2/Groups/{id}"),
-                ver,
-            );
-            inner.groups.insert(id, group.clone());
+            validate_group_bounds(&group)?;
+            group.meta = stamp_meta("Group", &key.1, created.as_deref(), next_version());
+            inner.groups.insert(key, group.clone());
             Ok(group)
         })
     }
 
     fn patch_group<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         patch: ScimPatchRequest,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ScimGroup, ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             validate_patch_schemas(&patch.schemas)?;
+            patch.validate()?;
             let mut inner = self
                 .inner
                 .write()
@@ -473,11 +501,11 @@ impl ScimStore for InMemoryScimStore {
             let mut group =
                 inner
                     .groups
-                    .get(&id)
+                    .get(&key)
                     .cloned()
                     .ok_or_else(|| ScimStoreError::NotFound {
                         resource_type: "Group",
-                        id: id.clone(),
+                        id: key.1.clone(),
                     })?;
             check_expected_version(
                 expected_version,
@@ -486,11 +514,12 @@ impl ScimStore for InMemoryScimStore {
             for op in &patch.operations {
                 apply_group_patch_op(&mut group, op)?;
             }
-            if inner
-                .groups
-                .values()
-                .any(|g| g.id != id && g.display_name.eq_ignore_ascii_case(&group.display_name))
-            {
+            validate_group_bounds(&group)?;
+            if inner.groups.iter().any(|((t, k), g)| {
+                t.as_str() == tenant_id
+                    && k != &key.1
+                    && g.display_name.eq_ignore_ascii_case(&group.display_name)
+            }) {
                 return Err(ScimStoreError::Conflict {
                     detail: format!(
                         "Group with displayName '{}' already exists",
@@ -498,24 +527,20 @@ impl ScimStore for InMemoryScimStore {
                     ),
                 });
             }
-            let ver = inner.next_version(&format!("group:{id}"));
-            group.meta = stamp_meta(
-                group.meta.take(),
-                "Group",
-                format!("/scim/v2/Groups/{id}"),
-                ver,
-            );
-            inner.groups.insert(id, group.clone());
+            let created = group.meta.as_ref().and_then(|m| m.created.clone());
+            group.meta = stamp_meta("Group", &key.1, created.as_deref(), next_version());
+            inner.groups.insert(key, group.clone());
             Ok(group)
         })
     }
 
     fn delete_group<'a>(
         &'a self,
+        tenant_id: &'a str,
         id: &'a str,
         expected_version: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ScimStoreError>> {
-        let id = id.to_string();
+        let key = resource_key(tenant_id, id);
         Box::pin(async move {
             let mut inner = self
                 .inner
@@ -523,26 +548,27 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             let existing = inner
                 .groups
-                .get(&id)
+                .get(&key)
                 .ok_or_else(|| ScimStoreError::NotFound {
                     resource_type: "Group",
-                    id: id.clone(),
+                    id: key.1.clone(),
                 })?;
             check_expected_version(
                 expected_version,
                 existing.meta.as_ref().and_then(|m| m.version.as_deref()),
             )?;
-            inner.groups.remove(&id);
-            inner.versions.remove(&format!("group:{id}"));
+            inner.groups.remove(&key);
             Ok(())
         })
     }
 
-    fn list_groups(
-        &self,
+    fn list_groups<'a>(
+        &'a self,
+        tenant_id: &'a str,
         query: ScimListQuery,
-    ) -> BoxFuture<'_, Result<ScimListResponse<ScimGroup>, ScimStoreError>> {
+    ) -> BoxFuture<'a, Result<ScimListResponse<ScimGroup>, ScimStoreError>> {
         Box::pin(async move {
+            query.validate()?;
             let parsed = parse_optional_filter(query.filter.as_deref())?;
             let inner = self
                 .inner
@@ -550,7 +576,9 @@ impl ScimStore for InMemoryScimStore {
                 .map_err(|e| ScimStoreError::Internal(e.to_string()))?;
             let mut matched: Vec<ScimGroup> = inner
                 .groups
-                .values()
+                .iter()
+                .filter(|((t, _), _)| t.as_str() == tenant_id)
+                .map(|(_, g)| g)
                 .filter(|g| parsed.as_ref().is_none_or(|f| f.matches_group(g)))
                 .cloned()
                 .collect();
@@ -562,8 +590,19 @@ impl ScimStore for InMemoryScimStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::query::{MAX_LIST_COUNT, MAX_PATCH_OPERATIONS};
     use super::*;
     use crate::enterprise::scim::{SCIM_PATCH_SCHEMA, ScimMember, ScimPatchOp};
+
+    const TENANT: &str = "tenant-a";
+
+    fn version_number(etag: &str) -> u64 {
+        etag.trim()
+            .trim_start_matches("W/\"v")
+            .trim_end_matches('"')
+            .parse()
+            .expect("version etag must be W/\"v<n>\"")
+    }
 
     #[tokio::test]
     async fn scim_store_cleans_versions_validates_names_patches_nested_and_dedups_members() {
@@ -571,19 +610,22 @@ mod tests {
 
         // Empty userName / displayName rejected on create
         assert!(matches!(
-            store.create_user(ScimUser::new("", "   ")).await,
+            store.create_user(TENANT, ScimUser::new("", "   ")).await,
             Err(ScimStoreError::BadRequest { .. })
         ));
         assert!(matches!(
-            store.create_group(ScimGroup::new("", "")).await,
+            store.create_group(TENANT, ScimGroup::new("", "")).await,
             Err(ScimStoreError::BadRequest { .. })
         ));
 
-        let user = store.create_user(ScimUser::new("", "alice")).await.unwrap();
+        let user = store
+            .create_user(TENANT, ScimUser::new("", "alice"))
+            .await
+            .unwrap();
         // Empty userName rejected on replace
         assert!(matches!(
             store
-                .replace_user(&user.id, ScimUser::new(&user.id, ""), None)
+                .replace_user(TENANT, &user.id, ScimUser::new(&user.id, ""), None)
                 .await,
             Err(ScimStoreError::BadRequest { .. })
         ));
@@ -591,6 +633,7 @@ mod tests {
         // Nested object traversal in pathless PATCH
         let patched = store
             .patch_user(
+                TENANT,
                 &user.id,
                 ScimPatchRequest {
                     schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
@@ -617,34 +660,33 @@ mod tests {
 
         // Stale expected_version fails atomically with PreconditionFailed (412)
         assert!(matches!(
-            store.delete_user(&user.id, Some("W/\"v1\"")).await,
+            store.delete_user(TENANT, &user.id, Some("W/\"v0\"")).await,
             Err(ScimStoreError::PreconditionFailed { .. })
         ));
 
-        // Delete removes version entry (no memory leak)
+        // Delete removes the resource
         let current_ver = patched
             .meta
             .as_ref()
             .and_then(|m| m.version.as_deref())
             .unwrap();
         store
-            .delete_user(&user.id, Some(current_ver))
+            .delete_user(TENANT, &user.id, Some(current_ver))
             .await
             .unwrap();
-        assert!(
-            !store
-                .inner
-                .read()
-                .unwrap()
-                .versions
-                .contains_key(&format!("user:{}", user.id))
-        );
+        assert!(matches!(
+            store.get_user(TENANT, &user.id).await,
+            Err(ScimStoreError::NotFound { .. })
+        ));
 
-        // Group member deduplication on `add` PATCH and version cleanup on delete
-        let group = store.create_group(ScimGroup::new("", "Eng")).await.unwrap();
+        // Group member deduplication on `add` PATCH
+        let group = store
+            .create_group(TENANT, ScimGroup::new("", "Eng"))
+            .await
+            .unwrap();
         assert!(matches!(
             store
-                .replace_group(&group.id, ScimGroup::new(&group.id, "  "), None)
+                .replace_group(TENANT, &group.id, ScimGroup::new(&group.id, "  "), None)
                 .await,
             Err(ScimStoreError::BadRequest { .. })
         ));
@@ -658,36 +700,28 @@ mod tests {
             }],
         };
         let g1 = store
-            .patch_group(&group.id, add_member(), None)
+            .patch_group(TENANT, &group.id, add_member(), None)
             .await
             .unwrap();
         let g2 = store
-            .patch_group(&group.id, add_member(), None)
+            .patch_group(TENANT, &group.id, add_member(), None)
             .await
             .unwrap();
         assert_eq!(g1.members.len(), 1);
         assert_eq!(g2.members.len(), 1);
 
-        store.delete_group(&group.id, None).await.unwrap();
-        assert!(
-            !store
-                .inner
-                .read()
-                .unwrap()
-                .versions
-                .contains_key(&format!("group:{}", group.id))
-        );
+        store.delete_group(TENANT, &group.id, None).await.unwrap();
     }
 
     #[tokio::test]
     async fn delete_user_prunes_group_memberships_and_bumps_group_version() {
         let store = InMemoryScimStore::new();
         let u1 = store
-            .create_user(ScimUser::new("", "alice@example.com"))
+            .create_user(TENANT, ScimUser::new("", "alice@example.com"))
             .await
             .unwrap();
         let u2 = store
-            .create_user(ScimUser::new("", "bob@example.com"))
+            .create_user(TENANT, ScimUser::new("", "bob@example.com"))
             .await
             .unwrap();
         let mut group = ScimGroup::new("", "Engineering");
@@ -703,16 +737,16 @@ mod tests {
                 reference: None,
             },
         ];
-        let created_group = store.create_group(group).await.unwrap();
+        let created_group = store.create_group(TENANT, group).await.unwrap();
         let initial_ver = created_group
             .meta
             .as_ref()
             .and_then(|m| m.version.clone())
             .unwrap();
 
-        store.delete_user(&u1.id, None).await.unwrap();
+        store.delete_user(TENANT, &u1.id, None).await.unwrap();
 
-        let updated_group = store.get_group(&created_group.id).await.unwrap();
+        let updated_group = store.get_group(TENANT, &created_group.id).await.unwrap();
         assert_eq!(updated_group.members.len(), 1);
         assert_eq!(updated_group.members[0].value, u2.id);
         let new_ver = updated_group
@@ -720,14 +754,14 @@ mod tests {
             .as_ref()
             .and_then(|m| m.version.clone())
             .unwrap();
-        assert_ne!(initial_ver, new_ver);
+        assert!(version_number(&new_ver) > version_number(&initial_ver));
     }
 
     #[tokio::test]
     async fn patch_validates_schema_dedups_and_supports_targeted_value_remove() {
         let store = InMemoryScimStore::new();
         let user = store
-            .create_user(ScimUser::new("", "carol@example.com"))
+            .create_user(TENANT, ScimUser::new("", "carol@example.com"))
             .await
             .unwrap();
 
@@ -735,6 +769,7 @@ mod tests {
         assert!(matches!(
             store
                 .patch_user(
+                    TENANT,
                     &user.id,
                     ScimPatchRequest {
                         schemas: vec!["urn:example:wrong".to_string()],
@@ -752,6 +787,7 @@ mod tests {
         // Add duplicate emails and roles -> deduplicated.
         let patched = store
             .patch_user(
+                TENANT,
                 &user.id,
                 ScimPatchRequest {
                     schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
@@ -786,6 +822,7 @@ mod tests {
         // Targeted value-path remove deletes only the matching email/role.
         let after_remove = store
             .patch_user(
+                TENANT,
                 &user.id,
                 ScimPatchRequest {
                     schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
@@ -825,9 +862,10 @@ mod tests {
                 reference: None,
             },
         ];
-        let created_group = store.create_group(group).await.unwrap();
+        let created_group = store.create_group(TENANT, group).await.unwrap();
         let after_group_remove = store
             .patch_group(
+                TENANT,
                 &created_group.id,
                 ScimPatchRequest {
                     schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
@@ -843,5 +881,154 @@ mod tests {
             .unwrap();
         assert_eq!(after_group_remove.members.len(), 1);
         assert_eq!(after_group_remove.members[0].value, "u-B");
+    }
+
+    #[tokio::test]
+    async fn resources_are_isolated_per_tenant_and_ids_are_server_assigned() {
+        let store = InMemoryScimStore::new();
+        let client_meta = ScimMeta {
+            resource_type: "Hacker".into(),
+            version: Some("W/\"v999999\"".into()),
+            ..ScimMeta::default()
+        };
+        let mut payload = ScimUser::new("client-chosen-id", "dave");
+        payload.meta = Some(client_meta);
+
+        let created = store.create_user("tenant-a", payload).await.unwrap();
+        assert_ne!(created.id, "client-chosen-id");
+        let meta = created.meta.as_ref().unwrap();
+        assert_eq!(meta.resource_type, "User");
+        assert!(meta.created.is_some());
+        assert!(meta.last_modified.is_some());
+        assert!(
+            meta.version
+                .as_deref()
+                .is_some_and(|v| v.starts_with("W/\"v"))
+        );
+        assert_ne!(meta.version.as_deref(), Some("W/\"v999999\""));
+
+        // Another tenant cannot read, replace, patch or delete the resource.
+        assert!(matches!(
+            store.get_user("tenant-b", &created.id).await,
+            Err(ScimStoreError::NotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .replace_user("tenant-b", &created.id, ScimUser::new("", "dave"), None)
+                .await,
+            Err(ScimStoreError::NotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .patch_user(
+                    "tenant-b",
+                    &created.id,
+                    ScimPatchRequest {
+                        schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
+                        operations: vec![],
+                    },
+                    None,
+                )
+                .await,
+            Err(ScimStoreError::NotFound { .. })
+        ));
+        assert!(matches!(
+            store.delete_user("tenant-b", &created.id, None).await,
+            Err(ScimStoreError::NotFound { .. })
+        ));
+
+        // Listing is tenant-scoped as well.
+        let list = store
+            .list_users("tenant-b", ScimListQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(list.total_results, 0);
+    }
+
+    #[tokio::test]
+    async fn recreated_resource_has_strictly_greater_etag_and_old_if_match_fails() {
+        let store = InMemoryScimStore::new();
+        let first = store
+            .create_user(TENANT, ScimUser::new("", "erin"))
+            .await
+            .unwrap();
+        let first_etag = first.meta.as_ref().unwrap().version.clone().unwrap();
+        store.delete_user(TENANT, &first.id, None).await.unwrap();
+
+        let second = store
+            .create_user(TENANT, ScimUser::new("", "erin"))
+            .await
+            .unwrap();
+        let second_etag = second.meta.as_ref().unwrap().version.clone().unwrap();
+        assert!(version_number(&second_etag) > version_number(&first_etag));
+
+        // A stale If-Match from the deleted incarnation must not authorize the new one.
+        assert!(matches!(
+            store
+                .replace_user(
+                    TENANT,
+                    &second.id,
+                    ScimUser::new("", "erin"),
+                    Some(&first_etag)
+                )
+                .await,
+            Err(ScimStoreError::PreconditionFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_count_and_patch_operations_are_rejected() {
+        let store = InMemoryScimStore::new();
+        assert!(matches!(
+            store
+                .list_users(
+                    TENANT,
+                    ScimListQuery {
+                        count: Some(MAX_LIST_COUNT + 1),
+                        ..ScimListQuery::default()
+                    }
+                )
+                .await,
+            Err(ScimStoreError::BadRequest { .. })
+        ));
+
+        let user = store
+            .create_user(TENANT, ScimUser::new("", "frank"))
+            .await
+            .unwrap();
+        let operations = (0..=MAX_PATCH_OPERATIONS)
+            .map(|_| ScimPatchOp {
+                op: "replace".into(),
+                path: Some("active".into()),
+                value: Some(serde_json::json!(true)),
+            })
+            .collect();
+        assert!(matches!(
+            store
+                .patch_user(
+                    TENANT,
+                    &user.id,
+                    ScimPatchRequest {
+                        schemas: vec![SCIM_PATCH_SCHEMA.to_string()],
+                        operations,
+                    },
+                    None,
+                )
+                .await,
+            Err(ScimStoreError::BadRequest { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn capacity_is_enforced() {
+        let store = InMemoryScimStore::with_capacity(1);
+        store
+            .create_user(TENANT, ScimUser::new("", "gina"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.create_user(TENANT, ScimUser::new("", "hank")).await,
+            Err(ScimStoreError::Conflict { .. })
+        ));
     }
 }

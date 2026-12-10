@@ -66,8 +66,11 @@ pub async fn run(
                     // is parameterized and skips `EXPLAIN`.
                     use rume::persistence::DatabaseBackend;
                     let ping_res = match &handle {
+                        #[cfg(feature = "postgres")]
                         crate::commands::db::BackendHandle::Postgres(b) => b.ping().await,
+                        #[cfg(feature = "sqlite")]
                         crate::commands::db::BackendHandle::Sqlite(b) => b.ping().await,
+                        #[cfg(feature = "mysql")]
                         crate::commands::db::BackendHandle::Mysql(b) => b.ping().await,
                     };
                     if let Err(err) = ping_res {
@@ -132,12 +135,15 @@ pub async fn run(
                         let explain_sql = format!("EXPLAIN {}", statements[0]);
                         use rume::persistence::DatabaseBackend;
                         let explain_res = match handle {
+                            #[cfg(feature = "postgres")]
                             crate::commands::db::BackendHandle::Postgres(b) => {
                                 b.execute(&explain_sql).await
                             }
+                            #[cfg(feature = "sqlite")]
                             crate::commands::db::BackendHandle::Sqlite(b) => {
                                 b.execute(&explain_sql).await
                             }
+                            #[cfg(feature = "mysql")]
                             crate::commands::db::BackendHandle::Mysql(b) => {
                                 b.execute(&explain_sql).await
                             }

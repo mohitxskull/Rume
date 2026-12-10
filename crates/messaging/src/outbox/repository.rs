@@ -35,7 +35,7 @@ pub trait OutboxRepository: Debug + Send + Sync + 'static {
     fn claim_pending_with_lease(
         &self,
         limit: usize,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>>;
 
     /// Extends the lease of an in-flight outbox message, preventing it from being
@@ -48,7 +48,7 @@ pub trait OutboxRepository: Debug + Send + Sync + 'static {
         &self,
         id: &str,
         _lease_token: &str,
-        _extension_secs: u64,
+        _extension_ms: u64,
     ) -> BoxFuture<'_, Result<(), OutboxError>> {
         let msg_id = id.to_string();
         Box::pin(async move {
@@ -226,7 +226,7 @@ where
     fn claim_pending_with_lease(
         &self,
         limit: usize,
-        lease_duration_secs: u64,
+        lease_duration_ms: u64,
     ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
         Box::pin(async move {
             let _lease = self
@@ -234,7 +234,7 @@ where
                 .await
                 .map_err(|e| OutboxError::Repository(e.to_string()))?;
             self.backend()
-                .claim_pending_with_lease(limit, lease_duration_secs)
+                .claim_pending_with_lease(limit, lease_duration_ms)
                 .await
         })
     }
@@ -243,7 +243,7 @@ where
         &self,
         id: &str,
         lease_token: &str,
-        extension_secs: u64,
+        extension_ms: u64,
     ) -> BoxFuture<'_, Result<(), OutboxError>> {
         let id = id.to_string();
         let lease_token = lease_token.to_string();
@@ -253,7 +253,7 @@ where
                 .await
                 .map_err(|e| OutboxError::Repository(e.to_string()))?;
             self.backend()
-                .renew_outbox_lease(&id, &lease_token, extension_secs)
+                .renew_outbox_lease(&id, &lease_token, extension_ms)
                 .await
         })
     }
@@ -441,7 +441,7 @@ mod tests {
         fn claim_pending_with_lease(
             &self,
             _limit: usize,
-            _lease_duration_secs: u64,
+            _lease_duration_ms: u64,
         ) -> BoxFuture<'_, Result<Vec<OutboxMessage>, OutboxError>> {
             Box::pin(async { Ok(vec![]) })
         }

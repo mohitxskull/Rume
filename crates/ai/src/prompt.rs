@@ -21,6 +21,73 @@ const STOPWORDS: &[&str] = &[
     "that", "the", "this", "to", "use", "using", "what", "when", "where", "which", "why", "with",
 ];
 
+/// Compact docs catalog shipped with the crate, used by `rume ai:prompt` when
+/// the framework's `docs/` tree is not available (for example in a downstream
+/// project).
+///
+/// Each entry is `(path, content)`: the content is a short summary, not the
+/// full page, so prompts stay small outside the monorepo.
+pub fn embedded_docs() -> Vec<(String, String)> {
+    const PAGES: &[(&str, &str)] = &[
+        (
+            "docs/getting-started/quick-start.md",
+            "# Quick start\n\nScaffold with `rume new <name>`, then run `rume dev` (default `127.0.0.1:3333`).\nRoutes live in `src/routes.rs`; `rume generate handler|resource|module <name>` adds them.\n",
+        ),
+        (
+            "docs/guides/routing.md",
+            "# Routing\n\nRegister routes on `Router` with method helpers, or implement `Module::register_routes`.\nTyped extractors: `Path`, `State`, `ValidatedJson`; handlers return `Result<Json<T>, AppError>`.\n",
+        ),
+        (
+            "docs/guides/persistence.md",
+            "# Persistence\n\nSQL assets are declared with `sql_assets!`; bind every value as a parameter.\nUse `DatabasePool`/`DatabaseBackend`, migrations via `Migrator`, and explicit transactions.\n",
+        ),
+        (
+            "docs/guides/testing.md",
+            "# Testing\n\nUse `rume-testing` (`TestApp`, `TestClient`, `SqliteTestFixture`).\nDeterministic tests only: no sleeps, no `#[ignore]`; assert status, body, and side effects.\n",
+        ),
+        (
+            "docs/concepts/modules.md",
+            "# Modules\n\nA `Module` owns a domain: `name`, `dependencies`, `register_routes`, health checks, and start/shutdown hooks.\nDependencies run topologically on start and in reverse on shutdown; cycles fail closed.\n",
+        ),
+        (
+            "docs/concepts/errors.md",
+            "# Errors\n\n`AppError` renders RFC 9457 Problem Details. Return public variants for clients and `AppError::internal` for opaque 500s (log the details).\n",
+        ),
+        (
+            "docs/concepts/configuration.md",
+            "# Configuration\n\nTyped config loads from `config/*.toml` plus the environment through `rume::config::load`.\nSecrets stay in `SecretString`; never log or serialize raw values.\n",
+        ),
+        (
+            "docs/guides/middleware.md",
+            "# Middleware\n\nLayer request pipelines with `.layer()`/`.use_middleware()`; framework transports wrap user middleware.\nProtected ops/dev surfaces have their own authentication and are mounted outside user middleware.\n",
+        ),
+        (
+            "docs/guides/mcp.md",
+            "# MCP\n\n`rume mcp` serves the project manifest over stdio (or HTTP with a token).\nTools are read-only by default; mutations are opt-in per tool.\n",
+        ),
+        (
+            "docs/guides/workflows.md",
+            "# Workflows\n\nDurable workflows journal every step, so a crashed run replays committed steps and resumes at the first unfinished one.\nRuns are leased; lease loss cancels in-flight work.\n",
+        ),
+        (
+            "docs/guides/views.md",
+            "# Views\n\nBuild HTML with the `html!` macro or template assets. Extractors and components live in `rume-views`; interactive islands are opt-in.\n",
+        ),
+        (
+            "docs/guides/ops.md",
+            "# Ops\n\n`.ops(path)` mounts protected operational endpoints (health, manifest, metrics) outside user middleware.\n",
+        ),
+        (
+            "docs/reference/cli.md",
+            "# CLI\n\n`rume new|dev|generate|inspect|mcp|ai:rules|ai:context|ai:prompt|openapi|sql:check|doctor|completions`.\nRun `rume --help` or `rume <command> --help` for flags.\n",
+        ),
+    ];
+    PAGES
+        .iter()
+        .map(|(path, content)| ((*path).to_string(), (*content).to_string()))
+        .collect()
+}
+
 /// Renders a complete prompt from the request, project context, conventions,
 /// and explicitly selected documentation.
 pub fn render_prompt(

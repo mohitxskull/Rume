@@ -1,6 +1,6 @@
 //! Axum extractor that binds a route parameter to a database row.
 //!
-//! [`ModelPath<M, B>`] reads the single path parameter as [`Model::Key`],
+//! [`ModelPath<M, B>`] reads the single path parameter as `Model::Key`,
 //! resolves an `Arc<B>` backend from the request state, loads the row, and
 //! rejects with `404 Not Found` when it does not exist.
 //!
@@ -71,6 +71,17 @@ where
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if M::TENANT_COLUMN.is_some() {
+            // Why: querying a tenant-owned row by key alone would serve another
+            // tenant's data; require the tenant-scoped extractor instead.
+            tracing::error!(
+                model = M::TABLE,
+                "ModelPath used with a tenant-scoped model; use TenantModelPath"
+            );
+            return Err(AppError::internal(
+                "model requires the tenant-scoped path extractor",
+            ));
+        }
         let Path(key) = Path::<M::Key>::from_request_parts(parts, state)
             .await
             .map_err(|_| AppError::bad_request("invalid path parameter"))?;

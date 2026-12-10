@@ -11,6 +11,7 @@ pub mod mailer;
 pub mod outbox;
 pub mod pubsub;
 pub mod sql;
+#[cfg(feature = "webhooks")]
 pub mod webhooks;
 
 #[cfg(test)]

@@ -26,6 +26,8 @@ impl Drop for HeartbeatAbortGuard {
 pub(super) struct LeaseHeartbeat {
     /// Set by the heartbeat task when lease or idempotency ownership is lost.
     pub(super) lease_lost: Arc<AtomicBool>,
+    /// Watchable form of `lease_lost`, used to drop a non-cooperative handler future.
+    pub(super) lease_lost_rx: tokio::sync::watch::Receiver<bool>,
     /// Set once the distributed idempotency transition commits.
     pub(super) extend_idempotency: Arc<AtomicBool>,
     /// Set once the queue transition commits.
@@ -143,6 +145,7 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
         stopping.load(Ordering::Relaxed) || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow());
     let job_cancelled = Arc::new(AtomicBool::new(initial_stopped));
     let lease_lost = Arc::new(AtomicBool::new(false));
+    let (lease_lost_tx, lease_lost_rx) = tokio::sync::watch::channel(false);
     let extend_idempotency = Arc::new(AtomicBool::new(true));
     let queue_committed = Arc::new(AtomicBool::new(false));
     let idemp_committed = Arc::new(AtomicBool::new(false));
@@ -153,6 +156,7 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
     let hb_jid = job_id.to_string();
     let hb_cancelled = Arc::clone(&job_cancelled);
     let hb_lease_lost = Arc::clone(&lease_lost);
+    let hb_lease_lost_tx = lease_lost_tx;
     let hb_extend_idempotency = Arc::clone(&extend_idempotency);
     let hb_queue_committed = Arc::clone(&queue_committed);
     let hb_idemp_committed = Arc::clone(&idemp_committed);
@@ -169,7 +173,9 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
     // and stall finalization. A renewal that completes within the lease is not a
     // failure, even when it outlasts one heartbeat tick interval.
     let renewal_timeout = lease_duration.max(Duration::from_millis(50));
-    let renew_extension = lease_duration.max(Duration::from_secs(60));
+    // Why: renew by exactly the configured lease. Inflating short leases to 60s would
+    // extend ownership far past the intended horizon after a worker stalls.
+    let renew_extension = lease_duration;
 
     let heartbeat_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(hb_interval);
@@ -229,6 +235,7 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
                         tracing::error!(job_id = %hb_jid, error = %e, "Failed to renew job lease heartbeat; lost lease");
                         hb_cancelled.store(true, Ordering::SeqCst);
                         hb_lease_lost.store(true, Ordering::SeqCst);
+                        hb_lease_lost_tx.send_replace(true);
                         hb_lost_leases.fetch_add(1, Ordering::SeqCst);
                         break;
                     }
@@ -272,6 +279,7 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
                             );
                             hb_cancelled.store(true, Ordering::SeqCst);
                             hb_lease_lost.store(true, Ordering::SeqCst);
+                            hb_lease_lost_tx.send_replace(true);
                             hb_lost_leases.fetch_add(1, Ordering::SeqCst);
                             break;
                         }
@@ -284,6 +292,7 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
     let abort_guard = HeartbeatAbortGuard(heartbeat_handle.abort_handle());
     LeaseHeartbeat {
         lease_lost,
+        lease_lost_rx,
         extend_idempotency,
         queue_committed,
         idemp_committed,

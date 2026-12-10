@@ -9,7 +9,7 @@ pub use preflight::{
 };
 pub use runner::{
     Migration, MigrationSummary, Migrator, RUME_AUDIT_MIGRATION_ID, RUME_AUTH_MIGRATION_ID,
-    RUME_CORE_MIGRATION_ID,
+    RUME_AUTH_SESSION_ABSOLUTE_EXPIRY_MIGRATION_ID, RUME_CORE_MIGRATION_ID,
 };
 
 #[cfg(test)]

@@ -77,6 +77,13 @@ impl AcmeConfig {
         &self,
         alpn_protocols: &[Vec<u8>],
     ) -> Result<(tokio_rustls::TlsAcceptor, tokio::task::JoinHandle<()>), TlsError> {
+        // Why: rustls-acme cannot order a certificate for an empty domain list;
+        // fail closed with a clear error instead of a runtime ACME failure.
+        if self.domains.iter().all(|domain| domain.trim().is_empty()) {
+            return Err(TlsError::Rustls(
+                "ACME requires at least one non-empty domain".to_string(),
+            ));
+        }
         let provider = default_crypto_provider();
         let base = rustls_acme::AcmeConfig::new_with_provider(&self.domains, provider.clone())
             .directory(&self.directory_url)

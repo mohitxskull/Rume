@@ -4,27 +4,47 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Testing helpers, in-memory test app, TCP test server, and declarative test harness for Rume."
 
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data.workspace = true
-rume-messaging.workspace = true
+rume-messaging = { workspace = true, features = ["mailer"] }
 rume-http.workspace = true
 rume-app.workspace = true
-axum.workspace = true
+rume-security = { workspace = true, features = ["test-utils", "jwt-ecdsa"] }
+axum = { workspace = true, features = ["ws"] }
 tower.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded = "0.7.1"
-uuid = { version = "1.29.3", features = ["v4"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"], optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+insta = { version = "1.49.0", features = ["json", "filters"] }
+url.workspace = true
+uuid.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
+futures-util = { workspace = true, features = ["sink"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+tokio-tungstenite = { version = "0.29.0", features = ["connect"], optional = true }
+tonic = { workspace = true, optional = true }
 
 [features]
 default = []
-testing = ["dep:reqwest"]
 sqlite = ["rume-data/sqlite", "rume-messaging/sqlite"]
 postgres = ["rume-data/postgres", "rume-messaging/postgres"]
 mysql = ["rume-data/mysql", "rume-messaging/mysql"]
+grpc = ["dep:tonic", "dep:hyper-util", "dep:futures-util"]
+websocket = ["dep:tokio-tungstenite", "dep:futures-util"]
+# Metrics registry assertions (requires the OpenTelemetry SDK).
+metrics = ["rume-observability/otel"]
+
+[lints]
+workspace = true

@@ -6,38 +6,28 @@ use std::time::Duration;
 use rume::jobs::{
     HeartbeatRegistry, JobQueue, PostgresJobQueue, RedisHeartbeatRegistry, RedisIdempotencyStore,
 };
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::redis::Redis;
-use tokio::time::sleep;
+
+use rume::persistence::DatabaseBackend;
 
 use crate::common;
 
-async fn start_redis_pool() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Redis>,
-    rume::redis::RedisPool,
-) {
-    let node = common::containers::shared_redis().await;
+async fn start_redis_pool() -> rume::redis::RedisPool {
     let pool = common::containers::create_isolated_redis_pool().await;
-    (node, rume::redis::RedisPool::new(pool))
+    rume::redis::RedisPool::new(pool)
 }
 
-async fn start_postgres_queue() -> (
-    &'static testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-    Arc<PostgresJobQueue>,
-) {
-    let node = common::containers::shared_postgres().await;
+async fn start_postgres_queue() -> Arc<PostgresJobQueue> {
     let (_db_name, config) = common::containers::create_isolated_postgres_db().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .connect(&config.url)
         .await
         .expect("pg pool");
-    let queue = Arc::new(
+    Arc::new(
         PostgresJobQueue::connect_and_migrate(pool)
             .await
             .expect("schema"),
-    );
-    (node, queue)
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -77,9 +67,17 @@ impl rume::jobs::JobHandler<IdempotentPaymentJob> for PaymentHandler {
 
 #[tokio::test]
 async fn test_worker_idempotency_deduplication() {
-    let (_pg_node, queue) = start_postgres_queue().await;
-    let (_redis_node, redis_pool) = start_redis_pool().await;
-    let idempotency_store = Arc::new(RedisIdempotencyStore::new(redis_pool));
+    let queue = start_postgres_queue().await;
+    let redis_pool = start_redis_pool().await;
+    let idempotency_store = Arc::new(
+        RedisIdempotencyStore::new(redis_pool).with_namespace(
+            rume::redis::RedisNamespace::new(format!(
+                "test:idemp:{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .expect("valid namespace"),
+        ),
+    );
 
     let mut registry = rume::jobs::JobRegistry::new();
     let executed_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -135,8 +133,8 @@ async fn test_worker_idempotency_deduplication() {
 
 #[tokio::test]
 async fn test_worker_heartbeat_and_abandoned_job_recovery() {
-    let (_pg_node, queue) = start_postgres_queue().await;
-    let (_redis_node, redis_pool) = start_redis_pool().await;
+    let queue = start_postgres_queue().await;
+    let redis_pool = start_redis_pool().await;
     let heartbeats: Arc<dyn HeartbeatRegistry> = Arc::new(
         RedisHeartbeatRegistry::new(redis_pool).with_namespace(
             rume::redis::RedisNamespace::new(format!("test:heartbeats:{}", uuid::Uuid::new_v4()))
@@ -174,6 +172,17 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     );
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
+    // The crashed worker's job lease would otherwise stay valid for 60s; expire
+    // it deterministically instead of waiting or using a short lease.
+    queue
+        .backend()
+        .execute_params(
+            "UPDATE rume_jobs SET lease_expires_at = 0 WHERE assigned_worker = $1",
+            &[rume::persistence::DbValue::Text("crashed-worker-99".into())],
+        )
+        .await
+        .expect("expire crashed worker lease");
+
     // Wait for crashed-worker-99's 50ms heartbeat TTL to expire by polling.
     let heartbeats_ref = &heartbeats;
     let expired = common::containers::wait_until(Duration::from_secs(2), move || async move {
@@ -195,15 +204,14 @@ async fn test_worker_heartbeat_and_abandoned_job_recovery() {
     let mut worker1_handle = worker1.start();
 
     // Verify worker 1 registered heartbeat
-    let mut alive = false;
-    for _ in 0..20 {
-        if heartbeats.is_alive("worker-active-1").await.unwrap() {
-            alive = true;
-            break;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-    assert!(alive);
+    let heartbeats_ref = &heartbeats;
+    assert!(
+        common::containers::wait_until(Duration::from_secs(2), move || async move {
+            heartbeats_ref.is_alive("worker-active-1").await.unwrap()
+        })
+        .await,
+        "worker 1 must register its heartbeat"
+    );
 
     // Wait deterministically for worker1 recovery loop to recover and execute the abandoned job
     tokio::time::timeout(Duration::from_secs(3), notify.notified())

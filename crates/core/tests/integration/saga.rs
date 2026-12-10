@@ -381,6 +381,7 @@ async fn test_saga_persistence_and_crash_resume() {
         compensated_steps: Vec::new(),
         updated_at: 1000,
         version: 1,
+        tenant_id: None,
     };
     store
         .save_record_cas(&crashed_record, 0)
@@ -466,6 +467,7 @@ async fn test_saga_persistence_and_crashed_compensation() {
         compensated_steps: vec!["step_2_charge".into()],
         updated_at: 2000,
         version: 1,
+        tenant_id: None,
     };
     store
         .save_record_cas(&crashed_record, 0)
@@ -544,6 +546,15 @@ mod rc16_tests {
             record: &SagaRecord,
             expected_version: u64,
         ) -> BoxFuture<'_, Result<(), SagaError>> {
+            self.save_record_cas_with_claim(record, expected_version, None)
+        }
+
+        fn save_record_cas_with_claim(
+            &self,
+            record: &SagaRecord,
+            expected_version: u64,
+            claim_token: Option<&str>,
+        ) -> BoxFuture<'_, Result<(), SagaError>> {
             let should_fail = self
                 .fail_on
                 .lock()
@@ -559,7 +570,8 @@ mod rc16_tests {
                 });
             }
             self.saved.lock().expect("lock").push(record.clone());
-            self.inner.save_record_cas(record, expected_version)
+            self.inner
+                .save_record_cas_with_claim(record, expected_version, claim_token)
         }
 
         fn load_record(
@@ -716,6 +728,7 @@ mod rc16_tests {
                     compensated_steps: Vec::new(),
                     updated_at: 1000,
                     version: 1,
+                    tenant_id: None,
                 },
                 0,
             )
