@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
+#[cfg(feature = "metrics")]
 use rume_observability::{DynamicPoolExporter, MetricsRegistry};
 
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
@@ -143,6 +144,7 @@ impl<B: DatabaseBackend> DatabasePool<B> {
     }
 
     /// Exports pool metrics to the provided [`MetricsRegistry`].
+    #[cfg(feature = "metrics")]
     pub fn export_metrics(&self, registry: &MetricsRegistry, pool_name: &str) {
         registry.record_db_pool_status(pool_name, &self.status());
     }
@@ -543,6 +545,7 @@ impl<B: DatabaseBackend> HealthCheck for DatabaseHealthCheck<B> {
 }
 
 /// Extension trait on [`MetricsRegistry`] for registering live [`DatabasePool`] metrics exporters.
+#[cfg(feature = "metrics")]
 pub trait MetricsRegistryPoolExt {
     /// Registers a [`DatabasePool`] so its connection counts are exported on every metrics flush.
     fn register_pool<B: DatabaseBackend + 'static>(
@@ -552,6 +555,7 @@ pub trait MetricsRegistryPoolExt {
     );
 }
 
+#[cfg(feature = "metrics")]
 impl MetricsRegistryPoolExt for MetricsRegistry {
     fn register_pool<B: DatabaseBackend + 'static>(
         &self,
@@ -569,6 +573,7 @@ impl MetricsRegistryPoolExt for MetricsRegistry {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn data_persistence_compiles_without_outbox_dependency() {
         let backend = crate::persistence::SqliteBackend::in_memory()

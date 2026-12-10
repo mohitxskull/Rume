@@ -13,4 +13,5 @@ pub mod redis;
 pub mod sql;
 pub mod storage;
 
+#[cfg(feature = "metrics")]
 pub use persistence::MetricsRegistryPoolExt;

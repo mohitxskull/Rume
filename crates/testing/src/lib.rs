@@ -32,7 +32,9 @@ pub use fixtures::TestTransactionFixture;
 pub use jobs::TestJobQueue;
 pub use mailer::TestMailer;
 pub use module_harness::ModuleHarness;
-pub use observability::{MetricsRegistryAssertions, capture_logs};
+#[cfg(feature = "metrics")]
+pub use observability::MetricsRegistryAssertions;
+pub use observability::capture_logs;
 pub use server::TestServer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]

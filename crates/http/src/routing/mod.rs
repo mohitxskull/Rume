@@ -18,6 +18,7 @@
 pub mod group;
 pub mod health;
 pub mod matchers;
+#[cfg(feature = "metrics")]
 pub mod metrics;
 /// Typed `ModelPath` extractor (requires the `model` feature).
 #[cfg(feature = "model")]
@@ -39,6 +40,7 @@ pub use health::{
     health_routes,
 };
 pub use matchers::Matcher;
+#[cfg(feature = "metrics")]
 pub use metrics::{metrics_handler, metrics_routes, metrics_routes_at};
 #[cfg(feature = "model")]
 pub use model_binding::ModelPath;

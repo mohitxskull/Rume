@@ -42,7 +42,7 @@ cargo run -p rume-cli -- new my-app --dialect sqlite # or postgres, mysql
 
 ## Feature flags (`rume`)
 
-Default features: `sqlite`.
+Default features: `sqlite`, `password`, `jwt-rsa`, `realtime`.
 
 | Feature | Enables |
 |---|---|
@@ -54,6 +54,9 @@ Default features: `sqlite`.
 | `testing` | `rume-testing` (`TestApp`, `TestServer`, database/container harnesses) |
 | `http-client` | Outbound HTTP client (`rume-http::client`) plus OIDC/JWKS support in `rume-security`; implies `webhooks` |
 | `webhooks` | Outbound webhook delivery transport in `rume-messaging` |
+| `password` | Argon2id password hashing (`rume-security`) |
+| `jwt-rsa` | RSA JWK parsing and RS256/384/512 JWT verification (`rume-security`) |
+| `realtime` | WebSocket/SSE hub, presence, and tickets (`rume-realtime`) |
 | `dns-srv` | DNS SRV service discovery in `rume-http` |
 | `nats` | NATS messaging transport in `rume-messaging` |
 | `rabbitmq` | RabbitMQ (AMQP) messaging transport in `rume-messaging` |
@@ -72,7 +75,6 @@ Default features: `sqlite`.
 | `views` | HTML view layer (`rume-views`): trusted markup, layouts, streaming |
 | `ui` | Accessible UI primitives (`rume-ui`, implies `views`) |
 | `workflow` | Durable, replayable workflows, tenant-scoped runs, and the Saga coordinator (`rume-workflow`) |
-| `enterprise` | *(Experimental)* `saml` + enterprise SCIM models |
 
 Enable several at once with `full` (everything except `testing`). A minimal
 stateless app can opt out of all backends:
@@ -80,6 +82,18 @@ stateless app can opt out of all backends:
 ```toml
 rume = { version = "0.1", default-features = false }
 ```
+
+With no default features the facade pulls none of `libsqlite3-sys`, `sqlx`,
+`reqwest`, `opentelemetry_sdk`, `argon2`, `rsa`, or `bergshamra`. Cold
+`cargo check -j 4` on the development machine:
+
+| Build | Wall time | Target dir |
+|---|---|---|
+| `-p rume --no-default-features` | 70 s | 553 MiB |
+| `-p rume --all-features` | 127 s | 1.5 GiB |
+
+These are `cargo check` artifacts, not a full `cargo build`; the linked
+all-features debug build is considerably larger.
 
 ## Workspace layout
 

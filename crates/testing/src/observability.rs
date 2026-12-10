@@ -4,6 +4,7 @@ use std::future::Future;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "metrics")]
 use rume_observability::MetricsRegistry;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -56,6 +57,7 @@ pub async fn capture_logs<F: Future>(future: F) -> (F::Output, Vec<String>) {
 }
 
 /// Assertions over a [`MetricsRegistry`] snapshot.
+#[cfg(feature = "metrics")]
 pub trait MetricsRegistryAssertions {
     /// Asserts the named metric exists.
     fn assert_has_metric(&self, name: &str);
@@ -65,6 +67,7 @@ pub trait MetricsRegistryAssertions {
     fn assert_gauge(&self, name: &str, attrs: &[(&str, &str)], expected: f64);
 }
 
+#[cfg(feature = "metrics")]
 impl MetricsRegistryAssertions for MetricsRegistry {
     fn assert_has_metric(&self, name: &str) {
         let snapshot = self.snapshot();
@@ -111,6 +114,7 @@ mod tests {
         assert!(logs.iter().any(|line| line.contains("hello")), "{logs:?}");
     }
 
+    #[cfg(feature = "metrics")]
     #[test]
     fn metrics_assertions_read_the_registry_snapshot() {
         let registry = MetricsRegistry::standalone(Default::default());

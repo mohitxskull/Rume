@@ -866,6 +866,7 @@ async fn reqwest_jwks_fetcher_rejects_ssrf_and_redirects() {
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 }
 
+#[cfg(feature = "http-client")]
 #[test]
 fn reqwest_jwks_fetcher_rejects_http_userinfo_and_non_443_port() {
     assert!(ReqwestJwksFetcher::new("http://example.com/jwks.json").is_err());

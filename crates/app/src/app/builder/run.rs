@@ -175,6 +175,7 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
+            #[cfg(feature = "realtime")]
             realtime,
             observability_guard,
         } = prepared;
@@ -273,7 +274,9 @@ where
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();
         let shutdown_availability = serve_ctx.availability.clone();
+        #[cfg(feature = "realtime")]
         let shutdown_realtime = realtime.clone();
+        #[cfg(feature = "realtime")]
         let drain_check_rx = shutdown_rx.clone();
         let (budget_tx, budget_rx) =
             tokio::sync::watch::channel(None::<rume_foundation::runtime::ShutdownBudget>);
@@ -312,6 +315,7 @@ where
 
             // Why: initiate_shutdown only broadcasts the shutdown signal so the HTTP/TLS
             // accept loop exits immediately instead of blocking on connection drain.
+            #[cfg(feature = "realtime")]
             if let Some(hub) = shutdown_realtime {
                 hub.initiate_shutdown();
             }
@@ -382,6 +386,7 @@ where
         // signalled drain (`wait_drained`) from a forced shutdown. A supervised
         // service handle cannot express the Extension mount or that early/late
         // split without changing serve semantics.
+        #[cfg(feature = "realtime")]
         if let Some(hub) = realtime {
             let realtime_budget = rume_foundation::runtime::ShutdownBudget::new(
                 budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Realtime),
@@ -454,6 +459,7 @@ where
     pub(super) role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<rume_http::tls::TlsConfig>,
+    #[cfg(feature = "realtime")]
     pub(super) realtime: Option<rume_realtime::realtime::RealtimeHub>,
     pub(super) observability_guard: Option<rume_observability::ObservabilityGuard>,
 }

@@ -355,6 +355,7 @@ where
     /// Open by default so it composes cleanly with user middleware (bearer auth, IP
     /// allowlists, or a dedicated admin listener). Content-negotiates OpenMetrics 1.0
     /// when `Accept` contains `application/openmetrics-text`; defaults to Prometheus 0.0.4.
+    #[cfg(feature = "metrics")]
     pub fn metrics(self, path: &str, registry: rume_observability::MetricsRegistry) -> Self {
         self.get(path, move |headers: axum::http::HeaderMap| {
             let reg = registry.clone();
@@ -440,6 +441,7 @@ where
                 },
             surface:
                 SurfaceConfig {
+                    #[cfg(feature = "realtime")]
                     realtime,
                     ops,
                     dev,
@@ -667,6 +669,7 @@ where
         if let Some(compression_cfg) = compression {
             router = router.layer(compression_cfg.build_layer());
         }
+        #[cfg(feature = "realtime")]
         if let Some(hub) = realtime {
             router = router.layer(axum::Extension(hub));
         }

@@ -6,11 +6,83 @@ use axum::extract::FromRequestParts;
 use axum::http::header::HeaderName;
 use axum::http::request::Parts;
 use opentelemetry::Context as OtelContext;
+use opentelemetry::propagation::text_map_propagator::FieldIter;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::TraceContextExt;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde::{Deserialize, Serialize};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// Minimal W3C TraceContext propagator built on the OpenTelemetry API crate.
+///
+/// Equivalent to the SDK's `TraceContextPropagator`, kept local so the SDK
+/// dependency stays behind the `otel` feature.
+#[derive(Debug, Default, Clone, Copy)]
+struct W3cTraceContextPropagator;
+
+static W3C_TRACE_CONTEXT_FIELDS: std::sync::LazyLock<[String; 2]> =
+    std::sync::LazyLock::new(|| ["traceparent".to_owned(), "tracestate".to_owned()]);
+
+impl TextMapPropagator for W3cTraceContextPropagator {
+    fn inject_context(&self, cx: &OtelContext, injector: &mut dyn Injector) {
+        let span_context = cx.span().span_context().clone();
+        if !span_context.is_valid() {
+            return;
+        }
+        injector.set(
+            "traceparent",
+            format!(
+                "00-{}-{}-{:02x}",
+                span_context.trace_id(),
+                span_context.span_id(),
+                span_context.trace_flags() & opentelemetry::trace::TraceFlags::SAMPLED
+            ),
+        );
+        injector.set("tracestate", span_context.trace_state().header());
+    }
+
+    fn extract_with_context(&self, cx: &OtelContext, extractor: &dyn Extractor) -> OtelContext {
+        parse_span_context(extractor)
+            .map(|sc| cx.with_remote_span_context(sc))
+            .unwrap_or_else(|| cx.clone())
+    }
+
+    fn fields(&self) -> FieldIter<'_> {
+        FieldIter::new(&W3C_TRACE_CONTEXT_FIELDS[..])
+    }
+}
+
+/// Parses a W3C `traceparent`/`tracestate` pair, dropping unknown flags.
+fn parse_span_context(extractor: &dyn Extractor) -> Option<opentelemetry::trace::SpanContext> {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+    use std::str::FromStr as _;
+
+    let header_value = extractor.get("traceparent").unwrap_or("").trim();
+    let parts: Vec<&str> = header_value.split_terminator('-').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let version = u8::from_str_radix(parts[0], 16).ok()?;
+    // Version 0 is exactly 4 fields; 0xff is invalid per the W3C spec.
+    if version == 0xff || (version == 0 && parts.len() != 4) {
+        return None;
+    }
+    if parts[1..=3]
+        .iter()
+        .any(|part| part.chars().any(|c| c.is_ascii_uppercase()))
+    {
+        return None;
+    }
+    let trace_id = TraceId::from_hex(parts[1]).ok()?;
+    let span_id = SpanId::from_hex(parts[2]).ok()?;
+    let flags = u8::from_str_radix(parts[3], 16).ok()?;
+    let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
+    let trace_state = extractor
+        .get("tracestate")
+        .and_then(|value| TraceState::from_str(value).ok())
+        .unwrap_or_default();
+    let span_context = SpanContext::new(trace_id, span_id, trace_flags, true, trace_state);
+    span_context.is_valid().then_some(span_context)
+}
 
 /// Standard W3C TraceContext header name: `traceparent`.
 pub static TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
@@ -109,7 +181,7 @@ impl TraceContext {
     /// Layers this `TraceContext`'s span context onto `base`, preserving other entries
     /// (such as propagated baggage) already carried in `base`.
     pub fn apply_to_otel_context(&self, base: &OtelContext) -> OtelContext {
-        TraceContextPropagator::new().extract_with_context(base, self)
+        W3cTraceContextPropagator.extract_with_context(base, self)
     }
 
     /// Extracts a `TraceContext` from an [`opentelemetry::Context`] if it carries a valid span context.
@@ -118,7 +190,7 @@ impl TraceContext {
             return None;
         }
         let mut injector = TraceContextInjector::new();
-        TraceContextPropagator::new().inject_context(cx, &mut injector);
+        W3cTraceContextPropagator.inject_context(cx, &mut injector);
         injector.traceparent.map(|traceparent| Self {
             traceparent,
             tracestate: injector.tracestate,

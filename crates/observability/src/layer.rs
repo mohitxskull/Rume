@@ -470,6 +470,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_layer_emits_child_span_id_with_and_without_otel_subscriber() {
         use opentelemetry::propagation::TextMapPropagator;
@@ -783,6 +784,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_fallback_preserves_future_trace_version_and_baggage() {
         use opentelemetry::baggage::BaggageExt as _;
@@ -864,6 +866,7 @@ mod tests {
         assert_eq!(handler_tc.span_id(), resp_tc.span_id());
     }
 
+    #[cfg(feature = "otel")]
     #[tokio::test]
     async fn observability_otel_layer_preserves_baggage_only_request_without_traceparent() {
         use opentelemetry::baggage::BaggageExt as _;

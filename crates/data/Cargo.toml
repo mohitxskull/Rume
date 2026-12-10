@@ -14,7 +14,7 @@ description = "Database persistence, caching, and distributed coordination primi
 [dependencies]
 rume-foundation.workspace = true
 rume-observability.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -42,7 +42,8 @@ quick-xml = { workspace = true, optional = true }
 libc.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+chrono.workspace = true
+tokio = { workspace = true, features = ["test-util", "fs"] }
 proptest.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
@@ -53,6 +54,8 @@ rume-macros = { path = "../macro" }
 default = []
 # Optional typed model/query layer (derive support lives in `rume-macros`).
 model = []
+# Metrics export (pool status). Pulls in the OpenTelemetry SDK via `rume-observability/otel`.
+metrics = ["rume-observability/otel"]
 sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:sqlparser"]
 postgres = ["dep:sqlx", "sqlx/postgres", "dep:sqlparser"]
 mysql = ["dep:sqlx", "sqlx/mysql", "dep:sqlparser"]

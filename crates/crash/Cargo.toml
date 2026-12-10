@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 rume = { path = "../core", features = ["mysql", "postgres", "redis", "sqlite", "workflow"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 sqlx = { workspace = true, features = ["postgres"] }
 uuid.workspace = true
 serde.workspace = true

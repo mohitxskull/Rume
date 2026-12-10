@@ -22,14 +22,14 @@ serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-argon2.workspace = true
+argon2 = { workspace = true, optional = true }
 base64.workspace = true
 hex.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 hmac.workspace = true
 rand.workspace = true
-rsa.workspace = true
+rsa = { workspace = true, optional = true }
 p256.workspace = true
 p384.workspace = true
 ecdsa.workspace = true
@@ -47,7 +47,11 @@ rume-data = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-default = []
+default = ["password", "jwt-rsa"]
+# Argon2id password hashing (`auth::password`).
+password = ["dep:argon2"]
+# RSA JWK parsing and RS256/384/512 JWT verification.
+jwt-rsa = ["dep:rsa"]
 sqlite = ["rume-data/sqlite"]
 postgres = ["rume-data/postgres"]
 mysql = ["rume-data/mysql"]

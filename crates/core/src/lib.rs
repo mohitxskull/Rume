@@ -50,6 +50,7 @@ pub use rume_data::persistence;
 pub use rume_data::redis;
 pub use rume_data::sql;
 pub use rume_data::storage;
+#[cfg(feature = "saml")]
 pub use rume_enterprise::enterprise;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
@@ -69,6 +70,7 @@ pub use rume_http::pagination;
 #[cfg(feature = "workflow")]
 pub use rume_workflow::saga;
 /// Real-time WebSocket/SSE transport plus presence migration registration.
+#[cfg(feature = "realtime")]
 pub mod realtime {
     pub use rume_realtime::broadcast::presence::{
         RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
@@ -92,7 +94,9 @@ pub use rume_messaging::jobs;
 pub use rume_messaging::mailer;
 pub use rume_messaging::outbox;
 pub use rume_messaging::pubsub;
+#[cfg(feature = "otel")]
 pub use rume_observability::metrics;
+#[cfg(feature = "otel")]
 pub use rume_observability::prometheus;
 pub use rume_observability::redaction;
 pub use rume_security::auth;
@@ -184,9 +188,11 @@ pub use error::AppError;
 pub use events::{DistributedEventBus, Event, EventBus};
 pub use module::{Module, ModuleContext};
 pub use routing::Router;
+#[cfg(feature = "otel")]
+pub use rume_data::MetricsRegistryPoolExt;
 #[cfg(feature = "model")]
 pub use rume_data::model::FillFrom;
-pub use rume_data::{MetricsRegistryPoolExt, params};
+pub use rume_data::params;
 #[cfg(feature = "model")]
 pub use rume_macros::{Fill, Model};
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};

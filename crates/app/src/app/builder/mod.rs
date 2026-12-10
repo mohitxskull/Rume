@@ -518,6 +518,7 @@ struct SurfaceConfig {
     ops: Option<crate::app::ops::OpsConfig>,
     dev: Option<crate::app::dev::DevConfig>,
     dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
+    #[cfg(feature = "realtime")]
     realtime: Option<rume_realtime::realtime::RealtimeHub>,
     openapi_info: Option<rume_http::openapi::OpenApiInfo>,
 }
@@ -615,6 +616,7 @@ where
                 // `ProcessOverrides`, never in `new()`.
                 dev: None,
                 dev_probes: Vec::new(),
+                #[cfg(feature = "realtime")]
                 realtime: None,
                 openapi_info: None,
             },
@@ -1171,6 +1173,7 @@ where
     }
 
     /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
+    #[cfg(feature = "realtime")]
     pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
         self.surface.realtime = Some(hub);
         self
@@ -1565,6 +1568,7 @@ where
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
         let tls = self.transport.tls.take();
+        #[cfg(feature = "realtime")]
         let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
         let observability_guard = self.runtime.observability_guard.take();
@@ -1584,6 +1588,7 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
+            #[cfg(feature = "realtime")]
             realtime,
             observability_guard,
         })

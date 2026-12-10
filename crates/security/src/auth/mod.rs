@@ -18,6 +18,7 @@ pub mod jwt;
 pub mod layer;
 pub mod mfa;
 pub mod oauth2;
+#[cfg(feature = "password")]
 pub mod password;
 pub mod policy;
 pub mod rbac;
@@ -51,6 +52,7 @@ pub use oauth2::{
     InMemoryOAuth2StateStore, OAuth2AuthState, OAuth2Client, OAuth2Config, OAuth2StateStore,
     OidcDiscovery, PkceChallenge,
 };
+#[cfg(feature = "password")]
 pub use password::{PasswordHasher, PasswordHasherConfig};
 pub use policy::{
     CustomPolicy, Policy, RequireAllPermissions, RequireAnyRole, RequirePermission, RequireRole,

@@ -511,18 +511,17 @@ jobs:
         # includes a run with just that flag and a run with the default features.
         #
         # Excluded features are container/network backends (postgres, mysql,
-        # redis, nats, rabbitmq, s3) and heavy optional integrations (grpc,
-        # graphql, workflow, enterprise, saml, scim, acme). Their isolated and
-        # all-features builds are already covered by the `test` matrix; they
-        # mostly forward to dependency features, and including them would
-        # multiply this run's cost by an order of magnitude. The remaining
-        # composition features (sqlite, model, otel, testing, http-client,
-        # dns-srv, tls, static-embed, mailer, schemars, views, ui) are exactly
-        # where cross-feature coupling tends to hide.
+        # redis, nats, rabbitmq, s3), `grpc` (needs protoc), and the enterprise
+        # protocol stack (enterprise, saml, scim) plus `acme`. Their isolated and
+        # all-features builds are already covered by the `test` matrix and they
+        # mostly forward to dependency features. Everything else is paired:
+        # sqlite, model, otel, testing, http-client, webhooks, password,
+        # jwt-rsa, dns-srv, tls, static-embed, mailer, schemars, views, ui,
+        # workflow, graphql.
         run: >
           cargo hack check --locked -p rume
           --feature-powerset --depth 2
-          --exclude-features postgres,mysql,redis,nats,rabbitmq,s3,grpc,graphql,workflow,enterprise,saml,scim,acme
+          --exclude-features postgres,mysql,redis,nats,rabbitmq,s3,grpc,enterprise,saml,scim,acme
 
   workflow-lint:
     name: workflow lint (actionlint)

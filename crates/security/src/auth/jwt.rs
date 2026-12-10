@@ -8,7 +8,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
+#[cfg(feature = "jwt-rsa")]
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+#[cfg(feature = "jwt-rsa")]
 use rsa::{BoxedUint, PublicKey as RsaPublicKey};
 use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Serialize};
@@ -24,8 +26,10 @@ use crate::auth::identity::AuthUser;
 use crate::auth::session::BoxFuture;
 
 /// Minimum RSA modulus size accepted from a JWK (2048 bits).
+#[cfg(feature = "jwt-rsa")]
 const MIN_RSA_MODULUS_BYTES: usize = 256;
 /// Maximum RSA modulus size accepted from a JWK (8192 bits).
+#[cfg(feature = "jwt-rsa")]
 const MAX_RSA_MODULUS_BYTES: usize = 1024;
 /// Maximum JWKS HTTP response size (1 MiB).
 #[cfg(feature = "http-client")]
@@ -240,6 +244,7 @@ pub trait JwksFetcher: Send + Sync + 'static {
 #[derive(Clone)]
 enum KeyMaterial {
     Hmac(Zeroizing<Vec<u8>>),
+    #[cfg(feature = "jwt-rsa")]
     Rsa(RsaPublicKey),
     EcP256(P256VerifyingKey),
     EcP384(P384VerifyingKey),
@@ -259,17 +264,20 @@ impl ParsedKey {
         {
             return false;
         }
-        matches!(
-            (&self.material, alg),
+        match (&self.material, alg) {
             (
                 KeyMaterial::Hmac(_),
                 JwtAlgorithm::Hs256 | JwtAlgorithm::Hs384 | JwtAlgorithm::Hs512,
-            ) | (
+            ) => true,
+            #[cfg(feature = "jwt-rsa")]
+            (
                 KeyMaterial::Rsa(_),
                 JwtAlgorithm::Rs256 | JwtAlgorithm::Rs384 | JwtAlgorithm::Rs512,
-            ) | (KeyMaterial::EcP256(_), JwtAlgorithm::Es256)
-                | (KeyMaterial::EcP384(_), JwtAlgorithm::Es384)
-        )
+            ) => true,
+            (KeyMaterial::EcP256(_), JwtAlgorithm::Es256)
+            | (KeyMaterial::EcP384(_), JwtAlgorithm::Es384) => true,
+            _ => false,
+        }
     }
 
     fn verify(&self, alg: JwtAlgorithm, signing_input: &[u8], signature: &[u8]) -> bool {
@@ -286,6 +294,7 @@ impl ParsedKey {
             (KeyMaterial::Hmac(secret), JwtAlgorithm::Hs512) => {
                 verify_hmac::<Hmac<Sha512>>(secret, signing_input, signature)
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs256) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -294,6 +303,7 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs384) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -302,6 +312,7 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-rsa")]
             (KeyMaterial::Rsa(pk), JwtAlgorithm::Rs512) => {
                 let Ok(sig) = RsaSignature::try_from(signature) else {
                     return false;
@@ -359,6 +370,7 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
     };
 
     let material = match jwk.kty.as_str() {
+        #[cfg(feature = "jwt-rsa")]
         "RSA" => {
             let n_b64 = jwk
                 .n

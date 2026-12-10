@@ -538,8 +538,7 @@ async fn test_compose_multi_instance_system_qualification() {
         log_str
     );
     assert!(
-        log_str
-            .contains("Shutting down Workbench background workers, relay, and connection pool..."),
+        log_str.contains("Shutting down Workbench connection pool..."),
         "Missing shutdown drain initiation in logs: {}",
         log_str
     );

@@ -21,7 +21,7 @@ rume-app.workspace = true
 rume-security = { workspace = true, features = ["test-utils"] }
 axum = { workspace = true, features = ["ws"] }
 tower.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded = "0.7.1"
@@ -43,6 +43,8 @@ postgres = ["rume-data/postgres", "rume-messaging/postgres"]
 mysql = ["rume-data/mysql", "rume-messaging/mysql"]
 grpc = ["dep:tonic", "dep:hyper-util", "dep:futures-util"]
 websocket = ["dep:tokio-tungstenite", "dep:futures-util"]
+# Metrics registry assertions (requires the OpenTelemetry SDK).
+metrics = ["rume-observability/otel"]
 
 [lints]
 workspace = true

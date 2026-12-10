@@ -62,7 +62,7 @@ rume-foundation = { path = "crates/foundation", version = "=0.1.0" }
 rume-observability = { path = "crates/observability", version = "=0.1.0" }
 rume-data = { path = "crates/data", version = "=0.1.0" }
 rume-messaging = { path = "crates/messaging", version = "=0.1.0" }
-rume-security = { path = "crates/security", version = "=0.1.0" }
+rume-security = { path = "crates/security", version = "=0.1.0", default-features = false }
 rume-http = { path = "crates/http", version = "=0.1.0" }
 rume-enterprise = { path = "crates/enterprise", version = "=0.1.0" }
 rume-app = { path = "crates/app", version = "=0.1.0" }
@@ -78,7 +78,9 @@ rume-testing = { path = "crates/testing", version = "=0.1.0" }
 axum = "0.8.9"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", default-features = false, features = ["cors", "compression-gzip", "compression-br", "compression-zstd", "limit"] }
-tokio = { version = "1.54.1", features = ["full"] }
+# Minimal feature set shared by every crate; crates add `process`, `fs`,
+# `signal`, or `io-std` where they actually use those modules.
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 tracing = "0.1.44"
@@ -100,10 +102,11 @@ sea-query = { version = "1.0.2", default-features = false, features = ["backend-
 # SQL parsing and validation used by `rume sql:check` and `rume-data` transaction/placeholder checks.
 # SemVer caret pin (exact resolution locked in Cargo.lock) for dialect-aware placeholder/statement lexing.
 sqlparser = { version = "0.64.0", features = ["visitor"] }
+# UUID generation (v4) shared by request ids, primary keys, and trace ids.
+uuid = { version = "1.29.3", features = ["v4"] }
 # RFC 3339 / ISO 8601 date-time parsing used by SAML assertion condition/instant validation.
 # Default features are disabled so consumers that only parse fixed-offset timestamps do not
-# pull in `clock`; crates that need `Utc::now()` enable `clock` explicitly.
-uuid = { version = "1.29.3", features = ["v4"] }
+# pull in `clock`; `rume-foundation` enables `clock` explicitly for its injectable `SystemClock`.
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 proptest = "1.12.0"
 deadpool-redis = "0.23.1"
