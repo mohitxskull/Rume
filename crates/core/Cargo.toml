@@ -58,9 +58,8 @@ default = [
     "mfa",
     "realtime",
     "http-data",
-    "tenancy",
 ]
-model = ["rume-data/model", "rume-http/model", "tenancy"]
+model = ["rume-data/model", "rume-http/model"]
 otel = [
     "rume-observability/otel",
     "rume-data/metrics",
@@ -80,7 +79,6 @@ testing = [
     "rume-security/jwt-ecdsa",
     "rume-security/mfa",
     "http-data",
-    "tenancy",
 ]
 postgres = [
     "rume-data/postgres",
@@ -134,7 +132,6 @@ realtime = ["dep:rume-realtime", "rume-app/realtime"]
 # Persistence-backed HTTP helpers (`http_cache`, `pagination`).
 http-data = ["rume-http/data", "rume-app/http-cache"]
 # Tenant-aware HTTP request identity.
-tenancy = ["rume-http/tenancy"]
 saml = ["dep:rume-enterprise", "rume-enterprise/saml"]
 enterprise = ["saml", "rume-enterprise/enterprise"]
 schemars = ["rume-foundation/schemars"]
@@ -181,7 +178,6 @@ full = [
     "mfa",
     "realtime",
     "http-data",
-    "tenancy",
 ]
 
 [dev-dependencies]

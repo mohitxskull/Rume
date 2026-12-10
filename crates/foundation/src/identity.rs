@@ -94,6 +94,7 @@ impl UserId {
 pub struct RequestIdentity {
     tenant: Option<TenantId>,
     user: Option<UserId>,
+    user_tenant: Option<TenantId>,
 }
 
 impl RequestIdentity {
@@ -120,6 +121,16 @@ impl RequestIdentity {
     /// Sets (or clears) the user.
     pub fn set_user(&mut self, user: Option<UserId>) {
         self.user = user;
+    }
+
+    /// The tenant the authenticated user belongs to, when the auth layer knows it.
+    pub fn user_tenant(&self) -> Option<&TenantId> {
+        self.user_tenant.as_ref()
+    }
+
+    /// Sets (or clears) the authenticated user's tenant.
+    pub fn set_user_tenant(&mut self, tenant: Option<TenantId>) {
+        self.user_tenant = tenant;
     }
 }
 

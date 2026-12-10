@@ -39,7 +39,7 @@ metrics = ["rume-http/metrics"]
 # Realtime hub attachment and graceful drain.
 realtime = ["dep:rume-realtime"]
 # HTTP response cache middleware.
-http-cache = ["rume-http/data", "rume-http/tenancy"]
+http-cache = ["rume-http/data"]
 # OpenTelemetry SDK-backed observability builder and exporters.
 otel = ["rume-observability/otel"]
 

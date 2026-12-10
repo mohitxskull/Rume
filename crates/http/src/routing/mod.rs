@@ -29,7 +29,7 @@ pub mod resource;
 pub mod router;
 pub mod spec;
 /// Tenant-scoped `TenantModelPath` extractor (requires `model` and `tenancy`).
-#[cfg(all(feature = "model", feature = "tenancy"))]
+#[cfg(feature = "model")]
 pub mod tenant_model_binding;
 pub mod validated_param;
 pub mod versioning;
@@ -50,7 +50,7 @@ pub use registry::{RouteInfo, RouteRegistry};
 pub use resource::Resource;
 pub use router::Router;
 pub use spec::{ParamValidationLayer, RouteSpec};
-#[cfg(all(feature = "model", feature = "tenancy"))]
+#[cfg(feature = "model")]
 pub use tenant_model_binding::TenantModelPath;
 pub use validated_param::ValidatedParam;
 pub use versioning::{

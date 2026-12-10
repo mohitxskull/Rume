@@ -421,19 +421,13 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         // Extract client key:
-        // 1. Resolved tenant context from request extensions (if present)
-        #[cfg(feature = "tenancy")]
-        let resolved_tenant_id = req
+        // 1. Resolved tenant identity from request extensions (if present)
+        let identity = req
             .extensions()
-            .get::<rume_security::tenant::Tenant>()
-            .map(|t| t.id.as_str())
-            .or_else(|| {
-                req.extensions()
-                    .get::<rume_security::tenant::TenantContext>()
-                    .map(|tc| tc.id.as_str())
-            });
-        #[cfg(not(feature = "tenancy"))]
-        let resolved_tenant_id: Option<&str> = None;
+            .get::<rume_foundation::identity::RequestIdentity>();
+        let resolved_tenant_id = identity
+            .and_then(|identity| identity.tenant())
+            .map(rume_foundation::identity::TenantId::as_str);
 
         // 2. Client identity from socket peer (ConnectInfo) or trusted proxy
         let socket_ip = req
@@ -466,22 +460,9 @@ where
         // authenticated `AuthUser` matches the resolved tenant; all unauthenticated requests (even
         // when a resolved `Tenant` extension is present) share one per-client IP bucket
         // (`ip_anon:<ip_key>`) that does not reset when the resolved tenant changes.
-        #[cfg(feature = "tenancy")]
-        let authenticated_for_tenant = resolved_tenant_id.is_some_and(|tid| {
-            req.extensions()
-                .get::<rume_security::auth::identity::AuthUser>()
-                .and_then(|u| {
-                    u.tenant_id
-                        .as_deref()
-                        .or_else(|| u.metadata.get("tenant_id").map(String::as_str))
-                        .or_else(|| u.metadata.get("organization_id").map(String::as_str))
-                })
-                == Some(tid)
+        let authenticated_for_tenant = identity.is_some_and(|identity| {
+            identity.tenant().is_some() && identity.tenant() == identity.user_tenant()
         });
-        // Why: without the tenancy feature there is no authenticated tenant
-        // identity to verify against, so every request stays in the per-IP bucket.
-        #[cfg(not(feature = "tenancy"))]
-        let authenticated_for_tenant = false;
 
         let client_key = match (resolved_tenant_id, authenticated_for_tenant) {
             (Some(tid), true) => format!("tenant_auth:{}:{tid}", tid.len()),

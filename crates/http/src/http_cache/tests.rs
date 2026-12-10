@@ -482,8 +482,6 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
 /// Adds both the legacy tenant extension (read by the handler) and the
 /// transport-agnostic identity (read by the cache key).
 fn with_tenant(req: &mut Request<Body>, id: &str) {
-    req.extensions_mut()
-        .insert(rume_security::tenant::Tenant::new(id, id));
     let mut identity = rume_foundation::identity::RequestIdentity::new();
     identity.set_tenant(Some(
         rume_foundation::identity::TenantId::new(id).expect("valid tenant id"),
@@ -491,7 +489,6 @@ fn with_tenant(req: &mut Request<Body>, id: &str) {
     req.extensions_mut().insert(identity);
 }
 
-#[cfg(feature = "tenancy")]
 #[tokio::test]
 async fn tenant_isolation_and_multi_value_headers_are_preserved() {
     let backend = Arc::new(InMemoryCacheBackend::new());
@@ -507,8 +504,9 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
                     let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
                     let tenant = req
                         .extensions()
-                        .get::<rume_security::tenant::Tenant>()
-                        .map(|t| t.id.clone())
+                        .get::<rume_foundation::identity::RequestIdentity>()
+                        .and_then(|identity| identity.tenant())
+                        .map(|tenant| tenant.as_str().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let mut res = Response::new(Body::from(format!("{tenant}-{n}")));
                     res.headers_mut().append(

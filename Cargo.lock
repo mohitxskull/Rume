@@ -6018,7 +6018,6 @@ dependencies = [
  "rume-foundation",
  "rume-messaging",
  "rume-observability",
- "rume-security",
  "rust-embed",
  "rustls",
  "rustls-acme",

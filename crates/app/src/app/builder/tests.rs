@@ -2429,6 +2429,9 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned)
             {
+                let mut identity = rume_foundation::identity::RequestIdentity::new();
+                identity.set_tenant(rume_foundation::identity::TenantId::new(tid.clone()).ok());
+                req.extensions_mut().insert(identity);
                 req.extensions_mut().insert(Tenant::new(tid.clone(), tid));
             }
             next.run(req).await
