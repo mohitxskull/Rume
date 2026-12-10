@@ -179,8 +179,6 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
-            #[cfg(feature = "realtime")]
-            realtime,
             observability_guard,
         } = prepared;
 
@@ -281,10 +279,6 @@ where
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();
         let shutdown_availability = serve_ctx.availability.clone();
-        #[cfg(feature = "realtime")]
-        let shutdown_realtime = realtime.clone();
-        #[cfg(feature = "realtime")]
-        let drain_check_rx = shutdown_rx.clone();
         let (budget_tx, budget_rx) =
             tokio::sync::watch::channel(None::<rume_foundation::runtime::ShutdownBudget>);
         // Why: the HTTP/TLS drain must draw from the same signal-time budget as
@@ -324,11 +318,6 @@ where
             // accept loop exits immediately instead of blocking on connection drain.
             for service in &shutdown_services {
                 service.begin_shutdown();
-            }
-            // TODO(T-030-02): remove once RealtimeHub is registered as a service.
-            #[cfg(feature = "realtime")]
-            if let Some(hub) = shutdown_realtime {
-                hub.initiate_shutdown();
             }
         };
 
@@ -388,25 +377,6 @@ where
                 failed = ?runtime_report.failed().collect::<Vec<_>>(),
                 "runtime services failed to drain within the shutdown budget"
             );
-        }
-
-        // Why the realtime hub stays special-cased here: `RealtimeHub` also
-        // implements `RuntimeService`, but the builder must (a) mount it as an
-        // `axum::Extension` for handlers, (b) call `initiate_shutdown` as soon as
-        // the signal fires so streams stop accepting work, and (c) distinguish a
-        // signalled drain (`wait_drained`) from a forced shutdown. A supervised
-        // service handle cannot express the Extension mount or that early/late
-        // split without changing serve semantics.
-        #[cfg(feature = "realtime")]
-        if let Some(hub) = realtime {
-            let realtime_budget = rume_foundation::runtime::ShutdownBudget::new(
-                budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Realtime),
-            );
-            if *drain_check_rx.borrow() {
-                let _ = realtime_budget.run(hub.wait_drained()).await;
-            } else {
-                let _ = realtime_budget.run(hub.shutdown()).await;
-            }
         }
 
         // --- Step 8: Post-drain shutdown hooks (modules shut down in reverse topological order) ---
@@ -470,8 +440,6 @@ where
     pub(super) role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<rume_http::tls::TlsConfig>,
-    #[cfg(feature = "realtime")]
-    pub(super) realtime: Option<rume_realtime::realtime::RealtimeHub>,
     pub(super) observability_guard: Option<rume_observability::ObservabilityGuard>,
 }
 

@@ -1177,6 +1177,11 @@ where
     /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
     #[cfg(feature = "realtime")]
     pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
+        // One drain path: the hub is a normal runtime service and is also
+        // mounted as an extension for handlers.
+        self.runtime
+            .runtime_services
+            .push(Arc::new(hub.clone()) as Arc<dyn rume_foundation::runtime::RuntimeService>);
         self.surface.realtime = Some(hub);
         self
     }
@@ -1575,8 +1580,6 @@ where
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
         let tls = self.transport.tls.take();
-        #[cfg(feature = "realtime")]
-        let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
         let observability_guard = self
             .runtime
@@ -1599,8 +1602,6 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
-            #[cfg(feature = "realtime")]
-            realtime,
             observability_guard,
         })
     }
