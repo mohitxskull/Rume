@@ -1088,8 +1088,10 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     // 4. Coordinated Application Shutdown Under Active Workers and Relays
     // -------------------------------------------------------------------------
     let recovered_queue = Arc::new(
-        PostgresJobQueue::new(rume::persistence::RawPoolAccess::raw_pool(recovered_backend.as_ref()).clone())
-            .with_lease_duration(Duration::from_millis(1500)),
+        PostgresJobQueue::new(
+            rume::persistence::RawPoolAccess::raw_pool(recovered_backend.as_ref()).clone(),
+        )
+        .with_lease_duration(Duration::from_millis(1500)),
     );
 
     // Enqueue one slow background job: drain must wait for genuinely in-flight work.
