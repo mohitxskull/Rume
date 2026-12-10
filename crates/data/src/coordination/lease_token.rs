@@ -41,6 +41,24 @@ impl LeaseToken {
     }
 }
 
+impl serde::Serialize for LeaseToken {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LeaseToken {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self::mint)
+    }
+}
+
 impl fmt::Debug for LeaseToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LeaseToken([REDACTED])")
@@ -59,6 +77,15 @@ mod tests {
         assert_eq!(token.as_str(), "lease-123");
         assert!(!token.is_empty());
         assert_eq!(format!("{token:?}"), "LeaseToken([REDACTED])");
+    }
+
+    #[test]
+    fn serde_round_trips_without_exposing_debug() {
+        let token = LeaseToken::mint("lease-123");
+        let json = serde_json::to_string(&token).expect("serialize");
+        assert_eq!(json, "\"lease-123\"");
+        let back: LeaseToken = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, token);
     }
 
     proptest! {
