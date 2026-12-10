@@ -46,7 +46,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-linux-x86_64.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
       # Clippy MUST check all targets across all features (postgres, mysql, sqlite, redis)
       # to ensure no feature-gated code or platform integrations introduce warnings or unsafe code.
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -66,7 +70,11 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-linux-x86_64.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
       - name: Run workspace doc-tests
         run: cargo test --locked --workspace --doc --all-features
       - name: Build workspace documentation
@@ -99,7 +107,11 @@ jobs:
           toolchain: "1.96"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-linux-x86_64.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
       - name: Check workspace against declared MSRV
         run: cargo check --locked --workspace --all-features --all-targets
 
@@ -174,7 +186,11 @@ jobs:
           tool: nextest@0.9.152
       # The gRPC workbench example generates code with tonic-prost-build, which needs protoc.
       - if: matrix.needs_protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        name: Install protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-linux-x86_64.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
       - name: Run ${{ matrix.name }}
         # `cargo test` treats a target with no tests as success; nextest defaults
         # to failing in that case, so keep the old behavior but surface a warning.
@@ -299,7 +315,11 @@ jobs:
         with:
           tool: nextest@0.9.152
       # --all-features compiles rume-grpc, which generates code with tonic-prost-build.
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc
+        run: |
+          curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v33.0/protoc-33.0-linux-x86_64.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
       # The crash-recovery tests exec this binary; building it once here avoids
       # a nested `cargo build` inside every nextest process.
       - name: Build crash harness binary

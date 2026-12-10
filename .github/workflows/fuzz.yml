@@ -42,7 +42,7 @@ jobs:
         # Why: derive the matrix from fuzz_targets/ so a newly added target is
         # fuzzed without another workflow edit.
         run: |
-          targets=$(ls fuzz/fuzz_targets/*.rs | xargs -n1 basename | sed 's/\.rs$//' \
+          targets=$(for f in fuzz/fuzz_targets/*.rs; do basename "$f" .rs; done \
             | jq -R -s -c 'split("\n") | map(select(length > 0))')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
