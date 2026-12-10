@@ -309,8 +309,10 @@ where
             shutdown_availability.set(AvailabilityState::RefusingTraffic);
 
             // One budget for the whole shutdown, created on signal receipt.
-            let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
-                .with_pre_drain_delay(shutdown_pre_drain_delay);
+            let budget = crate::app::builder::shutdown::ShutdownPlan::budget(
+                shutdown_timeout,
+                shutdown_pre_drain_delay,
+            );
             let _ = budget_tx.send(Some(budget));
             budget.pre_drain().await;
 
@@ -366,10 +368,9 @@ where
         let budget = (*budget_rx.borrow())
             .unwrap_or_else(|| rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout));
 
-        let services_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget
-                .phase_slice(rume_foundation::runtime::ShutdownPhase::Services)
-                .max(rume_foundation::runtime::MIN_SERVICE_SHUTDOWN),
+        let services_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Services,
         );
         let runtime_report = runtime_handles.shutdown_with_budget(services_budget).await;
         if !runtime_report.all_drained() {

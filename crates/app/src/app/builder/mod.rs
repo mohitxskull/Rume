@@ -10,6 +10,7 @@ mod inspect;
 mod middleware;
 mod router;
 mod run;
+mod shutdown;
 
 use axum::routing::Router;
 use run::{PreparedServe, shutdown_observability_guard};
