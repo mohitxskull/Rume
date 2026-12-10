@@ -48,6 +48,10 @@ pub use pool::{ConnectionLease, DatabaseHealthCheck, DatabasePool, PoolStatus};
 pub use postgres::{PostgresBackend, PostgresTransaction};
 pub use query::SqlQuery;
 pub use read_write::{ReadWriteConfig, ReadWriteHealthCheck, ReadWritePool, ReadWritePoolStatus};
+#[cfg(any(test, feature = "test-utils"))]
+pub mod raw_pool;
+#[cfg(any(test, feature = "test-utils"))]
+pub use raw_pool::RawPoolAccess;
 pub use row::{DbRow, FromDbValue, FromRow};
 pub use seed::{SeedRegistry, SeedReport, Seeder, SqlFileSeeder};
 #[cfg(feature = "sqlite")]

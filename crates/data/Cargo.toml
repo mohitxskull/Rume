@@ -63,6 +63,8 @@ redis = ["dep:deadpool-redis", "dep:redis"]
 s3 = ["dep:reqwest", "dep:hex", "dep:url", "dep:chrono", "dep:quick-xml"]
 # Exposes internal SQL validation entry points for `fuzz/` targets only.
 fuzzing = ["sqlite", "postgres", "mysql"]
+# Test-only helpers (raw driver pool access). Never enable in production.
+test-utils = []
 
 [lints]
 workspace = true
