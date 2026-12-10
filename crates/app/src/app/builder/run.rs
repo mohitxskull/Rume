@@ -118,8 +118,10 @@ where
 
         let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
 
-        let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
-            .with_pre_drain_delay(shutdown_pre_drain_delay);
+        let budget = crate::app::builder::shutdown::ShutdownPlan::budget(
+            shutdown_timeout,
+            shutdown_pre_drain_delay,
+        );
         budget.pre_drain().await;
 
         let report = handles.shutdown_with_budget(budget).await;
@@ -139,8 +141,9 @@ where
         .await;
         // Why: the OTel flush must not outlive the shutdown budget; a hung
         // exporter would otherwise stall worker-role exit past the timeout.
-        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        let otel_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Otel,
         );
         if let Some(guard) = observability_guard {
             // Why: dropping the guard un-polled would run its synchronous
@@ -391,8 +394,9 @@ where
 
         // --- Step 9: Flush and shut down the OpenTelemetry guard this app owns, if any (`RC-06`) ---
         // Why: the provider flush must not outlive the shutdown budget either.
-        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        let otel_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Otel,
         );
         if let Some(guard) = observability_guard {
             // Why: dropping the guard un-polled would run its synchronous
