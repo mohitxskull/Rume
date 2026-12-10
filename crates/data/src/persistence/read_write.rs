@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 
 use crate::persistence::backend::{DatabaseBackend, DbValue};
 use crate::persistence::error::PersistenceError;
@@ -100,6 +100,7 @@ pub struct ReadWritePool<B: DatabaseBackend> {
     config: ReadWriteConfig,
     next_replica: Arc<AtomicUsize>,
     created_at: MonotonicInstant,
+    clock: Arc<dyn Clock>,
     ryow: Arc<RyowTracker>,
     replica_health: Arc<Vec<ReplicaHealth>>,
 }
@@ -112,6 +113,7 @@ impl<B: DatabaseBackend> Clone for ReadWritePool<B> {
             config: self.config.clone(),
             next_replica: Arc::clone(&self.next_replica),
             created_at: self.created_at,
+            clock: Arc::clone(&self.clock),
             ryow: Arc::clone(&self.ryow),
             replica_health: Arc::clone(&self.replica_health),
         }
@@ -125,6 +127,19 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
         replicas: Vec<DatabasePool<B>>,
         config: ReadWriteConfig,
     ) -> Self {
+        Self::with_clock(primary, replicas, config, Arc::new(SystemClock))
+    }
+
+    /// Creates a [`ReadWritePool`] driven by `clock`.
+    ///
+    /// Injecting the clock makes the read-your-writes window deterministic in
+    /// tests instead of depending on wall-clock sleeps.
+    pub fn with_clock(
+        primary: DatabasePool<B>,
+        replicas: Vec<DatabasePool<B>>,
+        config: ReadWriteConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let replica_health = Arc::new(
             replicas
                 .iter()
@@ -136,14 +151,16 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             replicas,
             config,
             next_replica: Arc::new(AtomicUsize::new(0)),
-            created_at: monotonic_now(),
+            created_at: clock.monotonic_now(),
+            clock,
             ryow: Arc::new(RyowTracker::default()),
             replica_health,
         }
     }
 
     fn elapsed_nanos(&self) -> u64 {
-        monotonic_now()
+        self.clock
+            .monotonic_now()
             .saturating_duration_since(self.created_at)
             .as_nanos()
             .min(u64::MAX as u128) as u64
@@ -680,7 +697,10 @@ mod tests {
             skip_unhealthy_replicas: true,
             replica_probe_interval: Duration::from_secs(30),
         };
-        let pool = ReadWritePool::new(primary, vec![replica], config);
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let pool = ReadWritePool::with_clock(primary, vec![replica], config, clock.clone());
 
         // Before any write, reads go to replica.
         let before = pool
@@ -700,7 +720,7 @@ mod tests {
         assert_eq!(during.0, "primary");
 
         // Once ryow_window elapses, reads return to replica.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.advance(Duration::from_millis(100));
         let after = pool
             .fetch_one_as::<TagRow>("SELECT name FROM tag LIMIT 1", &[])
             .await
