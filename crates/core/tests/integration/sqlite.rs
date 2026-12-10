@@ -627,6 +627,7 @@ impl rume::jobs::Job for ExecutorJob {
 #[tokio::test]
 async fn model_job_and_workflow_roll_back_or_commit_together() {
     use rume::jobs::{JobQueue, SqliteJobQueue};
+    use rume::persistence::RawPoolAccess;
     use rume::workflow::{Engine, SqlWorkflowStore};
 
     let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
@@ -634,7 +635,7 @@ async fn model_job_and_workflow_roll_back_or_commit_together() {
         .execute("CREATE TABLE executor_rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
         .await
         .expect("model schema");
-    let queue = SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+    let queue = SqliteJobQueue::connect_and_migrate(backend.as_ref().raw_pool().clone())
         .await
         .expect("jobs schema");
     let store = SqlWorkflowStore::from_migrated(Arc::clone(&backend))

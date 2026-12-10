@@ -72,6 +72,7 @@ testing = ["dep:rume-testing", "rume-security/test-utils"]
 # Capabilities the integration/container suites exercise. Kept separate from
 # `testing` (the harness) so a test declares what it needs.
 test-capabilities = [
+    "test-utils",
     "http-client",
     "otel",
     "realtime",
@@ -139,6 +140,8 @@ mysql = [
 realtime = ["dep:rume-realtime", "rume-app/realtime", "rume-views?/live"]
 # Persistence-backed HTTP helpers (`http_cache`, `pagination`).
 http-data = ["rume-http/data", "rume-app/http-cache"]
+# Test-only helpers (raw driver pool access). Never enable in production.
+test-utils = ["rume-data/test-utils"]
 # Tenant-aware HTTP request identity.
 saml = ["dep:rume-enterprise", "rume-enterprise/saml"]
 enterprise = ["saml", "rume-enterprise/enterprise"]
