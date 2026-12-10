@@ -103,13 +103,13 @@ impl SameSitePolicy {
 ///
 /// Fields are private and every value is validated on construction, so an
 /// invalid secret length or `SameSite=None` without `Secure` cannot be built.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CsrfConfig {
     header_name: String,
     cookie_name: String,
     exempt_prefixes: BTreeSet<String>,
     /// Optional secret key for HMAC-signing tokens to defeat subdomain cookie tossing.
-    secret: Option<Zeroizing<Vec<u8>>>,
+    secret: Option<rume_foundation::util::Redacted<Zeroizing<Vec<u8>>>>,
     token_ttl: Duration,
     allow_unauthenticated: bool,
     auto_inject_cookie: bool,
@@ -117,24 +117,6 @@ pub struct CsrfConfig {
     cookie_same_site: SameSitePolicy,
     cookie_secure: bool,
     cookie_http_only: bool,
-}
-
-impl std::fmt::Debug for CsrfConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CsrfConfig")
-            .field("header_name", &self.header_name)
-            .field("cookie_name", &self.cookie_name)
-            .field("exempt_prefixes", &self.exempt_prefixes)
-            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
-            .field("token_ttl", &self.token_ttl)
-            .field("allow_unauthenticated", &self.allow_unauthenticated)
-            .field("auto_inject_cookie", &self.auto_inject_cookie)
-            .field("cookie_path", &self.cookie_path)
-            .field("cookie_same_site", &self.cookie_same_site)
-            .field("cookie_secure", &self.cookie_secure)
-            .field("cookie_http_only", &self.cookie_http_only)
-            .finish()
-    }
 }
 
 impl CsrfConfig {
@@ -207,7 +189,7 @@ impl CsrfConfig {
                 actual: secret.len(),
             });
         }
-        self.secret = Some(Zeroizing::new(secret));
+        self.secret = Some(rume_foundation::util::Redacted::new(Zeroizing::new(secret)));
         Ok(self)
     }
 
@@ -222,7 +204,7 @@ impl CsrfConfig {
         let mut secret = Vec::with_capacity(32);
         secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
         secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
-        self.secret = Some(Zeroizing::new(secret));
+        self.secret = Some(rume_foundation::util::Redacted::new(Zeroizing::new(secret)));
         self
     }
 
@@ -296,6 +278,7 @@ impl CsrfConfig {
     fn generate_token_at(&self, binding_context: &str, issued_at_secs: u64) -> String {
         let nonce = rume_foundation::id::uuid_v4().simple().to_string();
         if let Some(secret) = &self.secret {
+            let secret = secret.expose_secret();
             let sig = compute_csrf_hmac(secret, binding_context, issued_at_secs, &nonce);
             format!("{nonce}.{issued_at_secs:x}.{sig}")
         } else {
@@ -323,6 +306,7 @@ impl CsrfConfig {
         let Some(secret) = &self.secret else {
             return self.allow_unauthenticated && !token.is_empty();
         };
+        let secret = secret.expose_secret();
         if secret.len() < MIN_CSRF_SECRET_LEN {
             return false;
         }
