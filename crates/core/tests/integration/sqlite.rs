@@ -635,7 +635,7 @@ async fn model_job_and_workflow_roll_back_or_commit_together() {
         .execute("CREATE TABLE executor_rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
         .await
         .expect("model schema");
-    let queue = SqliteJobQueue::connect_and_migrate(backend.as_ref().raw_pool().clone())
+    let queue = SqliteJobQueue::migrate_and_connect(backend.as_ref())
         .await
         .expect("jobs schema");
     let store = SqlWorkflowStore::from_migrated(Arc::clone(&backend))

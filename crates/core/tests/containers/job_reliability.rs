@@ -24,7 +24,7 @@ async fn start_postgres_queue() -> Arc<PostgresJobQueue> {
         .await
         .expect("pg pool");
     Arc::new(
-        PostgresJobQueue::connect_and_migrate(pool)
+        PostgresJobQueue::migrate_and_connect(&rume::persistence::PostgresBackend::from_pool(pool))
             .await
             .expect("schema"),
     )

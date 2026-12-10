@@ -128,9 +128,11 @@ async fn realistic_enterprise_pipeline_end_to_end() {
         .await
         .expect("pg pool");
     let queue = Arc::new(
-        PostgresJobQueue::connect_and_migrate(pg_pool)
-            .await
-            .expect("init jobs schema"),
+        PostgresJobQueue::migrate_and_connect(&rume::persistence::PostgresBackend::from_pool(
+            pg_pool,
+        ))
+        .await
+        .expect("init jobs schema"),
     );
 
     let metrics = Arc::new(MetricsRegistry::new());
@@ -541,10 +543,12 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
     // Initialize PostgreSQL job queue sharing the EXACT same database pool
     let pg_pool = rume::persistence::RawPoolAccess::raw_pool(pg_backend.as_ref()).clone();
     let queue = Arc::new(
-        PostgresJobQueue::connect_and_migrate(pg_pool)
-            .await
-            .expect("init jobs schema")
-            .with_lease_duration(Duration::from_millis(1500)),
+        PostgresJobQueue::migrate_and_connect(&rume::persistence::PostgresBackend::from_pool(
+            pg_pool,
+        ))
+        .await
+        .expect("init jobs schema")
+        .with_lease_duration(Duration::from_millis(1500)),
     );
 
     let pool = Arc::new(DatabasePool::new(

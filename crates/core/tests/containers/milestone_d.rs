@@ -30,9 +30,11 @@ mod mysql_tests {
             .await
             .expect("connect mysql");
 
-        let queue = MysqlJobQueue::connect_and_migrate(pool.clone())
-            .await
-            .expect("init mysql jobs schema");
+        let queue = MysqlJobQueue::migrate_and_connect(
+            &rume::persistence::MysqlBackend::from_pool(pool.clone()),
+        )
+        .await
+        .expect("init mysql jobs schema");
         queue
             .enqueue(MysqlSmokeJob {
                 label: "hello".into(),

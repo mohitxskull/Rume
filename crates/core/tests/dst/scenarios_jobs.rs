@@ -43,9 +43,10 @@ pub fn run(seed: u64) {
         let pool = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("sqlite");
-        let queue = SqliteJobQueue::connect_and_migrate(pool)
-            .await
-            .expect("jobs schema");
+        let queue =
+            SqliteJobQueue::migrate_and_connect(&rume::persistence::SqliteBackend::from_pool(pool))
+                .await
+                .expect("jobs schema");
         let workers = ["worker-a", "worker-b", "worker-c"];
         let job_count = 3 + faults.below(4);
         let mut enqueued = BTreeSet::new();
