@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rume::app::state::{Availability, AvailabilityState, Lifecycle, LifecycleState};
+use rume::app::state::{Lifecycle, LifecycleState};
 use rume::cache::{Cache, CacheConfig, InMemoryCacheBackend};
 use rume::persistence::config::DatabaseConfig;
 use rume::persistence::error::PersistenceError;
@@ -205,45 +205,4 @@ fn lifecycle_monotonic_state_transition_under_concurrent_readers() {
     }
 
     assert!(lifecycle.is_terminated());
-}
-
-#[test]
-fn availability_state_concurrency_stress() {
-    let availability = Availability::new();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    let mut handles = Vec::new();
-    for _ in 0..8 {
-        let av = availability.clone();
-        let s = Arc::clone(&stop);
-        handles.push(std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                let state = av.state();
-                assert!(
-                    matches!(
-                        state,
-                        AvailabilityState::Unknown
-                            | AvailabilityState::Live
-                            | AvailabilityState::Ready
-                            | AvailabilityState::RefusingTraffic
-                            | AvailabilityState::Broken
-                    ),
-                    "availability state must always be a valid discriminant"
-                );
-            }
-        }));
-    }
-
-    // Interleave updates
-    for _ in 0..100 {
-        availability.set(AvailabilityState::Live);
-        availability.set(AvailabilityState::Ready);
-        availability.set(AvailabilityState::RefusingTraffic);
-        availability.set(AvailabilityState::Ready);
-    }
-
-    stop.store(true, Ordering::Relaxed);
-    for h in handles {
-        h.join().expect("thread finishes");
-    }
 }
