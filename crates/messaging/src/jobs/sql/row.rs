@@ -119,7 +119,7 @@ pub(super) fn parse_queued_row(
         idempotency_key,
         tenant_id,
         assigned_worker,
-        lease_token,
+        lease_token: lease_token.map(rume_data::coordination::LeaseToken::mint),
         available_at,
         lease_duration,
         trace_context,

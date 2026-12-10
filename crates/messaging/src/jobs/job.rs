@@ -140,7 +140,7 @@ pub struct QueuedJob {
     /// Identifier of the worker node actively executing this job.
     pub assigned_worker: Option<String>,
     /// Unique lease token fencing this claim attempt.
-    pub lease_token: Option<String>,
+    pub lease_token: Option<rume_data::coordination::LeaseToken>,
     /// Earliest time when this job is eligible for execution.
     pub available_at: MonotonicInstant,
     /// Lease duration granted for this execution attempt.

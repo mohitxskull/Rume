@@ -59,6 +59,14 @@ impl<'de> serde::Deserialize<'de> for LeaseToken {
     }
 }
 
+impl std::ops::Deref for LeaseToken {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl fmt::Debug for LeaseToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LeaseToken([REDACTED])")

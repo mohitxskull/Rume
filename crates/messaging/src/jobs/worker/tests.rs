@@ -2,6 +2,7 @@ use super::heartbeat::{LeaseHeartbeatParams, spawn_lease_heartbeat};
 use super::*;
 use crate::jobs::job::{BoxFuture, Job, JobContext, JobHandler, QueuedJob};
 use crate::jobs::retry::RetryPolicy;
+use rume_data::coordination::LeaseToken;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -79,7 +80,7 @@ impl JobQueue for BlockingTestQueue {
             if let Some(mut j) = guard.take() {
                 j.attempt += 1;
                 j.assigned_worker = Some(worker_id);
-                j.lease_token = Some("test-token".to_string());
+                j.lease_token = Some(LeaseToken::mint("test-token"));
                 Ok(Some(j))
             } else {
                 Ok(None)
@@ -466,7 +467,7 @@ async fn test_worker_heartbeat_loss_routes_to_dlq() {
         idempotency_key: None,
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -558,7 +559,7 @@ async fn job_worker_aborts_non_cooperative_handler_on_lease_loss() {
         idempotency_key: None,
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -648,7 +649,7 @@ async fn test_idempotency_store_acquisition_failure_fails_closed_and_nacks() {
         idempotency_key: Some("idemp-fail-key".into()),
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -780,7 +781,7 @@ async fn test_worker_idempotency_renewal_failure_routes_to_dlq() {
         idempotency_key: Some("idemp-renew-key".into()),
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -875,7 +876,7 @@ async fn test_worker_default_unsupported_idempotency_renewal_routes_to_dlq() {
         idempotency_key: Some("idemp-unsupported-key".into()),
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -1182,7 +1183,7 @@ async fn test_worker_retryable_failure_releases_idempotency_lock_before_nack() {
         idempotency_key: Some("idemp-key".into()),
         tenant_id: Some("tenant-a".into()),
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(LeaseToken::mint("token-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_secs(60),
         trace_context: None,
@@ -1357,7 +1358,7 @@ async fn test_worker_lease_lost_releases_only_after_dead_letter_succeeds() {
         idempotency_key: Some("k-fail".into()),
         tenant_id: None,
         assigned_worker: Some("w1".into()),
-        lease_token: Some("tok-1".into()),
+        lease_token: Some(LeaseToken::mint("tok-1")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -1407,7 +1408,7 @@ async fn test_worker_lease_lost_releases_only_after_dead_letter_succeeds() {
         idempotency_key: Some("k-ok".into()),
         tenant_id: None,
         assigned_worker: Some("w1".into()),
-        lease_token: Some("tok-2".into()),
+        lease_token: Some(LeaseToken::mint("tok-2")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(30),
         trace_context: None,
@@ -1583,7 +1584,7 @@ async fn test_worker_keeps_heartbeat_active_until_nack_completes_on_slow_release
         idempotency_key: Some("k-slow".into()),
         tenant_id: None,
         assigned_worker: Some("w1".into()),
-        lease_token: Some("tok-slow".into()),
+        lease_token: Some(LeaseToken::mint("tok-slow")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(45),
         trace_context: None,
@@ -1750,7 +1751,7 @@ async fn test_worker_in_progress_idempotency_defers_without_burning_retry_budget
         idempotency_key: Some("k-inprog".into()),
         tenant_id: None,
         assigned_worker: Some("w1".into()),
-        lease_token: Some("tok-defer".into()),
+        lease_token: Some(LeaseToken::mint("tok-defer")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_secs(60),
         trace_context: None,
@@ -1859,7 +1860,7 @@ impl JobQueue for BurstTestQueue {
         let mut guard = self.jobs.lock().unwrap();
         let job = guard.pop_front().map(|mut j| {
             j.assigned_worker = Some(worker_id.to_string());
-            j.lease_token = Some(format!("tok-{}", j.id));
+            j.lease_token = Some(LeaseToken::mint(format!("tok-{}", j.id)));
             j
         });
         Box::pin(async move { Ok(job) })
@@ -2110,7 +2111,7 @@ async fn in_flight_idempotency_loss_before_ack_routes_to_dead_letter() {
         idempotency_key: Some("k-gated".into()),
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-gated".into()),
+        lease_token: Some(LeaseToken::mint("token-gated")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(60),
         trace_context: None,
@@ -2302,7 +2303,7 @@ async fn stalled_heartbeat_renewal_times_out_and_does_not_hang_finalization() {
         idempotency_key: None,
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-stalled".into()),
+        lease_token: Some(LeaseToken::mint("token-stalled")),
         available_at: monotonic_now(),
         lease_duration: Duration::from_millis(60),
         trace_context: None,
@@ -2552,7 +2553,7 @@ async fn job_worker_enforces_per_queue_concurrency_cap() {
                     let mut job = guard.remove(0);
                     job.attempt += 1;
                     job.assigned_worker = Some(wid);
-                    job.lease_token = Some("tok".into());
+                    job.lease_token = Some(LeaseToken::mint("tok"));
                     Ok(Some(job))
                 }
             })
@@ -2754,7 +2755,7 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
                 Ok(guard.take().map(|mut job| {
                     job.attempt += 1;
                     job.assigned_worker = Some(worker_id);
-                    job.lease_token = Some("heartbeat-drain-token".into());
+                    job.lease_token = Some(LeaseToken::mint("heartbeat-drain-token"));
                     job
                 }))
             })

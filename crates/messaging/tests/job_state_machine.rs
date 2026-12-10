@@ -242,6 +242,8 @@ impl Sut {
         job.lease_token
             .clone()
             .expect("claimed job must carry a lease token")
+            .as_str()
+            .to_string()
     }
 }
 
