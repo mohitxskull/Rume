@@ -311,21 +311,24 @@ async fn test_redis_sliding_window_rate_limiter() {
     };
 
     let limiter = RedisRateLimiter::new(pool, config);
+    // Why: the Redis instance is shared by the parallel container tests; a fixed
+    // client key lets another suite's requests consume this window.
+    let client = format!("client-{}", uuid::Uuid::new_v4());
 
     // 1st request -> remaining = 2
-    let s1 = limiter.check("client-10.0.0.1").await.expect("check 1");
+    let s1 = limiter.check(&client).await.expect("check 1");
     assert_eq!(s1.remaining, 2);
 
     // 2nd request -> remaining = 1
-    let s2 = limiter.check("client-10.0.0.1").await.expect("check 2");
+    let s2 = limiter.check(&client).await.expect("check 2");
     assert_eq!(s2.remaining, 1);
 
     // 3rd request -> remaining = 0
-    let s3 = limiter.check("client-10.0.0.1").await.expect("check 3");
+    let s3 = limiter.check(&client).await.expect("check 3");
     assert_eq!(s3.remaining, 0);
 
     // 4th request -> RateLimited
-    let err = limiter.check("client-10.0.0.1").await;
+    let err = limiter.check(&client).await;
     match err {
         Err(ResilienceError::RateLimited { retry_after_secs }) => {
             assert!(retry_after_secs >= 1);
@@ -346,7 +349,7 @@ async fn test_redis_sliding_window_rate_limiter() {
     // admitted probe is equivalent to the single post-sleep check.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let s_after = loop {
-        match limiter.check("client-10.0.0.1").await {
+        match limiter.check(&client).await {
             Ok(status) => break status,
             Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
