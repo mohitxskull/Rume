@@ -1,5 +1,6 @@
 //! SQL-backed [`RoleStore`] implementation.
 
+use rume_foundation::sql::SqlDialect;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -38,11 +39,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let insert_stmt = dialect.select(
-                sql::PG_AUTH_ROLE_INSERT,
-                sql::MYSQL_AUTH_ROLE_INSERT,
-                sql::SQLITE_AUTH_ROLE_INSERT,
-            );
+            let insert_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_ROLE_INSERT,
+                SqlDialect::MySql => sql::MYSQL_AUTH_ROLE_INSERT,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_ROLE_INSERT,
+            };
             tx.execute_params(
                 insert_stmt,
                 &[
@@ -55,11 +56,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
             .await
             .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let grant_stmt = dialect.select(
-                sql::PG_AUTH_ROLE_GRANT_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
-            );
+            let grant_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_ROLE_GRANT_PERMISSION,
+                SqlDialect::MySql => sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
+            };
             for perm in &role.permissions {
                 tx.execute_params(
                     grant_stmt,
@@ -81,11 +82,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
 
     fn delete_role<'a>(&'a self, role_id: &'a str) -> BoxFuture<'a, Result<bool, AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_DELETE,
-                sql::MYSQL_AUTH_ROLE_DELETE,
-                sql::SQLITE_AUTH_ROLE_DELETE,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_ROLE_DELETE,
+                SqlDialect::MySql => sql::MYSQL_AUTH_ROLE_DELETE,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_ROLE_DELETE,
+            };
             let affected = self
                 .backend
                 .execute_params(stmt, &[DbValue::from(role_id)])
@@ -101,11 +102,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_GRANT_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_ROLE_GRANT_PERMISSION,
+                SqlDialect::MySql => sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
+            };
             self.backend
                 .execute_params(stmt, &[DbValue::from(role_id), DbValue::from(permission)])
                 .await
@@ -120,11 +121,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_REVOKE_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_REVOKE_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_REVOKE_PERMISSION,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_ROLE_REVOKE_PERMISSION,
+                SqlDialect::MySql => sql::MYSQL_AUTH_ROLE_REVOKE_PERMISSION,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_ROLE_REVOKE_PERMISSION,
+            };
             self.backend
                 .execute_params(stmt, &[DbValue::from(role_id), DbValue::from(permission)])
                 .await
@@ -142,11 +143,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_AUTH_USER_ROLE_ASSIGN,
-                sql::MYSQL_AUTH_USER_ROLE_ASSIGN,
-                sql::SQLITE_AUTH_USER_ROLE_ASSIGN,
-            );
+            let stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_USER_ROLE_ASSIGN,
+                SqlDialect::MySql => sql::MYSQL_AUTH_USER_ROLE_ASSIGN,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_USER_ROLE_ASSIGN,
+            };
             let affected = self
                 .backend
                 .execute_params(
@@ -165,11 +166,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 // Why: `INSERT ... SELECT ... WHERE r.tenant_id IN ('', tenant)` returns 0 rows
                 // both for idempotent re-assignment and for missing/cross-tenant roles. Disambiguate
                 // so cross-tenant assignments fail closed instead of silently succeeding.
-                let lookup_stmt = dialect.select(
-                    PG_ROLE_TENANT_LOOKUP,
-                    ROLE_TENANT_LOOKUP,
-                    ROLE_TENANT_LOOKUP,
-                );
+                let lookup_stmt = match dialect {
+                    SqlDialect::Postgres => PG_ROLE_TENANT_LOOKUP,
+                    SqlDialect::MySql => ROLE_TENANT_LOOKUP,
+                    SqlDialect::Sqlite => ROLE_TENANT_LOOKUP,
+                };
                 let rows = self
                     .backend
                     .fetch_all(lookup_stmt, &[DbValue::from(role_id)])
@@ -199,11 +200,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_ROLE_UNASSIGN,
-                sql::MYSQL_AUTH_USER_ROLE_UNASSIGN,
-                sql::SQLITE_AUTH_USER_ROLE_UNASSIGN,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_USER_ROLE_UNASSIGN,
+                SqlDialect::MySql => sql::MYSQL_AUTH_USER_ROLE_UNASSIGN,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_USER_ROLE_UNASSIGN,
+            };
             self.backend
                 .execute_params(
                     stmt,
@@ -226,11 +227,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<BTreeSet<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_EFFECTIVE_PERMISSIONS,
-                sql::MYSQL_AUTH_USER_EFFECTIVE_PERMISSIONS,
-                sql::SQLITE_AUTH_USER_EFFECTIVE_PERMISSIONS,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_USER_EFFECTIVE_PERMISSIONS,
+                SqlDialect::MySql => sql::MYSQL_AUTH_USER_EFFECTIVE_PERMISSIONS,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_USER_EFFECTIVE_PERMISSIONS,
+            };
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(user_id), DbValue::from(tenant_sql)])
@@ -255,11 +256,11 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<Vec<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_ROLES_LIST,
-                sql::MYSQL_AUTH_USER_ROLES_LIST,
-                sql::SQLITE_AUTH_USER_ROLES_LIST,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_USER_ROLES_LIST,
+                SqlDialect::MySql => sql::MYSQL_AUTH_USER_ROLES_LIST,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_USER_ROLES_LIST,
+            };
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(user_id), DbValue::from(tenant_sql)])
