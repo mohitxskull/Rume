@@ -63,7 +63,7 @@ http-client = ["dep:reqwest"]
 # `/metrics` scrape route and Prometheus/OpenMetrics rendering.
 metrics = ["rume-observability/otel", "rume-data?/metrics"]
 redis = ["data", "dep:redis", "rume-data/redis"]
-postgres = ["data", "rume-data/postgres"]
+postgres = ["rume-data?/postgres"]
 dns-srv = ["dep:hickory-resolver"]
 tls = [
     "dep:tokio-rustls",
