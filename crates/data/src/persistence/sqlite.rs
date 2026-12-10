@@ -155,7 +155,8 @@ impl SqliteBackend {
     }
 
     /// Returns a reference to the underlying `SqlitePool`.
-    pub fn pool(&self) -> &SqlitePool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 

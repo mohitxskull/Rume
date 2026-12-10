@@ -39,8 +39,9 @@ impl SqlJobQueue<SqliteBackend> {
     }
 
     /// Returns a reference to the underlying SQLite connection pool.
+    #[cfg(feature = "test-utils")]
     pub fn pool(&self) -> &SqlitePool {
-        self.backend().pool()
+        rume_data::persistence::RawPoolAccess::raw_pool(self.backend())
     }
 }
 
@@ -458,7 +459,7 @@ mod tests {
             .await
             .expect("sqlite");
         let queue = Arc::new(
-            SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+            SqliteJobQueue::migrate_and_connect(&backend)
                 .await
                 .expect("init_schema"),
         );
@@ -590,7 +591,7 @@ mod tests {
             .await
             .expect("sqlite");
         let queue = Arc::new(
-            SqliteJobQueue::connect_and_migrate(backend.pool().clone())
+            SqliteJobQueue::migrate_and_connect(&backend)
                 .await
                 .expect("init_schema"),
         );

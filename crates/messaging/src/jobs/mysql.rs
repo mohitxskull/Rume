@@ -39,7 +39,8 @@ impl SqlJobQueue<MysqlBackend> {
     }
 
     /// Returns a reference to the underlying MySQL connection pool.
+    #[cfg(feature = "test-utils")]
     pub fn pool(&self) -> &MySqlPool {
-        self.backend().pool()
+        rume_data::persistence::RawPoolAccess::raw_pool(self.backend())
     }
 }

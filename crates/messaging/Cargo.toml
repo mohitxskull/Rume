@@ -58,6 +58,8 @@ rabbitmq = ["dep:lapin"]
 mailer = ["dep:lettre", "dep:minijinja"]
 # Outbound webhook HTTP delivery (`webhooks::dispatcher`).
 webhooks = ["dep:reqwest"]
+# Test-only helpers (raw driver pool access). Never enable in production.
+test-utils = ["rume-data/test-utils"]
 
 [lints]
 workspace = true

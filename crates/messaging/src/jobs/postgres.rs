@@ -39,7 +39,8 @@ impl SqlJobQueue<PostgresBackend> {
     }
 
     /// Access the underlying connection pool.
+    #[cfg(feature = "test-utils")]
     pub fn pool(&self) -> &PgPool {
-        self.backend().pool()
+        rume_data::persistence::RawPoolAccess::raw_pool(self.backend())
     }
 }

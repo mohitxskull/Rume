@@ -121,7 +121,8 @@ impl PostgresBackend {
     }
 
     /// Returns a reference to the underlying `PgPool`.
-    pub fn pool(&self) -> &PgPool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
     }
 

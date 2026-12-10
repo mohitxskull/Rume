@@ -607,7 +607,7 @@ async fn outbox_relay_recovers_from_async_dispatcher_panic() {
     let row =
         sqlx::query("SELECT retry_count, last_error, lease_token FROM rume_outbox WHERE id = ?1")
             .bind(&msg_id)
-            .fetch_one(repo.pool())
+            .fetch_one(rume::persistence::RawPoolAccess::raw_pool(repo.as_ref()))
             .await
             .unwrap();
     let retry_count: i32 = row.get(0);
