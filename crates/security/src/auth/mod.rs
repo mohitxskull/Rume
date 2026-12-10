@@ -16,6 +16,7 @@ pub mod error;
 pub mod identity;
 pub mod jwt;
 pub mod layer;
+#[cfg(feature = "mfa")]
 pub mod mfa;
 pub mod oauth2;
 #[cfg(feature = "password")]
@@ -42,6 +43,7 @@ pub use jwt::{
     Jwk, JwkSet, JwksFetcher, JwtAlgorithm, JwtClaims, JwtValidationConfig, JwtVerifier,
 };
 pub use layer::{AuthLayer, FromExtension, PolicyLayer, PolicyResource};
+#[cfg(feature = "mfa")]
 pub use mfa::{
     RecoveryCodeSet, TotpAlgorithm, TotpConfig, TotpSecret, WebAuthnAssertion, WebAuthnChallenge,
     WebAuthnVerification,

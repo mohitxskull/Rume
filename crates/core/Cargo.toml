@@ -50,7 +50,7 @@ serde.workspace = true
 rume-macros.workspace = true
 
 [features]
-default = ["sqlite", "password", "jwt-rsa", "realtime"]
+default = ["sqlite", "password", "jwt-rsa", "jwt-ecdsa", "mfa", "realtime"]
 model = ["rume-data/model", "rume-http/model"]
 otel = [
     "rume-observability/otel",
@@ -68,6 +68,8 @@ testing = [
     "realtime",
     "rume-security/password",
     "rume-security/jwt-rsa",
+    "rume-security/jwt-ecdsa",
+    "rume-security/mfa",
 ]
 postgres = [
     "rume-data/postgres",
@@ -89,6 +91,8 @@ redis = [
 ]
 password = ["rume-security/password"]
 jwt-rsa = ["rume-security/jwt-rsa"]
+jwt-ecdsa = ["rume-security/jwt-ecdsa"]
+mfa = ["rume-security/mfa"]
 http-client = [
     "rume-security/http-client",
     "rume-http/http-client",
@@ -158,6 +162,8 @@ full = [
     "workflow",
     "password",
     "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
     "realtime",
 ]
 
@@ -213,6 +219,11 @@ required-features = ["testing"]
 name = "containers"
 path = "tests/containers.rs"
 required-features = ["testing"]
+
+[[test]]
+name = "dst"
+path = "tests/dst.rs"
+required-features = ["testing", "workflow"]
 
 [[bench]]
 name = "hot_path"

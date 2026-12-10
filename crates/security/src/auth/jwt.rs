@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "jwt-ecdsa")]
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
+#[cfg(feature = "jwt-ecdsa")]
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 #[cfg(feature = "jwt-rsa")]
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
@@ -16,6 +18,7 @@ use rume_foundation::time::{MonotonicInstant, monotonic_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
+#[cfg(any(feature = "jwt-ecdsa", feature = "jwt-rsa"))]
 use signature::Verifier as _;
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
@@ -246,7 +249,9 @@ enum KeyMaterial {
     Hmac(Zeroizing<Vec<u8>>),
     #[cfg(feature = "jwt-rsa")]
     Rsa(RsaPublicKey),
+    #[cfg(feature = "jwt-ecdsa")]
     EcP256(P256VerifyingKey),
+    #[cfg(feature = "jwt-ecdsa")]
     EcP384(P384VerifyingKey),
 }
 
@@ -274,6 +279,7 @@ impl ParsedKey {
                 KeyMaterial::Rsa(_),
                 JwtAlgorithm::Rs256 | JwtAlgorithm::Rs384 | JwtAlgorithm::Rs512,
             ) => true,
+            #[cfg(feature = "jwt-ecdsa")]
             (KeyMaterial::EcP256(_), JwtAlgorithm::Es256)
             | (KeyMaterial::EcP384(_), JwtAlgorithm::Es384) => true,
             _ => false,
@@ -321,12 +327,14 @@ impl ParsedKey {
                     .verify(signing_input, &sig)
                     .is_ok()
             }
+            #[cfg(feature = "jwt-ecdsa")]
             (KeyMaterial::EcP256(vk), JwtAlgorithm::Es256) => {
                 let Ok(sig) = P256Signature::from_slice(signature) else {
                     return false;
                 };
                 vk.verify(signing_input, &sig).is_ok()
             }
+            #[cfg(feature = "jwt-ecdsa")]
             (KeyMaterial::EcP384(vk), JwtAlgorithm::Es384) => {
                 let Ok(sig) = P384Signature::from_slice(signature) else {
                     return false;
@@ -405,6 +413,7 @@ fn parse_single_jwk(jwk: &Jwk) -> Result<Option<ParsedKey>, String> {
                 .map_err(|err| format!("invalid RSA JWK key material: {err}"))?;
             KeyMaterial::Rsa(pk)
         }
+        #[cfg(feature = "jwt-ecdsa")]
         "EC" => {
             let crv = jwk
                 .crv

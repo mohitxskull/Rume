@@ -42,7 +42,7 @@ cargo run -p rume-cli -- new my-app --dialect sqlite # or postgres, mysql
 
 ## Feature flags (`rume`)
 
-Default features: `sqlite`, `password`, `jwt-rsa`, `realtime`.
+Default features: `sqlite`, `password`, `jwt-rsa`, `jwt-ecdsa`, `mfa`, `realtime`.
 
 | Feature | Enables |
 |---|---|
@@ -56,6 +56,8 @@ Default features: `sqlite`, `password`, `jwt-rsa`, `realtime`.
 | `webhooks` | Outbound webhook delivery transport in `rume-messaging` |
 | `password` | Argon2id password hashing (`rume-security`) |
 | `jwt-rsa` | RSA JWK parsing and RS256/384/512 JWT verification (`rume-security`) |
+| `jwt-ecdsa` | ECDSA JWK parsing and ES256/ES384 JWT verification (`rume-security`) |
+| `mfa` | TOTP, recovery codes, and WebAuthn helpers (`rume-security`) |
 | `realtime` | WebSocket/SSE hub, presence, and tickets (`rume-realtime`) |
 | `dns-srv` | DNS SRV service discovery in `rume-http` |
 | `nats` | NATS messaging transport in `rume-messaging` |
