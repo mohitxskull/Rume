@@ -241,7 +241,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     let pool = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite in-memory");
-    let queue = SqliteJobQueue::connect_and_migrate(pool.clone())
+    let queue = SqliteJobQueue::migrate_and_connect(&SqliteBackend::from_pool(pool.clone()))
         .await
         .expect("init jobs schema");
 
