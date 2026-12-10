@@ -427,11 +427,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn upsert(&self, record: WebhookDeliveryRecord) -> BoxFuture<'_, Result<(), WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_UPSERT,
-                sql::MYSQL_WEBHOOK_DELIVERIES_UPSERT,
-                sql::SQLITE_WEBHOOK_DELIVERIES_UPSERT,
-            );
+            let stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_UPSERT,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_UPSERT,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_UPSERT,
+            };
             let next_attempt_val = match record.next_attempt_at {
                 Some(dt) => DbValue::Text(format_ts(dialect, dt)),
                 None => DbValue::Null,
@@ -467,11 +467,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn get(&self, id: &str) -> BoxFuture<'_, Result<Option<WebhookDeliveryRecord>, WebhookError>> {
         let id = id.to_string();
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_WEBHOOK_DELIVERIES_GET,
-                sql::MYSQL_WEBHOOK_DELIVERIES_GET,
-                sql::SQLITE_WEBHOOK_DELIVERIES_GET,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_GET,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_GET,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_GET,
+            };
             let row = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::Text(id)])
@@ -487,11 +487,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         let endpoint_id = endpoint_id.to_string();
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+            };
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::Text(endpoint_id)])
@@ -508,11 +508,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_LIST_DUE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LIST_DUE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LIST_DUE,
-            );
+            let stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_LIST_DUE,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_LIST_DUE,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_LIST_DUE,
+            };
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             let rows = self
                 .backend
@@ -656,11 +656,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
         let lease_token = lease_token.to_string();
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
-            );
+            let stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            };
             let params = match dialect {
                 SqlDialect::MySql => vec![
                     DbValue::Int(i64::try_from(lease_duration.as_micros()).unwrap_or(i64::MAX)),
@@ -694,11 +694,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<bool, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_COMPLETE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_COMPLETE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_COMPLETE,
-            );
+            let stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_COMPLETE,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_COMPLETE,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_COMPLETE,
+            };
             let next_attempt_val = match record.next_attempt_at {
                 Some(dt) => DbValue::Text(format_ts(dialect, dt)),
                 None => DbValue::Null,
