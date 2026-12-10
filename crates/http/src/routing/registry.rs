@@ -119,6 +119,13 @@ pub struct RouteRegistry {
     routes: Vec<RouteInfo>,
 }
 
+/// Shared handle to the application's route registry.
+///
+/// `AppContext` and `Router` must hold the *same* handle, so metadata recorded
+/// while mounting a route is visible to the running application and to the
+/// OpenAPI document without manual synchronization.
+pub type SharedRouteRegistry = std::sync::Arc<parking_lot::RwLock<RouteRegistry>>;
+
 /// Two routes registered for the same method and path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteConflict {

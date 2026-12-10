@@ -13,7 +13,9 @@ use axum::http::Method;
 use axum::routing::MethodRouter;
 use tower::Layer;
 
-use crate::routing::registry::{RouteInfo, RouteRegistry, extract_path_params, join_path};
+use crate::routing::registry::{
+    RouteInfo, RouteRegistry, SharedRouteRegistry, extract_path_params, join_path,
+};
 use crate::routing::resource::Resource;
 use crate::routing::spec::RouteSpec;
 
@@ -22,7 +24,7 @@ use crate::routing::spec::RouteSpec;
 #[derive(Debug)]
 pub struct Router<S = ()> {
     inner: axum::Router<S>,
-    registry: Arc<RwLock<RouteRegistry>>,
+    registry: SharedRouteRegistry,
 }
 
 impl<S: Clone> Clone for Router<S> {
