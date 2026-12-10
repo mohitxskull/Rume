@@ -23,6 +23,7 @@ pub mod metrics;
 /// Typed `ModelPath` extractor (requires the `model` feature).
 #[cfg(feature = "model")]
 pub mod model_binding;
+pub mod mount_path;
 pub mod registry;
 pub mod resource;
 pub mod router;
@@ -44,6 +45,7 @@ pub use matchers::Matcher;
 pub use metrics::{metrics_handler, metrics_routes, metrics_routes_at};
 #[cfg(feature = "model")]
 pub use model_binding::ModelPath;
+pub use mount_path::{MountPathError, normalize_mount_path};
 pub use registry::{RouteInfo, RouteRegistry};
 pub use resource::Resource;
 pub use router::Router;

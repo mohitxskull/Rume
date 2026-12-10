@@ -117,14 +117,7 @@ impl DevConfig {
         if self.token.expose_secret().trim().is_empty() {
             return Err(DevConfigError::MissingToken);
         }
-        if !self.path.starts_with('/')
-            || self.path.contains("..")
-            || self.path.contains(':')
-            || self.path.contains('{')
-            || self.path.contains('}')
-            || self.path.contains('*')
-            || self.path == "/"
-        {
+        if rume_http::routing::normalize_mount_path(&self.path).is_err() {
             return Err(DevConfigError::InvalidPath {
                 path: self.path.clone(),
             });

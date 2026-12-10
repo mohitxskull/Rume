@@ -356,13 +356,20 @@ where
     /// allowlists, or a dedicated admin listener). Content-negotiates OpenMetrics 1.0
     /// when `Accept` contains `application/openmetrics-text`; defaults to Prometheus 0.0.4.
     #[cfg(feature = "metrics")]
-    pub fn metrics(self, path: &str, registry: rume_observability::MetricsRegistry) -> Self {
-        self.get(path, move |headers: axum::http::HeaderMap| {
-            let reg = registry.clone();
-            async move {
-                rume_http::routing::metrics_handler(axum::extract::State(reg), headers).await
-            }
-        })
+    pub fn metrics(
+        self,
+        path: &str,
+        registry: rume_observability::MetricsRegistry,
+    ) -> Result<Self, rume_http::routing::MountPathError> {
+        let path = rume_http::routing::normalize_mount_path(path)?;
+        Ok(
+            self.get(&path, move |headers: axum::http::HeaderMap| {
+                let reg = registry.clone();
+                async move {
+                    rume_http::routing::metrics_handler(axum::extract::State(reg), headers).await
+                }
+            }),
+        )
     }
 
     /// Build the Axum [`Router`] with all module routes, middleware, and

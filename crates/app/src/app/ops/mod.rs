@@ -227,14 +227,7 @@ impl OpsConfig {
             }
             Some(_) => {}
         }
-        if !self.path.starts_with('/')
-            || self.path.contains("..")
-            || self.path.contains(':')
-            || self.path.contains('{')
-            || self.path.contains('}')
-            || self.path.contains('*')
-            || self.path == "/"
-        {
+        if rume_http::routing::normalize_mount_path(&self.path).is_err() {
             return Err(OpsConfigError::InvalidPath {
                 path: self.path.clone(),
             });
