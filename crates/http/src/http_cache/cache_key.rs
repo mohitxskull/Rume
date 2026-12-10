@@ -24,6 +24,7 @@ fn hash_header_values(headers: &axum::http::HeaderMap, name: &HeaderName) -> Opt
     Some(hex::encode(hasher.finalize()))
 }
 
+#[cfg(feature = "tenancy")]
 fn extract_tenant_id(req: &Request<Body>) -> Option<&str> {
     req.extensions()
         .get::<rume_security::tenant::Tenant>()
@@ -33,6 +34,11 @@ fn extract_tenant_id(req: &Request<Body>) -> Option<&str> {
                 .get::<rume_security::tenant::TenantContext>()
                 .map(|tc| tc.id.as_str())
         })
+}
+
+#[cfg(not(feature = "tenancy"))]
+fn extract_tenant_id(_req: &Request<Body>) -> Option<&str> {
+    None
 }
 
 pub(super) fn derive_generation_key(req: &Request<Body>, authority: Option<&str>) -> String {

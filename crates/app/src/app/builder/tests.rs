@@ -1738,6 +1738,7 @@ Fx8A1F43+PqLjpra4wZ3non1Dp6cLKCLOtYHLB05Rf2+7jxnMmyDVrry
     server.await.unwrap().unwrap();
 }
 
+#[cfg(feature = "realtime")]
 #[tokio::test]
 async fn rume_builder_realtime_attaches_hub_and_drains_on_shutdown() {
     let hub = rume_realtime::realtime::RealtimeHub::new(
@@ -2406,6 +2407,7 @@ async fn pre_drain_serves_routes_but_refuses_readiness() {
 }
 
 #[tokio::test]
+#[cfg(feature = "http-cache")]
 async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderName, Request, StatusCode};

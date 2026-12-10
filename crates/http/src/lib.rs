@@ -5,8 +5,10 @@
 
 #[cfg(feature = "http-client")]
 pub mod client;
+#[cfg(feature = "data")]
 pub mod http_cache;
 pub mod openapi;
+#[cfg(feature = "data")]
 pub mod pagination;
 pub mod resilience;
 pub mod routing;

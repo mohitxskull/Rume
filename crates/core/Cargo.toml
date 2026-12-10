@@ -50,8 +50,17 @@ serde.workspace = true
 rume-macros.workspace = true
 
 [features]
-default = ["sqlite", "password", "jwt-rsa", "jwt-ecdsa", "mfa", "realtime"]
-model = ["rume-data/model", "rume-http/model"]
+default = [
+    "sqlite",
+    "password",
+    "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
+    "realtime",
+    "http-data",
+    "tenancy",
+]
+model = ["rume-data/model", "rume-http/model", "tenancy"]
 otel = [
     "rume-observability/otel",
     "rume-data/metrics",
@@ -70,6 +79,8 @@ testing = [
     "rume-security/jwt-rsa",
     "rume-security/jwt-ecdsa",
     "rume-security/mfa",
+    "http-data",
+    "tenancy",
 ]
 postgres = [
     "rume-data/postgres",
@@ -120,6 +131,10 @@ mysql = [
     "rume-testing?/mysql",
 ]
 realtime = ["dep:rume-realtime", "rume-app/realtime"]
+# Persistence-backed HTTP helpers (`http_cache`, `pagination`).
+http-data = ["rume-http/data", "rume-app/http-cache"]
+# Tenant-aware HTTP request identity.
+tenancy = ["rume-http/tenancy"]
 saml = ["dep:rume-enterprise", "rume-enterprise/saml"]
 enterprise = ["saml", "rume-enterprise/enterprise"]
 schemars = ["rume-foundation/schemars"]
@@ -165,6 +180,8 @@ full = [
     "jwt-ecdsa",
     "mfa",
     "realtime",
+    "http-data",
+    "tenancy",
 ]
 
 [dev-dependencies]

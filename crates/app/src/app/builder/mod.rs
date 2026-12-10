@@ -488,6 +488,7 @@ where
                 + 'static,
         >,
     >,
+    #[cfg(feature = "http-cache")]
     http_cache: Option<rume_http::http_cache::HttpCacheLayer>,
 }
 
@@ -597,6 +598,7 @@ where
                 applied_middleware: BTreeSet::new(),
                 applied_groups: BTreeSet::new(),
                 layers: Vec::new(),
+                #[cfg(feature = "http-cache")]
                 http_cache: None,
             },
             package_state: PackageState {
@@ -1232,6 +1234,7 @@ where
 
     /// Apply an [`rume_http::http_cache::HttpCacheLayer`] strictly inside all user
     /// `.layer()` and `.middleware()` layers so tenant/auth extractors always run first.
+    #[cfg(feature = "http-cache")]
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
         self.middleware_pipeline.http_cache = Some(layer);
         self

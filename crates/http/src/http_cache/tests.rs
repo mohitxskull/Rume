@@ -479,6 +479,7 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
     assert_eq!(put_hits.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "tenancy")]
 #[tokio::test]
 async fn tenant_isolation_and_multi_value_headers_are_preserved() {
     let backend = Arc::new(InMemoryCacheBackend::new());

@@ -422,6 +422,7 @@ where
 
         // Extract client key:
         // 1. Resolved tenant context from request extensions (if present)
+        #[cfg(feature = "tenancy")]
         let resolved_tenant_id = req
             .extensions()
             .get::<rume_security::tenant::Tenant>()
@@ -431,6 +432,8 @@ where
                     .get::<rume_security::tenant::TenantContext>()
                     .map(|tc| tc.id.as_str())
             });
+        #[cfg(not(feature = "tenancy"))]
+        let resolved_tenant_id: Option<&str> = None;
 
         // 2. Client identity from socket peer (ConnectInfo) or trusted proxy
         let socket_ip = req
@@ -463,6 +466,7 @@ where
         // authenticated `AuthUser` matches the resolved tenant; all unauthenticated requests (even
         // when a resolved `Tenant` extension is present) share one per-client IP bucket
         // (`ip_anon:<ip_key>`) that does not reset when the resolved tenant changes.
+        #[cfg(feature = "tenancy")]
         let authenticated_for_tenant = resolved_tenant_id.is_some_and(|tid| {
             req.extensions()
                 .get::<rume_security::auth::identity::AuthUser>()
@@ -474,6 +478,10 @@ where
                 })
                 == Some(tid)
         });
+        // Why: without the tenancy feature there is no authenticated tenant
+        // identity to verify against, so every request stays in the per-IP bucket.
+        #[cfg(not(feature = "tenancy"))]
+        let authenticated_for_tenant = false;
 
         let client_key = match (resolved_tenant_id, authenticated_for_tenant) {
             (Some(tid), true) => format!("tenant_auth:{}:{tid}", tid.len()),
@@ -761,6 +769,9 @@ mod tests {
             ..RateLimitConfig::default()
         };
         let limiter = RateLimiter::new(config.clone());
+        // With no backend features enabled `InMemory` is the only variant, so the
+        // let-else pattern is irrefutable; keep the arm for feature builds.
+        #[allow(irrefutable_let_patterns)]
         let RateLimiterBackend::InMemory {
             shards,
             hasher_state,

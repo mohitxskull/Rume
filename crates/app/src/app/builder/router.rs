@@ -429,6 +429,7 @@ where
                     applied_middleware,
                     applied_groups,
                     layers,
+                    #[cfg(feature = "http-cache")]
                     http_cache,
                 },
             manifest_extras,
@@ -540,6 +541,7 @@ where
 
         // 0a. Apply `HttpCacheLayer` strictly inside all user `.layer()` and `.middleware()`
         // layers so `TenantLayer` and auth middleware always run before cache key derivation.
+        #[cfg(feature = "http-cache")]
         if let Some(cache_layer) = http_cache {
             router = router.layer(cache_layer);
         }
