@@ -47,7 +47,12 @@ const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
 /// DDL because it does not support `CREATE INDEX IF NOT EXISTS` or unbounded
 /// `TEXT` primary-key columns.
 pub fn presence_migration(dialect: SqlDialect) -> Migration {
-    let up_sql = dialect.select(PRESENCE_SCHEMA, PRESENCE_MYSQL_SCHEMA, PRESENCE_SCHEMA);
+    // Why: an explicit match makes a new dialect a compile error at this
+    // decision point instead of silently reusing one of the three arms.
+    let up_sql = match dialect {
+        SqlDialect::Postgres | SqlDialect::Sqlite => PRESENCE_SCHEMA,
+        SqlDialect::MySql => PRESENCE_MYSQL_SCHEMA,
+    };
     Migration::from_sql(
         RUME_PRESENCE_MIGRATION_ID,
         "Initialize Rume presence members table",
