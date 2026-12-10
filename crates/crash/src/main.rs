@@ -784,7 +784,15 @@ async fn handle_saga(
 /// Used to sequence a stale worker's ack attempt strictly after another worker
 /// reclaimed the job, without wall-clock sleeps.
 async fn wait_for_marker(path: &str) {
+    // Why: bound the wait so a lost marker fails the harness instead of
+    // hanging the whole crash-recovery test run.
+    const MARKER_TIMEOUT: Duration = Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + MARKER_TIMEOUT;
     while !std::path::Path::new(path).exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "marker file {path} did not appear within {MARKER_TIMEOUT:?}"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
