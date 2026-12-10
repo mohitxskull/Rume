@@ -149,9 +149,11 @@ async fn sqlite_batch_store_tracks_lifecycle_and_dispatches_callbacks_to_queue()
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let queue = crate::jobs::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    let queue = crate::jobs::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let store =
         SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
             .await
@@ -474,9 +476,11 @@ async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims()
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    crate::jobs::sqlite::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let store =
         SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
             .await
@@ -555,9 +559,11 @@ async fn sqlite_batch_dispatch_tx_rolls_back_jobs_and_record_together() {
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let queue = crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    let queue = crate::jobs::sqlite::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let backend = SqliteBackend::from_pool(pool);
     let store = SqlBatchStore::from_migrated(backend.clone())
         .await
