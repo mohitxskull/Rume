@@ -1,5 +1,6 @@
 //! Persistent API key management (`ApiKeyStore`, `SqlApiKeyStore`, `InMemoryApiKeyStore`).
 
+use rume_foundation::sql::SqlDialect;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -410,11 +411,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
             let issued =
                 generate_api_key(user_id, tenant_id, name, scopes, expires_at, now_epoch_sec);
             let params = insert_params(&issued.record)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_API_KEY_INSERT,
-                sql::MYSQL_AUTH_API_KEY_INSERT,
-                sql::SQLITE_AUTH_API_KEY_INSERT,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_INSERT,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_INSERT,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_INSERT,
+            };
             self.backend
                 .execute_params(stmt, &params)
                 .await
@@ -428,11 +429,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Vec<ApiKeyRecord>, AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_API_KEY_FIND_BY_PREFIX,
-                sql::MYSQL_AUTH_API_KEY_FIND_BY_PREFIX,
-                sql::SQLITE_AUTH_API_KEY_FIND_BY_PREFIX,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_FIND_BY_PREFIX,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_FIND_BY_PREFIX,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_FIND_BY_PREFIX,
+            };
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(prefix)])
@@ -466,11 +467,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
         now_epoch_sec: u64,
     ) -> BoxFuture<'a, Result<bool, AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_API_KEY_REVOKE,
-                sql::MYSQL_AUTH_API_KEY_REVOKE,
-                sql::SQLITE_AUTH_API_KEY_REVOKE,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_REVOKE,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_REVOKE,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_REVOKE,
+            };
             let affected = self
                 .backend
                 .execute_params(stmt, &[DbValue::from(now_epoch_sec), DbValue::from(id)])
@@ -494,11 +495,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let find_stmt = dialect.select(
-                sql::PG_AUTH_API_KEY_FIND_BY_ID,
-                sql::MYSQL_AUTH_API_KEY_FIND_BY_ID,
-                sql::SQLITE_AUTH_API_KEY_FIND_BY_ID,
-            );
+            let find_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_FIND_BY_ID,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_FIND_BY_ID,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_FIND_BY_ID,
+            };
             let Some(row) = tx
                 .fetch_optional(find_stmt, &[DbValue::from(old_id)])
                 .await
@@ -520,11 +521,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
                 return Err(AuthError::Expired);
             }
 
-            let revoke_stmt = dialect.select(
-                sql::PG_AUTH_API_KEY_REVOKE,
-                sql::MYSQL_AUTH_API_KEY_REVOKE,
-                sql::SQLITE_AUTH_API_KEY_REVOKE,
-            );
+            let revoke_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_REVOKE,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_REVOKE,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_REVOKE,
+            };
             let affected = tx
                 .execute_params(
                     revoke_stmt,
@@ -548,11 +549,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
                 now_epoch_sec,
             );
             let params = insert_params(&issued.record)?;
-            let insert_stmt = dialect.select(
-                sql::PG_AUTH_API_KEY_INSERT,
-                sql::MYSQL_AUTH_API_KEY_INSERT,
-                sql::SQLITE_AUTH_API_KEY_INSERT,
-            );
+            let insert_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_INSERT,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_INSERT,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_INSERT,
+            };
             tx.execute_params(insert_stmt, &params)
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
@@ -569,11 +570,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
         user_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<ApiKeyRecord>, AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_API_KEY_LIST_FOR_USER,
-                sql::MYSQL_AUTH_API_KEY_LIST_FOR_USER,
-                sql::SQLITE_AUTH_API_KEY_LIST_FOR_USER,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_LIST_FOR_USER,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_LIST_FOR_USER,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_LIST_FOR_USER,
+            };
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(user_id)])
@@ -589,11 +590,11 @@ impl<B: DatabaseBackend> ApiKeyStore for SqlApiKeyStore<B> {
         now_epoch_sec: u64,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_API_KEY_TOUCH_LAST_USED,
-                sql::MYSQL_AUTH_API_KEY_TOUCH_LAST_USED,
-                sql::SQLITE_AUTH_API_KEY_TOUCH_LAST_USED,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_AUTH_API_KEY_TOUCH_LAST_USED,
+                SqlDialect::MySql => sql::MYSQL_AUTH_API_KEY_TOUCH_LAST_USED,
+                SqlDialect::Sqlite => sql::SQLITE_AUTH_API_KEY_TOUCH_LAST_USED,
+            };
             self.backend
                 .execute_params(stmt, &[DbValue::from(now_epoch_sec), DbValue::from(id)])
                 .await
