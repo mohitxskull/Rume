@@ -78,18 +78,6 @@ impl SqlDialect {
             value: url.to_string(),
         })
     }
-
-    /// Selects the value belonging to this dialect.
-    ///
-    /// Replaces the hand-written `select_sql(postgres, mysql, sqlite)` helpers
-    /// that were duplicated across stores.
-    pub fn select<T>(self, postgres: T, mysql: T, sqlite: T) -> T {
-        match self {
-            Self::Postgres => postgres,
-            Self::MySql => mysql,
-            Self::Sqlite => sqlite,
-        }
-    }
 }
 
 impl fmt::Display for SqlDialect {
@@ -174,13 +162,6 @@ mod tests {
         assert_eq!(SqlDialect::Postgres.quote_ident("users"), "\"users\"");
         assert_eq!(SqlDialect::Sqlite.quote_ident("users"), "\"users\"");
         assert_eq!(SqlDialect::MySql.quote_ident("users"), "`users`");
-    }
-
-    #[test]
-    fn selects_the_value_for_the_dialect() {
-        assert_eq!(SqlDialect::Postgres.select("pg", "my", "lite"), "pg");
-        assert_eq!(SqlDialect::MySql.select("pg", "my", "lite"), "my");
-        assert_eq!(SqlDialect::Sqlite.select("pg", "my", "lite"), "lite");
     }
 
     #[test]

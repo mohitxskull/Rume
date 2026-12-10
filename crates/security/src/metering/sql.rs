@@ -22,11 +22,11 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
     vec![Migration::from_sql(
         USAGE_METERING_MIGRATION_ID,
         "Initialize Rume usage metering tables",
-        dialect.select(
-            sql::PG_USAGE_METERING_SCHEMA,
-            sql::MYSQL_USAGE_METERING_SCHEMA,
-            sql::SQLITE_USAGE_METERING_SCHEMA,
-        ),
+        match dialect {
+            SqlDialect::Postgres => sql::PG_USAGE_METERING_SCHEMA,
+            SqlDialect::MySql => sql::MYSQL_USAGE_METERING_SCHEMA,
+            SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_SCHEMA,
+        },
     )]
 }
 
@@ -88,11 +88,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 MeteringError::Store(format!("usage quantity exceeds i64::MAX: {e}"))
             })?;
             let id = counter_id(tenant_id, metric);
-            let stmt = self.backend.dialect().select(
-                sql::PG_USAGE_METERING_INCREMENT,
-                sql::MYSQL_USAGE_METERING_INCREMENT,
-                sql::SQLITE_USAGE_METERING_INCREMENT,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_INCREMENT,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_INCREMENT,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_INCREMENT,
+            };
             let params = [
                 DbValue::from(id),
                 DbValue::from(tenant_id),
@@ -116,11 +116,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
     ) -> BoxFuture<'a, Result<u64, MeteringError>> {
         Box::pin(async move {
             let id = counter_id(tenant_id, metric);
-            let stmt = self.backend.dialect().select(
-                sql::PG_USAGE_METERING_GET,
-                sql::MYSQL_USAGE_METERING_GET,
-                sql::SQLITE_USAGE_METERING_GET,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_GET,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_GET,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_GET,
+            };
             let row = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::from(id)])
@@ -161,11 +161,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
 
             let mut batches_to_export: Vec<(String, Vec<UsageRecord>)> = Vec::new();
 
-            let pending_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
-                sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
-                sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
-            );
+            let pending_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
+            };
             let pending_rows = match tx.fetch_all(pending_stmt, &[]).await {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -173,11 +173,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                     return Err(MeteringError::Store(e.to_string()));
                 }
             };
-            let claim_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_CLAIM,
-                sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
-                sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
-            );
+            let claim_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_BATCH_CLAIM,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
+            };
             for row in &pending_rows {
                 let batch_id: String = match row.get("batch_id") {
                     Ok(v) => v,
@@ -219,11 +219,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 batches_to_export.push((batch_id, records));
             }
 
-            let list_stmt = dialect.select(
-                sql::PG_USAGE_METERING_LIST_NONZERO,
-                sql::MYSQL_USAGE_METERING_LIST_NONZERO,
-                sql::SQLITE_USAGE_METERING_LIST_NONZERO,
-            );
+            let list_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_LIST_NONZERO,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_LIST_NONZERO,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_LIST_NONZERO,
+            };
             let rows = match tx.fetch_all(list_stmt, &[]).await {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -274,11 +274,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 }
 
                 if !ids_and_records.is_empty() {
-                    let dec_stmt = dialect.select(
-                        sql::PG_USAGE_METERING_DECREMENT,
-                        sql::MYSQL_USAGE_METERING_DECREMENT,
-                        sql::SQLITE_USAGE_METERING_DECREMENT,
-                    );
+                    let dec_stmt = match dialect {
+                        SqlDialect::Postgres => sql::PG_USAGE_METERING_DECREMENT,
+                        SqlDialect::MySql => sql::MYSQL_USAGE_METERING_DECREMENT,
+                        SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_DECREMENT,
+                    };
                     for (id, count, _) in &ids_and_records {
                         let params = [
                             DbValue::from(*count),
@@ -301,11 +301,11 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                         }
                     };
                     let batch_id = rume_foundation::id::uuid_v4().to_string();
-                    let insert_batch_stmt = dialect.select(
-                        sql::PG_USAGE_METERING_BATCH_INSERT,
-                        sql::MYSQL_USAGE_METERING_BATCH_INSERT,
-                        sql::SQLITE_USAGE_METERING_BATCH_INSERT,
-                    );
+                    let insert_batch_stmt = match dialect {
+                        SqlDialect::Postgres => sql::PG_USAGE_METERING_BATCH_INSERT,
+                        SqlDialect::MySql => sql::MYSQL_USAGE_METERING_BATCH_INSERT,
+                        SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_BATCH_INSERT,
+                    };
                     if let Err(err) = tx
                         .execute_params(
                             insert_batch_stmt,
@@ -334,16 +334,16 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             }
 
             // Phase 2 (OUTSIDE any DB transaction): export each claimed batch to `sink`.
-            let mark_exported_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
-                sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
-                sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
-            );
-            let release_claim_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
-                sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
-                sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
-            );
+            let mark_exported_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
+            };
+            let release_claim_stmt = match dialect {
+                SqlDialect::Postgres => sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
+                SqlDialect::MySql => sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
+                SqlDialect::Sqlite => sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
+            };
 
             let mut exported_records = 0usize;
             for (idx, (batch_id, records)) in batches_to_export.iter().enumerate() {

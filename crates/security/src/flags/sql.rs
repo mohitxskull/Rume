@@ -19,11 +19,11 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
     vec![Migration::from_sql(
         FEATURE_FLAGS_MIGRATION_ID,
         "Initialize Rume feature flags table",
-        dialect.select(
-            sql::PG_FEATURE_FLAGS_SCHEMA,
-            sql::MYSQL_FEATURE_FLAGS_SCHEMA,
-            sql::SQLITE_FEATURE_FLAGS_SCHEMA,
-        ),
+        match dialect {
+            SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_SCHEMA,
+            SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_SCHEMA,
+            SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_SCHEMA,
+        },
     )]
 }
 
@@ -92,11 +92,11 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
             let id = composite_id(flag.tenant_id.as_deref(), &flag.key);
             let rules_json = serde_json::to_string(&flag.rules)
                 .map_err(|e| FlagError::Serialization(e.to_string()))?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_FEATURE_FLAGS_UPSERT,
-                sql::MYSQL_FEATURE_FLAGS_UPSERT,
-                sql::SQLITE_FEATURE_FLAGS_UPSERT,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_UPSERT,
+                SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_UPSERT,
+                SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_UPSERT,
+            };
             let params = [
                 DbValue::from(id),
                 DbValue::from(flag.tenant_id.as_deref()),
@@ -121,11 +121,11 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         Box::pin(async move {
             super::store::validate_flag_tenant(tenant_id)?;
             let id = composite_id(tenant_id, key);
-            let stmt = self.backend.dialect().select(
-                sql::PG_FEATURE_FLAGS_GET,
-                sql::MYSQL_FEATURE_FLAGS_GET,
-                sql::SQLITE_FEATURE_FLAGS_GET,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_GET,
+                SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_GET,
+                SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_GET,
+            };
             let row = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::from(id)])
@@ -143,22 +143,22 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
             super::store::validate_flag_tenant(tenant_id)?;
             let rows = match tenant_id {
                 Some(tid) => {
-                    let stmt = self.backend.dialect().select(
-                        sql::PG_FEATURE_FLAGS_LIST_TENANT,
-                        sql::MYSQL_FEATURE_FLAGS_LIST_TENANT,
-                        sql::SQLITE_FEATURE_FLAGS_LIST_TENANT,
-                    );
+                    let stmt = match self.backend.dialect() {
+                        SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_LIST_TENANT,
+                        SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_LIST_TENANT,
+                        SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_LIST_TENANT,
+                    };
                     self.backend
                         .fetch_all(stmt, &[DbValue::from(tid)])
                         .await
                         .map_err(|e| FlagError::Store(e.to_string()))?
                 }
                 None => {
-                    let stmt = self.backend.dialect().select(
-                        sql::PG_FEATURE_FLAGS_LIST_GLOBAL,
-                        sql::MYSQL_FEATURE_FLAGS_LIST_GLOBAL,
-                        sql::SQLITE_FEATURE_FLAGS_LIST_GLOBAL,
-                    );
+                    let stmt = match self.backend.dialect() {
+                        SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_LIST_GLOBAL,
+                        SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_LIST_GLOBAL,
+                        SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_LIST_GLOBAL,
+                    };
                     self.backend
                         .fetch_all(stmt, &[])
                         .await
@@ -177,11 +177,11 @@ impl<B: DatabaseBackend> FeatureFlagStore for SqlFeatureFlags<B> {
         Box::pin(async move {
             super::store::validate_flag_tenant(tenant_id)?;
             let id = composite_id(tenant_id, key);
-            let stmt = self.backend.dialect().select(
-                sql::PG_FEATURE_FLAGS_DELETE,
-                sql::MYSQL_FEATURE_FLAGS_DELETE,
-                sql::SQLITE_FEATURE_FLAGS_DELETE,
-            );
+            let stmt = match self.backend.dialect() {
+                SqlDialect::Postgres => sql::PG_FEATURE_FLAGS_DELETE,
+                SqlDialect::MySql => sql::MYSQL_FEATURE_FLAGS_DELETE,
+                SqlDialect::Sqlite => sql::SQLITE_FEATURE_FLAGS_DELETE,
+            };
             let affected = self
                 .backend
                 .execute_params(stmt, &[DbValue::from(id)])

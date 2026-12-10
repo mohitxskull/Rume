@@ -377,26 +377,26 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
         Migration::from_sql(
             WEBHOOK_DELIVERIES_MIGRATION_ID,
             "Initialize Rume webhook deliveries table",
-            dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
-                sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
-                sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
-            ),
+            match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+            },
         ),
         Migration::from_sql(
             WEBHOOK_DELIVERY_LEASES_MIGRATION_ID,
             "Add lease fencing to Rume webhook deliveries",
-            dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-            ),
+            match dialect {
+                SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+                SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+                SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+            },
         )
-        .with_down(dialect.select(
-            sql::PG_WEBHOOK_DELIVERIES_LEASE_DOWN,
-            sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN,
-            sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN,
-        )),
+        .with_down(match dialect {
+            SqlDialect::Postgres => sql::PG_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            SqlDialect::MySql => sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            SqlDialect::Sqlite => sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN,
+        }),
     ]
 }
 
