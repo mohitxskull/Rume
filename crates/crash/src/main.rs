@@ -74,7 +74,7 @@ async fn handle_worker(
     let lease_ms: u64 = get_arg(args, "--lease-ms")
         .unwrap_or_else(|| "1000".into())
         .parse()?;
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+    let queue = PostgresJobQueue::migrate_and_connect(&PostgresBackend::from_pool(pool.clone()))
         .await?
         .with_lease_duration(Duration::from_millis(lease_ms));
 
@@ -685,7 +685,10 @@ async fn handle_workflow(
         "recover" => {
             // The real recovery path: claim the stranded pending run, enqueue
             // its AdvanceJob, then execute it through the workflow worker.
-            let queue = Arc::new(PostgresJobQueue::connect_and_migrate(pool.clone()).await?);
+            let queue = Arc::new(
+                PostgresJobQueue::migrate_and_connect(&PostgresBackend::from_pool(pool.clone()))
+                    .await?,
+            );
             let scheduler: Arc<dyn rume::workflow::WorkflowScheduler> =
                 Arc::new(QueueScheduler::new(Arc::clone(&queue)));
             let mut registry = WorkflowRegistry::new();
