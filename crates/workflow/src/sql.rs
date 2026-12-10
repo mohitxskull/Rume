@@ -1564,7 +1564,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
             for row in ids {
                 let id = row.get_by_index::<String>(0).map_err(persistence_error)?;
                 self.backend
-                    .execute_params(&entries_delete_sql(dialect), &[DbValue::Text(id)])
+                    .execute_params(entries_delete_sql(dialect), &[DbValue::Text(id)])
                     .await
                     .map_err(persistence_error)?;
             }
