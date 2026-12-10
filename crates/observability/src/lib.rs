@@ -24,7 +24,7 @@ pub use metrics::{
 #[cfg(feature = "otel")]
 pub use otel::{
     ObservabilityBuilder, ObservabilityGuard, init_tracing, shutdown_global_observability,
-    shutdown_global_observability_async, try_init_tracing,
+    shutdown_global_observability_async, take_global_observability_guard, try_init_tracing,
 };
 #[cfg(feature = "otel")]
 pub use prometheus::{

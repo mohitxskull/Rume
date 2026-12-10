@@ -1498,7 +1498,11 @@ where
         let on_ready = std::mem::take(&mut self.runtime.on_ready);
         let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         // Why: list mode and unknown tasks must be resolved before any module
         // `on_start` runs, so a typo never boots the application.
@@ -1574,7 +1578,11 @@ where
         #[cfg(feature = "realtime")]
         let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         let (router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 

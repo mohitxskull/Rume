@@ -30,7 +30,11 @@ where
         let runtime_services = std::mem::take(&mut self.runtime.runtime_services);
         let shutdown_timeout = self.runtime.shutdown_timeout;
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         // Why: background roles must run the same preflight the serving path runs
         // (service/package validation, package config defaults and boot hooks,
