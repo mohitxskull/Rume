@@ -15,7 +15,7 @@ rume-data = { path = "../crates/data", features = ["fuzzing", "s3"] }
 rume-enterprise = { path = "../crates/enterprise", features = ["enterprise"] }
 rume-foundation = { path = "../crates/foundation", features = ["fuzzing"] }
 rume-http = { path = "../crates/http", features = ["fuzzing"] }
-rume-observability = { path = "../crates/observability" }
+rume-observability = { path = "../crates/observability", features = ["otel"] }
 rume-realtime = { path = "../crates/realtime" }
 rume-grpc = { path = "../crates/grpc" }
 rume-security = { path = "../crates/security", features = ["fuzzing"] }

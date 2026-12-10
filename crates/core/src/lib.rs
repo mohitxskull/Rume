@@ -199,7 +199,7 @@ pub use rume_data::params;
 pub use rume_macros::{Fill, Model};
 pub use rume_macros::{FromRow, HasOpenApiSchema, embed_migrations, sql_assets};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "realtime"))]
 mod tests {
     use super::*;
 

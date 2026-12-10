@@ -81,11 +81,11 @@ jobs:
             sql_validators) DICT_ARGS=(-dict=fuzz/dicts/sql.dict) ;;
             http_cache_and_webhooks) DICT_ARGS=(-dict=fuzz/dicts/http.dict) ;;
           esac
-          CORPUS="fuzz/seeds/$TARGET"
+          CORPUS=("fuzz/seeds/$TARGET")
           if [ -d "fuzz/artifacts/$TARGET" ]; then
-            CORPUS="$CORPUS fuzz/artifacts/$TARGET"
+            CORPUS+=("fuzz/artifacts/$TARGET")
           fi
-          cargo +nightly fuzz run "$TARGET" $CORPUS --target "$HOST" \
+          cargo +nightly fuzz run "$TARGET" "${CORPUS[@]}" --target "$HOST" \
             -- -runs=0 "${DICT_ARGS[@]}"
 
   fuzz:
