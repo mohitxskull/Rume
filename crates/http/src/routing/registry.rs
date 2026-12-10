@@ -119,6 +119,23 @@ pub struct RouteRegistry {
     routes: Vec<RouteInfo>,
 }
 
+/// Two routes registered for the same method and path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConflict {
+    /// HTTP method.
+    pub method: axum::http::Method,
+    /// Route path.
+    pub path: String,
+}
+
+impl std::fmt::Display for RouteConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "duplicate route {} {}", self.method, self.path)
+    }
+}
+
+impl std::error::Error for RouteConflict {}
+
 impl RouteRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
@@ -128,6 +145,26 @@ impl RouteRegistry {
     /// Register a route.
     pub fn register(&mut self, info: RouteInfo) {
         self.routes.push(info);
+    }
+
+    /// Registers a route, rejecting a duplicate method + path.
+    ///
+    /// Prefer this over [`Self::register`] at composition points: a duplicate
+    /// means two modules mounted the same endpoint and the OpenAPI document
+    /// would silently describe only one of them.
+    pub fn try_register(&mut self, info: RouteInfo) -> Result<(), RouteConflict> {
+        if self
+            .routes
+            .iter()
+            .any(|existing| existing.method == info.method && existing.path == info.path)
+        {
+            return Err(RouteConflict {
+                method: info.method,
+                path: info.path,
+            });
+        }
+        self.routes.push(info);
+        Ok(())
     }
 
     /// Append all routes from another registry.
@@ -303,5 +340,22 @@ mod tests {
         assert_eq!(join_path("api", "users"), "/api/users");
         assert_eq!(join_path("", "/users"), "/users");
         assert_eq!(join_path("/v1", ""), "/v1");
+    }
+
+    #[test]
+    fn try_register_rejects_duplicate_method_and_path() {
+        let route = || RouteInfo {
+            method: axum::http::Method::GET,
+            path: "/items".to_string(),
+            name: None,
+            params: Vec::new(),
+            matchers: Vec::new(),
+            request_schema: None,
+        };
+        let mut registry = RouteRegistry::new();
+        registry.try_register(route()).expect("first registration");
+        let conflict = registry.try_register(route()).expect_err("duplicate");
+        assert_eq!(conflict.to_string(), "duplicate route GET /items");
+        assert_eq!(registry.len(), 1);
     }
 }
