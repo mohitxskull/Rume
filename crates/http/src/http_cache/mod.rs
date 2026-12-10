@@ -14,4 +14,4 @@ mod tests;
 
 pub use conditional::{ConditionalRequestLayer, ConditionalRequestService};
 pub use config::HttpCacheConfig;
-pub use layer::{HttpCacheLayer, HttpCacheService};
+pub use layer::{CacheScope, HttpCacheLayer, HttpCacheService};

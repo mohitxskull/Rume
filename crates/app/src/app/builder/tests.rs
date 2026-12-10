@@ -2438,7 +2438,7 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
         },
     );
 
-    let cache = HttpCacheLayer::new(backend, HttpCacheConfig::default());
+    let cache = HttpCacheLayer::tenant_scoped(backend, HttpCacheConfig::default());
 
     let router = RumeBuilder::new(test_ctx())
         .get("/tenant-data", move |req: axum::extract::Request| {

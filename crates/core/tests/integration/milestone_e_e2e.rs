@@ -204,7 +204,7 @@ async fn milestone_e_tls_realtime_caching_versioning_e2e() {
         .tls(tls_config)
         .realtime(hub.clone())
         .get("/cached", || async { "cacheable-payload" })
-        .http_cache(HttpCacheLayer::new(cache, HttpCacheConfig::default()))
+        .http_cache(HttpCacheLayer::anonymous(cache, HttpCacheConfig::default()))
         .get("/ws/{room}", ws_handler)
         .get("/sse/{room}", sse_handler)
         .static_files(

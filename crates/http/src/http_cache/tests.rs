@@ -34,7 +34,7 @@ async fn http_cache_returns_304_on_matching_if_none_match_and_caches_in_backend(
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));
@@ -102,7 +102,10 @@ async fn conditional_if_match_returns_412_on_stale_etag() {
     let app = Router::new()
         .route("/resource/1", get(|| async { "v1" }))
         .route("/resource/1", put(|| async { "updated" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // Prime cache with GET.
     let get_res = app
@@ -172,7 +175,7 @@ async fn head_miss_does_not_poison_subsequent_get_cache() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));
@@ -290,7 +293,10 @@ async fn authenticated_and_private_responses_are_never_replayed_to_other_callers
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // 1. Request with Authorization must bypass cache read/write.
     let r1 = app
@@ -413,7 +419,10 @@ async fn large_body_exceeding_max_cacheable_bytes_passes_through_without_500() {
                 Body::from_stream(stream)
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res_known = app
         .clone()
@@ -462,7 +471,10 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = app
         .oneshot(
@@ -521,7 +533,10 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::tenant_scoped(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let mut req_a = Request::builder()
         .method(Method::GET)
@@ -585,7 +600,10 @@ async fn mid_stream_error_is_not_silently_truncated_to_200_ok() {
                 Body::from_stream(stream)
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = cache_app
         .oneshot(
@@ -700,7 +718,7 @@ async fn cache_authenticated_isolates_users_and_never_emits_public() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::default().with_cache_authenticated(true),
         ));
@@ -814,7 +832,10 @@ async fn response_vary_header_outside_config_vary_headers_bypasses_cache() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -856,7 +877,10 @@ async fn cold_head_does_not_synthesize_empty_body_etag() {
     let backend = Arc::new(InMemoryCacheBackend::new());
     let app = Router::new()
         .route("/doc", get(|| async { "actual-document-body" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = app
         .oneshot(
@@ -906,7 +930,7 @@ async fn put_without_vary_header_invalidates_all_vary_variants() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::default().with_vary_headers(vec![header::ACCEPT_LANGUAGE]),
         ));
@@ -999,7 +1023,10 @@ async fn multi_value_if_none_match_header_lines_match_etag() {
     let backend = Arc::new(InMemoryCacheBackend::new());
     let app = Router::new()
         .route("/multi", get(|| async { "payload" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -1062,7 +1089,7 @@ async fn expired_generation_key_never_resurrects_stale_cached_entry() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(10)),
         ));
@@ -1155,7 +1182,10 @@ async fn multi_host_isolation_and_duplicate_host_bypass() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // Host A caches its own entry
     let r_a1 = app
@@ -1232,7 +1262,10 @@ async fn post_invalidates_cached_entries() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -1309,7 +1342,10 @@ async fn request_and_response_cache_control_directives_enforced() {
                 res
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // 1. Request `Cache-Control: no-store` skips both read and write
     let r_ns = app
@@ -1446,7 +1482,7 @@ async fn etag_parsing_304_preserved_headers_and_authenticated_private_fallback()
                 )
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new()
                 .with_cache_authenticated(true)
@@ -1601,7 +1637,10 @@ async fn p2_16_conditional_304_preserves_headers_empty_host_is_ambiguous_and_non
             "/item",
             get(|| async { "v1" }).put(|| async { StatusCode::OK }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let _ = cache_app
         .clone()
@@ -1724,7 +1763,7 @@ async fn post_skips_the_generation_lookup() {
     });
     let app = Router::new()
         .route("/mutate", axum::routing::post(|| async { "ok" }))
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));

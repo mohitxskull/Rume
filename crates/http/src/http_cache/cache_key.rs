@@ -81,6 +81,7 @@ pub(super) fn derive_cache_key(
     req: &Request<Body>,
     authority: Option<&str>,
     config: &HttpCacheConfig,
+    scope: super::layer::CacheScope,
     generation: u128,
 ) -> String {
     let pq = req
@@ -88,7 +89,10 @@ pub(super) fn derive_cache_key(
         .path_and_query()
         .map(|v| v.as_str())
         .unwrap_or_else(|| req.uri().path());
-    let tenant_id = extract_tenant_id(req);
+    let tenant_id = match scope {
+        super::layer::CacheScope::Anonymous => None,
+        super::layer::CacheScope::Tenant => extract_tenant_id(req),
+    };
 
     let mut key = String::from("rume:http_cache:");
     key.push_str(&generation.to_string());
