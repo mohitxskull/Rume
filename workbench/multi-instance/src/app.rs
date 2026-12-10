@@ -108,7 +108,7 @@ where
     pool.apply_auto_migrations(&migrator).await?;
 
     // 2. Initialize Postgres Job Queue & Registry
-    let job_queue = Arc::new(PostgresJobQueue::new(pool.backend().pool().clone()));
+    let job_queue = Arc::new(PostgresJobQueue::from_backend(pool.backend()));
     let notification_handler = NotificationHandler::new();
     let mut registry = JobRegistry::new();
     registry.register(notification_handler.clone());
