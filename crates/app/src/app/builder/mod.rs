@@ -576,7 +576,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     pub(crate) fn new(ctx: AppContext<E, C, S>) -> Self {
-        let route_registry = Arc::new(std::sync::RwLock::new(ctx.route_registry.clone()));
+        let route_registry = Arc::new(std::sync::RwLock::new((*ctx.route_registry).clone()));
         Self {
             ctx,
             router: Router::new(),
@@ -1391,7 +1391,7 @@ where
                 .write()
                 .map_err(|_| BuildError::RouteRegistryPoisoned)?;
             reg.extend(module_routes);
-            self.ctx.route_registry = reg.clone();
+            self.ctx.route_registry = std::sync::Arc::new(reg.clone());
             reg.clone()
         };
 

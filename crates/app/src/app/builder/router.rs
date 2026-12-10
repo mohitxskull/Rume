@@ -481,7 +481,7 @@ where
                 .write()
                 .map_err(|_| BuildError::RouteRegistryPoisoned)?;
             reg.extend(module_routes);
-            ctx.route_registry = reg.clone();
+            ctx.route_registry = std::sync::Arc::new(reg.clone());
         }
 
         // Package assets are mounted last, under `/vendor/<namespace>`, after
