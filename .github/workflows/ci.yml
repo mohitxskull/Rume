@@ -481,6 +481,36 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  build-metrics:
+    name: build metrics (lean vs all features)
+    # Advisory: records the progressive-complexity payoff so a regression in the
+    # lean dependency graph is visible. Scheduled/on-demand only, never a gate.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Measure cold check time and target size
+        run: |
+          set -euo pipefail
+          measure() {
+            local label="$1"; shift
+            rm -rf target/metrics
+            local start=$SECONDS
+            "$@" --target-dir target/metrics
+            local elapsed=$((SECONDS - start))
+            local size
+            size=$(du -sh target/metrics | cut -f1)
+            printf '| %s | %ss | %s |\n' "$label" "$elapsed" "$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          printf '| Build | Time | Target dir |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          measure "lean (no default features)" cargo check -j 4 -p rume --no-default-features
+          measure "all features" cargo check -j 4 -p rume --all-features
+          rm -rf target/metrics
+
   feature-powerset:
     name: feature powerset (cargo-hack)
     # Tier 2: compile every feature *pair* (depth 2) of the core facade to catch
