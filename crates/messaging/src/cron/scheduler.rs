@@ -107,6 +107,7 @@ pub struct CronScheduler {
     lease_ttl: Duration,
     jobs: Vec<RegisteredCronJob>,
     watermark_store: Option<Arc<dyn CronWatermarkStore>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Debug for CronScheduler {
@@ -135,7 +136,14 @@ impl CronScheduler {
             lease_ttl,
             jobs: Vec::new(),
             watermark_store: None,
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for the election and job loops instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Attaches a durable last-run watermark store.
@@ -224,10 +232,7 @@ impl CronScheduler {
         let (election_shutdown_tx, mut election_shutdown_rx) = watch::channel(false);
         let (leader_tx, leader_rx) = watch::channel::<Option<MonotonicInstant>>(None);
         let mut job_tasks = JoinSet::new();
-        // Why: `CURRENT_CLOCK` is a task-local, so it is not inherited by the spawned
-        // election/job loops. Capture it here (in the caller's task) and re-install it
-        // inside each spawned task below.
-        let clock = rume_foundation::time::try_clock();
+        let clock = Arc::clone(&self.clock);
 
         let elector = self.elector;
         let role = self.role;
@@ -243,7 +248,7 @@ impl CronScheduler {
         let election_clock = clock.clone();
         let election_task = tokio::spawn(async move {
             let _guard = election_guard;
-            with_clock(
+            rume_foundation::time::scope(
                 election_clock,
                 run_election_loop(
                     elector,
@@ -271,7 +276,7 @@ impl CronScheduler {
             let job_clock = clock.clone();
             job_tasks.spawn(async move {
                 let _guard = job_guard;
-                with_clock(
+                rume_foundation::time::scope(
                     job_clock,
                     run_job_loop(job, &mut job_leader, &mut job_shutdown, job_watermarks),
                 )
@@ -285,21 +290,6 @@ impl CronScheduler {
             job_tasks,
             election_task,
         }
-    }
-}
-
-/// Runs `future` with `clock` installed as the task-local clock, if one was captured.
-///
-/// Why: `CURRENT_CLOCK` is task-local and is not inherited across `tokio::spawn`, so each
-/// spawned loop re-installs the clock captured by [`CronScheduler::start_guarded`] instead of
-/// silently falling back to the system clock.
-async fn with_clock<F>(clock: Option<Arc<dyn Clock>>, future: F) -> F::Output
-where
-    F: Future,
-{
-    match clock {
-        Some(clock) => rume_foundation::time::scope(clock, future).await,
-        None => future.await,
     }
 }
 

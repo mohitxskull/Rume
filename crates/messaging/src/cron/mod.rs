@@ -224,8 +224,8 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
-        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
+        let handle_a = sched_a.with_clock(clock.clone()).start();
+        let handle_b = sched_b.with_clock(clock.clone()).start();
 
         tokio::time::sleep(Duration::from_millis(2200)).await;
 
@@ -272,7 +272,7 @@ mod tests {
             )
             .expect("register a");
 
-        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
+        let handle_a = sched_a.with_clock(clock.clone()).start();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(count_a.load(Ordering::SeqCst) >= 1, "primary should tick");
 
@@ -296,7 +296,7 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
+        let handle_b = sched_b.with_clock(clock.clone()).start();
         with_test_clock(&clock, handle_a.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown a");
@@ -429,7 +429,7 @@ mod tests {
             )
             .expect("register");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
         // Wait past the initial 150ms lease TTL (during which at most 1 tick could legitimately
         // fire if the test happened to start within 150ms of a wall-clock second boundary).
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -627,7 +627,7 @@ mod tests {
             .register_job(spec, Arc::clone(&queue), || CronPingJob)
             .expect("register_job");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
 
         // Remain in standby across at least 2 full 1-second ticks so the initial
         // `next_scheduled` is firmly in the past.
@@ -713,7 +713,7 @@ mod tests {
             })
             .expect("register");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while completed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
