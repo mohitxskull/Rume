@@ -150,7 +150,7 @@ pub fn run(seed: u64) {
                     job.id.clone(),
                     Held {
                         worker: worker.clone(),
-                        token,
+                        token: token.as_str().to_string(),
                     },
                 );
                 // Re-delivery after a crash must not repeat a completed side effect.

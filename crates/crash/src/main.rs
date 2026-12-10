@@ -129,7 +129,7 @@ async fn handle_worker(
                 .lease_token
                 .clone()
                 .expect("claimed job must have lease token");
-            println!("ZOMBIE_CLAIMED:{}:{}", job.id, token);
+            println!("ZOMBIE_CLAIMED:{}:{}", job.id, token.as_str());
             std::io::stdout().flush()?;
 
             // The parent reclaims the expired job and only then drops the marker,

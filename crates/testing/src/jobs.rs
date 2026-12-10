@@ -159,7 +159,10 @@ impl TestJobQueue {
     /// error text as the reason.
     pub async fn drain(&self, registry: &JobRegistry) {
         while let Some(job) = self.dequeue_for("test-drain").await.expect("dequeue") {
-            let token = job.lease_token.clone().unwrap_or_default();
+            let token = job
+                .lease_token
+                .clone()
+                .unwrap_or_else(|| rume_data::coordination::LeaseToken::mint(String::new()));
             match registry.dispatch(&job).await {
                 Ok(()) => self.ack(&job.id, &token).await.expect("ack"),
                 Err(err) => self
@@ -218,7 +221,9 @@ impl TestJobQueue {
             };
             let job = &mut lock[index];
             job.assigned_worker = Some(worker_id);
-            job.lease_token = Some(Uuid::new_v4().to_string());
+            job.lease_token = Some(rume_data::coordination::LeaseToken::mint(
+                Uuid::new_v4().to_string(),
+            ));
             job.attempt += 1;
             job.available_at = now + job.lease_duration;
             Ok(Some(job.clone()))
