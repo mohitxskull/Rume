@@ -128,7 +128,7 @@ mysql = [
     "rume-workflow?/mysql",
     "rume-testing?/mysql",
 ]
-realtime = ["dep:rume-realtime", "rume-app/realtime"]
+realtime = ["dep:rume-realtime", "rume-app/realtime", "rume-views?/live"]
 # Persistence-backed HTTP helpers (`http_cache`, `pagination`).
 http-data = ["rume-http/data", "rume-app/http-cache"]
 # Tenant-aware HTTP request identity.

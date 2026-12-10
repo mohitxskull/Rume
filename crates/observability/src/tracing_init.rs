@@ -38,6 +38,11 @@ pub fn init_tracing() {
     let _ = try_init_tracing();
 }
 
+/// No-op without the OpenTelemetry SDK: there is no global guard to take.
+pub fn take_global_observability_guard() -> Option<ObservabilityGuard> {
+    None
+}
+
 /// No-op without the OpenTelemetry SDK: there are no providers to flush.
 pub fn shutdown_global_observability() {}
 

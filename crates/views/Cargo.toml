@@ -38,7 +38,7 @@ rume-realtime = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "sync"] }
 
 [features]
-default = ["live"]
+default = []
 # Bridge live fragments to `rume-realtime`'s RealtimeHub. Disable with
 # `default-features = false` for a lean, transport-agnostic build.
 live = ["dep:rume-realtime"]

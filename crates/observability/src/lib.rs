@@ -40,5 +40,5 @@ pub use trace_context::{TRACEPARENT, TRACESTATE, TraceContext};
 #[cfg(not(feature = "otel"))]
 pub use tracing_init::{
     ObservabilityGuard, init_tracing, shutdown_global_observability,
-    shutdown_global_observability_async, try_init_tracing,
+    shutdown_global_observability_async, take_global_observability_guard, try_init_tracing,
 };
