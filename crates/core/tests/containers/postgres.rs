@@ -2264,7 +2264,7 @@ async fn test_postgres_fetch_pending_does_not_skip_locked_rows() {
 
     // Hold a row-level `FOR UPDATE` lock on `msg-1-locked` inside an open claim transaction
     // without committing yet, simulating an active relay worker mid-claim.
-    let mut lock_tx = backend.pool().begin().await.expect("begin lock tx");
+    let mut lock_tx = rume::persistence::RawPoolAccess::raw_pool(backend).begin().await.expect("begin lock tx");
     let locked_id: String =
         sqlx::query_scalar("SELECT id FROM rume_outbox WHERE id = $1 FOR UPDATE SKIP LOCKED")
             .bind("msg-1-locked")

@@ -539,7 +539,7 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
         .expect("create enterprise_fulfillments table");
 
     // Initialize PostgreSQL job queue sharing the EXACT same database pool
-    let pg_pool = pg_backend.pool().clone();
+    let pg_pool = rume::persistence::RawPoolAccess::raw_pool(pg_backend.as_ref()).clone();
     let queue = Arc::new(
         PostgresJobQueue::connect_and_migrate(pg_pool)
             .await
@@ -1088,7 +1088,7 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     // 4. Coordinated Application Shutdown Under Active Workers and Relays
     // -------------------------------------------------------------------------
     let recovered_queue = Arc::new(
-        PostgresJobQueue::new(recovered_backend.pool().clone())
+        PostgresJobQueue::new(rume::persistence::RawPoolAccess::raw_pool(recovered_backend.as_ref()).clone())
             .with_lease_duration(Duration::from_millis(1500)),
     );
 
