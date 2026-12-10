@@ -68,17 +68,25 @@ otel = [
     "rume-app/otel",
     "rume-testing?/metrics",
 ]
-testing = [
-    "dep:rume-testing",
-    "rume-security/test-utils",
+testing = ["dep:rume-testing", "rume-security/test-utils"]
+# Capabilities the integration/container suites exercise. Kept separate from
+# `testing` (the harness) so a test declares what it needs.
+test-capabilities = [
     "http-client",
     "otel",
     "realtime",
-    "rume-security/password",
-    "rume-security/jwt-rsa",
-    "rume-security/jwt-ecdsa",
-    "rume-security/mfa",
+    "webhooks",
     "http-data",
+    "password",
+    "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
+    "model",
+    "workflow",
+    "grpc",
+    "graphql",
+    "enterprise",
+    "scim",
 ]
 postgres = [
     "rume-data/postgres",
@@ -234,20 +242,12 @@ name = "integration"
 path = "tests/integration.rs"
 # The integration suite exercises the whole facade; isolated backend legs
 # build it only when these are enabled (the all-features leg does).
-required-features = [
-    "testing",
-    "model",
-    "workflow",
-    "grpc",
-    "graphql",
-    "enterprise",
-    "scim",
-]
+required-features = ["testing", "test-capabilities"]
 
 [[test]]
 name = "containers"
 path = "tests/containers.rs"
-required-features = ["testing"]
+required-features = ["testing", "test-capabilities"]
 
 [[test]]
 name = "dst"
