@@ -995,4 +995,23 @@ mod tests {
         assert!(!report.all_drained());
         assert_eq!(report.failed().collect::<Vec<_>>(), ["slow"]);
     }
+
+    #[test]
+    fn shutdown_phases_have_a_pinned_order_and_weights() {
+        use ShutdownPhase::{Http, Modules, Otel, Realtime, Services};
+        let phases = [Http, Services, Realtime, Modules, Otel];
+        for pair in phases.windows(2) {
+            assert!(
+                (pair[0] as u8) < (pair[1] as u8),
+                "shutdown phase order is a contract: {:?} must precede {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let total: u32 = phases.into_iter().map(ShutdownPhase::weight).sum();
+        assert_eq!(
+            total, 100,
+            "reserved phase weights must sum to the whole budget"
+        );
+    }
 }
