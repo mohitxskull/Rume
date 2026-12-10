@@ -167,9 +167,17 @@ impl RouteRegistry {
         Ok(())
     }
 
-    /// Append all routes from another registry.
+    /// Append all routes from another registry, rejecting conflicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a duplicate method + path: merging two routers that both serve
+    /// the same endpoint is already a panic in Axum.
     pub fn extend(&mut self, other: RouteRegistry) {
-        self.routes.extend(other.routes);
+        for route in other.routes {
+            self.try_register(route)
+                .unwrap_or_else(|conflict| panic!("{conflict}: endpoint mounted twice"));
+        }
     }
 
     /// Return all registered routes.
