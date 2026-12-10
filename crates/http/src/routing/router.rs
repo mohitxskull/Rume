@@ -61,8 +61,18 @@ where
     }
 
     /// Record route metadata into this router's registry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the same method + path is registered twice. Axum already
+    /// panics when two routers serving the same route are merged, so this keeps
+    /// the registry and the HTTP tree consistent instead of silently
+    /// describing only one endpoint.
     pub fn record_route(&self, info: RouteInfo) {
-        self.registry.write().register(info);
+        self.registry
+            .write()
+            .try_register(info)
+            .unwrap_or_else(|conflict| panic!("{conflict}: endpoint mounted twice"));
     }
 
     /// Clear all registered route metadata from this router.
