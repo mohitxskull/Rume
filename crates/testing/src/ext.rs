@@ -83,6 +83,10 @@ where
             )
             .await?;
 
+            // No runtime services are started in the test harness, so startup
+            // completion is the readiness point.
+            lifecycle::publish_ready(&ctx);
+
             // Attach teardown closure for `Drop for TestApp`.
             let cleanup_ctx = ctx.clone();
             let shutdown_modules = resolved.shutdown;

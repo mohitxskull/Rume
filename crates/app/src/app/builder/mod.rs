@@ -1604,6 +1604,10 @@ where
         )
         .await?;
 
+        // Task mode has no serving/runtime participants of its own: the app is
+        // ready as soon as startup hooks complete.
+        crate::app::lifecycle::publish_ready(&serve_ctx);
+
         let (name, handler) = selected;
         let result = handler(serve_ctx.clone())
             .await

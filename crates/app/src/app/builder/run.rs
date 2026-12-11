@@ -100,6 +100,13 @@ where
             }
         };
 
+        // Why: readiness means every runtime participant is serving, so it is
+        // published only after the supervisor started them - and never after a
+        // shutdown signal already arrived during startup.
+        if !*shutdown_rx.borrow() {
+            crate::app::lifecycle::publish_ready(&serve_ctx);
+        }
+
         let mut failure_rx = handles.failure_watch();
         let failure_availability = serve_ctx.availability.clone();
         let failure_shutdown = shutdown_tx.clone();
@@ -260,6 +267,13 @@ where
                 return Err(std::io::Error::other(err));
             }
         };
+
+        // Why: readiness means every runtime participant is serving, so it is
+        // published only after the supervisor started them - and never after a
+        // shutdown signal already arrived during startup.
+        if !*shutdown_rx.borrow() {
+            crate::app::lifecycle::publish_ready(&serve_ctx);
+        }
 
         // Observe fatal service exits: refuse traffic and trigger a controlled
         // shutdown instead of serving with a dead background service.

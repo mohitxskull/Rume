@@ -398,6 +398,60 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
 }
 
 #[tokio::test]
+async fn readiness_is_published_only_after_runtime_services_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+
+    #[derive(Debug)]
+    struct ReadinessProbe {
+        availability: Availability,
+        saw_ready: std::sync::Arc<AtomicBool>,
+    }
+
+    impl RuntimeService for ReadinessProbe {
+        fn name(&self) -> &'static str {
+            "readiness-probe"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let availability = self.availability.clone();
+            let saw_ready = std::sync::Arc::clone(&self.saw_ready);
+            Box::pin(async move {
+                saw_ready.store(
+                    availability.state() == AvailabilityState::Ready,
+                    Ordering::SeqCst,
+                );
+                Ok(RuntimeHandle::new("readiness-probe", move |_timeout| {
+                    Box::pin(async move { true })
+                }))
+            })
+        }
+    }
+
+    let ctx = test_ctx();
+    let availability = ctx.availability.clone();
+    let saw_ready = std::sync::Arc::new(AtomicBool::new(true));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(ctx)
+        .service(ReadinessProbe {
+            availability,
+            saw_ready: std::sync::Arc::clone(&saw_ready),
+        })
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("application runs");
+
+    assert!(
+        !saw_ready.load(Ordering::SeqCst),
+        "readiness must not be published before runtime services start"
+    );
+}
+
+#[tokio::test]
 async fn failed_runtime_service_start_rolls_back_started_modules() {
     use rume_foundation::runtime::{
         BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,

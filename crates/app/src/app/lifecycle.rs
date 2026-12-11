@@ -192,9 +192,21 @@ where
         ));
     }
 
+    Ok(())
+}
+
+/// Publishes the `Ready` transition once every runtime participant has started.
+///
+/// Kept separate from [`run_startup`] so readiness cannot flip before runtime
+/// services (or the task handler) are actually running.
+pub fn publish_ready<E, C, S>(ctx: &AppContext<E, C, S>)
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
     ctx.lifecycle.set(LifecycleState::Ready);
     ctx.availability.set(AvailabilityState::Ready);
-    Ok(())
 }
 
 /// Run application `on_shutdown` hooks followed by module `on_shutdown` hooks in
@@ -445,6 +457,8 @@ mod tests {
         .await
         .expect("closed shutdown channel holding false must not abort startup");
         assert!(ready_ran.load(Ordering::SeqCst));
+        assert_eq!(ctx.lifecycle.state(), LifecycleState::Booted);
+        publish_ready(&ctx);
         assert_eq!(ctx.lifecycle.state(), LifecycleState::Ready);
     }
 }
