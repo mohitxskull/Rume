@@ -18,6 +18,7 @@ rume-data.workspace = true
 rume-http.workspace = true
 rume-realtime = { workspace = true, optional = true }
 rume-manifest.workspace = true
+rume-ops = { workspace = true, optional = true }
 axum.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["catch-panic"] }
@@ -42,6 +43,10 @@ realtime = ["dep:rume-realtime"]
 http-cache = ["rume-http/data"]
 # OpenTelemetry SDK-backed observability builder and exporters.
 otel = ["rume-observability/otel"]
+# Protected `/_ops` runtime inspection surface.
+ops = ["dep:rume-ops", "rume-ops/ops"]
+# Development-only `/_rume/dev` dashboard surface.
+dev = ["dep:rume-ops", "rume-ops/dev"]
 
 [dev-dependencies]
 rume-http = { workspace = true, features = ["http-client"] }

@@ -1,0 +1,36 @@
+[package]
+name = "rume-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Operational and development instrumentation surfaces for Rume."
+
+[dependencies]
+rume-foundation.workspace = true
+rume-manifest.workspace = true
+rume-observability.workspace = true
+rume-http.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["ops", "dev"]
+# Protected `/_ops` runtime inspection surface.
+ops = []
+# Development-only `/_rume/dev` dashboard surface.
+dev = []
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

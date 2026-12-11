@@ -1,5 +1,6 @@
 use axum::Router;
-use rume::app::{AppContext, DevConfig, Rume, init_tracing};
+use rume::app::{AppContext, Rume, init_tracing};
+use rume::dev::DevConfig;
 use rume::jobs::postgres::PostgresJobQueue;
 use rume::jobs::{JobQueue, JobRegistry, JobWorker};
 use rume::module::Module;

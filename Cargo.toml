@@ -9,6 +9,7 @@ members = [
     "crates/http",
     "crates/enterprise",
     "crates/app",
+    "crates/ops",
     "crates/grpc",
     "crates/graphql",
     "crates/manifest",
@@ -66,6 +67,7 @@ rume-security = { path = "crates/security", version = "=0.1.0", default-features
 rume-http = { path = "crates/http", version = "=0.1.0" }
 rume-enterprise = { path = "crates/enterprise", version = "=0.1.0" }
 rume-app = { path = "crates/app", version = "=0.1.0" }
+rume-ops = { path = "crates/ops", version = "=0.1.0" }
 rume-grpc = { path = "crates/grpc", version = "=0.1.0" }
 rume-graphql = { path = "crates/graphql", version = "=0.1.0" }
 rume-manifest = { path = "crates/manifest", version = "=0.1.0" }

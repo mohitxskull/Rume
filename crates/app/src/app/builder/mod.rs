@@ -227,6 +227,7 @@ pub struct ProcessOverrides {
     mode: Option<ApplicationMode>,
     task_name: Option<String>,
     task_list: bool,
+    #[cfg(feature = "dev")]
     dev: Option<crate::app::dev::DevConfig>,
     environment: Option<rume_foundation::state::Environment>,
     inspect_target: Option<inspect::InspectTarget>,
@@ -241,7 +242,10 @@ impl ProcessOverrides {
         let mut overrides = Self::parse(
             |key| std::env::var(key).ok(),
             &args,
+            #[cfg(feature = "dev")]
             crate::app::dev::DevConfig::from_env(),
+            #[cfg(not(feature = "dev"))]
+            None,
         );
         // Why: resolve the environment once at the process boundary using the
         // fail-closed rule, so response rendering never reads process env.
@@ -252,7 +256,8 @@ impl ProcessOverrides {
     fn parse(
         env: impl Fn(&str) -> Option<String>,
         args: &[String],
-        dev: Option<crate::app::dev::DevConfig>,
+        #[cfg(feature = "dev")] dev: Option<crate::app::dev::DevConfig>,
+        #[cfg(not(feature = "dev"))] _dev: Option<()>,
     ) -> Self {
         let has_arg = |name: &str| args.iter().any(|arg| arg == name);
 
@@ -330,6 +335,7 @@ impl ProcessOverrides {
             mode,
             task_name,
             task_list,
+            #[cfg(feature = "dev")]
             dev,
             environment: None,
             inspect_target,
@@ -338,12 +344,16 @@ impl ProcessOverrides {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
+        #[cfg(feature = "dev")]
+        let dev_empty = self.dev.is_none();
+        #[cfg(not(feature = "dev"))]
+        let dev_empty = true;
         self.role.is_none()
             && self.role_error.is_none()
             && self.mode.is_none()
             && self.task_name.is_none()
             && !self.task_list
-            && self.dev.is_none()
+            && dev_empty
             && self.environment.is_none()
             && self.inspect_target.is_none()
     }
@@ -517,8 +527,11 @@ type StateMarker<E, C, S> = std::marker::PhantomData<fn() -> (E, C, S)>;
 
 /// Optional operational, development, realtime, and OpenAPI surfaces.
 struct SurfaceConfig {
+    #[cfg(feature = "ops")]
     ops: Option<crate::app::ops::OpsConfig>,
+    #[cfg(feature = "dev")]
     dev: Option<crate::app::dev::DevConfig>,
+    #[cfg(feature = "dev")]
     dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
     #[cfg(feature = "realtime")]
     realtime: Option<rume_realtime::realtime::RealtimeHub>,
@@ -614,10 +627,13 @@ where
                 _state: std::marker::PhantomData,
             },
             surface: SurfaceConfig {
+                #[cfg(feature = "ops")]
                 ops: None,
                 // Why: process env is read at the run boundary via
                 // `ProcessOverrides`, never in `new()`.
+                #[cfg(feature = "dev")]
                 dev: None,
+                #[cfg(feature = "dev")]
                 dev_probes: Vec::new(),
                 #[cfg(feature = "realtime")]
                 realtime: None,
@@ -921,6 +937,7 @@ where
                 "unknown runtime role '{value}' (expected all, server, worker, scheduler or relay)"
             )));
         }
+        #[cfg(feature = "dev")]
         if self.surface.dev.is_none() {
             self.surface.dev = process.dev.clone();
         }
@@ -1192,6 +1209,7 @@ where
     ///
     /// The surface is disabled by default. [`crate::app::ops::OpsConfig`] must
     /// configure authentication; otherwise the application fails to build.
+    #[cfg(feature = "ops")]
     pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
         self.surface.ops = Some(config);
         self
@@ -1201,6 +1219,7 @@ where
     ///
     /// Requires a bearer token and refuses to mount in production. It records
     /// a bounded ring of request traces for the `rume dev` dashboard.
+    #[cfg(feature = "dev")]
     pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
         self.surface.dev = Some(config);
         self
@@ -1209,6 +1228,7 @@ where
     /// Registers a read-only diagnostic probe for the dev dashboard.
     ///
     /// Probe names must be unique; a duplicate fails the build.
+    #[cfg(feature = "dev")]
     pub fn dev_probe(mut self, probe: impl rume_foundation::runtime::DevProbe) -> Self {
         self.surface.dev_probes.push(Arc::new(probe));
         self
@@ -1245,6 +1265,38 @@ where
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
         self.middleware_pipeline.http_cache = Some(layer);
         self
+    }
+
+    /// Apply an anonymous HTTP response cache (tenant identity is ignored).
+    ///
+    /// Use only when responses cannot vary by tenant; otherwise use
+    /// [`RumeBuilder::http_cache_tenant_scoped`].
+    #[cfg(feature = "http-cache")]
+    pub fn http_cache_anonymous(
+        self,
+        backend: std::sync::Arc<dyn rume_data::cache::CacheBackend>,
+        config: rume_http::http_cache::HttpCacheConfig,
+    ) -> Self {
+        self.http_cache(rume_http::http_cache::HttpCacheLayer::anonymous(
+            backend, config,
+        ))
+    }
+
+    /// Apply a tenant-scoped HTTP response cache.
+    ///
+    /// Requests without a resolved tenant bypass the cache, and `policy`
+    /// namespaces the keys of every tenant. The policy is mandatory so a
+    /// tenant-aware cache can never be built tenant-agnostically.
+    #[cfg(feature = "http-cache")]
+    pub fn http_cache_tenant_scoped(
+        self,
+        backend: std::sync::Arc<dyn rume_data::cache::CacheBackend>,
+        config: rume_http::http_cache::HttpCacheConfig,
+        policy: rume_http::http_cache::TenantKeyPolicy,
+    ) -> Self {
+        self.http_cache(rume_http::http_cache::HttpCacheLayer::tenant_scoped(
+            backend, config, policy,
+        ))
     }
 
     /// Register a named one-off application task for [`ApplicationMode::Task`].

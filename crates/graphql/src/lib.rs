@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod context;
 pub mod error;
 pub mod router;
 pub mod trace;
 
+pub use context::RequestContext;
 pub use error::app_error_to_graphql;
 pub use router::{GraphQlConfig, graphql_routes_from_builder};
 pub use trace::RumeTraceExtension;
@@ -269,28 +271,39 @@ mod tests {
         use rume_security::auth::AuthUser;
         use rume_security::tenant::Tenant;
 
+        use crate::RequestContext;
+
+        /// A middleware context type the GraphQL handler has never heard of.
+        #[derive(Clone)]
+        struct CustomMarker(&'static str);
+
         struct ContextQuery;
 
         #[Object]
         impl ContextQuery {
             async fn whoami(&self, ctx: &Context<'_>) -> String {
-                let req_id = ctx
-                    .data_opt::<RequestId>()
-                    .map(|r| r.as_str())
-                    .unwrap_or("none");
-                let trace_id = ctx
-                    .data_opt::<TraceContext>()
+                let Some(context) = ctx.data_opt::<RequestContext>() else {
+                    return "none".to_string();
+                };
+                let req_id = context
+                    .get::<RequestId>()
+                    .map(|r| r.as_str().to_string())
+                    .unwrap_or_else(|| "none".into());
+                let trace_id = context
+                    .get::<TraceContext>()
                     .map(|t| t.trace_id().to_string())
                     .unwrap_or_else(|| "none".into());
-                let user = ctx
-                    .data_opt::<AuthUser>()
-                    .map(|u| u.id.as_str())
-                    .unwrap_or("none");
-                let tenant = ctx
-                    .data_opt::<Tenant>()
-                    .map(|t| t.id.as_str())
-                    .unwrap_or("none");
-                format!("{req_id}|{trace_id}|{user}|{tenant}")
+                let user = context
+                    .get::<AuthUser>()
+                    .map(|u| u.id)
+                    .unwrap_or_else(|| "none".into());
+                let tenant = context
+                    .get::<Tenant>()
+                    .map(|t| t.id)
+                    .unwrap_or_else(|| "none".into());
+                // Reaching this type needs no allowlist edit in the handler.
+                let marker = context.get::<CustomMarker>().map(|m| m.0).unwrap_or("none");
+                format!("{req_id}|{trace_id}|{user}|{tenant}|{marker}")
             }
 
             async fn invalid(&self) -> async_graphql::Result<&str> {
@@ -348,7 +361,8 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["data"]["__schema"]["types"].is_array());
 
-        // Forward RequestId, TraceContext, AuthUser, Tenant from Axum Extensions into resolvers.
+        // Forward the whole middleware context: RequestId, TraceContext,
+        // AuthUser, Tenant and a type the handler does not know about.
         let tc = TraceContext::generate();
         let mut req = Request::builder()
             .method("POST")
@@ -360,13 +374,14 @@ mod tests {
         req.extensions_mut().insert(tc.clone());
         req.extensions_mut().insert(AuthUser::new("user-99"));
         req.extensions_mut().insert(Tenant::new("tenant-7", "acme"));
+        req.extensions_mut().insert(CustomMarker("custom"));
 
         let res = default_app.clone().oneshot(req).await.unwrap();
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             json["data"]["whoami"],
-            format!("req-42|{}|user-99|tenant-7", tc.trace_id())
+            format!("req-42|{}|user-99|tenant-7|custom", tc.trace_id())
         );
 
         // Validation error details are preserved in GraphQL error extensions.

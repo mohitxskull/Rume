@@ -415,6 +415,7 @@ where
         mut ctx: AppContext<E, C, S>,
         startup_modules: &[Arc<dyn crate::module::Module>],
     ) -> Result<BuiltRouterWithCtx<E, C, S>, BuildError> {
+        #[cfg(feature = "dev")]
         let effective_role = self.effective_role();
         let RumeBuilder {
             router,
@@ -439,9 +440,11 @@ where
                     #[cfg(feature = "http-cache")]
                     http_cache,
                 },
+            #[cfg(any(feature = "ops", feature = "dev"))]
             manifest_extras,
             package_state:
                 PackageState {
+                    #[cfg(any(feature = "ops", feature = "dev"))]
                     packages,
                     #[cfg(feature = "static-embed")]
                     package_assets,
@@ -451,14 +454,21 @@ where
                 SurfaceConfig {
                     #[cfg(feature = "realtime")]
                     realtime,
+                    #[cfg(feature = "ops")]
                     ops,
+                    #[cfg(feature = "dev")]
                     dev,
+                    #[cfg(feature = "dev")]
                     dev_probes,
                     ..
                 },
-            runtime: RuntimeConfig {
-                tasks, environment, ..
-            },
+            runtime:
+                RuntimeConfig {
+                    #[cfg(any(feature = "ops", feature = "dev"))]
+                    tasks,
+                    environment,
+                    ..
+                },
             ..
         } = self;
 
@@ -472,6 +482,7 @@ where
             .read()
             .map_err(|_| BuildError::RouteRegistryPoisoned)?
             .clone();
+        #[cfg_attr(not(any(feature = "ops", feature = "dev")), allow(unused_variables))]
         let (module_axum, module_routes, owners) =
             collect_and_validate_routes(startup_modules, &app_routes)?;
 
@@ -562,67 +573,80 @@ where
         // 2b. Mount protected ops and dev instrumentation outside user middleware but
         // inside the framework transport layers. Both have their own authentication and
         // must not be gated by tenant/auth middleware.
-        if ops.is_some() || dev.is_some() {
-            let modules = super::inspect::module_entries(startup_modules, &owners);
-            let tasks = super::inspect::task_entries(&tasks.list());
-            let manifest = super::inspect::assemble(
-                &ctx.paths,
-                &modules,
-                &packages,
-                &tasks,
-                ctx.route_registry.routes(),
-                &owners,
-                &manifest_extras,
-                &|key| std::env::var(key).ok(),
-            )
-            .map_err(|err| BuildError::Ops(err.to_string()))?;
+        #[cfg(any(feature = "ops", feature = "dev"))]
+        {
+            #[cfg(all(feature = "ops", feature = "dev"))]
+            let mount_surfaces = ops.is_some() || dev.is_some();
+            #[cfg(all(feature = "ops", not(feature = "dev")))]
+            let mount_surfaces = ops.is_some();
+            #[cfg(all(feature = "dev", not(feature = "ops")))]
+            let mount_surfaces = dev.is_some();
 
-            if let Some(ops) = ops {
-                let base = ops.path().to_string();
-                ensure_reserved_path_free(&ctx, &base, "ops")?;
+            if mount_surfaces {
+                let modules = super::inspect::module_entries(startup_modules, &owners);
+                let tasks = super::inspect::task_entries(&tasks.list());
+                let manifest = super::inspect::assemble(
+                    &ctx.paths,
+                    &modules,
+                    &packages,
+                    &tasks,
+                    ctx.route_registry.routes(),
+                    &owners,
+                    &manifest_extras,
+                    &|key| std::env::var(key).ok(),
+                )
+                .map_err(|err| BuildError::Ops(err.to_string()))?;
 
-                let state = crate::app::ops::OpsState::new(
-                    manifest.clone(),
-                    ctx.availability.clone(),
-                    ctx.lifecycle.clone(),
-                    ctx.health_checks.clone(),
-                    resolved_environment.clone(),
-                );
-                let ops_router = crate::app::ops::router(ops, state)
-                    .map_err(|err| BuildError::Ops(err.to_string()))?;
-                router = router.merge(ops_router);
-            }
+                #[cfg(feature = "ops")]
+                if let Some(ops) = ops {
+                    let base = ops.path().to_string();
+                    ensure_reserved_path_free(&ctx, &base, "ops")?;
 
-            if let Some(dev) = dev {
-                let base = dev.path().to_string();
-                ensure_reserved_path_free(&ctx, &base, "dev")?;
-
-                let mut probes = std::collections::BTreeMap::new();
-                for probe in dev_probes {
-                    let name = probe.name();
-                    if probes.insert(name, probe).is_some() {
-                        return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
-                    }
+                    let state = crate::app::ops::OpsState::new(
+                        manifest.clone(),
+                        ctx.availability.clone(),
+                        ctx.lifecycle.clone(),
+                        ctx.health_checks.clone(),
+                        resolved_environment.clone(),
+                    );
+                    let ops_router = crate::app::ops::router(ops, state)
+                        .map_err(|err| BuildError::Ops(err.to_string()))?;
+                    router = router.merge(ops_router);
                 }
 
-                let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
-                    .with_capacity(dev.capacity())
-                    .with_probes(probes);
-                let state = crate::app::dev::DevState::new(
-                    manifest,
-                    ctx.availability.clone(),
-                    ctx.lifecycle.clone(),
-                    ctx.health_checks.clone(),
-                    surface,
-                    resolved_environment.clone(),
-                );
-                let dev_router = crate::app::dev::router(dev, state.clone(), &resolved_environment)
-                    .map_err(|err| BuildError::Dev(err.to_string()))?;
-                router = router.merge(dev_router);
-                router = router.layer(axum::middleware::from_fn_with_state(
-                    state,
-                    crate::app::dev::record_request,
-                ));
+                #[cfg(feature = "dev")]
+                if let Some(dev) = dev {
+                    let base = dev.path().to_string();
+                    ensure_reserved_path_free(&ctx, &base, "dev")?;
+
+                    let mut probes = std::collections::BTreeMap::new();
+                    for probe in dev_probes {
+                        let name = probe.name();
+                        if probes.insert(name, probe).is_some() {
+                            return Err(BuildError::Dev(format!("duplicate dev probe '{name}'")));
+                        }
+                    }
+
+                    let surface = crate::app::dev::DevSurfaceConfig::new(effective_role, base)
+                        .with_capacity(dev.capacity())
+                        .with_probes(probes);
+                    let state = crate::app::dev::DevState::new(
+                        manifest,
+                        ctx.availability.clone(),
+                        ctx.lifecycle.clone(),
+                        ctx.health_checks.clone(),
+                        surface,
+                        resolved_environment.clone(),
+                    );
+                    let dev_router =
+                        crate::app::dev::router(dev, state.clone(), &resolved_environment)
+                            .map_err(|err| BuildError::Dev(err.to_string()))?;
+                    router = router.merge(dev_router);
+                    router = router.layer(axum::middleware::from_fn_with_state(
+                        state,
+                        crate::app::dev::record_request,
+                    ));
+                }
             }
         }
 
@@ -729,6 +753,7 @@ where
 }
 
 /// Rejects mounting a reserved surface under a path already owned by a route.
+#[cfg_attr(not(any(feature = "ops", feature = "dev")), allow(dead_code))]
 fn ensure_reserved_path_free<E, C, S>(
     ctx: &AppContext<E, C, S>,
     base: &str,

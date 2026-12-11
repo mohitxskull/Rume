@@ -14,14 +14,12 @@
 //! # Example
 //!
 //! ```no_run
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use rume_app::app::{OpsAuth, OpsConfig, Rume};
+//! # fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! use rume_ops::ops::{OpsAuth, OpsConfig};
 //!
-//! Rume::new()
-//!     .ops(
-//!         OpsConfig::at("/_ops")
-//!             .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?)),
-//!     );
+//! let config = OpsConfig::at("/_ops")
+//!     .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?));
+//! # let _ = config;
 //! # Ok(())
 //! # }
 //! ```

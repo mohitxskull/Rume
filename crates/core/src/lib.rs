@@ -78,8 +78,10 @@ pub mod realtime {
     pub use rume_realtime::broadcast::presence::{
         RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
     };
+    pub use rume_realtime::live::RealtimeLiveSource;
     pub use rume_realtime::realtime::*;
 }
+pub use rume_app::app::{dev, ops};
 #[cfg(feature = "scim")]
 pub use rume_enterprise::enterprise::scim::http as scim;
 pub use rume_http::resilience;

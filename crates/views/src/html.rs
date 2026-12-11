@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use rume_foundation::util::html::escape_html;
-pub use rume_foundation::util::html::is_safe_href;
+pub use rume_foundation::util::html::{HrefClass, classify_href, is_safe_href};
 
 /// A fragment of trusted, already-valid HTML markup.
 ///

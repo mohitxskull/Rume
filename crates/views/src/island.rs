@@ -69,14 +69,17 @@ impl IslandAssets {
 }
 
 fn validate_asset_url(url: &str) -> Result<(), IslandError> {
-    let path_like = url.starts_with('/') || url.starts_with("./") || url.starts_with("../");
     // Why: `//host/x.js` (and `/\host`, which browsers normalize the same way)
     // is protocol-relative and would load the module from an arbitrary origin.
-    let protocol_relative = url.starts_with("//") || url.starts_with("/\\");
-    let allowed = (path_like && !protocol_relative)
-        || url.starts_with("http://")
-        || url.starts_with("https://");
-    if url.is_empty() || !allowed {
+    // The shared classifier rejects those, backslashes and control characters.
+    let allowed = match html::classify_href(url) {
+        Some(html::HrefClass::Relative) => true,
+        Some(html::HrefClass::Absolute { scheme }) => {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }
+        None => false,
+    };
+    if !allowed {
         return Err(IslandError::InvalidAssetUrl(url.to_string()));
     }
     Ok(())

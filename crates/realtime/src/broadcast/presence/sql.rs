@@ -8,10 +8,10 @@
 
 use std::time::Duration;
 
-use rume_data::persistence::SqlDialect;
 use rume_data::persistence::backend::{DatabaseBackend, DbValue};
 use rume_data::persistence::error::PersistenceError;
 use rume_data::persistence::migration::Migration;
+use rume_data::persistence::{DialectAssets, SqlDialect};
 use rume_messaging::events::BoxFuture;
 
 use crate::broadcast::registry::Member;
@@ -28,6 +28,36 @@ const PRESENCE_TABLE: &str = "rume_presence_members";
 const PRESENCE_SCHEMA: &str = include_str!("../../../sql/presence/schema.sql");
 const PRESENCE_MYSQL_SCHEMA: &str = include_str!("../../../sql/presence/mysql/schema.sql");
 const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
+
+const PRESENCE_UPSERT_CONFLICT: &str = "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
+     VALUES ({values}) \
+     ON CONFLICT (tenant_id, channel, member_id) \
+     DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at";
+const PRESENCE_UPSERT_MYSQL: &str = "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
+     VALUES ({values}) AS new \
+     ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at";
+
+/// Presence-table SQL, one set per dialect.
+#[derive(Clone, Copy)]
+struct PresenceSql {
+    schema: &'static str,
+    upsert: &'static str,
+}
+
+static PRESENCE_SQL: DialectAssets<PresenceSql> = DialectAssets::new(
+    PresenceSql {
+        schema: PRESENCE_SCHEMA,
+        upsert: PRESENCE_UPSERT_CONFLICT,
+    },
+    PresenceSql {
+        schema: PRESENCE_MYSQL_SCHEMA,
+        upsert: PRESENCE_UPSERT_MYSQL,
+    },
+    PresenceSql {
+        schema: PRESENCE_SCHEMA,
+        upsert: PRESENCE_UPSERT_CONFLICT,
+    },
+);
 
 /// Returns the presence-table [`Migration`] for `dialect`.
 ///
@@ -49,10 +79,7 @@ const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
 pub fn presence_migration(dialect: SqlDialect) -> Migration {
     // Why: an explicit match makes a new dialect a compile error at this
     // decision point instead of silently reusing one of the three arms.
-    let up_sql = match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => PRESENCE_SCHEMA,
-        SqlDialect::MySql => PRESENCE_MYSQL_SCHEMA,
-    };
+    let up_sql: &'static str = PRESENCE_SQL.for_dialect(dialect).schema;
     Migration::from_sql(
         RUME_PRESENCE_MIGRATION_ID,
         "Initialize Rume presence members table",
@@ -76,19 +103,11 @@ fn placeholders(dialect: SqlDialect, count: usize) -> String {
 
 fn join_sql(dialect: SqlDialect) -> String {
     let values = placeholders(dialect, 5);
-    match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => format!(
-            "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
-             VALUES ({values}) \
-             ON CONFLICT (tenant_id, channel, member_id) \
-             DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at"
-        ),
-        SqlDialect::MySql => format!(
-            "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
-             VALUES ({values}) AS new \
-             ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at"
-        ),
-    }
+    PRESENCE_SQL
+        .for_dialect(dialect)
+        .upsert
+        .replace("{values}", &values)
+        .replace("{PRESENCE_TABLE}", PRESENCE_TABLE)
 }
 
 fn prune_sql(dialect: SqlDialect) -> String {

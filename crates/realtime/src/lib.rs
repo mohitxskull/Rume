@@ -12,4 +12,5 @@
 #![deny(missing_docs)]
 
 pub mod broadcast;
+pub mod live;
 pub mod realtime;

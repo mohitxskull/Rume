@@ -42,9 +42,10 @@ impl Extension for RumeTraceExtensionImpl {
                 "graphql.execute",
                 operation = operation_name.unwrap_or("<anonymous>")
             );
-            if let Some(tc) =
-                TraceContext::current().or_else(|| ctx.data_opt::<TraceContext>().cloned())
-            {
+            if let Some(tc) = TraceContext::current().or_else(|| {
+                ctx.data_opt::<crate::RequestContext>()
+                    .and_then(crate::RequestContext::get::<TraceContext>)
+            }) {
                 tc.scope_future(span, next.run(ctx, operation_name)).await
             } else {
                 next.run(ctx, operation_name).instrument(span).await
