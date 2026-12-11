@@ -91,22 +91,18 @@ enum OpsAuthSource {
 ///
 /// `SecretString` zeroizes the backing allocation on drop and never exposes the
 /// value through `Debug` or `Display`.
-#[derive(Clone)]
-struct OpsToken(SecretString);
+#[derive(Clone, Debug)]
+struct OpsToken(rume_foundation::util::Redacted<SecretString>);
 
 impl OpsToken {
     fn new(token: impl Into<String>) -> Self {
-        Self(SecretString::from(token.into()))
+        Self(rume_foundation::util::Redacted::new(SecretString::from(
+            token.into(),
+        )))
     }
 
     fn as_bytes(&self) -> &[u8] {
-        self.0.expose_secret().as_bytes()
-    }
-}
-
-impl std::fmt::Debug for OpsToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
+        self.0.expose_secret().expose_secret().as_bytes()
     }
 }
 
@@ -509,7 +505,7 @@ mod tests {
         assert!(!rendered.contains("super-secret-ops-token"));
 
         let token = OpsToken::new("another-secret");
-        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert_eq!(format!("{token:?}"), "OpsToken(Redacted([REDACTED]))");
         assert_eq!(token.as_bytes(), b"another-secret");
     }
 
