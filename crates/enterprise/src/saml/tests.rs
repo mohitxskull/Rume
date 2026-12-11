@@ -1168,219 +1168,45 @@ mod saml_parser_and_iso8601_proptests {
 #[cfg(test)]
 mod xmldsig_and_async_replay_tests {
     use super::super::*;
-    use std::path::PathBuf;
-    use std::process::Command;
     use std::sync::Arc;
 
-    struct TempKeyDir {
-        path: PathBuf,
-    }
-
-    impl TempKeyDir {
-        fn new(label: &str) -> Self {
-            let nonce = rume_foundation::time::now()
-                .timestamp_nanos_opt()
-                .unwrap_or_default();
-            let path = std::env::temp_dir().join(format!(
-                "rume-saml-test-{label}-{}-{nonce}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).expect("create temp key dir");
-            Self { path }
-        }
-    }
-
-    impl Drop for TempKeyDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
     fn generate_self_signed_rsa_pem() -> (String, String) {
-        let dir = TempKeyDir::new("rsa");
-        let key_path = dir.path.join("key.pem");
-        let cert_path = dir.path.join("cert.pem");
-        let status = Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                "/CN=idp.example.test",
-                "-days",
-                "30",
-                "-keyout",
-            ])
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .expect("openssl must run");
-        assert!(
-            status.status.success(),
-            "openssl rsa cert gen failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
         (
-            std::fs::read_to_string(&key_path).expect("read key"),
-            std::fs::read_to_string(&cert_path).expect("read cert"),
+            include_str!("../../testdata/saml/rsa.key.pem").to_string(),
+            include_str!("../../testdata/saml/rsa.cert.pem").to_string(),
         )
     }
 
     fn generate_self_signed_ec_p256_pem() -> (String, String) {
-        let dir = TempKeyDir::new("ec256");
-        let key_path = dir.path.join("key.pem");
-        let cert_path = dir.path.join("cert.pem");
-        let status = Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-subj",
-                "/CN=idp-ec.example.test",
-                "-days",
-                "30",
-                "-keyout",
-            ])
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .expect("openssl must run");
-        assert!(
-            status.status.success(),
-            "openssl ec cert gen failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
         (
-            std::fs::read_to_string(&key_path).expect("read key"),
-            std::fs::read_to_string(&cert_path).expect("read cert"),
+            include_str!("../../testdata/saml/ec.key.pem").to_string(),
+            include_str!("../../testdata/saml/ec.cert.pem").to_string(),
         )
     }
 
-    fn run_openssl(args: &[&std::ffi::OsStr]) {
-        let output = Command::new("openssl")
-            .args(args)
-            .output()
-            .expect("openssl must run");
-        assert!(
-            output.status.success(),
-            "openssl {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
+    /// A second, unrelated self-signed identity for "untrusted issuer" tests.
+    fn generate_untrusted_rsa_pem() -> (String, String) {
+        (
+            include_str!("../../testdata/saml/attacker.key.pem").to_string(),
+            include_str!("../../testdata/saml/attacker.cert.pem").to_string(),
+        )
     }
 
     /// Returns `(ca_cert_pem, leaf_key_pem, leaf_cert_pem)` for a CA-signed IdP leaf.
+    ///
+    /// The fixtures are checked in under `crates/enterprise/testdata/saml` so the
+    /// tests never shell out to `openssl`; the expired leaf carries 2020 validity.
     fn generate_ca_signed_leaf_rsa_pem(expired: bool) -> (String, String, String) {
-        use std::ffi::OsStr;
-
-        let dir = TempKeyDir::new(if expired { "ca-expired" } else { "ca-valid" });
-        let ca_key = dir.path.join("ca.key");
-        let ca_cert = dir.path.join("ca.pem");
-        let leaf_key = dir.path.join("leaf.key");
-        let leaf_csr = dir.path.join("leaf.csr");
-        let leaf_cert = dir.path.join("leaf.pem");
-
-        run_openssl(&[
-            OsStr::new("req"),
-            OsStr::new("-x509"),
-            OsStr::new("-newkey"),
-            OsStr::new("rsa:2048"),
-            OsStr::new("-nodes"),
-            OsStr::new("-subj"),
-            OsStr::new("/CN=Test-Rume-CA"),
-            OsStr::new("-days"),
-            OsStr::new("30"),
-            OsStr::new("-keyout"),
-            ca_key.as_os_str(),
-            OsStr::new("-out"),
-            ca_cert.as_os_str(),
-        ]);
-        run_openssl(&[
-            OsStr::new("req"),
-            OsStr::new("-newkey"),
-            OsStr::new("rsa:2048"),
-            OsStr::new("-nodes"),
-            OsStr::new("-subj"),
-            OsStr::new("/CN=idp.example.test"),
-            OsStr::new("-keyout"),
-            leaf_key.as_os_str(),
-            OsStr::new("-out"),
-            leaf_csr.as_os_str(),
-        ]);
-
-        if expired {
-            // Why `openssl ca`: it accepts explicit start/end dates on every
-            // supported OpenSSL, unlike the newer `x509 -not_after`.
-            let index = dir.path.join("index.txt");
-            let serial = dir.path.join("serial");
-            let newcerts = dir.path.join("newcerts");
-            std::fs::create_dir_all(&newcerts).unwrap();
-            std::fs::write(&index, "").unwrap();
-            std::fs::write(&serial, "1000\n").unwrap();
-            let cnf = dir.path.join("ca.cnf");
-            // Why: OpenSSL's config parser treats `\` as an escape, so Windows
-            // paths must be written with forward slashes.
-            let conf_path = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
-            std::fs::write(
-                &cnf,
-                format!(
-                    "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = {}\nnew_certs_dir = {}\ncertificate = {}\nprivate_key = {}\nserial = {}\ndefault_md = sha256\npolicy = policy_any\n[ policy_any ]\ncommonName = supplied\n",
-                    conf_path(&dir.path),
-                    conf_path(&index),
-                    conf_path(&newcerts),
-                    conf_path(&ca_cert),
-                    conf_path(&ca_key),
-                    conf_path(&serial)
-                ),
-            )
-            .unwrap();
-            run_openssl(&[
-                OsStr::new("ca"),
-                OsStr::new("-batch"),
-                OsStr::new("-config"),
-                cnf.as_os_str(),
-                OsStr::new("-in"),
-                leaf_csr.as_os_str(),
-                OsStr::new("-out"),
-                leaf_cert.as_os_str(),
-                OsStr::new("-startdate"),
-                OsStr::new("20200101000000Z"),
-                OsStr::new("-enddate"),
-                OsStr::new("20200102000000Z"),
-            ]);
-        } else {
-            run_openssl(&[
-                OsStr::new("x509"),
-                OsStr::new("-req"),
-                OsStr::new("-in"),
-                leaf_csr.as_os_str(),
-                OsStr::new("-CA"),
-                ca_cert.as_os_str(),
-                OsStr::new("-CAkey"),
-                ca_key.as_os_str(),
-                OsStr::new("-CAcreateserial"),
-                OsStr::new("-days"),
-                OsStr::new("30"),
-                OsStr::new("-out"),
-                leaf_cert.as_os_str(),
-            ]);
-        }
-
         (
-            std::fs::read_to_string(&ca_cert).unwrap(),
-            std::fs::read_to_string(&leaf_key).unwrap(),
-            std::fs::read_to_string(&leaf_cert).unwrap(),
+            include_str!("../../testdata/saml/ca.cert.pem").to_string(),
+            include_str!("../../testdata/saml/leaf.key.pem").to_string(),
+            if expired {
+                include_str!("../../testdata/saml/leaf-expired.cert.pem").to_string()
+            } else {
+                include_str!("../../testdata/saml/leaf.cert.pem").to_string()
+            },
         )
     }
-
     fn pem_cert_body(cert_pem: &str) -> String {
         cert_pem
             .lines()
@@ -1646,7 +1472,7 @@ mod xmldsig_and_async_replay_tests {
     #[test]
     fn xmldsig_verifier_rejects_untrusted_embedded_certificate() {
         let (_trusted_key_pem, trusted_cert_pem) = generate_self_signed_rsa_pem();
-        let (attacker_key_pem, attacker_cert_pem) = generate_self_signed_rsa_pem();
+        let (attacker_key_pem, attacker_cert_pem) = generate_untrusted_rsa_pem();
         let attacker_signed_xml = build_signed_saml_response(
             "_a_evil_cert",
             "attacker@example.com",
