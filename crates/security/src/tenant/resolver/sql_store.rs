@@ -1,13 +1,45 @@
 //! SQL-backed [`TenantStore`] implementation.
 
-use rume_foundation::sql::SqlDialect;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::tenant::error::TenantError;
 use crate::tenant::model::Tenant;
+use rume_data::persistence::DialectAssets;
 
 use super::{BoxFuture, TenantStore};
+
+/// Every tenant statement selected by dialect.
+#[derive(Clone, Copy)]
+struct TenantSql {
+    find_by_id: &'static str,
+    find_by_slug: &'static str,
+    upsert: &'static str,
+    deactivate: &'static str,
+}
+
+static TENANT_SQL: DialectAssets<TenantSql> = DialectAssets::new(
+    TenantSql {
+        find_by_id: crate::sql::PG_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
+        upsert: crate::sql::PG_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::PG_AUTH_TENANT_DEACTIVATE,
+    },
+    TenantSql {
+        find_by_id: crate::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
+        // Why: MySQL takes the locking update/insert path before this lookup;
+        // the value keeps the set complete for every dialect.
+        upsert: crate::sql::SQLITE_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
+    },
+    TenantSql {
+        find_by_id: crate::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
+        upsert: crate::sql::SQLITE_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
+    },
+);
 
 /// SQL-backed [`TenantStore`] using `rume-data` queries.
 #[derive(Debug, Clone)]
@@ -44,11 +76,7 @@ impl<B: rume_data::persistence::DatabaseBackend> SqlTenantStore<B> {
 impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<B> {
     fn find_by_id<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_FIND_BY_ID,
-                SqlDialect::MySql => crate::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
-                SqlDialect::Sqlite => crate::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
-            };
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).find_by_id;
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(id)])
@@ -63,11 +91,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
         slug: &'a str,
     ) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
-                SqlDialect::MySql => crate::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
-                SqlDialect::Sqlite => crate::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
-            };
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).find_by_slug;
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(slug)])
@@ -161,15 +185,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
                 return Ok(());
             }
 
-            let sql = match self.backend.dialect() {
-                rume_data::persistence::SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_UPSERT,
-                // Why: MySQL returned above; SQLite (and any future non-PG arm) uses the
-                // portable upsert.
-                rume_data::persistence::SqlDialect::MySql
-                | rume_data::persistence::SqlDialect::Sqlite => {
-                    crate::sql::SQLITE_AUTH_TENANT_UPSERT
-                }
-            };
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).upsert;
             let params = [
                 rume_data::persistence::DbValue::from(tenant.id.as_str()),
                 rume_data::persistence::DbValue::from(tenant.slug.as_str()),
@@ -186,11 +202,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 
     fn deactivate<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, TenantError>> {
         Box::pin(async move {
-            let sql = match self.backend.dialect() {
-                SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_DEACTIVATE,
-                SqlDialect::MySql => crate::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
-                SqlDialect::Sqlite => crate::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
-            };
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).deactivate;
             let affected = self
                 .backend
                 .execute_params(sql, &[rume_data::persistence::DbValue::from(id)])
