@@ -11,6 +11,8 @@ mod layer;
 mod policy;
 mod response;
 #[cfg(test)]
+mod tenant_state_machine;
+#[cfg(test)]
 mod tests;
 
 pub use conditional::{ConditionalRequestLayer, ConditionalRequestService};

@@ -111,6 +111,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 # pull in `clock`; `rume-foundation` enables `clock` explicitly for its injectable `SystemClock`.
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 proptest = "1.12.0"
+proptest-state-machine = "0.9.0"
 deadpool-redis = "0.23.1"
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "script"] }
 # SAML 2.0 namespace URNs (used by `crates/enterprise/src/saml/` under the `saml` feature).

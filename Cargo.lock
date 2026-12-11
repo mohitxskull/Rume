@@ -6014,6 +6014,7 @@ dependencies = [
  "insta",
  "parking_lot",
  "proptest",
+ "proptest-state-machine",
  "rand 0.10.4",
  "redis",
  "reqwest",

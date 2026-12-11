@@ -48,6 +48,7 @@ futures-util.workspace = true
 [dev-dependencies]
 insta = { version = "1.49.0", features = ["json"] }
 proptest.workspace = true
+proptest-state-machine.workspace = true
 rume-messaging = { workspace = true, features = ["webhooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
