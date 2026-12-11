@@ -193,6 +193,10 @@ pub fn sniff_mime_type(bytes: &[u8]) -> Option<&'static str> {
         || starts_with_tag(&lower, "<object")
         || starts_with_tag(&lower, "<embed")
         || starts_with_tag(&lower, "<style")
+        // Why: `<img>` and `<a>` are script-capable HTML even without a
+        // surrounding document (`onerror`, `javascript:` hrefs) (`S-SNIFF`).
+        || starts_with_tag(&lower, "<img")
+        || starts_with_tag(&lower, "<a")
     {
         return Some("text/html");
     }
@@ -207,4 +211,23 @@ pub fn sniff_mime_type(bytes: &[u8]) -> Option<&'static str> {
     }
 
     infer_html_fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_capable_fragments_without_a_document_are_html() {
+        assert_eq!(
+            sniff_mime_type(b"<img src=x onerror=alert(1)>"),
+            Some("text/html")
+        );
+        assert_eq!(
+            sniff_mime_type(b"<a href=\"javascript:alert(1)\">x</a>"),
+            Some("text/html")
+        );
+        // A plain tag that merely starts with the same letters is not HTML.
+        assert_eq!(sniff_mime_type(b"<abbr>not html"), None);
+    }
 }
