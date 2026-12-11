@@ -1,14 +1,46 @@
 //! SQL-backed [`SessionStore`] implementation.
 
-use rume_foundation::sql::SqlDialect;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::sql;
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue, DialectAssets};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
+/// Every SQL statement of the session store, one set per dialect.
+#[derive(Clone, Copy)]
+struct SessionSql {
+    prune_expired: &'static str,
+    load: &'static str,
+    upsert: &'static str,
+    delete: &'static str,
+    delete_user: &'static str,
+}
+
+static SESSION_SQL: DialectAssets<SessionSql> = DialectAssets::new(
+    SessionSql {
+        prune_expired: sql::PG_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::PG_AUTH_SESSION_LOAD,
+        upsert: sql::PG_AUTH_SESSION_UPSERT,
+        delete: sql::PG_AUTH_SESSION_DELETE,
+        delete_user: sql::PG_AUTH_SESSION_DELETE_USER,
+    },
+    SessionSql {
+        prune_expired: sql::MYSQL_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::MYSQL_AUTH_SESSION_LOAD,
+        upsert: sql::MYSQL_AUTH_SESSION_UPSERT,
+        delete: sql::MYSQL_AUTH_SESSION_DELETE,
+        delete_user: sql::MYSQL_AUTH_SESSION_DELETE_USER,
+    },
+    SessionSql {
+        prune_expired: sql::SQLITE_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::SQLITE_AUTH_SESSION_LOAD,
+        upsert: sql::SQLITE_AUTH_SESSION_UPSERT,
+        delete: sql::SQLITE_AUTH_SESSION_DELETE,
+        delete_user: sql::SQLITE_AUTH_SESSION_DELETE_USER,
+    },
+);
 
 fn current_epoch_secs() -> u64 {
     rume_foundation::time::now().timestamp().max(0) as u64
@@ -76,11 +108,9 @@ impl<B: DatabaseBackend> SqlSessionStore<B> {
 
     /// Deletes all expired sessions as of `now_epoch_sec`, returning the number removed.
     pub async fn prune_expired(&self, now_epoch_sec: u64) -> Result<u64, AuthError> {
-        let stmt = match self.backend.dialect() {
-            SqlDialect::Postgres => sql::PG_AUTH_SESSION_PRUNE_EXPIRED,
-            SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_PRUNE_EXPIRED,
-            SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_PRUNE_EXPIRED,
-        };
+        let stmt = SESSION_SQL
+            .for_dialect(self.backend.dialect())
+            .prune_expired;
         self.backend
             .execute_params(stmt, &[DbValue::from(now_epoch_sec)])
             .await
@@ -93,11 +123,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
         let raw_id = id.to_owned();
         let id = hash_session_id(id);
         Box::pin(async move {
-            let stmt = match self.backend.dialect() {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_LOAD,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_LOAD,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_LOAD,
-            };
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).load;
             let Some(row) = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::from(id)])
@@ -119,11 +145,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
         Box::pin(async move {
             let params = upsert_params(&session, current_epoch_secs())?;
-            let stmt = match self.backend.dialect() {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_UPSERT,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_UPSERT,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_UPSERT,
-            };
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).upsert;
             self.backend
                 .execute_params(stmt, &params)
                 .await
@@ -135,11 +157,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn destroy(&self, id: &str) -> BoxFuture<'_, Result<(), AuthError>> {
         let id = hash_session_id(id);
         Box::pin(async move {
-            let stmt = match self.backend.dialect() {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_DELETE,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_DELETE,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_DELETE,
-            };
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).delete;
             self.backend
                 .execute_params(stmt, &[DbValue::from(id)])
                 .await
@@ -151,11 +169,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
         let user_id = user_id.to_owned();
         Box::pin(async move {
-            let stmt = match self.backend.dialect() {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_DELETE_USER,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_DELETE_USER,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_DELETE_USER,
-            };
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).delete_user;
             self.backend
                 .execute_params(stmt, &[DbValue::from(user_id)])
                 .await
@@ -173,11 +187,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let load_stmt = match dialect {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_LOAD,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_LOAD,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_LOAD,
-            };
+            let load_stmt = SESSION_SQL.for_dialect(dialect).load;
             let Some(row) = tx
                 .fetch_optional(load_stmt, &[DbValue::from(old_id.as_str())])
                 .await
@@ -193,11 +203,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 return Err(AuthError::InvalidCredentials("session expired".into()));
             }
 
-            let delete_stmt = match dialect {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_DELETE,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_DELETE,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_DELETE,
-            };
+            let delete_stmt = SESSION_SQL.for_dialect(dialect).delete;
             let affected = tx
                 .execute_params(delete_stmt, &[DbValue::from(old_id.as_str())])
                 .await
@@ -214,11 +220,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 ..old_session
             };
             let params = upsert_params(&new_session, current_epoch_secs())?;
-            let upsert_stmt = match dialect {
-                SqlDialect::Postgres => sql::PG_AUTH_SESSION_UPSERT,
-                SqlDialect::MySql => sql::MYSQL_AUTH_SESSION_UPSERT,
-                SqlDialect::Sqlite => sql::SQLITE_AUTH_SESSION_UPSERT,
-            };
+            let upsert_stmt = SESSION_SQL.for_dialect(dialect).upsert;
             tx.execute_params(upsert_stmt, &params)
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
