@@ -39,11 +39,11 @@ pub fn run_features() -> Result<(), Box<dyn std::error::Error>> {
         "cargo",
         &["check", "-p", "rume", "--all-features", "--all-targets"],
     )?;
-    // `live` is not in the facade's feature table; it is the views crate's
-    // optional realtime bridge.
+    // `rume-views` must stay transport-free: the live adapter moved to
+    // `rume-realtime`, so there is no `live` feature left to check.
     run(
         "cargo",
-        &["check", "-p", "rume-views", "--features", "live"],
+        &["check", "-p", "rume-views", "--no-default-features"],
     )?;
     Ok(())
 }
