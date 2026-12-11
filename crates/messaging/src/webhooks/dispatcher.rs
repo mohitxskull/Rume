@@ -276,6 +276,7 @@ pub struct WebhookDispatcher {
     store: Arc<dyn WebhookDeliveryStore>,
     transport: Arc<dyn WebhookTransport>,
     retry_policy: RetryPolicy,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl WebhookDispatcher {
@@ -286,7 +287,17 @@ impl WebhookDispatcher {
             store,
             transport,
             retry_policy: RetryPolicy::default(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for lease timestamps and retry scheduling.
+    ///
+    /// Injecting the clock keeps deliveries deterministic in tests; production
+    /// keeps the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Configures the [`RetryPolicy`] used for failed or non-2xx deliveries.
@@ -345,14 +356,16 @@ impl WebhookDispatcher {
             .map_err(|e| WebhookError::Serialization(e.to_string()))?;
         let endpoints = self.matching_endpoints(tenant_id, event_type);
         let event_type = event_type.to_string();
+        let clock = Arc::clone(&self.clock);
 
         let delivery_results: Vec<Result<WebhookDeliveryRecord, WebhookError>> =
             stream::iter(endpoints)
                 .map(|endpoint| {
                     let event_type = event_type.clone();
                     let payload_str = payload_str.clone();
+                    let clock = Arc::clone(&clock);
                     async move {
-                        let now = rume_foundation::time::now();
+                        let now = clock.now();
                         let lease_until = now
                             + chrono::Duration::from_std(DEFAULT_WEBHOOK_CLAIM_LEASE)
                                 .unwrap_or_default();
@@ -390,11 +403,7 @@ impl WebhookDispatcher {
     pub async fn process_due_deliveries(&self, limit: usize) -> Result<usize, WebhookError> {
         let due = self
             .store
-            .claim_due(
-                rume_foundation::time::now(),
-                limit,
-                DEFAULT_WEBHOOK_CLAIM_LEASE,
-            )
+            .claim_due(self.clock.now(), limit, DEFAULT_WEBHOOK_CLAIM_LEASE)
             .await?;
         let mut attempted = 0;
 
@@ -404,7 +413,7 @@ impl WebhookDispatcher {
                 record.status = WebhookDeliveryStatus::Failed;
                 record.next_attempt_at = None;
                 record.last_response = Some("endpoint not registered".to_string());
-                record.updated_at = rume_foundation::time::now();
+                record.updated_at = self.clock.now();
                 let _ = self.store.complete_delivery(record, expected_lease).await?;
                 continue;
             };
@@ -427,15 +436,18 @@ impl WebhookDispatcher {
         // Why: a slow endpoint can outlive the claim lease. Keep it renewed while the
         // HTTP attempt runs so a peer never reclaims and double-delivers the webhook.
         let lease_guard = record.lease_token.clone().map(|token| {
-            LeaseHeartbeatGuard::spawn(WebhookLeaseRenewer {
-                store: Arc::clone(&self.store),
-                id: record.id.clone(),
-                token,
-                lease: DEFAULT_WEBHOOK_CLAIM_LEASE,
-            })
+            LeaseHeartbeatGuard::spawn_with_clock(
+                WebhookLeaseRenewer {
+                    store: Arc::clone(&self.store),
+                    id: record.id.clone(),
+                    token,
+                    lease: DEFAULT_WEBHOOK_CLAIM_LEASE,
+                },
+                Arc::clone(&self.clock),
+            )
         });
         let lost = lease_guard.as_ref().map(LeaseHeartbeatGuard::lost);
-        let now = rume_foundation::time::now();
+        let now = self.clock.now();
         let ts = u64::try_from(now.timestamp().max(0)).unwrap_or(0);
         let body = record.payload.as_bytes().to_vec();
         let sig = sign_webhook_payload(&endpoint.secret, ts, &body);
@@ -455,7 +467,7 @@ impl WebhookDispatcher {
         };
 
         record.attempt = record.attempt.saturating_add(1);
-        record.updated_at = rume_foundation::time::now();
+        record.updated_at = self.clock.now();
 
         match send_res {
             Ok(resp) if (200..300).contains(&resp.status) => {
@@ -493,7 +505,7 @@ impl WebhookDispatcher {
         if let Some(delay) = self.retry_policy.next_backoff(record.attempt) {
             let delta = chrono::Duration::from_std(delay).unwrap_or_default();
             record.status = WebhookDeliveryStatus::Pending;
-            record.next_attempt_at = Some(rume_foundation::time::now() + delta);
+            record.next_attempt_at = Some(self.clock.now() + delta);
         } else {
             record.status = WebhookDeliveryStatus::Failed;
             record.next_attempt_at = None;
