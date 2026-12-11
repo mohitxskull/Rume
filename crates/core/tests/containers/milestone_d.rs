@@ -47,7 +47,7 @@ mod mysql_tests {
             .expect("dequeue mysql job")
             .expect("job present");
         queue
-            .ack(&job.id, job.lease_token.as_deref().unwrap_or_default())
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack mysql job");
 

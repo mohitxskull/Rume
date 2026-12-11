@@ -95,7 +95,11 @@ impl JobQueue for BlockingTestQueue {
         Box::pin(async move { Ok(0) })
     }
 
-    fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        _job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         self.ack_count.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { Ok(()) })
     }
@@ -138,7 +142,7 @@ impl JobQueue for BlockingTestQueue {
     fn renew_lease(
         &self,
         _job_id: &str,
-        _lease_token: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
         _extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         if self.fail_renew {
@@ -920,7 +924,11 @@ async fn test_worker_default_unsupported_idempotency_renewal_routes_to_dlq() {
         ) -> BoxFuture<'_, Result<usize, JobError>> {
             self.inner.reclaim_abandoned_jobs(dead_workers)
         }
-        fn ack(&self, job_id: &str, lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            job_id: &str,
+            lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             self.inner.ack(job_id, lease_token)
         }
         fn nack(
@@ -942,7 +950,7 @@ async fn test_worker_default_unsupported_idempotency_renewal_routes_to_dlq() {
         fn renew_lease(
             &self,
             job_id: &str,
-            lease_token: &str,
+            lease_token: &rume_data::coordination::LeaseToken,
             extension: Duration,
         ) -> BoxFuture<'_, Result<(), JobError>> {
             let on_renew = Arc::clone(&self.on_renew);
@@ -1111,7 +1119,11 @@ impl JobQueue for RecordingTestQueue {
         Box::pin(async move { Ok(0) })
     }
 
-    fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        _job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async move { Ok(()) })
     }
 
@@ -1141,7 +1153,7 @@ impl JobQueue for RecordingTestQueue {
     fn renew_lease(
         &self,
         _job_id: &str,
-        _lease_token: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
         _extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async move { Ok(()) })
@@ -1286,7 +1298,11 @@ impl JobQueue for LeaseLossOrderQueue {
     ) -> BoxFuture<'_, Result<usize, JobError>> {
         Box::pin(async { Ok(0) })
     }
-    fn ack(&self, job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         let log = Arc::clone(&self.seq_log);
         let id = job_id.to_string();
         Box::pin(async move {
@@ -1322,7 +1338,7 @@ impl JobQueue for LeaseLossOrderQueue {
     fn renew_lease(
         &self,
         _job_id: &str,
-        _lease_token: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
         _extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async { Err(JobError::Fatal("lease lost".into())) })
@@ -1514,7 +1530,11 @@ impl JobQueue for LeaseTrackingQueue {
     ) -> BoxFuture<'_, Result<usize, JobError>> {
         Box::pin(async { Ok(0) })
     }
-    fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        _job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async { Ok(()) })
     }
     fn nack(
@@ -1540,7 +1560,7 @@ impl JobQueue for LeaseTrackingQueue {
     fn renew_lease(
         &self,
         job_id: &str,
-        _lease_token: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
         _extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         let count = Arc::clone(&self.renew_count);
@@ -1683,7 +1703,11 @@ impl JobQueue for DeferTrackingQueue {
     ) -> BoxFuture<'_, Result<usize, JobError>> {
         Box::pin(async { Ok(0) })
     }
-    fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        _job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async { Ok(()) })
     }
     fn nack(
@@ -1873,7 +1897,11 @@ impl JobQueue for BurstTestQueue {
         Box::pin(async { Ok(0) })
     }
 
-    fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        _job_id: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         self.acked.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -2209,7 +2237,7 @@ async fn stalled_heartbeat_renewal_times_out_and_does_not_hang_finalization() {
         fn renew_lease(
             &self,
             _job_id: &str,
-            _lease_token: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
             _extension: Duration,
         ) -> BoxFuture<'_, Result<(), JobError>> {
             let entered = Arc::clone(&self.renew_entered);
@@ -2220,7 +2248,11 @@ async fn stalled_heartbeat_renewal_times_out_and_does_not_hang_finalization() {
                 Ok(())
             })
         }
-        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             self.ack_count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
@@ -2370,7 +2402,7 @@ async fn slow_renewal_within_lease_does_not_count_as_lost_lease() {
         fn renew_lease(
             &self,
             _job_id: &str,
-            _lease_token: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
             _extension: Duration,
         ) -> BoxFuture<'_, Result<(), JobError>> {
             let entered = Arc::clone(&self.entered);
@@ -2387,7 +2419,11 @@ async fn slow_renewal_within_lease_does_not_count_as_lost_lease() {
                 Ok(())
             })
         }
-        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
         fn nack(
@@ -2566,7 +2602,11 @@ async fn job_worker_enforces_per_queue_concurrency_cap() {
             Box::pin(async { Ok(0) })
         }
 
-        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
 
@@ -2768,7 +2808,11 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
             Box::pin(async { Ok(0) })
         }
 
-        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
 
@@ -2793,7 +2837,7 @@ async fn worker_heartbeat_keeps_running_while_drain_waits_for_in_flight_job() {
         fn renew_lease(
             &self,
             _job_id: &str,
-            _lease_token: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
             _extension: Duration,
         ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })

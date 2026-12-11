@@ -1706,7 +1706,7 @@ async fn test_batch_callback_survives_crash_after_last_job() {
     while let Some(job) = queue.dequeue_for("callback-worker").await.expect("dequeue") {
         callbacks.push(job.name.clone());
         queue
-            .ack(&job.id, job.lease_token.as_deref().expect("lease token"))
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack callback");
     }

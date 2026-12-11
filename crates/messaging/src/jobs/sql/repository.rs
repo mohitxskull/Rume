@@ -507,9 +507,13 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
         })
     }
 
-    fn ack(&self, job_id: &str, lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        job_id: &str,
+        lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         let job_id = job_id.to_string();
-        let lease_token = lease_token.to_string();
+        let lease_token = lease_token.as_str().to_string();
         let backend = self.backend();
         let sql = JobSql::for_dialect(backend.dialect());
         Box::pin(async move {
@@ -630,11 +634,11 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
     fn renew_lease(
         &self,
         job_id: &str,
-        lease_token: &str,
+        lease_token: &rume_data::coordination::LeaseToken,
         extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         let job_id = job_id.to_string();
-        let lease_token = lease_token.to_string();
+        let lease_token = lease_token.as_str().to_string();
         let backend = self.backend();
         let sql = JobSql::for_dialect(backend.dialect());
         Box::pin(async move {

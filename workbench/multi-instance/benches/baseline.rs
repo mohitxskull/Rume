@@ -677,7 +677,7 @@ pub async fn run_durable_job_worker_benchmark(
                 let t0 = Instant::now();
                 match queue_clone.dequeue().await {
                     Ok(Some(job)) => {
-                        let token = match job.lease_token.as_deref() {
+                        let token = match job.lease_token.as_ref() {
                             Some(t) => t,
                             None => {
                                 errors += 1;

@@ -514,7 +514,7 @@ mod tests {
             fn ack(
                 &self,
                 _job_id: &str,
-                _lease_token: &str,
+                _lease_token: &rume_data::coordination::LeaseToken,
             ) -> crate::jobs::BoxFuture<'_, Result<(), JobError>> {
                 Box::pin(async { Ok(()) })
             }

@@ -623,6 +623,10 @@ async fn outbox_relay_handle_shutdown_drains_and_joins_under_one_budget() {
 async fn outbox_relay_handle_aborts_the_poll_task_on_timeout() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // Paused time: the 20ms budget elapses virtually instead of spinning on
+    // the wall clock.
+    tokio::time::pause();
+
     let repo = Arc::new(NoopOutboxRepo);
     let relay = OutboxRelay::new(repo, |_msg| async { Ok(()) });
 

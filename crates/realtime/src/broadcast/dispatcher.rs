@@ -1079,7 +1079,11 @@ mod tests {
             Box::pin(async { Ok(0) })
         }
 
-        fn ack(&self, _job_id: &str, _lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
 

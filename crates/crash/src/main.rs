@@ -239,10 +239,19 @@ async fn handle_http(action: &str) -> Result<(), Box<dyn std::error::Error + Sen
             println!("HTTP_LISTENING:{addr}");
             std::io::stdout().flush()?;
             app.run_with_listener_and_signal(listener, async {
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("install SIGTERM handler");
-                terminate.recv().await;
+                #[cfg(unix)]
+                {
+                    let mut terminate =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("install SIGTERM handler");
+                    terminate.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::signal::ctrl_c()
+                        .await
+                        .expect("install Ctrl-C handler");
+                }
             })
             .await?;
             println!("HTTP_SHUTDOWN_CLEAN");
@@ -717,7 +726,7 @@ async fn handle_workflow(
             queue
                 .ack(
                     &queued.id,
-                    queued.lease_token.as_deref().expect("lease token"),
+                    queued.lease_token.as_ref().expect("lease token"),
                 )
                 .await?;
             let record = engine.store().load(&run_id).await?.expect("run record");

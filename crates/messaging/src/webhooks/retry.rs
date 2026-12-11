@@ -192,6 +192,87 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct AlwaysFailingTransport;
+
+    impl WebhookTransport for AlwaysFailingTransport {
+        fn send<'a>(
+            &'a self,
+            _url: &'a str,
+            _signature_header: &'a str,
+            _event_type: &'a str,
+            _delivery_id: &'a str,
+            _body: Vec<u8>,
+        ) -> crate::outbox::repository::BoxFuture<'a, Result<WebhookHttpResponse, WebhookError>>
+        {
+            Box::pin(async move {
+                Ok(WebhookHttpResponse {
+                    status: 500,
+                    body: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_webhook_retries_fail_the_delivery_exactly_once() {
+        let store = Arc::new(InMemoryWebhookDeliveryStore::new());
+        let transport = Arc::new(AlwaysFailingTransport);
+        let dispatcher = WebhookDispatcher::new(store.clone(), transport).with_retry_policy(
+            RetryPolicy::default()
+                .with_max_attempts(2)
+                .with_initial_backoff(Duration::from_millis(10))
+                .with_max_backoff(Duration::from_millis(10)),
+        );
+        dispatcher.register_endpoint(WebhookEndpoint::new(
+            "ep-1",
+            "https://example.test/hook",
+            SecretString::from("secret".to_string()),
+        ));
+
+        let delivered = dispatcher
+            .dispatch_event(None, "order.created", serde_json::json!({"id": 1}))
+            .await
+            .expect("dispatch");
+        let id = delivered[0].id.clone();
+
+        // The first attempt failed and scheduled a retry with the configured
+        // backoff instead of retrying immediately.
+        let mut due = store.get(&id).await.unwrap().unwrap();
+        assert_eq!(due.attempt, 1);
+        assert_eq!(due.status, WebhookDeliveryStatus::Pending);
+        let scheduled = due.next_attempt_at.expect("retry scheduled");
+        assert!(
+            scheduled >= rume_foundation::time::now() + chrono::Duration::milliseconds(5),
+            "retry must wait for the backoff, got {scheduled}"
+        );
+
+        // Expedite the retry and run the due sweep.
+        due.next_attempt_at = Some(rume_foundation::time::now() - chrono::Duration::seconds(1));
+        store.upsert(due).await.unwrap();
+        assert_eq!(
+            dispatcher
+                .process_due_deliveries(10)
+                .await
+                .expect("retry sweep"),
+            1
+        );
+
+        let failed = store.get(&id).await.unwrap().unwrap();
+        assert_eq!(failed.status, WebhookDeliveryStatus::Failed);
+        assert_eq!(failed.attempt, 2);
+        assert!(failed.next_attempt_at.is_none());
+
+        // Exhaustion is terminal: a second sweep attempts nothing.
+        assert_eq!(
+            dispatcher
+                .process_due_deliveries(10)
+                .await
+                .expect("second sweep"),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn failed_webhook_delivery_retried_by_retry_service() {
         let store = Arc::new(InMemoryWebhookDeliveryStore::new());

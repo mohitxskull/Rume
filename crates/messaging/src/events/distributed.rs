@@ -496,8 +496,10 @@ mod tests {
             .expect("oneshot channel closed");
         assert_eq!(received, event);
 
-        // Allow any stray echo task to settle.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Stop both bridges and await their tasks, so no stray echo task can
+        // deliver anything after the counts are read.
+        _bridge_a.shutdown().await;
+        _bridge_b.shutdown().await;
         assert_eq!(
             a_count.load(Ordering::SeqCst),
             1,

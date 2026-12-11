@@ -834,7 +834,7 @@ async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
     // Ack marks job completed with valid lease token
-    let token = dequeued.lease_token.as_deref().unwrap();
+    let token = dequeued.lease_token.as_ref().unwrap();
     queue.ack(&job_id, token).await.expect("ack failed");
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 }
@@ -1141,7 +1141,7 @@ async fn test_postgres_realistic_enterprise_transaction_pipeline() {
     assert_eq!(job_payload.tenant_id, tenant);
 
     // Acknowledge job completion
-    let job_token = queued_job.lease_token.as_deref().unwrap();
+    let job_token = queued_job.lease_token.as_ref().unwrap();
     queue
         .ack(&queued_job.id, job_token)
         .await
@@ -1568,7 +1568,7 @@ async fn postgres_job_queue_purge_completed_respects_retention_window() {
             .expect("dequeue")
             .expect("job");
         queue
-            .ack(&claimed.id, claimed.lease_token.as_deref().unwrap())
+            .ack(&claimed.id, claimed.lease_token.as_ref().unwrap())
             .await
             .expect("ack");
     }

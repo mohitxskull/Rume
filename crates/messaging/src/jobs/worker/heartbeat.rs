@@ -212,7 +212,11 @@ pub(super) fn spawn_lease_heartbeat<Q: JobQueue>(
                     let renew_res = match await_while_propagating_stop(
                         tokio::time::timeout(
                             renewal_timeout,
-                            hb_queue.renew_lease(&hb_jid, &hb_token, renew_extension),
+                            hb_queue.renew_lease(
+                                &hb_jid,
+                                &rume_data::coordination::LeaseToken::mint(hb_token.clone()),
+                                renew_extension,
+                            ),
                         ),
                         &hb_stopping,
                         &hb_cancelled,

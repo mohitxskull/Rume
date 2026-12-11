@@ -257,7 +257,10 @@ impl LeaseRenewer for WebhookLeaseRenewer {
         self.lease
     }
 
-    fn renew(&self) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+    fn renew(
+        &self,
+        _clock: &dyn rume_foundation::time::Clock,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
         let store = Arc::clone(&self.store);
         let id = self.id.clone();
         let token = self.token.clone();
@@ -782,7 +785,9 @@ mod tests {
             ) -> BoxFuture<'a, Result<WebhookHttpResponse, WebhookError>> {
                 let id = delivery_id.to_string();
                 Box::pin(async move {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // Yield instead of sleeping: the barrier already proves the
+                    // pollers overlap, and a real delay would only add wall time.
+                    tokio::task::yield_now().await;
                     *self.counts.lock().unwrap().entry(id).or_insert(0) += 1;
                     Ok(WebhookHttpResponse {
                         status: 200,

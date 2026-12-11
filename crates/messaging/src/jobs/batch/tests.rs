@@ -260,7 +260,11 @@ async fn partial_enqueue_failure_accounts_for_unenqueued_jobs_and_allows_callbac
         ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
             Box::pin(async { Ok(None) })
         }
-        fn ack(&self, _job_id: &str, _token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
         fn nack(
@@ -400,7 +404,11 @@ async fn batch_callbacks_attach_deterministic_idempotency_keys() {
         ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
             Box::pin(async { Ok(None) })
         }
-        fn ack(&self, _job_id: &str, _token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
         fn nack(

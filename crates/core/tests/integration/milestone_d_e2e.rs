@@ -269,7 +269,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     let first_payload: PriorityJob = serde_json::from_slice(&first.payload).expect("decode first");
     assert_eq!(first_payload.label, "high");
     queue
-        .ack(&first.id, first.lease_token.as_deref().unwrap_or_default())
+        .ack(&first.id, first.lease_token.as_ref().expect("lease token"))
         .await
         .expect("ack first");
 
@@ -284,7 +284,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     queue
         .ack(
             &second.id,
-            second.lease_token.as_deref().unwrap_or_default(),
+            second.lease_token.as_ref().expect("lease token"),
         )
         .await
         .expect("ack second");
@@ -313,7 +313,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
             .expect("dequeue batch item")
             .expect("batch item present");
         queue
-            .ack(&job.id, job.lease_token.as_deref().unwrap_or_default())
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack batch item");
         batch_store
@@ -355,7 +355,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         queue
             .ack(
                 &callback.id,
-                callback.lease_token.as_deref().unwrap_or_default(),
+                callback.lease_token.as_ref().expect("lease token"),
             )
             .await
             .expect("ack callback");

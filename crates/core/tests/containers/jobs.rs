@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "postgres")]
+use rume::coordination::LeaseToken;
 #[cfg(feature = "mysql")]
 use rume::jobs::MysqlJobQueue;
-#[cfg(feature = "postgres")]
 use rume::jobs::PostgresJobQueue;
 use rume::jobs::{
     BoxFuture, Job, JobContext, JobError, JobHandler, JobQueue, JobRegistry, JobWorker, RawJob,
@@ -71,7 +72,7 @@ impl JobHandler<SendEmailJob> for SendEmailHandler {
     ) -> BoxFuture<'a, Result<(), JobError>> {
         Box::pin(async move {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            self.notify.notify_waiters();
+            self.notify.notify_one();
             if attempt < self.fail_until_attempt {
                 Err(JobError::Retryable("smtp server busy".into()))
             } else {
@@ -184,7 +185,7 @@ impl JobHandler<FatalFailingJob> for FatalHandler {
     ) -> BoxFuture<'a, Result<(), JobError>> {
         let notify = Arc::clone(&self.notify);
         Box::pin(async move {
-            notify.notify_waiters();
+            notify.notify_one();
             Err(JobError::Fatal(job.reason))
         })
     }
@@ -282,7 +283,7 @@ impl JobHandler<AlwaysFailingJob> for AlwaysFailHandler {
         let notify = Arc::clone(&self.notify);
         Box::pin(async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            notify.notify_waiters();
+            notify.notify_one();
             Err(JobError::Retryable("network unreachable".into()))
         })
     }
@@ -854,10 +855,19 @@ async fn postgres_job_queue_skip_locked_fencing_renewal_dlq_and_purge() {
     let token = winner.lease_token.clone().expect("lease token");
 
     // Fencing: a token the winner never held cannot ack, renew, or nack.
-    assert!(queue.ack(&winner.id, "stale-token").await.is_err());
     assert!(
         queue
-            .renew_lease(&winner.id, "stale-token", Duration::from_secs(30))
+            .ack(&winner.id, &LeaseToken::mint("stale-token"))
+            .await
+            .is_err()
+    );
+    assert!(
+        queue
+            .renew_lease(
+                &winner.id,
+                &LeaseToken::mint("stale-token"),
+                Duration::from_secs(30),
+            )
             .await
             .is_err()
     );
@@ -897,7 +907,7 @@ async fn postgres_job_queue_skip_locked_fencing_renewal_dlq_and_purge() {
         .unwrap()
         .expect("replayed job");
     queue
-        .ack(&job.id, job.lease_token.as_deref().expect("token"))
+        .ack(&job.id, job.lease_token.as_ref().expect("token"))
         .await
         .expect("ack");
     assert!(queue.purge_completed(Duration::ZERO).await.unwrap() >= 1);
@@ -969,10 +979,19 @@ async fn mysql_job_queue_skip_locked_fencing_renewal_dlq_and_purge() {
     let token = winner.lease_token.clone().expect("lease token");
 
     // Fencing: a token the winner never held cannot ack, renew, or nack.
-    assert!(queue.ack(&winner.id, "stale-token").await.is_err());
     assert!(
         queue
-            .renew_lease(&winner.id, "stale-token", Duration::from_secs(30))
+            .ack(&winner.id, &LeaseToken::mint("stale-token"))
+            .await
+            .is_err()
+    );
+    assert!(
+        queue
+            .renew_lease(
+                &winner.id,
+                &LeaseToken::mint("stale-token"),
+                Duration::from_secs(30),
+            )
             .await
             .is_err()
     );
@@ -1012,7 +1031,7 @@ async fn mysql_job_queue_skip_locked_fencing_renewal_dlq_and_purge() {
         .unwrap()
         .expect("replayed job");
     queue
-        .ack(&job.id, job.lease_token.as_deref().expect("token"))
+        .ack(&job.id, job.lease_token.as_ref().expect("token"))
         .await
         .expect("ack");
     assert!(queue.purge_completed(Duration::ZERO).await.unwrap() >= 1);

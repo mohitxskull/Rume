@@ -37,6 +37,14 @@ pub use sql::SqlOutboxRepository;
 /// Migration identifier for the transactional outbox table.
 pub const OUTBOX_MIGRATION_ID: &str = "20261205_001_rume_outbox";
 
+/// The transactional outbox schema, one asset per dialect.
+static OUTBOX_SCHEMA: rume_data::persistence::DialectAssets<&'static str> =
+    rume_data::persistence::DialectAssets::new(
+        crate::sql::PG_OUTBOX_SCHEMA,
+        crate::sql::MYSQL_OUTBOX_SCHEMA,
+        crate::sql::SQLITE_OUTBOX_SCHEMA,
+    );
+
 /// Returns the transactional outbox migrations for `dialect`.
 ///
 /// The outbox schema is shared with `rume-data` (its backends include the same
@@ -45,11 +53,7 @@ pub const OUTBOX_MIGRATION_ID: &str = "20261205_001_rume_outbox";
 pub fn migrations(
     dialect: rume_foundation::sql::SqlDialect,
 ) -> Vec<rume_data::persistence::migration::Migration> {
-    let schema = match dialect {
-        rume_foundation::sql::SqlDialect::Postgres => crate::sql::PG_OUTBOX_SCHEMA,
-        rume_foundation::sql::SqlDialect::MySql => crate::sql::MYSQL_OUTBOX_SCHEMA,
-        rume_foundation::sql::SqlDialect::Sqlite => crate::sql::SQLITE_OUTBOX_SCHEMA,
-    };
+    let schema: &'static str = OUTBOX_SCHEMA.for_dialect(dialect);
     vec![rume_data::persistence::migration::Migration::from_sql(
         OUTBOX_MIGRATION_ID,
         "Initialize Rume transactional outbox table",

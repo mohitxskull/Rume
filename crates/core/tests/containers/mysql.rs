@@ -1,5 +1,6 @@
 #![cfg(feature = "mysql")]
 
+use rume::coordination::LeaseToken;
 use std::sync::Arc;
 
 use rume::outbox::{OutboxMessage, OutboxRepository, OutboxStatus, TransactionalOutbox};
@@ -756,7 +757,12 @@ async fn test_mysql_job_queue_enqueue_dequeue_ack_defer_and_retry() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
     // A stale lease token cannot ack or defer.
-    assert!(queue.ack(&job_id, "bogus-token").await.is_err());
+    assert!(
+        queue
+            .ack(&job_id, &LeaseToken::mint("bogus-token"))
+            .await
+            .is_err()
+    );
 
     // Defer re-queues without consuming a retry attempt.
     queue
