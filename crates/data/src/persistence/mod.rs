@@ -7,6 +7,7 @@ pub mod backend;
 pub mod builder;
 pub mod config;
 pub mod conventions;
+pub mod dialect;
 pub mod error;
 pub mod migration;
 #[cfg(feature = "mysql")]
@@ -36,6 +37,7 @@ pub use conventions::{
     OptimisticLock, SoftDeletable, execute_cas, execute_cas_tx, soft_delete_update,
     where_not_deleted, where_only_deleted, with_version_check,
 };
+pub use dialect::DialectAssets;
 pub use error::PersistenceError;
 pub use migration::{Migration, MigrationSummary, Migrator, RUME_AUTH_MIGRATION_ID};
 #[cfg(feature = "mysql")]

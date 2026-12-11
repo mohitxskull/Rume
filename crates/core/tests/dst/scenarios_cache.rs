@@ -6,7 +6,10 @@
 //! invalidation), a value written before the invalidation is never returned.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use rume::cache::{CacheBackend, InMemoryCacheBackend};
 
 use super::fault_injector::FaultInjector;
@@ -18,24 +21,40 @@ fn key_name(idx: usize) -> String {
     format!("key-{idx}")
 }
 
-/// Model of what the cache must contain: key -> (sequence, tags).
+/// Model of one cached value: write sequence, tag memberships and expiry.
+struct ModelEntry {
+    seq: u64,
+    tags: Vec<String>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// Model of what the cache must contain: key -> entry.
 #[derive(Default)]
 struct Model {
-    entries: BTreeMap<String, (u64, Vec<String>)>,
+    entries: BTreeMap<String, ModelEntry>,
     seq: u64,
 }
 
 impl Model {
-    fn write(&mut self, key: String, tags: Vec<String>) {
+    fn write(&mut self, key: String, tags: Vec<String>, expires_at: Option<DateTime<Utc>>) {
         self.seq += 1;
-        self.entries.insert(key, (self.seq, tags));
+        self.entries.insert(
+            key,
+            ModelEntry {
+                seq: self.seq,
+                tags,
+                expires_at,
+            },
+        );
     }
 
-    fn overwrite(&mut self, key: String) {
+    fn overwrite(&mut self, key: String, expires_at: Option<DateTime<Utc>>) {
         self.seq += 1;
         if let Some(entry) = self.entries.get_mut(&key) {
             // A plain `set` drops the old tag memberships.
-            *entry = (self.seq, Vec::new());
+            entry.seq = self.seq;
+            entry.tags.clear();
+            entry.expires_at = expires_at;
         }
     }
 
@@ -46,7 +65,13 @@ impl Model {
     /// Applies an invalidation of `tag` that started when `cutoff` values were visible.
     fn invalidate(&mut self, tag: &str, cutoff: u64) {
         self.entries
-            .retain(|_, (seq, tags)| !(*seq <= cutoff && tags.iter().any(|t| t == tag)));
+            .retain(|_, entry| !(entry.seq <= cutoff && entry.tags.iter().any(|t| t == tag)));
+    }
+
+    /// Drops entries whose TTL elapsed at `now` (the backend expires lazily on read).
+    fn expire(&mut self, now: DateTime<Utc>) {
+        self.entries
+            .retain(|_, entry| entry.expires_at.is_none_or(|expires_at| expires_at > now));
     }
 }
 
@@ -59,7 +84,8 @@ pub fn run(seed: u64) {
         .enable_all()
         .build()
         .expect("dst runtime");
-    rt.block_on(async move {
+    let clock = Arc::new(rume::TestClock::frozen_at(rume::time::now()));
+    rt.block_on(rume::time::scope(clock.clone(), async move {
         let mut faults = FaultInjector::new(seed);
         let cache = InMemoryCacheBackend::new();
         let mut model = Model::default();
@@ -68,6 +94,16 @@ pub fn run(seed: u64) {
         let mut pending: Option<(String, u64)> = None;
 
         for _ in 0..60 {
+            // TTLs are drawn per write and time advances every step, so expiry
+            // interleaves with writes, invalidations and evictions.
+            let ttl = match faults.below(3) {
+                0 => None,
+                1 => Some(Duration::from_secs(1)),
+                _ => Some(Duration::from_secs(5)),
+            };
+            let expires_at = ttl.map(|ttl| {
+                rume::time::now() + chrono::Duration::from_std(ttl).expect("ttl fits chrono")
+            });
             match faults.below(4) {
                 0 => {
                     let idx = faults.below(KEYS);
@@ -75,20 +111,20 @@ pub fn run(seed: u64) {
                     let tag = faults.pick(&TAGS).to_string();
                     let tags = vec![tag];
                     cache
-                        .set_with_tags(&key, value_of(model.seq + 1), &[tags[0].as_str()], None)
+                        .set_with_tags(&key, value_of(model.seq + 1), &[tags[0].as_str()], ttl)
                         .await
                         .expect("set_with_tags");
-                    model.write(key, tags);
+                    model.write(key, tags, expires_at);
                 }
                 1 => {
                     let idx = faults.below(KEYS);
                     let key = key_name(idx);
                     if model.entries.contains_key(&key) {
                         cache
-                            .set(&key, value_of(model.seq + 1), None)
+                            .set(&key, value_of(model.seq + 1), ttl)
                             .await
                             .expect("overwrite");
-                        model.overwrite(key);
+                        model.overwrite(key, expires_at);
                     }
                 }
                 2 => {
@@ -122,21 +158,26 @@ pub fn run(seed: u64) {
                 }
             }
 
+            // Time moves every step so TTLs expire between operations.
+            clock.advance(Duration::from_millis(faults.below(1_500) as u64));
+            model.expire(rume::time::now());
+
             // Invariant: the cache returns exactly what the model says survived.
             for idx in 0..KEYS {
                 let key = key_name(idx);
                 let actual = cache.get(&key).await.expect("get");
                 match (model.entries.get(&key), actual) {
-                    (Some((seq, _)), Some(raw)) => assert_eq!(
+                    (Some(entry), Some(raw)) => assert_eq!(
                         raw,
-                        value_of(*seq),
+                        value_of(entry.seq),
                         "seed {}: key {key} returned a stale or foreign value",
                         faults.seed()
                     ),
                     (None, None) => {}
-                    (Some((seq, _)), None) => panic!(
-                        "seed {}: key {key} (v{seq}) was lost without an eviction",
-                        faults.seed()
+                    (Some(entry), None) => panic!(
+                        "seed {}: key {key} (v{}) was lost without an eviction",
+                        faults.seed(),
+                        entry.seq
                     ),
                     (None, Some(raw)) => panic!(
                         "seed {}: key {key} survived invalidation/eviction with {:?}",
@@ -146,5 +187,5 @@ pub fn run(seed: u64) {
                 }
             }
         }
-    });
+    }));
 }

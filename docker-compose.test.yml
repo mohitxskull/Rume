@@ -75,6 +75,10 @@ services:
 
   rabbitmq:
     image: rabbitmq:3.13-alpine
+    # Why: a fixed cookie avoids reading the root-owned `/var/lib/rabbitmq`
+    # cookie file, which is not writable in some container filesystems.
+    environment:
+      RABBITMQ_ERLANG_COOKIE: rume-test-cookie
     ports:
       - "5672:5672"
     healthcheck:

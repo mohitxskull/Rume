@@ -486,7 +486,7 @@ async fn test_in_memory_tenant_quota_ttl_expiration() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_same_key_quota_updates() {
     use rume::tenant::quota::{InMemoryTenantQuotaStore, TenantQuotaStore};
     use std::time::Duration;

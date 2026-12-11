@@ -70,14 +70,17 @@ impl<S: Store + Clone> LeaseRenewer for StoreLeaseRenewer<S> {
         self.lease
     }
 
-    fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+    fn renew(
+        &self,
+        clock: &dyn rume_foundation::time::Clock,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         let store = self.store.clone();
         let id = self.id.clone();
         let tenant = self.tenant.clone();
         let token = self.token.clone();
         let lease = self.lease;
         async move {
-            let now = rume_foundation::time::now();
+            let now = clock.now();
             match tenant {
                 Some(tenant) => {
                     store

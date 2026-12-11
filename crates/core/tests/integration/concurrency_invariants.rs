@@ -123,7 +123,7 @@ async fn pool_close_and_drain_interleaving_with_active_workers() {
     assert!(pool.status().is_closed);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn singleflight_stampede_protection_interleaving_executes_closure_once() {
     let backend = InMemoryCacheBackend::new();
     let config = CacheConfig::new("memory://test").with_prefix("test-prefix:");

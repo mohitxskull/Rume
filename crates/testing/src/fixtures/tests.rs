@@ -27,11 +27,13 @@ async fn test_sqlite_test_fixture_creates_and_cleans_up() {
         .expect("count");
     assert_eq!(count.as_deref(), Some("1"));
 
-    // Drop fixture
-    drop(fixture);
+    // Drop the fixture's pool and unlink the temporary files deterministically.
+    // On Windows an open SQLite handle blocks unlinking, so `Drop` alone cannot
+    // guarantee removal; `close()` drains the pool first.
+    fixture.close().await.expect("fixture close");
 
     // Path must be removed from disk
-    assert!(!path.exists(), "database file must be cleaned up on drop");
+    assert!(!path.exists(), "database file must be cleaned up on close");
 }
 
 #[tokio::test]
@@ -347,8 +349,17 @@ async fn sqlite_fixture_close_times_out_when_tx_open_and_unlinks_on_drop() {
         matches!(err, PersistenceError::ConnectionFailed(ref msg) if msg.contains("timed out draining sqlite pool")),
         "expected timeout error, got: {err:?}"
     );
+    // Why: Windows refuses to unlink a file while the still-live transaction
+    // holds its SQLite handle; Unix unlinks it eagerly. `Drop` cannot await the
+    // handle's release, so on Windows the file survives until `_live_tx` drops.
+    #[cfg(not(windows))]
     assert!(
         !db_path.exists(),
         "Drop on the failed close() path must still unlink the temporary sqlite file"
+    );
+    #[cfg(windows)]
+    assert!(
+        db_path.exists(),
+        "an open transaction keeps the sqlite file on Windows"
     );
 }

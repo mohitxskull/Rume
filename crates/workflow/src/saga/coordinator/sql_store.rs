@@ -7,7 +7,7 @@ use std::time::Duration;
 use rume_data::coordination::lock::conservative_lease_deadline;
 use rume_data::persistence::backend::{DatabaseBackend, DbValue};
 use rume_data::persistence::migration::{Migration, Migrator};
-use rume_data::persistence::{DbRow, PersistenceError};
+use rume_data::persistence::{DbRow, DialectAssets, PersistenceError};
 use rume_foundation::sql::SqlDialect;
 
 use super::BoxFuture;
@@ -167,43 +167,45 @@ struct SagaSql {
     release_claim: &'static str,
 }
 
+static SAGA_SQL: DialectAssets<SagaSql> = DialectAssets::new(
+    SagaSql {
+        schema: crate::sql::PG_SAGA_SCHEMA,
+        tenant_migration: crate::sql::PG_SAGA_TENANT_MIGRATION,
+        insert: crate::sql::PG_SAGA_INSERT,
+        update_cas: crate::sql::PG_SAGA_UPDATE_CAS,
+        load: crate::sql::PG_SAGA_LOAD,
+        list_incomplete: crate::sql::PG_SAGA_LIST_INCOMPLETE,
+        acquire_claim: crate::sql::PG_SAGA_ACQUIRE_CLAIM,
+        renew_claim: crate::sql::PG_SAGA_RENEW_CLAIM,
+        release_claim: crate::sql::PG_SAGA_RELEASE_CLAIM,
+    },
+    SagaSql {
+        schema: crate::sql::MYSQL_SAGA_SCHEMA,
+        tenant_migration: crate::sql::MYSQL_SAGA_TENANT_MIGRATION,
+        insert: crate::sql::MYSQL_SAGA_INSERT,
+        update_cas: crate::sql::MYSQL_SAGA_UPDATE_CAS,
+        load: crate::sql::MYSQL_SAGA_LOAD,
+        list_incomplete: crate::sql::MYSQL_SAGA_LIST_INCOMPLETE,
+        acquire_claim: crate::sql::MYSQL_SAGA_ACQUIRE_CLAIM,
+        renew_claim: crate::sql::MYSQL_SAGA_RENEW_CLAIM,
+        release_claim: crate::sql::MYSQL_SAGA_RELEASE_CLAIM,
+    },
+    SagaSql {
+        schema: crate::sql::SQLITE_SAGA_SCHEMA,
+        tenant_migration: crate::sql::SQLITE_SAGA_TENANT_MIGRATION,
+        insert: crate::sql::SQLITE_SAGA_INSERT,
+        update_cas: crate::sql::SQLITE_SAGA_UPDATE_CAS,
+        load: crate::sql::SQLITE_SAGA_LOAD,
+        list_incomplete: crate::sql::SQLITE_SAGA_LIST_INCOMPLETE,
+        acquire_claim: crate::sql::SQLITE_SAGA_ACQUIRE_CLAIM,
+        renew_claim: crate::sql::SQLITE_SAGA_RENEW_CLAIM,
+        release_claim: crate::sql::SQLITE_SAGA_RELEASE_CLAIM,
+    },
+);
+
 impl SagaSql {
-    fn for_dialect(dialect: SqlDialect) -> Self {
-        match dialect {
-            SqlDialect::Postgres => Self {
-                schema: crate::sql::PG_SAGA_SCHEMA,
-                tenant_migration: crate::sql::PG_SAGA_TENANT_MIGRATION,
-                insert: crate::sql::PG_SAGA_INSERT,
-                update_cas: crate::sql::PG_SAGA_UPDATE_CAS,
-                load: crate::sql::PG_SAGA_LOAD,
-                list_incomplete: crate::sql::PG_SAGA_LIST_INCOMPLETE,
-                acquire_claim: crate::sql::PG_SAGA_ACQUIRE_CLAIM,
-                renew_claim: crate::sql::PG_SAGA_RENEW_CLAIM,
-                release_claim: crate::sql::PG_SAGA_RELEASE_CLAIM,
-            },
-            SqlDialect::MySql => Self {
-                schema: crate::sql::MYSQL_SAGA_SCHEMA,
-                tenant_migration: crate::sql::MYSQL_SAGA_TENANT_MIGRATION,
-                insert: crate::sql::MYSQL_SAGA_INSERT,
-                update_cas: crate::sql::MYSQL_SAGA_UPDATE_CAS,
-                load: crate::sql::MYSQL_SAGA_LOAD,
-                list_incomplete: crate::sql::MYSQL_SAGA_LIST_INCOMPLETE,
-                acquire_claim: crate::sql::MYSQL_SAGA_ACQUIRE_CLAIM,
-                renew_claim: crate::sql::MYSQL_SAGA_RENEW_CLAIM,
-                release_claim: crate::sql::MYSQL_SAGA_RELEASE_CLAIM,
-            },
-            SqlDialect::Sqlite => Self {
-                schema: crate::sql::SQLITE_SAGA_SCHEMA,
-                tenant_migration: crate::sql::SQLITE_SAGA_TENANT_MIGRATION,
-                insert: crate::sql::SQLITE_SAGA_INSERT,
-                update_cas: crate::sql::SQLITE_SAGA_UPDATE_CAS,
-                load: crate::sql::SQLITE_SAGA_LOAD,
-                list_incomplete: crate::sql::SQLITE_SAGA_LIST_INCOMPLETE,
-                acquire_claim: crate::sql::SQLITE_SAGA_ACQUIRE_CLAIM,
-                renew_claim: crate::sql::SQLITE_SAGA_RENEW_CLAIM,
-                release_claim: crate::sql::SQLITE_SAGA_RELEASE_CLAIM,
-            },
-        }
+    fn for_dialect(dialect: SqlDialect) -> &'static Self {
+        SAGA_SQL.for_dialect(dialect)
     }
 }
 

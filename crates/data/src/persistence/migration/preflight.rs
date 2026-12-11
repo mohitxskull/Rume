@@ -8,6 +8,7 @@ use super::runner::{
 };
 use crate::persistence::backend::{DatabaseBackend, DatabaseTransaction};
 use crate::persistence::builder::SqlDialect;
+use crate::persistence::dialect::DialectAssets;
 use crate::persistence::error::PersistenceError;
 
 #[cfg(feature = "mysql")]
@@ -64,11 +65,7 @@ pub(super) const SQLITE_MIGRATION_LEDGER_EXISTS: &str =
 
 /// Returns a read-only query that reports whether the migration ledger table exists.
 pub(super) fn migration_ledger_exists_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => PG_MIGRATION_LEDGER_EXISTS,
-        SqlDialect::MySql => MYSQL_MIGRATION_LEDGER_EXISTS,
-        SqlDialect::Sqlite => SQLITE_MIGRATION_LEDGER_EXISTS,
-    }
+    MIGRATION_LEDGER_SQL.for_dialect(dialect).ledger_exists
 }
 
 /// Canonical DDL for the migration tracking ledger table across all database backends.
@@ -76,11 +73,7 @@ pub const CREATE_MIGRATIONS_TABLE_DDL: &str = PG_MIGRATIONS_SCHEMA;
 
 /// Returns the dialect-specific DDL for creating the `rume_migrations` table.
 pub fn migrations_schema_ddl(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => PG_MIGRATIONS_SCHEMA,
-        SqlDialect::MySql => MYSQL_MIGRATIONS_SCHEMA,
-        SqlDialect::Sqlite => SQLITE_MIGRATIONS_SCHEMA,
-    }
+    MIGRATION_LEDGER_SQL.for_dialect(dialect).schema
 }
 
 // Per-dialect migration query SQL, externalized from inline string literals.
@@ -121,28 +114,50 @@ pub(super) const SQLITE_CLOCK: &str = include_str!("../../../sql/sqlite/sqlite_c
 pub(super) const SQLITE_BUSY_TIMEOUT: &str =
     include_str!("../../../sql/sqlite/sqlite_busy_timeout.sql");
 
+/// Migration-ledger statements, one set per dialect.
+#[derive(Clone, Copy)]
+struct MigrationLedgerSql {
+    ledger_exists: &'static str,
+    schema: &'static str,
+    find_checksum: &'static str,
+    insert: &'static str,
+    delete: &'static str,
+}
+
+static MIGRATION_LEDGER_SQL: DialectAssets<MigrationLedgerSql> = DialectAssets::new(
+    MigrationLedgerSql {
+        ledger_exists: PG_MIGRATION_LEDGER_EXISTS,
+        schema: PG_MIGRATIONS_SCHEMA,
+        find_checksum: PG_MIGRATION_FIND_CHECKSUM,
+        insert: PG_MIGRATION_INSERT,
+        delete: PG_MIGRATION_DELETE,
+    },
+    MigrationLedgerSql {
+        ledger_exists: MYSQL_MIGRATION_LEDGER_EXISTS,
+        schema: MYSQL_MIGRATIONS_SCHEMA,
+        find_checksum: MYSQL_MIGRATION_FIND_CHECKSUM,
+        insert: MYSQL_MIGRATION_INSERT,
+        delete: MYSQL_MIGRATION_DELETE,
+    },
+    MigrationLedgerSql {
+        ledger_exists: SQLITE_MIGRATION_LEDGER_EXISTS,
+        schema: SQLITE_MIGRATIONS_SCHEMA,
+        find_checksum: SQLITE_MIGRATION_FIND_CHECKSUM,
+        insert: SQLITE_MIGRATION_INSERT,
+        delete: SQLITE_MIGRATION_DELETE,
+    },
+);
+
 pub(super) fn find_checksum_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => PG_MIGRATION_FIND_CHECKSUM,
-        SqlDialect::MySql => MYSQL_MIGRATION_FIND_CHECKSUM,
-        SqlDialect::Sqlite => SQLITE_MIGRATION_FIND_CHECKSUM,
-    }
+    MIGRATION_LEDGER_SQL.for_dialect(dialect).find_checksum
 }
 
 pub(super) fn insert_migration_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => PG_MIGRATION_INSERT,
-        SqlDialect::MySql => MYSQL_MIGRATION_INSERT,
-        SqlDialect::Sqlite => SQLITE_MIGRATION_INSERT,
-    }
+    MIGRATION_LEDGER_SQL.for_dialect(dialect).insert
 }
 
 pub(super) fn delete_migration_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => PG_MIGRATION_DELETE,
-        SqlDialect::MySql => MYSQL_MIGRATION_DELETE,
-        SqlDialect::Sqlite => SQLITE_MIGRATION_DELETE,
-    }
+    MIGRATION_LEDGER_SQL.for_dialect(dialect).delete
 }
 
 /// Returns the legacy core persistence migration (outbox, jobs, locks, leader) for `dialect`.

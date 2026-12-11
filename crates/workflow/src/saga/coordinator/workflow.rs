@@ -300,7 +300,10 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                 self.ttl
             }
 
-            fn renew(&self) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+            fn renew(
+                &self,
+                _clock: &dyn rume_foundation::time::Clock,
+            ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
                 let store = Arc::clone(&self.store);
                 let saga_id = self.saga_id.clone();
                 let token = self.token.clone();

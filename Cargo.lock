@@ -5800,6 +5800,7 @@ dependencies = [
  "rume-http",
  "rume-manifest",
  "rume-observability",
+ "rume-ops",
  "rume-realtime",
  "rume-security",
  "rust-embed",
@@ -6011,6 +6012,7 @@ dependencies = [
  "infer",
  "insta",
  "parking_lot",
+ "proptest",
  "rand 0.10.4",
  "redis",
  "reqwest",
@@ -6109,6 +6111,7 @@ dependencies = [
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "proptest",
  "rume-foundation",
  "serde",
  "serde_json",
@@ -6118,6 +6121,22 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "rume-ops"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rume-foundation",
+ "rume-http",
+ "rume-manifest",
+ "rume-observability",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -6135,6 +6154,7 @@ dependencies = [
  "rume-messaging",
  "rume-observability",
  "rume-security",
+ "rume-views",
  "serde",
  "serde_json",
  "thiserror",
@@ -6156,6 +6176,7 @@ dependencies = [
  "hmac 0.13.0",
  "p256",
  "p384",
+ "proptest",
  "rand 0.10.4",
  "redis",
  "reqwest",
@@ -6223,7 +6244,6 @@ dependencies = [
  "futures-util",
  "rume-foundation",
  "rume-macros",
- "rume-realtime",
  "serde",
  "serde_json",
  "thiserror",
