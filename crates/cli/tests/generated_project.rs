@@ -786,16 +786,26 @@ fn generated_server_boots_serves_health_and_exits_cleanly_on_sigterm() {
     assert_eq!(unauthorized, 401, "dev surface must reject a missing token");
 
     // SIGTERM must trigger the graceful shutdown path and a clean exit.
-    let pid = child.id();
-    let term = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status()
-        .expect("send SIGTERM");
-    assert!(term.success(), "kill -TERM should succeed");
-    let exit = child.wait().expect("wait for generated server");
-    assert!(
-        exit.success(),
-        "server should exit cleanly after SIGTERM, got {exit:?}"
-    );
+    // Windows has no SIGTERM signal to deliver, so the graceful-exit assertion
+    // is Unix-only; elsewhere the test just stops the process it started.
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let term = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .expect("send SIGTERM");
+        assert!(term.success(), "kill -TERM should succeed");
+        let exit = child.wait().expect("wait for generated server");
+        assert!(
+            exit.success(),
+            "server should exit cleanly after SIGTERM, got {exit:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().expect("stop generated server");
+        let _ = child.wait();
+    }
 }
