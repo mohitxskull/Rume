@@ -267,7 +267,7 @@ impl TraceContext {
     /// context and `tracing::Instrument`.
     ///
     /// Without the `otel` feature the context is carried by a task-local instead
-    /// of an [`opentelemetry::Context`].
+    /// of an `opentelemetry::Context`.
     #[cfg(not(feature = "otel"))]
     pub fn scope_future<F>(
         &self,
