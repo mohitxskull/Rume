@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rume_foundation::sql::SqlDialect;
 
 use crate::persistence::backend::{BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue};
+use crate::persistence::dialect::DialectAssets;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 
@@ -15,6 +16,28 @@ const SEEDS_SCHEMA_MYSQL: &str = include_str!("../../sql/mysql/seeds_schema.sql"
 const SEEDS_SCHEMA_SQL: &str = include_str!("../../sql/common/seeds_schema.sql");
 const SEEDS_INSERT_POSTGRES: &str = include_str!("../../sql/postgres/seed_insert.sql");
 const SEEDS_INSERT_SQL: &str = include_str!("../../sql/common/seeds_insert.sql");
+
+/// Seed-ledger SQL, one set per dialect.
+#[derive(Clone, Copy)]
+struct SeedSql {
+    create_table: &'static str,
+    insert: &'static str,
+}
+
+static SEED_SQL: DialectAssets<SeedSql> = DialectAssets::new(
+    SeedSql {
+        create_table: SEEDS_SCHEMA_SQL,
+        insert: SEEDS_INSERT_POSTGRES,
+    },
+    SeedSql {
+        create_table: SEEDS_SCHEMA_MYSQL,
+        insert: SEEDS_INSERT_SQL,
+    },
+    SeedSql {
+        create_table: SEEDS_SCHEMA_SQL,
+        insert: SEEDS_INSERT_SQL,
+    },
+);
 
 /// A single idempotent or one-shot database seeder.
 pub trait Seeder: Send + Sync {
@@ -288,17 +311,11 @@ impl SeedRegistry {
 }
 
 fn create_seeds_table_ddl(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::MySql => SEEDS_SCHEMA_MYSQL,
-        SqlDialect::Postgres | SqlDialect::Sqlite => SEEDS_SCHEMA_SQL,
-    }
+    SEED_SQL.for_dialect(dialect).create_table
 }
 
 fn insert_seed_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => SEEDS_INSERT_POSTGRES,
-        SqlDialect::MySql | SqlDialect::Sqlite => SEEDS_INSERT_SQL,
-    }
+    SEED_SQL.for_dialect(dialect).insert
 }
 
 fn current_timestamp_string() -> String {
