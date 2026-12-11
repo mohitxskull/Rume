@@ -2412,7 +2412,7 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderName, Request, StatusCode};
     use rume_data::cache::InMemoryCacheBackend;
-    use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer};
+    use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer, TenantKeyPolicy};
     use rume_security::tenant::Tenant;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
@@ -2438,7 +2438,11 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
         },
     );
 
-    let cache = HttpCacheLayer::tenant_scoped(backend, HttpCacheConfig::default());
+    let cache = HttpCacheLayer::tenant_scoped(
+        backend,
+        HttpCacheConfig::default(),
+        TenantKeyPolicy::new("test").expect("valid namespace"),
+    );
 
     let router = RumeBuilder::new(test_ctx())
         .get("/tenant-data", move |req: axum::extract::Request| {
@@ -2514,6 +2518,7 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "ops")]
 #[tokio::test]
 async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
     use crate::app::ops::{OpsAuth, OpsConfig};
@@ -2554,9 +2559,11 @@ async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
     assert!(matches!(err, BuildError::Ops(_)));
 }
 
+#[cfg(feature = "dev")]
 #[derive(Debug)]
 struct NamedDevProbe(&'static str);
 
+#[cfg(feature = "dev")]
 impl rume_foundation::runtime::DevProbe for NamedDevProbe {
     fn name(&self) -> &'static str {
         self.0
@@ -2567,6 +2574,7 @@ impl rume_foundation::runtime::DevProbe for NamedDevProbe {
     }
 }
 
+#[cfg(feature = "dev")]
 #[tokio::test]
 async fn duplicate_dev_probes_fail_the_build() {
     use crate::app::dev::DevConfig;
@@ -2581,6 +2589,7 @@ async fn duplicate_dev_probes_fail_the_build() {
     assert!(matches!(err, BuildError::Dev(_)));
 }
 
+#[cfg(feature = "dev")]
 #[tokio::test]
 async fn dev_surface_mounts_with_token_and_records_request_traces() {
     use crate::app::dev::DevConfig;

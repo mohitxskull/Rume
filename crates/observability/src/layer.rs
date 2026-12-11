@@ -871,8 +871,8 @@ mod tests {
                 }
             }));
 
-        // Version-02 traceparent is accepted by SDK 0.33.1's TraceContextPropagator even though
-        // `TraceContext::is_valid_traceparent` only validates version `00`.
+        // Version-02 traceparent is accepted by both `TraceContext::is_valid_traceparent`
+        // and the OTel propagator (future versions carry the same four leading fields).
         let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
         let parent_span_id = "00f067aa0ba902b7";
         let req = Request::builder()

@@ -124,6 +124,14 @@ pub struct SqlAuditLogger<B: DatabaseBackend> {
     backend: B,
 }
 
+/// Audit-log schema DDL, one asset per dialect.
+static AUDIT_SCHEMA: rume_data::persistence::DialectAssets<&'static str> =
+    rume_data::persistence::DialectAssets::new(
+        crate::sql::PG_AUDIT_SCHEMA,
+        crate::sql::MYSQL_AUDIT_SCHEMA,
+        crate::sql::SQLITE_AUDIT_SCHEMA,
+    );
+
 impl<B: DatabaseBackend> SqlAuditLogger<B> {
     /// Schema DDL for audit log table in PostgreSQL.
     pub const POSTGRES_SCHEMA: &'static str = crate::sql::PG_AUDIT_SCHEMA;
@@ -139,11 +147,7 @@ impl<B: DatabaseBackend> SqlAuditLogger<B> {
     // Why: Removed the unused generic `SCHEMA` alias because audit table DDL is
     // dialect-specific and callers must resolve it via `schema_for_dialect`.
     pub fn schema_for_dialect(dialect: rume_data::persistence::SqlDialect) -> &'static str {
-        match dialect {
-            rume_data::persistence::SqlDialect::Postgres => Self::POSTGRES_SCHEMA,
-            rume_data::persistence::SqlDialect::MySql => Self::MYSQL_SCHEMA,
-            rume_data::persistence::SqlDialect::Sqlite => Self::SQLITE_SCHEMA,
-        }
+        AUDIT_SCHEMA.for_dialect(dialect)
     }
 
     /// Creates a new SQL audit logger.

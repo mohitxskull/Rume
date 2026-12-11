@@ -5,11 +5,54 @@
 //! the inline allowlists together with the task that removes them, so this
 //! command is green today while blocking any *new* violation immediately.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::util::workspace_root;
+
+/// Workspace crates in dependency order (a crate may only depend on crates
+/// listed before it). Derived from the DAG documented in `AGENTS.md`; keep both
+/// in sync when a crate is added or rewired.
+const LAYER_ORDER: &[&str] = &[
+    "rume-foundation",
+    "rume-macros",
+    "rume-observability",
+    "rume-manifest",
+    "rume-data",
+    "rume-views",
+    "rume-grpc",
+    "rume-security",
+    "rume-messaging",
+    "rume-ui",
+    "rume-enterprise",
+    "rume-http",
+    "rume-ops",
+    "rume-graphql",
+    "rume-workflow",
+    "rume-realtime",
+    "rume-ai",
+    "rume-app",
+    "rume-testing",
+    "rume",
+    "rume-cli",
+    "rume-crash",
+    "xtask",
+];
+
+/// Boundaries that are stricter than the layer order.
+const FORBIDDEN_EDGES: &[(&str, &str, &str)] = &[
+    (
+        "rume-http",
+        "rume-views",
+        "markup belongs to rume-views; rume-http must stay transport-only",
+    ),
+    (
+        "rume-http",
+        "rume-security",
+        "identity policy belongs to rume-security/rume-app (LD-08)",
+    ),
+];
 
 /// Raw internal messages that the redaction sweep removes in PR 4.
 const APP_ERROR_INTERNAL_ALLOW: &[&str] = &[];
@@ -30,6 +73,43 @@ const DYNAMIC_SQL_ALLOW: &[&str] = &[
 /// Duplicate helper consolidated in PR 2.
 const IS_SECRET_KEY_ALLOW: &[&str] = &[];
 
+/// Struct fields that must be redacted (or zeroizing) when the struct derives
+/// `Debug`. Names are matched exactly.
+const SECRET_FIELD_NAMES: &[&str] = &[
+    "secret",
+    "password",
+    "token",
+    "key",
+    "api_key",
+    "private_key",
+];
+
+/// Field types that already redact or zeroize their contents.
+const REDACTED_TYPE_MARKERS: &[&str] = &[
+    "SecretString",
+    "Secret<",
+    "Redacted<",
+    "Zeroizing<",
+    "LeaseToken",
+];
+
+/// `path:field` entries that are provably not secrets, reviewed once.
+const DEBUG_SECRET_ALLOW: &[&str] = &[
+    // Identifiers and map keys, not credentials.
+    "crates/cli/src/commands/workflow.rs:key",
+    "crates/data/src/storage/mod.rs:key",
+    "crates/foundation/src/config.rs:key",
+    "crates/manifest/src/config.rs:key",
+    "crates/messaging/src/jobs/sqlite.rs:key",
+    "crates/realtime/src/broadcast/presence/connections.rs:key",
+    "crates/realtime/src/realtime/hub.rs:key",
+    "crates/security/src/flags/eval.rs:key",
+    // Test fixture: a serde/validation payload, never logged.
+    "crates/http/src/validation.rs:password",
+    // A boolean capability marker, not a secret value.
+    "crates/manifest/src/config.rs:secret",
+];
+
 /// Run every stateless invariant check, reporting all failures at once.
 ///
 /// # Errors
@@ -46,6 +126,7 @@ pub fn run_lint() -> Result<(), Box<dyn std::error::Error>> {
     check_opaque_internal_errors(&root, &mut failures);
     check_two_sql_paths(&root, &mut failures);
     check_single_secret_key_helper(&root, &mut failures);
+    check_debug_secret_fields(&root, &mut failures);
 
     if failures.is_empty() {
         println!("\x1b[32m✓ lint: repository invariants hold\x1b[0m");
@@ -196,6 +277,29 @@ fn check_layer_dag(
         .map(|(name, _, _)| name.clone())
         .collect();
 
+    let rank: BTreeMap<&str, usize> = LAYER_ORDER
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (*name, index))
+        .collect();
+
+    // Shipping (normal/build) edges only: a dev-dependency may close a cycle,
+    // which Cargo allows and tests legitimately use.
+    let normal_deps: BTreeMap<String, BTreeSet<String>> = packages
+        .iter()
+        .map(|(name, _, manifest)| {
+            (
+                name.clone(),
+                dependency_names_in(manifest, &["dependencies", "build-dependencies"]),
+            )
+        })
+        .collect();
+    // Every edge, used only to recognise a dev-only cycle.
+    let all_deps: BTreeMap<String, BTreeSet<String>> = packages
+        .iter()
+        .map(|(name, _, manifest)| (name.clone(), dependency_names(manifest)))
+        .collect();
+
     for (name, path, manifest) in &packages {
         if !path.starts_with(&crates_dir) {
             continue;
@@ -206,25 +310,76 @@ fn check_layer_dag(
                 "crates/{name} must not depend on application/extension crate {upper}"
             ));
         }
-        if name == "rume-http" && deps.contains("rume-views") {
-            failures.push("rume-http must not depend on rume-views".to_string());
+        for (from, to, reason) in FORBIDDEN_EDGES {
+            if name == from && deps.contains(*to) {
+                failures.push(format!("{from} must not depend on {to}: {reason}"));
+            }
+        }
+        let Some(&own_rank) = rank.get(name.as_str()) else {
+            failures.push(format!(
+                "crates/{name} is not in xtask's LAYER_ORDER (add it in dependency order)"
+            ));
+            continue;
+        };
+        for dep in &deps {
+            let Some(&dep_rank) = rank.get(dep.as_str()) else {
+                continue;
+            };
+            if dep_rank <= own_rank {
+                continue;
+            }
+            // A dev-only edge back into a crate that already depends on us is
+            // a test cycle, not a layering violation.
+            let dev_only = !normal_deps
+                .get(name)
+                .is_some_and(|normal| normal.contains(dep));
+            if dev_only && depends_on(&all_deps, dep, name) {
+                continue;
+            }
+            failures.push(format!(
+                "crates/{name} (layer {own_rank}) must not depend on higher-layer {dep} (layer {dep_rank})"
+            ));
         }
     }
     Ok(())
 }
 
+/// Whether `from` reaches `to` through normal/build dependencies.
+fn depends_on(normal: &BTreeMap<String, BTreeSet<String>>, from: &str, to: &str) -> bool {
+    let mut stack = vec![from.to_string()];
+    let mut seen = BTreeSet::new();
+    while let Some(current) = stack.pop() {
+        if current == to {
+            return true;
+        }
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        if let Some(deps) = normal.get(&current) {
+            stack.extend(deps.iter().cloned());
+        }
+    }
+    false
+}
+
 /// Collects dependency keys (plus renamed `package = "..."` targets) from every
 /// dependency table, including target-specific ones.
 fn dependency_names(manifest: &toml::Value) -> BTreeSet<String> {
+    dependency_names_in(
+        manifest,
+        &["dependencies", "dev-dependencies", "build-dependencies"],
+    )
+}
+
+fn dependency_names_in(manifest: &toml::Value, tables: &[&str]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let tables = ["dependencies", "dev-dependencies", "build-dependencies"];
     for table in tables {
-        collect_deps(manifest.get(table), &mut names);
+        collect_deps(manifest.get(*table), &mut names);
     }
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
             for table in tables {
-                collect_deps(target.get(table), &mut names);
+                collect_deps(target.get(*table), &mut names);
             }
         }
     }
@@ -353,6 +508,74 @@ fn check_single_secret_key_helper(root: &Path, failures: &mut Vec<String>) {
             failures.push(format!(
                 "{rel}: duplicate `is_secret_key` (use `rume_foundation::env::secrets`)"
             ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Debug on secret-bearing structs
+// ---------------------------------------------------------------------------
+
+/// Fails when a struct deriving `Debug` declares a secret-like field whose type
+/// does not redact or zeroize it. Hand-written `Debug` impls are not flagged:
+/// they are the escape hatch (and are themselves covered by redaction tests).
+fn check_debug_secret_fields(root: &Path, failures: &mut Vec<String>) {
+    for file in crate_source_files(root) {
+        let rel = relative(root, &file);
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<&str> = source.lines().collect();
+        for (attr_idx, attr) in lines.iter().enumerate() {
+            let attr = attr.trim();
+            if !attr.starts_with("#[derive(") || !attr.contains("Debug") {
+                continue;
+            }
+            let Some((struct_idx, struct_line)) = lines
+                .iter()
+                .enumerate()
+                .skip(attr_idx + 1)
+                .take(8)
+                .find(|(_, line)| {
+                    let line = line.trim_start();
+                    line.starts_with("struct ") || line.starts_with("pub struct ")
+                })
+            else {
+                continue;
+            };
+            let struct_indent = struct_line.len() - struct_line.trim_start().len();
+            for (field_idx, field_line) in lines.iter().enumerate().skip(struct_idx + 1) {
+                let trimmed = field_line.trim();
+                let indent = field_line.len() - field_line.trim_start().len();
+                if trimmed.starts_with('}') && indent == struct_indent {
+                    break;
+                }
+                let Some((raw_name, ty)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let name = raw_name.trim();
+                let name = name.strip_prefix("pub").map_or(name, str::trim);
+                let name = name
+                    .strip_prefix('(')
+                    .and_then(|rest| rest.split_once(')'))
+                    .map_or(name, |(_, rest)| rest.trim());
+                if !SECRET_FIELD_NAMES.contains(&name) {
+                    continue;
+                }
+                if REDACTED_TYPE_MARKERS
+                    .iter()
+                    .any(|marker| ty.contains(marker))
+                {
+                    continue;
+                }
+                let entry = format!("{rel}:{name}");
+                if DEBUG_SECRET_ALLOW.contains(&entry.as_str()) {
+                    continue;
+                }
+                failures.push(format!(
+                    "{rel}:{}: `{name}: {}` derives Debug without redaction (use Redacted/SecretString or allowlist it)",
+                    field_idx + 1,
+                    ty.trim()
+                ));
+            }
         }
     }
 }

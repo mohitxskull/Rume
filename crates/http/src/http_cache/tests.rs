@@ -16,6 +16,7 @@ use super::directives::{is_cacheable_response, response_cache_ttl};
 use super::etag::{compute_etag, etag_matches_strong, etag_matches_weak};
 use super::headers::{RequestAuthority, extract_request_authority};
 use super::layer::HttpCacheLayer;
+use super::policy::TenantKeyPolicy;
 
 #[tokio::test]
 async fn http_cache_returns_304_on_matching_if_none_match_and_caches_in_backend() {
@@ -536,6 +537,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .layer(HttpCacheLayer::tenant_scoped(
             backend,
             HttpCacheConfig::default(),
+            TenantKeyPolicy::new("test").expect("valid namespace"),
         ));
 
     let mut req_a = Request::builder()
@@ -1784,4 +1786,33 @@ async fn post_skips_the_generation_lookup() {
         0,
         "a POST must not pay for a generation lookup"
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn distinct_tenants_never_share_a_cache_key(
+        a in "[A-Za-z0-9_-]{1,64}",
+        b in "[A-Za-z0-9_-]{1,64}",
+    ) {
+        proptest::prop_assume!(a != b);
+        let config = HttpCacheConfig::default();
+        let policy = TenantKeyPolicy::new("test").expect("valid namespace");
+        let scope = super::layer::CacheScope::Tenant(policy);
+        let mut req_a = Request::builder()
+            .method(Method::GET)
+            .uri("/same/path?q=1")
+            .body(Body::empty())
+            .unwrap();
+        with_tenant(&mut req_a, &a);
+        let mut req_b = Request::builder()
+            .method(Method::GET)
+            .uri("/same/path?q=1")
+            .body(Body::empty())
+            .unwrap();
+        with_tenant(&mut req_b, &b);
+        proptest::prop_assert_ne!(
+            super::cache_key::derive_cache_key(&req_a, None, &config, &scope, 0),
+            super::cache_key::derive_cache_key(&req_b, None, &config, &scope, 0),
+        );
+    }
 }

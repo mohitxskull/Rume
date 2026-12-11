@@ -1358,4 +1358,62 @@ mod tests {
             "GET must cap CSRF cookie verification at MAX_CSRF_COOKIE_CANDIDATES"
         );
     }
+
+    fn any_method() -> impl proptest::prelude::Strategy<Value = Method> {
+        use proptest::prelude::*;
+
+        prop_oneof![
+            Just(Method::GET),
+            Just(Method::HEAD),
+            Just(Method::OPTIONS),
+            Just(Method::TRACE),
+            Just(Method::POST),
+            Just(Method::PUT),
+            Just(Method::PATCH),
+            Just(Method::DELETE),
+            "[A-Z][A-Z0-9_-]{2,10}".prop_map(|token| {
+                Method::from_bytes(token.as_bytes()).expect("valid method token")
+            }),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Without a CSRF token, exactly the methods RFC 9110 defines as safe pass.
+        #[test]
+        fn csrf_rejects_exactly_the_unsafe_methods_without_a_token(method in any_method()) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                use axum::Router;
+                use axum::routing::any;
+                use tower::ServiceExt;
+
+                let app = Router::new()
+                    .route("/mutate", any(|| async { StatusCode::OK }))
+                    .layer(
+                        CsrfLayer::new(b"0123456789abcdef0123456789abcdef")
+                            .expect("valid secret"),
+                    );
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri("/mutate")
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("service call");
+                proptest::prop_assert_eq!(
+                    resp.status() == StatusCode::OK,
+                    method.is_safe(),
+                    "method {} must be accepted exactly when it is safe",
+                    method
+                );
+                Ok(())
+            })?;
+        }
+    }
 }

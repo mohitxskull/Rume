@@ -479,6 +479,34 @@ mod tests {
         assert!(!TraceContext::is_valid_traceparent(&format!("0A-{base}")));
     }
 
+    /// The OTel extraction path and the feature-less validator must agree on
+    /// which `traceparent` versions are usable, or the same header starts a
+    /// trace in one build and is dropped in the other.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn otel_extraction_matches_version_validation() {
+        let base = "4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        for accepted in [
+            format!("00-{base}"),
+            format!("01-{base}"),
+            format!("cc-{base}"),
+        ] {
+            assert!(TraceContext::is_valid_traceparent(&accepted));
+            let cx = TraceContext::from_traceparent(accepted.clone()).to_otel_context();
+            let roundtripped =
+                TraceContext::from_otel_context(&cx).expect("accepted version must extract");
+            assert_eq!(roundtripped.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        }
+        for rejected in [format!("ff-{base}"), format!("00-{base}-extra-field")] {
+            assert!(!TraceContext::is_valid_traceparent(&rejected));
+            let cx = TraceContext::from_traceparent(rejected.clone()).to_otel_context();
+            assert!(
+                TraceContext::from_otel_context(&cx).is_none(),
+                "{rejected:?} must not extract"
+            );
+        }
+    }
+
     #[test]
     fn traceparent_rejects_uppercase_hex_per_w3c_spec() {
         assert!(TraceContext::is_valid_traceparent(

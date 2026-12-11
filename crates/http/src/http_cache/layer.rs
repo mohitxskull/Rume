@@ -26,13 +26,16 @@ use super::response::{
     response_from_cached,
 };
 
+use super::policy::TenantKeyPolicy;
+
 /// Whether cached responses are scoped to the request tenant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
     /// Tenant identity is ignored; use only when responses cannot vary by tenant.
     Anonymous,
-    /// Tenant identity is part of every key; requests without one bypass the cache.
-    Tenant,
+    /// Tenant identity is part of every key under the policy's namespace;
+    /// requests without one bypass the cache.
+    Tenant(TenantKeyPolicy),
 }
 
 /// Tower layer providing HTTP response caching backed by [`CacheBackend`]
@@ -54,15 +57,31 @@ impl HttpCacheLayer {
         }
     }
 
-    /// Creates a cache whose keys include the request tenant.
+    /// Creates a cache whose keys include the request tenant under
+    /// `policy`'s namespace.
     ///
     /// A request without a resolved tenant is never cached, so it can never
     /// read or populate another tenant's entry.
-    pub fn tenant_scoped(backend: Arc<dyn CacheBackend>, config: HttpCacheConfig) -> Self {
+    ///
+    /// The tenant policy is mandatory: there is no tenant-scoped constructor
+    /// without one.
+    ///
+    /// ```compile_fail,E0061
+    /// # use std::sync::Arc;
+    /// # use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer};
+    /// # fn backend() -> Arc<dyn rume_data::cache::CacheBackend> { unimplemented!() }
+    /// // Missing the mandatory tenant policy: does not compile.
+    /// let _ = HttpCacheLayer::tenant_scoped(backend(), HttpCacheConfig::default());
+    /// ```
+    pub fn tenant_scoped(
+        backend: Arc<dyn CacheBackend>,
+        config: HttpCacheConfig,
+        policy: TenantKeyPolicy,
+    ) -> Self {
         Self {
             backend,
             config,
-            scope: CacheScope::Tenant,
+            scope: CacheScope::Tenant(policy),
         }
     }
 
@@ -80,7 +99,7 @@ impl<S> Layer<S> for HttpCacheLayer {
             inner,
             backend: Arc::clone(&self.backend),
             config: self.config.clone(),
-            scope: self.scope,
+            scope: self.scope.clone(),
         }
     }
 }
@@ -116,10 +135,10 @@ where
 
         let backend = Arc::clone(&self.backend);
         let config = self.config.clone();
-        let scope = self.scope;
+        let scope = self.scope.clone();
 
         Box::pin(async move {
-            if scope == CacheScope::Tenant
+            if matches!(scope, CacheScope::Tenant(_))
                 && req
                     .extensions()
                     .get::<RequestIdentity>()
@@ -157,7 +176,7 @@ where
 
                 let generation = load_generation(backend.as_ref(), &gen_key).await;
                 let cache_key =
-                    derive_cache_key(&req, authority.as_deref(), &config, scope, generation);
+                    derive_cache_key(&req, authority.as_deref(), &config, &scope, generation);
                 let if_none_match = joined_header_values(req.headers(), &header::IF_NONE_MATCH);
                 if !req_cc.skip_read
                     && let Ok(Some(raw)) = backend.get(&cache_key).await
@@ -294,7 +313,7 @@ where
                                 &req,
                                 authority.as_deref(),
                                 &config,
-                                scope,
+                                &scope,
                                 generation,
                             );
                             if let Ok(Some(raw)) = backend.get(&cache_key).await

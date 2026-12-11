@@ -1326,16 +1326,19 @@ mod xmldsig_and_async_replay_tests {
             std::fs::write(&index, "").unwrap();
             std::fs::write(&serial, "1000\n").unwrap();
             let cnf = dir.path.join("ca.cnf");
+            // Why: OpenSSL's config parser treats `\` as an escape, so Windows
+            // paths must be written with forward slashes.
+            let conf_path = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
             std::fs::write(
                 &cnf,
                 format!(
                     "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = {}\ndatabase = {}\nnew_certs_dir = {}\ncertificate = {}\nprivate_key = {}\nserial = {}\ndefault_md = sha256\npolicy = policy_any\n[ policy_any ]\ncommonName = supplied\n",
-                    dir.path.display(),
-                    index.display(),
-                    newcerts.display(),
-                    ca_cert.display(),
-                    ca_key.display(),
-                    serial.display()
+                    conf_path(&dir.path),
+                    conf_path(&index),
+                    conf_path(&newcerts),
+                    conf_path(&ca_cert),
+                    conf_path(&ca_key),
+                    conf_path(&serial)
                 ),
             )
             .unwrap();

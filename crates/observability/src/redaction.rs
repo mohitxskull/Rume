@@ -229,6 +229,41 @@ mod tests {
 
     use crate::redaction::{DEFAULT_REDACTED_PLACEHOLDER, RedactionConfig};
 
+    proptest::proptest! {
+        #[test]
+        fn sensitive_values_never_survive_redaction(secret in "[A-Za-z0-9_@:./-]{8,64}") {
+            let cfg = RedactionConfig::new();
+
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("authorization"),
+                HeaderValue::from_str(&format!("Bearer {secret}")).expect("visible ascii"),
+            );
+            headers.insert(
+                HeaderName::from_static("cookie"),
+                HeaderValue::from_str(&format!("session={secret}")).expect("visible ascii"),
+            );
+            headers.insert(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(&secret).expect("visible ascii"),
+            );
+            let redacted = cfg.redact_headers(&headers);
+            let rendered = format!("{redacted:?}");
+            proptest::prop_assert!(!rendered.contains(&secret), "a header secret survived: {rendered}");
+
+            let mut value = json!({ "db_password": secret.clone(), "safe": secret.clone() });
+            cfg.redact_json_value(&mut value);
+            let rendered = value.to_string();
+            proptest::prop_assert!(
+                !rendered.contains(&format!("\"db_password\":\"{secret}\"")),
+                "the password survived: {rendered}"
+            );
+            // The same string under a non-sensitive key is kept, so the
+            // assertion above can actually fail.
+            proptest::prop_assert!(rendered.contains(&secret), "the safe value was lost: {rendered}");
+        }
+    }
+
     #[test]
     fn observability_redacts_client_secret_db_password_auth_token_stripe_api_key() {
         let config = RedactionConfig::new();

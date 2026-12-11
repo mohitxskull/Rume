@@ -28,6 +28,9 @@ opentelemetry-appender-tracing = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 uuid.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [features]
 otel = [
     "dep:opentelemetry",
