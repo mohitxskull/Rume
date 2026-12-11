@@ -106,6 +106,10 @@ struct WorkflowRunsAssets {
     tenant_schema: &'static str,
     insert: &'static str,
     insert_tenant: &'static str,
+    select_commit_state_for_update: &'static str,
+    update: &'static str,
+    renew_lease: &'static str,
+    release_lease: &'static str,
 }
 
 static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::new(
@@ -116,6 +120,10 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         tenant_schema: PG_WORKFLOW_TENANT_SCHEMA,
         insert: PG_WORKFLOW_INSERT,
         insert_tenant: PG_WORKFLOW_INSERT_TENANT,
+        select_commit_state_for_update: PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        update: PG_WORKFLOW_UPDATE,
+        renew_lease: PG_WORKFLOW_RENEW_LEASE,
+        release_lease: PG_WORKFLOW_RELEASE_LEASE,
     },
     WorkflowRunsAssets {
         schema: MYSQL_WORKFLOW_SCHEMA,
@@ -124,6 +132,10 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         tenant_schema: MYSQL_WORKFLOW_TENANT_SCHEMA,
         insert: WORKFLOW_INSERT,
         insert_tenant: WORKFLOW_INSERT_TENANT,
+        select_commit_state_for_update: MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        update: WORKFLOW_UPDATE,
+        renew_lease: WORKFLOW_RENEW_LEASE,
+        release_lease: WORKFLOW_RELEASE_LEASE,
     },
     WorkflowRunsAssets {
         schema: SQLITE_WORKFLOW_SCHEMA,
@@ -132,6 +144,10 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         tenant_schema: SQLITE_WORKFLOW_TENANT_SCHEMA,
         insert: WORKFLOW_INSERT,
         insert_tenant: WORKFLOW_INSERT_TENANT,
+        select_commit_state_for_update: SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
+        update: WORKFLOW_UPDATE,
+        renew_lease: WORKFLOW_RENEW_LEASE,
+        release_lease: WORKFLOW_RELEASE_LEASE,
     },
 );
 const PG_WORKFLOW_RUNS_FENCE_LEASE: &str =
@@ -307,37 +323,26 @@ fn select_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
 }
 
 fn select_commit_state_for_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-        SqlDialect::MySql => MYSQL_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-        SqlDialect::Sqlite => SQLITE_WORKFLOW_SELECT_COMMIT_STATE_FOR_UPDATE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS
+        .for_dialect(dialect)
+        .select_commit_state_for_update;
     with_tenant_clause(dialect, base, 2, tenant)
 }
 
 fn update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_UPDATE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_UPDATE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).update;
     let base = base.replace("{db_now}", db_now_expr(dialect));
     with_tenant_clause(dialect, &base, 8, tenant)
 }
 
 fn renew_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_RENEW_LEASE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RENEW_LEASE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).renew_lease;
     let base = base.replace("{db_now}", db_now_expr(dialect));
     with_tenant_clause(dialect, &base, 4, tenant)
 }
 
 fn release_lease_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_RELEASE_LEASE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RELEASE_LEASE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).release_lease;
     with_tenant_clause(dialect, base, 3, tenant)
 }
 
