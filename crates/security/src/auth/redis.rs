@@ -279,6 +279,11 @@ impl SessionStore for RedisSessionStore {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
             let pattern = self.namespace.member("*");
+            // Why SCAN is complete: every key of this store shares one Redis
+            // Cluster hash tag (pinned by
+            // `session_keys_share_identical_redis_cluster_hash_tag`), so the
+            // whole namespace lives on a single shard and one SCAN cursor
+            // visits all of it - there is no second shard to miss.
             let mut cursor = 0u64;
             let mut removed = 0u64;
             loop {
