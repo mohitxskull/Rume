@@ -504,14 +504,34 @@ fn claim_update_sql(dialect: SqlDialect) -> String {
     }
 }
 
+/// Fence-lease statements per dialect, with and without a tenant predicate.
+#[derive(Clone, Copy)]
+struct FenceLeaseSql {
+    unscoped: &'static str,
+    tenant: &'static str,
+}
+
+static FENCE_LEASE_SQL: DialectAssets<FenceLeaseSql> = DialectAssets::new(
+    FenceLeaseSql {
+        unscoped: PG_WORKFLOW_RUNS_FENCE_LEASE,
+        tenant: PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    },
+    FenceLeaseSql {
+        unscoped: MYSQL_WORKFLOW_RUNS_FENCE_LEASE,
+        tenant: MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    },
+    FenceLeaseSql {
+        unscoped: SQLITE_WORKFLOW_RUNS_FENCE_LEASE,
+        tenant: SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    },
+);
+
 fn fence_lease_sql(dialect: SqlDialect, tenant: bool) -> &'static str {
-    match (dialect, tenant) {
-        (SqlDialect::Postgres, false) => PG_WORKFLOW_RUNS_FENCE_LEASE,
-        (SqlDialect::Postgres, true) => PG_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
-        (SqlDialect::MySql, false) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE,
-        (SqlDialect::MySql, true) => MYSQL_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
-        (SqlDialect::Sqlite, false) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE,
-        (SqlDialect::Sqlite, true) => SQLITE_WORKFLOW_RUNS_FENCE_LEASE_TENANT,
+    let assets = FENCE_LEASE_SQL.for_dialect(dialect);
+    if tenant {
+        assets.tenant
+    } else {
+        assets.unscoped
     }
 }
 
