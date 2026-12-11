@@ -127,6 +127,7 @@ pub fn run_lint() -> Result<(), Box<dyn std::error::Error>> {
     check_two_sql_paths(&root, &mut failures);
     check_single_secret_key_helper(&root, &mut failures);
     check_debug_secret_fields(&root, &mut failures);
+    check_no_production_clock_scope(&root, &mut failures);
 
     if failures.is_empty() {
         println!("\x1b[32m✓ lint: repository invariants hold\x1b[0m");
@@ -576,6 +577,45 @@ fn check_debug_secret_fields(root: &Path, failures: &mut Vec<String>) {
                     ty.trim()
                 ));
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// No task-local clock in production code
+// ---------------------------------------------------------------------------
+
+/// Files that may install a task-local clock outside `#[cfg(test)]` code.
+const CLOCK_SCOPE_ALLOW: &[&str] = &[
+    // The definition of the helper itself.
+    "crates/foundation/src/time.rs",
+    // The test harness wraps the client call in the test's clock.
+    "crates/testing/src/client.rs",
+];
+
+/// Fails when production code calls `rume_foundation::time::scope`.
+///
+/// The clock must be carried explicitly (`Arc<dyn Clock>` injection, or an
+/// argument at a spawn boundary); a task-local re-install silently falls back to
+/// the system clock in spawned tasks.
+fn check_no_production_clock_scope(root: &Path, failures: &mut Vec<String>) {
+    for file in crate_source_files(root) {
+        let rel = relative(root, &file);
+        if CLOCK_SCOPE_ALLOW.contains(&rel.as_str()) {
+            continue;
+        }
+        // Test-only files are included from a `#[cfg(test)] mod` in another
+        // file, so their own source carries no cfg attribute to strip.
+        if rel.ends_with("tests.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        let code = strip_cfg_test_blocks(&scrub(&source, true));
+        if let Some(position) = code.find("time::scope(") {
+            let line = code[..position].matches('\n').count() + 1;
+            failures.push(format!(
+                "{rel}:{line}: production code must not install a task-local clock (pass the clock explicitly)"
+            ));
         }
     }
 }

@@ -286,10 +286,11 @@ async fn e2e_read_write_pool_routing_and_ryow_fallback() {
             .await
             .unwrap();
 
-        let rw = ReadWritePool::new(
+        let rw = ReadWritePool::with_clock(
             primary,
             vec![replica],
             ReadWriteConfig::default().with_ryow_window(Duration::from_millis(80)),
+            clock.clone(),
         );
 
         // Before any write, reads route to the replica.
