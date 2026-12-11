@@ -110,6 +110,12 @@ struct WorkflowRunsAssets {
     update: &'static str,
     renew_lease: &'static str,
     release_lease: &'static str,
+    cancel: &'static str,
+    retry: &'static str,
+    prunable_ids: &'static str,
+    prune: &'static str,
+    claim_lease_update: &'static str,
+    db_now: &'static str,
 }
 
 static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::new(
@@ -124,6 +130,12 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         update: PG_WORKFLOW_UPDATE,
         renew_lease: PG_WORKFLOW_RENEW_LEASE,
         release_lease: PG_WORKFLOW_RELEASE_LEASE,
+        cancel: PG_WORKFLOW_CANCEL,
+        retry: PG_WORKFLOW_RETRY,
+        prunable_ids: PG_WORKFLOW_PRUNE_IDS,
+        prune: PG_WORKFLOW_PRUNE,
+        claim_lease_update: PG_WORKFLOW_CLAIM_LEASE_UPDATE,
+        db_now: "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
     },
     WorkflowRunsAssets {
         schema: MYSQL_WORKFLOW_SCHEMA,
@@ -136,6 +148,12 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         update: WORKFLOW_UPDATE,
         renew_lease: WORKFLOW_RENEW_LEASE,
         release_lease: WORKFLOW_RELEASE_LEASE,
+        cancel: WORKFLOW_CANCEL,
+        retry: WORKFLOW_RETRY,
+        prunable_ids: WORKFLOW_PRUNE_IDS,
+        prune: WORKFLOW_PRUNE,
+        claim_lease_update: WORKFLOW_CLAIM_LEASE_UPDATE,
+        db_now: "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
     },
     WorkflowRunsAssets {
         schema: SQLITE_WORKFLOW_SCHEMA,
@@ -148,6 +166,12 @@ static WORKFLOW_RUNS_ASSETS: DialectAssets<WorkflowRunsAssets> = DialectAssets::
         update: WORKFLOW_UPDATE,
         renew_lease: WORKFLOW_RENEW_LEASE,
         release_lease: WORKFLOW_RELEASE_LEASE,
+        cancel: WORKFLOW_CANCEL,
+        retry: WORKFLOW_RETRY,
+        prunable_ids: WORKFLOW_PRUNE_IDS,
+        prune: WORKFLOW_PRUNE,
+        claim_lease_update: WORKFLOW_CLAIM_LEASE_UPDATE,
+        db_now: "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
     },
 );
 const PG_WORKFLOW_RUNS_FENCE_LEASE: &str =
@@ -400,34 +424,22 @@ fn list_sql_scoped(
 }
 
 fn cancel_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_CANCEL,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CANCEL,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).cancel;
     with_tenant_clause(dialect, base, 5, tenant)
 }
 
 fn retry_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_RETRY,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_RETRY,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).retry;
     with_tenant_clause(dialect, base, 4, tenant)
 }
 
 fn prunable_ids_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_PRUNE_IDS,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE_IDS,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).prunable_ids;
     with_tenant_clause(dialect, base, 2, tenant)
 }
 
 fn prune_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_PRUNE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_PRUNE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).prune;
     with_tenant_clause(dialect, base, 2, tenant)
 }
 
@@ -446,11 +458,7 @@ fn overdue_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
 
 /// Database-server wall clock in epoch milliseconds.
 fn db_now_expr(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
-        SqlDialect::MySql => "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
-        SqlDialect::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
-    }
+    WORKFLOW_RUNS_ASSETS.for_dialect(dialect).db_now
 }
 
 // Why: the recovery claim is system-wide and must see runs of every tenant;
@@ -559,10 +567,7 @@ fn entry_columns(
 }
 
 fn claim_lease_update_sql(dialect: SqlDialect, tenant: Option<&str>) -> String {
-    let base = match dialect {
-        SqlDialect::Postgres => PG_WORKFLOW_CLAIM_LEASE_UPDATE,
-        SqlDialect::MySql | SqlDialect::Sqlite => WORKFLOW_CLAIM_LEASE_UPDATE,
-    };
+    let base = WORKFLOW_RUNS_ASSETS.for_dialect(dialect).claim_lease_update;
     let base = base.replace("{db_now}", db_now_expr(dialect));
     with_tenant_clause(dialect, &base, 4, tenant)
 }
