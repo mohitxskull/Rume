@@ -13,5 +13,7 @@ pub mod redis;
 pub mod sql;
 pub mod storage;
 
+mod sync_compat;
+
 #[cfg(feature = "metrics")]
 pub use persistence::MetricsRegistryPoolExt;

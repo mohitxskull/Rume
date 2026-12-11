@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::sync_compat::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
@@ -84,10 +85,20 @@ struct RyowTracker {
 }
 
 /// Health state of one replica, used to keep a dead replica out of rotation temporarily.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ReplicaHealth {
     // 0 means healthy; otherwise `elapsed_nanos_of_next_probe + 1`.
     unhealthy_until_plus_one: AtomicU64,
+}
+
+impl Default for ReplicaHealth {
+    fn default() -> Self {
+        Self {
+            // Why not `derive(Default)`: under `--cfg rume_loom` the atomic is
+            // loom's instrumented type, which is only constructed explicitly.
+            unhealthy_until_plus_one: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Connection pool router that sends writes to a primary pool and round-robins reads
@@ -232,30 +243,18 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             return &self.primary;
         }
 
-        let start = self.next_replica.fetch_add(1, Ordering::Relaxed) % len;
         if !self.config.skip_unhealthy_replicas {
+            let start = self.next_replica.fetch_add(1, Ordering::Relaxed) % len;
             return &self.replicas[start];
         }
 
         let now = self.elapsed_nanos();
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            let candidate = &self.replicas[idx];
-            if candidate.status().is_closed {
-                continue;
-            }
-            // A replica that failed a read and its probe stays out of rotation until the
-            // probe interval elapses; the next read then doubles as its health probe.
-            let until_plus_one = self.replica_health[idx]
-                .unhealthy_until_plus_one
-                .load(Ordering::Acquire);
-            if until_plus_one != 0 && until_plus_one - 1 > now {
-                continue;
-            }
-            return candidate;
+        match select_replica_index(len, &self.next_replica, &self.replica_health, now, |idx| {
+            self.replicas[idx].status().is_closed
+        }) {
+            Some(idx) => &self.replicas[idx],
+            None => &self.primary,
         }
-
-        &self.primary
     }
 
     /// Selects the pool to use for a token-less read: see [`Self::read_pool_for`].
@@ -562,6 +561,40 @@ impl<B: DatabaseBackend> HealthCheck for ReadWriteHealthCheck<B> {
     }
 }
 
+/// Chooses a replica by round-robin, skipping closed pools and replicas whose
+/// health probe is still in the future.
+///
+/// Split out of [`ReadWritePool::replica_or_primary`] so the atomic protocol can
+/// be modelled under loom without constructing database pools.
+fn select_replica_index(
+    len: usize,
+    next_replica: &AtomicUsize,
+    replica_health: &[ReplicaHealth],
+    elapsed_nanos: u64,
+    is_closed: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let start = next_replica.fetch_add(1, Ordering::Relaxed) % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if is_closed(idx) {
+            continue;
+        }
+        // A replica that failed a read and its probe stays out of rotation until the
+        // probe interval elapses; the next read then doubles as its health probe.
+        let until_plus_one = replica_health[idx]
+            .unhealthy_until_plus_one
+            .load(Ordering::Acquire);
+        if until_plus_one != 0 && until_plus_one - 1 > elapsed_nanos {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::time::Duration;
@@ -845,5 +878,50 @@ mod tests {
         assert_eq!(row.0, "primary");
 
         pool.probe_replicas().await;
+    }
+
+    /// Loom exhaustively interleaves a concurrent health marker write with
+    /// replica selection: a published marker always removes the replica from
+    /// rotation before its probe interval, and the marker's atomics are
+    /// race-free.
+    #[cfg(rume_loom)]
+    #[test]
+    fn loom_replica_selection_skips_a_published_unhealthy_marker() {
+        loom::model(|| {
+            let probe_interval_nanos = 10u64;
+            let health = Arc::new(vec![ReplicaHealth::default()]);
+            let next = Arc::new(AtomicUsize::new(0));
+
+            let marker = {
+                let health = Arc::clone(&health);
+                loom::thread::spawn(move || {
+                    health[0]
+                        .unhealthy_until_plus_one
+                        .store(probe_interval_nanos + 1, Ordering::Release);
+                })
+            };
+            let selector = {
+                let health = Arc::clone(&health);
+                let next = Arc::clone(&next);
+                loom::thread::spawn(move || {
+                    // Any selection is allowed here only if the marker was not
+                    // yet visible; the post-join assertions pin the rest.
+                    let _ = select_replica_index(1, &next, &health, 0, |_| false);
+                })
+            };
+            marker.join().expect("marker thread");
+            selector.join().expect("selector thread");
+
+            assert_eq!(
+                select_replica_index(1, &next, &health, 0, |_| false),
+                None,
+                "a published marker must keep the replica out of rotation"
+            );
+            assert_eq!(
+                select_replica_index(1, &next, &health, probe_interval_nanos, |_| false),
+                Some(0),
+                "after the probe interval the replica returns to rotation"
+            );
+        });
     }
 }

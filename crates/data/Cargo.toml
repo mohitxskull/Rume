@@ -50,6 +50,10 @@ tempfile.workspace = true
 # Compile-checked crate docs for the `Model` derive.
 rume-macros = { path = "../macro" }
 
+[target.'cfg(rume_loom)'.dev-dependencies]
+# Instrumented atomics for the loom model tests (RUSTFLAGS=--cfg rume_loom).
+loom = "0.7"
+
 [features]
 default = []
 # Optional typed model/query layer (derive support lives in `rume-macros`).
