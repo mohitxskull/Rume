@@ -671,13 +671,19 @@ fn new_project_passes_rume_sql_check_across_dialects() {
     );
 }
 
-/// Reserves an ephemeral port by binding and immediately releasing it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local addr")
-        .port()
+/// Extracts the bound address from the server's `listening on http://HOST:PORT` line.
+fn parse_listen_addr(line: &str) -> Option<std::net::SocketAddr> {
+    let rest = line.split("listening on http://").nth(1)?;
+    let host_port = rest.split_whitespace().next()?;
+    let (host, port) = host_port.rsplit_once(':')?;
+    let host: std::net::IpAddr = host.parse().ok()?;
+    let port: u16 = port
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some(std::net::SocketAddr::new(host, port))
 }
 
 /// Sends a minimal HTTP/1.1 GET and returns `(status, body)`.
@@ -736,16 +742,41 @@ fn generated_server_boots_serves_health_and_exits_cleanly_on_sigterm() {
     );
     let binary = generated_target_dir().join("debug").join(project_name);
 
-    let port = free_port();
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    // Why port 0: the server binds the ephemeral port itself and reports it,
+    // so the test never races another process for a probed port.
     let mut child = Command::new(&binary)
         .env("HOST", "127.0.0.1")
-        .env("PORT", port.to_string())
+        .env("PORT", "0")
         .env("RUME_ENV", "development")
         .env("RUME_DEV_TOKEN", "generated-project-token")
         .current_dir(&project_path)
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn generated server");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut reported = false;
+        // Keep draining stdout even after the address is found: an unread pipe
+        // would eventually block the server on its next log write.
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if reported {
+                continue;
+            }
+            if let Some(addr) = parse_listen_addr(&line) {
+                let _ = addr_tx.send(addr);
+                reported = true;
+            }
+        }
+    });
+    let addr = addr_rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the server must report its listening address");
 
     // Poll until the server accepts connections (bounded, no fixed sleep).
     let started = std::time::Instant::now();
@@ -808,4 +839,20 @@ fn generated_server_boots_serves_health_and_exits_cleanly_on_sigterm() {
         child.kill().expect("stop generated server");
         let _ = child.wait();
     }
+}
+
+#[test]
+fn listen_addr_is_parsed_from_the_server_line() {
+    assert_eq!(
+        parse_listen_addr(
+            "2026-12-12T00:00:00Z  INFO rume_app::builder::run: listening on http://127.0.0.1:43219"
+        ),
+        Some("127.0.0.1:43219".parse().unwrap())
+    );
+    // A trailing ANSI reset must not corrupt the port.
+    assert_eq!(
+        parse_listen_addr("listening on http://127.0.0.1:8080\u{1b}[0m"),
+        Some("127.0.0.1:8080".parse().unwrap())
+    );
+    assert_eq!(parse_listen_addr("no address here"), None);
 }
