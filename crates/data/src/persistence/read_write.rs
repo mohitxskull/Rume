@@ -652,6 +652,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_write_pool_replica_health_probe_uses_the_injected_clock() {
+        use rume_foundation::time::TestClock;
+
+        let primary = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("primary"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let replica = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("replica"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let probe_interval = Duration::from_secs(10);
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        let pool = ReadWritePool::with_clock(
+            primary.clone(),
+            vec![replica.clone()],
+            ReadWriteConfig::default()
+                .with_skip_unhealthy_replicas(true)
+                .with_replica_probe_interval(probe_interval),
+            clock.clone(),
+        );
+
+        assert!(std::ptr::eq(pool.read_pool(), &pool.replicas()[0]));
+        pool.mark_replica_unhealthy(&pool.replicas()[0]);
+        assert!(
+            std::ptr::eq(pool.read_pool(), pool.primary()),
+            "an unhealthy replica must be skipped"
+        );
+
+        // Before the probe interval elapses the replica stays out of rotation.
+        clock.advance(probe_interval - Duration::from_millis(1));
+        assert!(std::ptr::eq(pool.read_pool(), pool.primary()));
+
+        // After it, the next read doubles as the health probe.
+        clock.advance(Duration::from_millis(1));
+        assert!(
+            std::ptr::eq(pool.read_pool(), &pool.replicas()[0]),
+            "the injected clock must decide when the replica is probed again"
+        );
+    }
+
+    #[tokio::test]
     async fn read_write_pool_falls_back_to_primary_when_no_replicas() {
         let primary = DatabasePool::new(
             SqliteBackend::in_memory().await.expect("primary"),
