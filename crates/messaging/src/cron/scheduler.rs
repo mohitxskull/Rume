@@ -938,12 +938,9 @@ mod tests {
         let shutdown_task =
             tokio::spawn(async move { handle.shutdown(Duration::from_secs(3)).await });
 
-        // Give shutdown a moment to progress; leadership must NOT have been resigned yet.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(
-            !resigned.load(Ordering::SeqCst),
-            "elector.resign() must not be called while an in-flight handler is still running"
-        );
+        // No sleep here: the elector records whether resign() ran while the
+        // handler was still in flight, so the ordering is asserted
+        // deterministically after the shutdown completes.
 
         // Release the slow handler and verify shutdown completes cleanly and resigns afterward.
         release_handler.notify_one();
