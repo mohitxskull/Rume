@@ -745,6 +745,39 @@ mod tests {
         assert!(!RuntimeRole::Worker.runs_server());
     }
 
+    /// Table-driven: a process runs exactly the services whose role it names,
+    /// and `All` runs every one.
+    #[test]
+    fn role_inclusion_matrix_is_exact() {
+        let service_roles = [
+            RuntimeRole::Server,
+            RuntimeRole::Worker,
+            RuntimeRole::Scheduler,
+            RuntimeRole::Relay,
+        ];
+        for role in [
+            RuntimeRole::All,
+            RuntimeRole::Server,
+            RuntimeRole::Worker,
+            RuntimeRole::Scheduler,
+            RuntimeRole::Relay,
+        ] {
+            for service_role in service_roles {
+                let expected = role == RuntimeRole::All || role == service_role;
+                assert_eq!(
+                    role.includes(service_role),
+                    expected,
+                    "{role:?} includes {service_role:?}"
+                );
+            }
+            assert_eq!(
+                role.runs_server(),
+                matches!(role, RuntimeRole::All | RuntimeRole::Server),
+                "{role:?} runs the server"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn starts_in_order_and_drains_in_reverse() {
         let log = Arc::new(Mutex::new(Vec::new()));
