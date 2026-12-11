@@ -78,6 +78,17 @@ async fn test_compose_multi_instance_system_qualification() {
         return;
     }
 
+    // The qualification image copies a Linux binary into an Ubuntu container,
+    // so on a non-Unix host there is nothing to qualify.
+    if !cfg!(unix) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "the compose qualification job must run on a Unix host"
+        );
+        eprintln!("[compose_system_test] Not a Unix host; skipping compose test.");
+        return;
+    }
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let compose_file = manifest_dir.join("docker-compose.yml");
     assert!(
@@ -101,21 +112,18 @@ async fn test_compose_multi_instance_system_qualification() {
         .join("release")
         .join("workbench");
 
+    // Why not build it here: a `cargo build` nested inside a running cargo test
+    // contends for the same target-directory lock. The qualification harness
+    // builds the release binary first and this test only consumes it.
     if !binary_path.exists() {
-        println!("[compose_system_test] Building target/release/workbench binary...");
-        let build_status = Command::new("cargo")
-            .current_dir(workspace_root)
-            .args([
-                "build",
-                "--release",
-                "-p",
-                "workbench",
-                "--bin",
-                "workbench",
-            ])
-            .status()
-            .expect("failed to invoke cargo build --release");
-        assert!(build_status.success(), "cargo build --release failed");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "target/release/workbench is required: run `cargo build --release -p workbench --bin workbench` first"
+        );
+        eprintln!(
+            "[compose_system_test] target/release/workbench is missing; skipping compose test."
+        );
+        return;
     }
 
     println!("[compose_system_test] Building Docker Compose images...");
