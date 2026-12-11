@@ -160,27 +160,81 @@ pub(super) fn delete_migration_query(dialect: SqlDialect) -> &'static str {
     MIGRATION_LEDGER_SQL.for_dialect(dialect).delete
 }
 
+/// One migration SQL asset: a single static statement, or the Postgres core
+/// schema composed from its outbox, jobs, locks, and leader fragments.
+#[derive(Clone, Copy)]
+enum MigrationAsset {
+    Static(&'static str),
+    PostgresCoreUp,
+}
+
+impl MigrationAsset {
+    fn render(self) -> String {
+        match self {
+            MigrationAsset::Static(sql) => sql.to_string(),
+            MigrationAsset::PostgresCoreUp => {
+                format!("{}\n{}\n{}\n{}", PG_OUTBOX, PG_JOBS, PG_LOCKS, PG_LEADER)
+            }
+        }
+    }
+}
+
+/// Up/down assets for the core, audit, auth, and absolute-expiry migrations, one set per dialect.
+#[derive(Clone, Copy)]
+struct MigrationAssets {
+    core_up: MigrationAsset,
+    core_down: &'static str,
+    audit_up: &'static str,
+    auth_up: &'static str,
+    auth_down: &'static str,
+    auth_absolute_up: &'static str,
+    auth_absolute_down: &'static str,
+}
+
+static MIGRATION_ASSETS: DialectAssets<MigrationAssets> = DialectAssets::new(
+    MigrationAssets {
+        core_up: MigrationAsset::PostgresCoreUp,
+        core_down: PG_CORE_DOWN,
+        audit_up: PG_AUDIT,
+        auth_up: PG_AUTH_SCHEMA,
+        auth_down: PG_AUTH_DOWN,
+        auth_absolute_up: PG_AUTH_SESSION_ABSOLUTE_EXPIRY,
+        auth_absolute_down: PG_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+    },
+    MigrationAssets {
+        core_up: MigrationAsset::Static(MYSQL_OUTBOX),
+        core_down: MYSQL_CORE_DOWN,
+        audit_up: MYSQL_AUDIT,
+        auth_up: MYSQL_AUTH_SCHEMA,
+        auth_down: MYSQL_AUTH_DOWN,
+        auth_absolute_up: MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY,
+        auth_absolute_down: MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+    },
+    MigrationAssets {
+        core_up: MigrationAsset::Static(SQLITE_OUTBOX),
+        core_down: SQLITE_CORE_DOWN,
+        audit_up: SQLITE_AUDIT,
+        auth_up: SQLITE_AUTH_SCHEMA,
+        auth_down: SQLITE_AUTH_DOWN,
+        auth_absolute_up: SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY,
+        auth_absolute_down: SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
+    },
+);
+
 /// Returns the legacy core persistence migration (outbox, jobs, locks, leader) for `dialect`.
 ///
 /// Why: `20261104_001_rume_core_schemas` is already applied in deployed databases and its
 /// checksum is pinned by tests, so it stays byte-for-byte immutable. New subsystems are
 /// registered as their own append-only migrations instead of extending this one.
 pub fn core_migrations(dialect: SqlDialect) -> Vec<Migration> {
-    let (up_sql, down_sql) = match dialect {
-        SqlDialect::Postgres => (
-            format!("{}\n{}\n{}\n{}", PG_OUTBOX, PG_JOBS, PG_LOCKS, PG_LEADER),
-            PG_CORE_DOWN,
-        ),
-        SqlDialect::MySql => (MYSQL_OUTBOX.to_string(), MYSQL_CORE_DOWN),
-        SqlDialect::Sqlite => (SQLITE_OUTBOX.to_string(), SQLITE_CORE_DOWN),
-    };
+    let assets = MIGRATION_ASSETS.for_dialect(dialect);
     vec![
         Migration::from_sql(
             RUME_CORE_MIGRATION_ID,
             "Initialize Rume core persistence tables",
-            up_sql,
+            assets.core_up.render(),
         )
-        .with_down(down_sql),
+        .with_down(assets.core_down),
     ]
 }
 
@@ -189,11 +243,7 @@ pub fn core_migrations(dialect: SqlDialect) -> Vec<Migration> {
 /// The audit table is intentionally irreversible: rolling back never drops
 /// pre-existing audit history.
 pub fn audit_migrations(dialect: SqlDialect) -> Vec<Migration> {
-    let up_sql = match dialect {
-        SqlDialect::Postgres => PG_AUDIT,
-        SqlDialect::MySql => MYSQL_AUDIT,
-        SqlDialect::Sqlite => SQLITE_AUDIT,
-    };
+    let up_sql = MIGRATION_ASSETS.for_dialect(dialect).audit_up;
     vec![Migration::from_sql(
         RUME_AUDIT_MIGRATION_ID,
         "Initialize Rume audit log table",
@@ -207,28 +257,12 @@ pub fn audit_migrations(dialect: SqlDialect) -> Vec<Migration> {
 /// `20261126_001_rume_auth_schemas` migration is already applied in deployed
 /// databases and must not be rewritten.
 pub fn auth_migrations(dialect: SqlDialect) -> Vec<Migration> {
-    let (up_sql, down_sql) = match dialect {
-        SqlDialect::Postgres => (PG_AUTH_SCHEMA, PG_AUTH_DOWN),
-        SqlDialect::MySql => (MYSQL_AUTH_SCHEMA, MYSQL_AUTH_DOWN),
-        SqlDialect::Sqlite => (SQLITE_AUTH_SCHEMA, SQLITE_AUTH_DOWN),
-    };
+    let assets = MIGRATION_ASSETS.for_dialect(dialect);
+    let (up_sql, down_sql) = (assets.auth_up, assets.auth_down);
     // Why a second migration: the original auth migration is already applied in
     // deployed databases and must never be rewritten; the absolute session
     // deadline column is added on top of it.
-    let (absolute_up, absolute_down) = match dialect {
-        SqlDialect::Postgres => (
-            PG_AUTH_SESSION_ABSOLUTE_EXPIRY,
-            PG_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
-        ),
-        SqlDialect::MySql => (
-            MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY,
-            MYSQL_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
-        ),
-        SqlDialect::Sqlite => (
-            SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY,
-            SQLITE_AUTH_SESSION_ABSOLUTE_EXPIRY_DOWN,
-        ),
-    };
+    let (absolute_up, absolute_down) = (assets.auth_absolute_up, assets.auth_absolute_down);
     vec![
         Migration::from_sql(
             RUME_AUTH_MIGRATION_ID,
