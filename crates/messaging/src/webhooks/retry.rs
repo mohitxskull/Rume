@@ -170,6 +170,23 @@ mod tests {
     #[derive(Debug, Default)]
     struct FlakyTransport {
         calls: AtomicUsize,
+        sent: tokio::sync::Notify,
+    }
+
+    impl FlakyTransport {
+        /// Waits until `send` has been called `expected` times.
+        ///
+        /// `Notify` stores a permit per `notify_one`, so a send that lands
+        /// between the counter check and `notified()` cannot be missed.
+        async fn wait_for_calls(&self, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.calls.load(Ordering::SeqCst) < expected {
+                    self.sent.notified().await;
+                }
+            })
+            .await
+            .expect("webhook transport was not called the expected number of times");
+        }
     }
 
     impl WebhookTransport for FlakyTransport {
@@ -183,6 +200,7 @@ mod tests {
         ) -> crate::outbox::repository::BoxFuture<'a, Result<WebhookHttpResponse, WebhookError>>
         {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.sent.notify_one();
             Box::pin(async move {
                 Ok(WebhookHttpResponse {
                     status: if attempt == 0 { 503 } else { 200 },
@@ -297,8 +315,23 @@ mod tests {
             .expect("dispatch");
         assert_eq!(delivered[0].status, WebhookDeliveryStatus::Pending);
 
-        // Make the retry due now instead of waiting for the backoff.
+        // The failed attempt scheduled the next try with the initial backoff
+        // instead of retrying immediately.
         let mut due = store.get(&delivered[0].id).await.unwrap().unwrap();
+        assert_eq!(due.attempt, 1);
+        assert_eq!(due.status, WebhookDeliveryStatus::Pending);
+        let scheduled = due.next_attempt_at.expect("retry must be scheduled");
+        assert!(
+            scheduled >= due.updated_at + chrono::Duration::milliseconds(5),
+            "retry must wait for the initial backoff: scheduled {scheduled}, updated {}",
+            due.updated_at
+        );
+        assert!(
+            scheduled <= rume_foundation::time::now() + chrono::Duration::milliseconds(20),
+            "retry must not exceed the configured max backoff: {scheduled}"
+        );
+
+        // Make the retry due now instead of waiting for the backoff.
         due.next_attempt_at = Some(rume_foundation::time::now() - chrono::Duration::seconds(1));
         store.upsert(due).await.unwrap();
 
@@ -312,19 +345,15 @@ mod tests {
         );
         let handle = service.start().await.expect("start retry service");
 
-        let mut final_status = None;
-        for _ in 0..200 {
-            let record = store.get(&delivered[0].id).await.unwrap().unwrap();
-            if record.status == WebhookDeliveryStatus::Delivered {
-                final_status = Some(record.status);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Wait for the retry (the transport's second call) instead of polling
+        // the store on a timer.
+        transport.wait_for_calls(2).await;
         assert!(handle.shutdown(Duration::from_secs(5)).await);
+
+        let record = store.get(&delivered[0].id).await.unwrap().unwrap();
         assert_eq!(
-            final_status,
-            Some(WebhookDeliveryStatus::Delivered),
+            record.status,
+            WebhookDeliveryStatus::Delivered,
             "retry service must redeliver a failed webhook"
         );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
