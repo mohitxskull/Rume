@@ -2666,3 +2666,70 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
     let body = String::from_utf8(body.to_vec()).unwrap();
     assert!(body.contains("\"/hello\""), "trace missing: {body}");
 }
+
+/// Every free `pub fn migrations` in the workspace must be reviewed.
+///
+/// Adding a new one fails this test until it is registered in an aggregate and
+/// listed here, which is the coverage check for the migration registry.
+#[test]
+fn every_migrations_function_is_reviewed_for_aggregation() {
+    use std::path::Path;
+
+    let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("workspace root");
+
+    fn walk(dir: &Path, root: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                // Free functions only: `pub fn migrations(&self)` methods are
+                // indented and are not migration producers.
+                if source
+                    .lines()
+                    .any(|line| line.starts_with("pub fn migrations("))
+                {
+                    found.push(
+                        path.strip_prefix(root)
+                            .expect("walk stays under the root")
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(&root.join("crates"), &root, &mut found);
+    found.sort();
+
+    // Reviewed 2026-12-11. Each entry is registered by its owning aggregate:
+    // rume-data's core/auth/audit migrations, rume-app's package migrations, or
+    // the owning crate's own migrator (workflow, saga, messaging, presence,
+    // flags, metering).
+    let reviewed = [
+        "crates/messaging/src/jobs/batch/sql.rs",
+        "crates/messaging/src/jobs/sql/mod.rs",
+        "crates/messaging/src/outbox/mod.rs",
+        "crates/messaging/src/webhooks/store.rs",
+        "crates/realtime/src/broadcast/presence/sql.rs",
+        "crates/security/src/auth/mod.rs",
+        "crates/security/src/flags/sql.rs",
+        "crates/security/src/metering/sql.rs",
+        "crates/security/src/security/audit.rs",
+        "crates/workflow/src/saga/coordinator/sql_store.rs",
+        "crates/workflow/src/sql.rs",
+    ]
+    .map(str::to_string)
+    .to_vec();
+
+    assert_eq!(
+        found, reviewed,
+        "a new `pub fn migrations` must be registered in an aggregate and listed here"
+    );
+}
