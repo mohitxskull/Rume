@@ -1506,6 +1506,8 @@ async fn test_mysql_worker_crash_is_reclaimed() {
     );
 }
 
+// SIGTERM is a Unix signal; Windows has no equivalent to deliver to the child.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_http_graceful_sigterm_drains_in_flight_request() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
