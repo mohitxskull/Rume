@@ -659,91 +659,88 @@ mod tests {
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            tokio::time::pause();
+        tokio::time::pause();
 
-            let store = Arc::new(
-                crate::tenant::quota::InMemoryTenantQuotaStore::new().with_clock(clock.clone()),
-            );
-            use crate::tenant::quota::TenantQuotaStore;
-            let policy = TieredQuotaPolicy {
-                free_limit: 2,
-                pro_limit: 10,
-                enterprise_limit: 100,
-            };
+        let store = Arc::new(
+            crate::tenant::quota::InMemoryTenantQuotaStore::new().with_clock(clock.clone()),
+        );
+        use crate::tenant::quota::TenantQuotaStore;
+        let policy = TieredQuotaPolicy {
+            free_limit: 2,
+            pro_limit: 10,
+            enterprise_limit: 100,
+        };
 
-            let app = Router::new()
-                .route("/api/data", get(ok_handler))
-                .layer(TenantQuotaLayer::new(store.clone()).with_policy(policy));
+        let app = Router::new()
+            .route("/api/data", get(ok_handler))
+            .layer(TenantQuotaLayer::new(store.clone()).with_policy(policy));
 
-            // 1. Free tenant makes 2 requests -> both succeed with headers
-            for _ in 0..2 {
-                let mut req = Request::builder()
-                    .uri("/api/data")
-                    .body(Body::empty())
-                    .unwrap();
-                let tenant = Tenant::new("tenant_free", "tenant-free");
-                req.extensions_mut().insert(tenant);
-
-                let res = app.clone().oneshot(req).await.unwrap();
-                assert_eq!(res.status(), StatusCode::OK);
-                assert_eq!(res.headers().get("x-quota-limit").unwrap(), "2");
-                assert_eq!(res.headers().get("x-quota-tier").unwrap(), "free");
-            }
-
-            // 2. 3rd sequential request within the 60s window is rejected with 429
-            let mut req_overflow = Request::builder()
+        // 1. Free tenant makes 2 requests -> both succeed with headers
+        for _ in 0..2 {
+            let mut req = Request::builder()
                 .uri("/api/data")
                 .body(Body::empty())
                 .unwrap();
-            req_overflow
-                .extensions_mut()
-                .insert(Tenant::new("tenant_free", "tenant-free"));
+            let tenant = Tenant::new("tenant_free", "tenant-free");
+            req.extensions_mut().insert(tenant);
 
-            let res_overflow = app.clone().oneshot(req_overflow).await.unwrap();
-            assert_eq!(res_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(
-                res_overflow
-                    .headers()
-                    .get(axum::http::header::RETRY_AFTER)
-                    .unwrap(),
-                "60"
-            );
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers().get("x-quota-limit").unwrap(), "2");
+            assert_eq!(res.headers().get("x-quota-tier").unwrap(), "free");
+        }
 
-            // 3. Quota count remains 2 until window expires
-            let count = store.count("tenant_free").await.unwrap();
-            assert_eq!(
-                count, 2,
-                "sliding-window admissions must be retained until window expiry"
-            );
+        // 2. 3rd sequential request within the 60s window is rejected with 429
+        let mut req_overflow = Request::builder()
+            .uri("/api/data")
+            .body(Body::empty())
+            .unwrap();
+        req_overflow
+            .extensions_mut()
+            .insert(Tenant::new("tenant_free", "tenant-free"));
 
-            // 4. Pro tenant can still make requests up to pro_limit
-            let mut req_pro = Request::builder()
-                .uri("/api/data")
-                .body(Body::empty())
-                .unwrap();
-            let mut pro_tenant = Tenant::new("tenant_pro", "tenant-pro");
-            pro_tenant.metadata.insert("tier".into(), "pro".into());
-            req_pro.extensions_mut().insert(pro_tenant);
+        let res_overflow = app.clone().oneshot(req_overflow).await.unwrap();
+        assert_eq!(res_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            res_overflow
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
+            "60"
+        );
 
-            let res_pro = app.clone().oneshot(req_pro).await.unwrap();
-            assert_eq!(res_pro.status(), StatusCode::OK);
-            assert_eq!(res_pro.headers().get("x-quota-limit").unwrap(), "10");
-            assert_eq!(res_pro.headers().get("x-quota-tier").unwrap(), "pro");
+        // 3. Quota count remains 2 until window expires
+        let count = store.count("tenant_free").await.unwrap();
+        assert_eq!(
+            count, 2,
+            "sliding-window admissions must be retained until window expiry"
+        );
 
-            // 5. After the 60s window elapses, free tenant can make requests again
-            clock.advance(Duration::from_secs(61));
-            let mut req_after_window = Request::builder()
-                .uri("/api/data")
-                .body(Body::empty())
-                .unwrap();
-            req_after_window
-                .extensions_mut()
-                .insert(Tenant::new("tenant_free", "tenant-free"));
+        // 4. Pro tenant can still make requests up to pro_limit
+        let mut req_pro = Request::builder()
+            .uri("/api/data")
+            .body(Body::empty())
+            .unwrap();
+        let mut pro_tenant = Tenant::new("tenant_pro", "tenant-pro");
+        pro_tenant.metadata.insert("tier".into(), "pro".into());
+        req_pro.extensions_mut().insert(pro_tenant);
 
-            let res_after = app.clone().oneshot(req_after_window).await.unwrap();
-            assert_eq!(res_after.status(), StatusCode::OK);
-        })
-        .await;
+        let res_pro = app.clone().oneshot(req_pro).await.unwrap();
+        assert_eq!(res_pro.status(), StatusCode::OK);
+        assert_eq!(res_pro.headers().get("x-quota-limit").unwrap(), "10");
+        assert_eq!(res_pro.headers().get("x-quota-tier").unwrap(), "pro");
+
+        // 5. After the 60s window elapses, free tenant can make requests again
+        clock.advance(Duration::from_secs(61));
+        let mut req_after_window = Request::builder()
+            .uri("/api/data")
+            .body(Body::empty())
+            .unwrap();
+        req_after_window
+            .extensions_mut()
+            .insert(Tenant::new("tenant_free", "tenant-free"));
+
+        let res_after = app.clone().oneshot(req_after_window).await.unwrap();
+        assert_eq!(res_after.status(), StatusCode::OK);
     }
 }
