@@ -1,11 +1,13 @@
 //! Pure-Rust SigV4 S3-compatible object store backend.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
+use rume_foundation::time::{Clock, SystemClock};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -98,6 +100,7 @@ pub struct S3ObjectStore {
     config: S3Config,
     base_url: Url,
     client: Client,
+    clock: Arc<dyn Clock>,
 }
 
 impl S3ObjectStore {
@@ -156,7 +159,14 @@ impl S3ObjectStore {
             config,
             base_url,
             client,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// Uses `clock` for SigV4 request and presigned-URL timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn host_and_path(&self, key: Option<&str>) -> (String, String, String) {
@@ -373,7 +383,7 @@ impl S3ObjectStore {
         content_type: Option<&str>,
     ) -> Result<reqwest::Response, ObjectStoreError> {
         let (host, canonical_uri, base_url) = self.host_and_path(key);
-        let now = rume_foundation::time::now();
+        let now = self.clock.now();
         let headers = self.build_signed_headers(&SigningRequest {
             method: method.as_str(),
             host: &host,
@@ -641,7 +651,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = rume_foundation::time::now();
+            let now = self.clock.now();
             self.presign_at("GET", &key, expires_in_secs, now)
         })
     }
@@ -654,7 +664,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxFuture<'_, Result<PresignedUrl, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let now = rume_foundation::time::now();
+            let now = self.clock.now();
             self.presign_at_with_content_type(
                 "PUT",
                 &key,
