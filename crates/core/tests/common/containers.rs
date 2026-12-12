@@ -131,77 +131,58 @@ impl Drop for IsolatedDatabase {
     fn drop(&mut self) {
         #[cfg(any(feature = "postgres", feature = "mysql"))]
         {
+            // Why: on Windows, thread-local destructors run under the loader
+            // lock and `ExitProcess` waits for them, so any synchronization
+            // here can hang the test process forever (rust-lang/rust#74875,
+            // #164273). The container suite targets Linux CI, so local Windows
+            // runs leak the per-test databases until `cargo xtask infra down`.
+            if cfg!(windows) {
+                return;
+            }
+
             let kind = self.kind;
             let admin_url = self.admin_url.clone();
             let db_name = self.db_name.clone();
-
-            async fn drop_database(kind: DatabaseKind, admin_url: String, db_name: String) {
-                match kind {
-                    #[cfg(feature = "postgres")]
-                    DatabaseKind::Postgres => {
-                        if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
-                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                                "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-                            )))
-                            .execute(&pool)
-                            .await;
-                            pool.close().await;
+            // A fresh OS thread has no ambient Tokio context, so it can own a
+            // runtime; joining guarantees the drop finishes before process exit.
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    match kind {
+                        #[cfg(feature = "postgres")]
+                        DatabaseKind::Postgres => {
+                            if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
+                                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                    "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
+                                )))
+                                .execute(&pool)
+                                .await;
+                                pool.close().await;
+                            }
+                        }
+                        #[cfg(feature = "mysql")]
+                        DatabaseKind::MySql => {
+                            if let Ok(pool) = sqlx::MySqlPool::connect(&admin_url).await {
+                                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                    "DROP DATABASE IF EXISTS `{db_name}`"
+                                )))
+                                .execute(&pool)
+                                .await;
+                                pool.close().await;
+                            }
                         }
                     }
-                    #[cfg(feature = "mysql")]
-                    DatabaseKind::MySql => {
-                        if let Ok(pool) = sqlx::MySqlPool::connect(&admin_url).await {
-                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                                "DROP DATABASE IF EXISTS `{db_name}`"
-                            )))
-                            .execute(&pool)
-                            .await;
-                            pool.close().await;
-                        }
-                    }
-                }
-            }
-
-            match tokio::runtime::Handle::try_current() {
-                // Explicit drop while a runtime is active: this is not a TLS
-                // destructor, so a helper thread is safe and keeps the runtime
-                // unblocked.
-                Ok(_) => {
-                    eprintln!("[cleanup] runtime context: spawn path");
-                    let _ = std::thread::spawn(move || {
-                        eprintln!("[cleanup] helper thread ran");
-                        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        {
-                            runtime.block_on(drop_database(kind, admin_url, db_name));
-                        }
-                        eprintln!("[cleanup] helper thread done");
-                    })
-                    .join();
-                    eprintln!("[cleanup] helper joined");
-                }
-                // Thread exit (the common case). Spawning a thread from a TLS
-                // destructor deadlocks on Windows, so own a runtime on this
-                // thread instead; there is no ambient runtime to conflict with.
-                Err(_) => {
-                    eprintln!("[cleanup] no runtime context: sync path");
-                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        eprintln!("[cleanup] runtime built");
-                        runtime.block_on(drop_database(kind, admin_url, db_name));
-                        eprintln!("[cleanup] drop_database done");
-                    } else {
-                        eprintln!("[cleanup] runtime build failed");
-                    }
-                }
-            }
+                });
+            })
+            .join();
         }
     }
 }
-
 // ─── Service URLs ────────────────────────────────────────────────────────────
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
