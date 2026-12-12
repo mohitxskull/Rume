@@ -11,10 +11,6 @@ use crate::lease::{LeaseHeartbeatGuard, run_cancellable};
 use crate::saga::error::SagaError;
 use crate::saga::step::{FunctionalStep, Step};
 
-fn current_timestamp() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
-
 /// Builds a deterministic forward-execution idempotency key for a `(saga_id, step_name)` pair.
 pub fn forward_idempotency_key(saga_id: &str, step_name: &str) -> String {
     format!("saga:{saga_id}:forward:{step_name}")
@@ -167,6 +163,7 @@ pub struct Saga<Ctx: Send + Sync + 'static> {
     steps: Vec<Arc<dyn Step<Ctx>>>,
     store: Option<Arc<dyn SagaStore>>,
     tenant_id: Option<String>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
@@ -188,7 +185,14 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
             steps: Vec::new(),
             store: None,
             tenant_id: None,
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for persisted record timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Scopes this saga's persistence operations to `tenant_id`.
@@ -365,7 +369,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                 status,
                 completed_steps: completed_steps.to_vec(),
                 compensated_steps: compensated_steps.to_vec(),
-                updated_at: current_timestamp(),
+                updated_at: self.clock.now().timestamp().max(0) as u64,
                 version: next_version,
                 tenant_id: self.tenant_id.clone(),
             };
@@ -434,7 +438,7 @@ impl<Ctx: Send + Sync + 'static> Saga<Ctx> {
                 status: SagaStatus::Pending,
                 completed_steps: Vec::new(),
                 compensated_steps: Vec::new(),
-                updated_at: current_timestamp(),
+                updated_at: self.clock.now().timestamp().max(0) as u64,
                 version: 1,
                 tenant_id: self.tenant_id.clone(),
             };
@@ -1777,6 +1781,35 @@ mod claim_cancellation_tests {
     use super::*;
     use crate::saga::coordinator::BoxFuture;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn persisted_record_timestamps_come_from_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let now = clock.now().timestamp().max(0) as u64;
+        let store = Arc::new(InMemorySagaStore::new());
+        let saga = Saga::<()>::new("clocked")
+            .with_store(store.clone())
+            .with_clock(clock.clone())
+            .step(
+                "ok",
+                |_ctx| async { Ok::<_, SagaError>(()) },
+                |_ctx| async { Ok::<_, SagaError>(()) },
+            );
+
+        saga.run_with_id("saga-clock", ()).await.expect("run");
+
+        let record = store
+            .load_record("saga-clock")
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(
+            record.updated_at, now,
+            "persisted timestamps must come from the saga clock"
+        );
+    }
 
     #[derive(Debug)]
     struct LosingClaimStore {
