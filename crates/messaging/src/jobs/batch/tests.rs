@@ -87,11 +87,11 @@ async fn job_batch_fires_then_and_finally_on_all_success() {
     assert_eq!(b2.status, BatchStatus::Completed);
     assert_eq!(b2.pending_jobs, 0);
 
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("dispatch callbacks");
     // Second call must be idempotent (only one worker claims callbacks).
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("idempotent dispatch");
 
@@ -135,7 +135,7 @@ async fn job_batch_skips_then_and_fires_finally_on_failure() {
     assert_eq!(b2.status, BatchStatus::Failed);
     assert_eq!(b2.pending_jobs, 0);
 
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("dispatch callbacks");
 
