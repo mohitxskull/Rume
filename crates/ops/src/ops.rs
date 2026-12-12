@@ -274,6 +274,7 @@ pub struct OpsState {
     environment: String,
     path: String,
     capabilities: Vec<&'static str>,
+    clock: std::sync::Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl OpsState {
@@ -285,16 +286,26 @@ impl OpsState {
         health_checks: HealthChecks,
         environment: Environment,
     ) -> Self {
+        let clock: std::sync::Arc<dyn rume_foundation::time::Clock> =
+            std::sync::Arc::new(rume_foundation::time::SystemClock);
         Self {
             manifest,
             availability,
             lifecycle,
             health_checks,
-            started: rume_foundation::time::monotonic_now(),
+            started: clock.monotonic_now(),
             environment: environment.name().to_string(),
             path: String::new(),
             capabilities: Vec::new(),
+            clock,
         }
+    }
+
+    /// Uses `clock` for the process start instant and uptime.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.started = clock.monotonic_now();
+        self.clock = clock;
+        self
     }
 
     /// Records the mounted path and enabled capabilities for the index route.
@@ -330,7 +341,9 @@ impl OpsState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: rume_foundation::time::monotonic_now()
+            uptime_secs: self
+                .clock
+                .monotonic_now()
                 .saturating_duration_since(self.started)
                 .as_secs(),
             availability: self.availability_name(),
@@ -487,6 +500,16 @@ mod tests {
 
     fn app(config: OpsConfig) -> Router<()> {
         router::<()>(config, state()).expect("ops router")
+    }
+
+    #[test]
+    fn uptime_is_measured_from_the_injected_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let state = state().with_clock(clock.clone());
+        clock.advance(std::time::Duration::from_secs(42));
+        assert_eq!(state.info().uptime_secs, 42);
     }
 
     fn authorized(uri: &str) -> Request<Body> {
