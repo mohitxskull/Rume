@@ -250,8 +250,8 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
     let b1 = Arc::clone(&backend);
     let b2 = Arc::clone(&backend);
 
-    let handle1 = tokio::spawn(async move { b1.claim_pending_with_lease(5, 60).await.unwrap() });
-    let handle2 = tokio::spawn(async move { b2.claim_pending_with_lease(5, 60).await.unwrap() });
+    let handle1 = tokio::spawn(async move { b1.claim_pending_with_lease(5, 30_000).await.unwrap() });
+    let handle2 = tokio::spawn(async move { b2.claim_pending_with_lease(5, 30_000).await.unwrap() });
 
     let (c1, c2) = tokio::join!(handle1, handle2);
     let c1 = c1.unwrap();
