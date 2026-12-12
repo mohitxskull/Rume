@@ -602,6 +602,7 @@ pub(crate) struct RealtimeHubInner {
 #[derive(Debug, Clone)]
 pub struct RealtimeHub {
     inner: Arc<RealtimeHubInner>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl Default for RealtimeHub {
@@ -629,6 +630,7 @@ impl RealtimeHub {
                 control_tx,
                 drain_notify: Notify::new(),
             }),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
@@ -649,6 +651,7 @@ impl RealtimeHub {
                 control_tx,
                 drain_notify: Notify::new(),
             }),
+            clock: Arc::clone(&self.clock),
         }
     }
 
@@ -660,6 +663,17 @@ impl RealtimeHub {
     /// Returns the hub configuration.
     pub fn config(&self) -> &RealtimeConfig {
         &self.inner.config
+    }
+
+    /// Uses `clock` for wall-clock expiry of connections and tickets.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The clock driving connection expiry.
+    pub(crate) fn clock(&self) -> &dyn rume_foundation::time::Clock {
+        &*self.clock
     }
 
     /// Returns `true` if [`Self::shutdown`] has been triggered.

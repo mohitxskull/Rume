@@ -51,7 +51,11 @@ pub async fn ws_handler(
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     // Why: track before upgrading so an over-capacity request is rejected with a
     // plain HTTP error instead of a 101 that is immediately closed.
-    let expiry = expiry_deadline(auth.expires_at, hub.config().max_connection_ttl());
+    let expiry = expiry_deadline(
+        auth.expires_at,
+        hub.config().max_connection_ttl(),
+        hub.clock(),
+    );
     let max_message_size = hub.config().max_message_size();
     let max_frame_size = hub.config().max_frame_size();
     let max_write_buffer_size = hub.config().max_write_buffer_size();
