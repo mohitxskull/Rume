@@ -126,6 +126,10 @@ impl<B: DatabaseBackend> SqlSessionStore<B> {
 }
 
 impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
+    }
+
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
         let raw_id = id.to_owned();
         let id = hash_session_id(id);
@@ -265,14 +269,24 @@ mod tests {
         let store = SqlSessionStore::new(backend);
         let now = now_secs();
 
-        let active = Session::new("sess-active", "user-1", 600)
-            .with_tenant_id("tenant-1")
-            .with_role("admin")
-            .with_permission("users:write")
-            .with_data("theme", "dark");
+        let active = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-active",
+            "user-1",
+            600,
+        )
+        .with_tenant_id("tenant-1")
+        .with_role("admin")
+        .with_permission("users:write")
+        .with_data("theme", "dark");
         store.save(active.clone()).await.unwrap();
 
-        let mut expired = Session::new("sess-expired", "user-2", 0);
+        let mut expired = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-expired",
+            "user-2",
+            0,
+        );
         expired.expires_at = now.saturating_sub(10);
         store.save(expired).await.unwrap();
 
@@ -298,7 +312,12 @@ mod tests {
         let store = SqlSessionStore::new(Arc::clone(&backend));
 
         store
-            .save(Session::new("sess-plaintext-01", "user-9", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-01",
+                "user-9",
+                600,
+            ))
             .await
             .unwrap();
 
@@ -314,11 +333,21 @@ mod tests {
         assert_eq!(loaded.id, "sess-plaintext-01");
 
         store
-            .save(Session::new("sess-plaintext-02", "user-9", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-02",
+                "user-9",
+                600,
+            ))
             .await
             .unwrap();
         store
-            .save(Session::new("sess-plaintext-03", "user-10", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-03",
+                "user-10",
+                600,
+            ))
             .await
             .unwrap();
 
@@ -341,7 +370,12 @@ mod tests {
         ));
 
         // Expired session fails.
-        let mut expired = Session::new("sess-exp", "user-exp", 0);
+        let mut expired = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-exp",
+            "user-exp",
+            0,
+        );
         expired.expires_at = now.saturating_sub(5);
         store.save(expired).await.unwrap();
         assert!(matches!(
@@ -350,11 +384,16 @@ mod tests {
         ));
 
         // Active session rotates to a new ID, preserves payload, and invalidates old ID.
-        let session = Session::new("sess-old", "user-42", 600)
-            .with_tenant_id("tenant-a")
-            .with_role("editor")
-            .with_permission("docs:edit")
-            .with_data("k", "v");
+        let session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-old",
+            "user-42",
+            600,
+        )
+        .with_tenant_id("tenant-a")
+        .with_role("editor")
+        .with_permission("docs:edit")
+        .with_data("k", "v");
         store.save(session).await.unwrap();
 
         let rotated = store.regenerate_id("sess-old").await.unwrap();

@@ -701,9 +701,14 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     let server_1 = RedisSessionStore::new(pool.clone());
     let server_2 = RedisSessionStore::new(pool.clone());
 
-    let mut session = Session::new("session_xyz", "user_admin", 10)
-        .with_role("admin")
-        .with_permission("users:write");
+    let mut session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_xyz",
+        "user_admin",
+        10,
+    )
+    .with_role("admin")
+    .with_permission("users:write");
     session
         .data
         .insert("ip".to_string(), "192.168.1.1".to_string());
@@ -734,7 +739,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     // 4. Session TTL expiration (deterministic — no wall-clock sleep):
     // Verify `save` applies a positive Redis TTL, then force immediate key expiration
     // via `PEXPIREAT ... 1` before confirming `load` returns `None`.
-    let short_session = Session::new("session_temp", "user_guest", 60);
+    let short_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_temp",
+        "user_guest",
+        60,
+    );
     server_1.save(short_session).await.expect("save temp");
     assert!(server_2.load("session_temp").await.unwrap().is_some());
 
@@ -772,7 +782,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     // 5. Session ID regeneration (rotation):
     //    (a) all-empty collections & None tenant_id (Lua cjson empty table handling)
-    let empty_session = Session::new("session_empty_old", "user_empty", 300);
+    let empty_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_empty_old",
+        "user_empty",
+        300,
+    );
     server_1
         .save(empty_session)
         .await
@@ -796,13 +811,18 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     assert_eq!(loaded_empty, rotated_empty);
 
     //    (b) fully populated Session (tenant_id, roles, permissions, data)
-    let reg_session = Session::new("session_old", "user_rot", 300)
-        .with_tenant_id("tenant-acme")
-        .with_role("editor")
-        .with_role("reviewer")
-        .with_permission("posts:publish")
-        .with_data("ip", "10.0.0.42")
-        .with_data("ua", "rume-container-test");
+    let reg_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_old",
+        "user_rot",
+        300,
+    )
+    .with_tenant_id("tenant-acme")
+    .with_role("editor")
+    .with_role("reviewer")
+    .with_permission("posts:publish")
+    .with_data("ip", "10.0.0.42")
+    .with_data("ua", "rume-container-test");
     server_1.save(reg_session).await.expect("save before regen");
     let rotated = server_1
         .regenerate_id("session_old")
@@ -842,7 +862,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         rume::auth::AuthError::InvalidCredentials(_)
     ));
 
-    let expired_session = Session::new("session_to_expire", "user_exp", 1);
+    let expired_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_to_expire",
+        "user_exp",
+        1,
+    );
     server_1.save(expired_session).await.expect("save expired");
     // Poll the read path until the 1-second session TTL has elapsed.
     let server_ref = &server_1;
@@ -899,7 +924,12 @@ async fn test_redis_cache_clear_does_not_wipe_sessions() {
 
     // Session store on the same Redis logical database
     let session_store = RedisSessionStore::new(pool.clone());
-    let session = Session::new("session_survive_clear", "user_persist", 3600);
+    let session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_survive_clear",
+        "user_persist",
+        3600,
+    );
     session_store.save(session).await.expect("save session");
 
     // Cache operations on the same Redis

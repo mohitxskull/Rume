@@ -150,6 +150,10 @@ impl RedisSessionStore {
 }
 
 impl SessionStore for RedisSessionStore {
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
+    }
+
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
         let raw_id = id.to_owned();
         let redis_key = self.key(id);

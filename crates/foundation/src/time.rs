@@ -236,6 +236,16 @@ pub fn now() -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// Returns the current epoch seconds from the system clock, ignoring any
+/// scoped clock.
+///
+/// Use this at boundaries that genuinely have no clock (test fixtures,
+/// convenience constructors); production code that can read time should own an
+/// injectable [`Clock`] instead.
+pub fn system_now_epoch_secs() -> u64 {
+    Utc::now().timestamp().max(0) as u64
+}
+
 /// Returns the monotonic reading from the scoped clock, or the system clock.
 ///
 /// Use this instead of [`std::time::Instant::now`] for timeouts, leases, rate

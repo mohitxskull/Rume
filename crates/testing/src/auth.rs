@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use rume_foundation::time::Clock as _;
 use rume_security::auth::api_key::ApiKeyStore;
 use rume_security::auth::identity::AuthUser;
 use rume_security::auth::jwt::{
@@ -108,7 +109,8 @@ pub(crate) async fn session_cookie(
     user: &AuthUser,
     ttl_secs: u64,
 ) -> String {
-    let mut session = Session::issue(user.id.clone(), ttl_secs);
+    let now = rume_foundation::time::SystemClock.now().timestamp().max(0) as u64;
+    let mut session = Session::issue(now, user.id.clone(), ttl_secs);
     session.tenant_id = user.tenant_id.clone();
     session.roles = user.roles.clone();
     session.permissions = user.permissions.clone();

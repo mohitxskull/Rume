@@ -887,7 +887,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-A-01", "user-A", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "sess-A-01",
+                        "user-A",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -903,7 +908,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-B-01", "user-B", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "sess-B-01",
+                        "user-B",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1257,7 +1267,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token)
                     .header(COOKIE, format!("csrf_token={token}"))
-                    .extension(Session::new("session-new", "user-1", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "session-new",
+                        "user-1",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
