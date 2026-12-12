@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::time::{MonotonicInstant, monotonic_now};
+use crate::time::{Clock, MonotonicInstant, SystemClock};
 
 use parking_lot::RwLock;
 use secrecy::SecretString;
@@ -196,6 +196,7 @@ pub struct CachedSecretProvider {
     cache: RwLock<BTreeMap<String, CachedEntry>>,
     generation: AtomicU64,
     on_rotation: Option<RotationCallback>,
+    clock: Arc<dyn Clock>,
 }
 
 impl CachedSecretProvider {
@@ -207,7 +208,14 @@ impl CachedSecretProvider {
             cache: RwLock::new(BTreeMap::new()),
             generation: AtomicU64::new(0),
             on_rotation: None,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for cache expiry instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Registers a callback invoked with the secret key whenever [`Self::rotate`]
@@ -249,7 +257,7 @@ impl SecretProvider for CachedSecretProvider {
         key: &'a str,
     ) -> BoxFuture<'a, Result<SecretString, SecretProviderError>> {
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             if !self.ttl.is_zero()
                 && let Some(entry) = self.cache.read().get(key)
                 && now < entry.expires_at
@@ -265,7 +273,7 @@ impl SecretProvider for CachedSecretProvider {
             if !self.ttl.is_zero() {
                 let mut cache = self.cache.write();
                 if self.generation.load(Ordering::Acquire) == observed_gen
-                    && let Some(expires_at) = monotonic_now().checked_add(self.ttl)
+                    && let Some(expires_at) = self.clock.monotonic_now().checked_add(self.ttl)
                 {
                     cache.insert(
                         key.to_string(),
@@ -291,7 +299,8 @@ impl SecretProvider for CachedSecretProvider {
                         let mut cache = self.cache.write();
                         self.generation.fetch_add(1, Ordering::AcqRel);
                         if !self.ttl.is_zero()
-                            && let Some(expires_at) = monotonic_now().checked_add(self.ttl)
+                            && let Some(expires_at) =
+                                self.clock.monotonic_now().checked_add(self.ttl)
                         {
                             cache.insert(
                                 key.to_string(),
@@ -538,54 +547,52 @@ mod tests {
         let clock = Arc::new(crate::time::TestClock::frozen_at(
             chrono::DateTime::from_timestamp(0, 0).expect("valid instant"),
         ));
-        crate::time::scope(clock.clone(), async {
-            let inner = Arc::new(RotatingMockProvider::new());
-            let rotated_keys = Arc::new(RwLock::new(Vec::<String>::new()));
-            let rotated_keys_cb = Arc::clone(&rotated_keys);
+        let inner = Arc::new(RotatingMockProvider::new());
+        let rotated_keys = Arc::new(RwLock::new(Vec::<String>::new()));
+        let rotated_keys_cb = Arc::clone(&rotated_keys);
 
-            let provider = CachedSecretProvider::new(inner.clone(), Duration::from_millis(40))
-                .with_on_rotation(move |key| {
-                    rotated_keys_cb.write().push(key.to_string());
-                });
+        let provider = CachedSecretProvider::new(inner.clone(), Duration::from_millis(40))
+            .with_clock(clock.clone())
+            .with_on_rotation(move |key| {
+                rotated_keys_cb.write().push(key.to_string());
+            });
 
-            // First fetch hits inner provider.
-            let s1 = provider.get_secret("db_pass").await.unwrap();
-            assert_eq!(s1.expose_secret(), "db_pass-v1-supersecret");
-            assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+        // First fetch hits inner provider.
+        let s1 = provider.get_secret("db_pass").await.unwrap();
+        assert_eq!(s1.expose_secret(), "db_pass-v1-supersecret");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
 
-            // Second fetch within TTL hits cache without calling inner.
-            let s2 = provider.get_secret("db_pass").await.unwrap();
-            assert_eq!(s2.expose_secret(), "db_pass-v1-supersecret");
-            assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
+        // Second fetch within TTL hits cache without calling inner.
+        let s2 = provider.get_secret("db_pass").await.unwrap();
+        assert_eq!(s2.expose_secret(), "db_pass-v1-supersecret");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 1);
 
-            // Debug output must never leak secret values.
-            let debug_repr = format!("{provider:?}");
-            assert!(!debug_repr.contains("supersecret"));
-            assert!(debug_repr.contains("db_pass"));
+        // Debug output must never leak secret values.
+        let debug_repr = format!("{provider:?}");
+        assert!(!debug_repr.contains("supersecret"));
+        assert!(debug_repr.contains("db_pass"));
 
-            // Explicit invalidation forces reload.
-            provider.invalidate("db_pass");
-            let s3 = provider.get_secret("db_pass").await.unwrap();
-            assert_eq!(s3.expose_secret(), "db_pass-v1-supersecret");
-            assert_eq!(inner.fetches.load(Ordering::SeqCst), 2);
+        // Explicit invalidation forces reload.
+        provider.invalidate("db_pass");
+        let s3 = provider.get_secret("db_pass").await.unwrap();
+        assert_eq!(s3.expose_secret(), "db_pass-v1-supersecret");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 2);
 
-            // Advancing the scoped clock past TTL expires the cache deterministically.
-            clock.advance(Duration::from_millis(55));
-            let s4 = provider.get_secret("db_pass").await.unwrap();
-            assert_eq!(s4.expose_secret(), "db_pass-v1-supersecret");
-            assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
+        // Advancing the scoped clock past TTL expires the cache deterministically.
+        clock.advance(Duration::from_millis(55));
+        let s4 = provider.get_secret("db_pass").await.unwrap();
+        assert_eq!(s4.expose_secret(), "db_pass-v1-supersecret");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
 
-            // Rotation updates cached secret and invokes rotation callback.
-            let rotated = provider.rotate("db_pass").await.unwrap();
-            assert_eq!(rotated.expose_secret(), "db_pass-v2-supersecret");
-            assert_eq!(rotated_keys.read().as_slice(), &["db_pass".to_string()]);
+        // Rotation updates cached secret and invokes rotation callback.
+        let rotated = provider.rotate("db_pass").await.unwrap();
+        assert_eq!(rotated.expose_secret(), "db_pass-v2-supersecret");
+        assert_eq!(rotated_keys.read().as_slice(), &["db_pass".to_string()]);
 
-            // Cached read after rotation returns the rotated value without extra fetch.
-            let s5 = provider.get_secret("db_pass").await.unwrap();
-            assert_eq!(s5.expose_secret(), "db_pass-v2-supersecret");
-            assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
-        })
-        .await;
+        // Cached read after rotation returns the rotated value without extra fetch.
+        let s5 = provider.get_secret("db_pass").await.unwrap();
+        assert_eq!(s5.expose_secret(), "db_pass-v2-supersecret");
+        assert_eq!(inner.fetches.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
