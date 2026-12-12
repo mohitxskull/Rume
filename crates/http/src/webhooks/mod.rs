@@ -60,6 +60,8 @@ pub struct WebhookSignatureConfig {
     pub max_body_bytes: usize,
     /// Header carrying the signature (`t=<ts>,v1=<hex>`). Default: `X-Rume-Signature`.
     pub header_name: HeaderName,
+    /// Clock used for the replay-age check.
+    pub clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl WebhookSignatureConfig {
@@ -71,12 +73,19 @@ impl WebhookSignatureConfig {
             max_age: Duration::from_secs(300),
             max_body_bytes: 1024 * 1024,
             header_name: HeaderName::from_static("x-rume-signature"),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
     /// Convenience constructor for a single static signing secret.
     pub fn from_static_secret(secret: SecretString) -> Self {
         Self::new(Arc::new(StaticWebhookSecretResolver::new(secret)))
+    }
+
+    /// Uses `clock` for the timestamp replay-age check.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets the maximum allowed timestamp age/skew.
@@ -202,7 +211,7 @@ where
                 );
             };
 
-            let now = rume_foundation::time::now().timestamp().max(0) as u64;
+            let now = config.clock.now().timestamp().max(0) as u64;
             if now.abs_diff(ts) > config.max_age.as_secs() {
                 return Ok((
                     StatusCode::UNAUTHORIZED,
@@ -267,13 +276,17 @@ mod tests {
     #[tokio::test]
     async fn inbound_webhook_middleware_accepts_valid_signature_and_rejects_tampered_or_replayed() {
         let secret = SecretString::from("whsec_inbound_secret".to_string());
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
         let config = WebhookSignatureConfig::from_static_secret(secret.clone())
-            .with_max_age(Duration::from_secs(300));
+            .with_max_age(Duration::from_secs(300))
+            .with_clock(clock.clone());
         let app = Router::new()
             .route("/webhook", post(ok_echo))
             .layer(VerifyWebhookSignatureLayer::new(config));
 
-        let now = rume_foundation::time::now().timestamp().max(0) as u64;
+        let now = clock.now().timestamp().max(0) as u64;
         let payload = br#"{"event":"invoice.paid"}"#;
         let valid_sig = sign_webhook_payload(&secret, now, payload);
 
@@ -293,6 +306,26 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], payload);
+
+        // 1b. The same valid signature is stale once the injected clock passes max_age.
+        clock.advance(Duration::from_secs(301));
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhook")
+                    .header("X-Rume-Signature", &valid_sig)
+                    .body(Body::from(payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "the replay-age check must read the injected clock"
+        );
 
         // 2. Tampered body -> 401 Unauthorized
         let res = app
