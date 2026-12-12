@@ -89,7 +89,10 @@ async fn api_key_scheme_with_store_authenticates_and_maps_scopes_and_tenant() {
     migrator.run_pending(backend.as_ref()).await.unwrap();
 
     let store = SqlApiKeyStore::new(backend);
-    let now = rume_foundation::time::now().timestamp().max(0) as u64;
+    let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+        rume_foundation::time::now(),
+    ));
+    let now = clock.now().timestamp().max(0) as u64;
     let issued = store
         .create(
             "svc-user",
@@ -102,7 +105,9 @@ async fn api_key_scheme_with_store_authenticates_and_maps_scopes_and_tenant() {
         .await
         .unwrap();
 
-    let scheme = ApiKeyScheme::new().with_store(store);
+    let scheme = ApiKeyScheme::new()
+        .with_store(store)
+        .with_clock(clock.clone());
     let layer = AuthLayer::required().scheme(scheme);
     let svc = layer.layer(tower::service_fn(|req: Request<Body>| async move {
         let user = req.extensions().get::<AuthUser>().cloned().unwrap();
@@ -119,7 +124,7 @@ async fn api_key_scheme_with_store_authenticates_and_maps_scopes_and_tenant() {
         .header("x-api-key", issued.plaintext.expose_secret())
         .body(Body::empty())
         .unwrap();
-    let resp = svc.oneshot(req).await.unwrap();
+    let resp = svc.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -127,6 +132,19 @@ async fn api_key_scheme_with_store_authenticates_and_maps_scopes_and_tenant() {
     assert_eq!(
         std::str::from_utf8(&bytes).unwrap(),
         "svc-user:Some(\"tenant-xyz\"):billing:read,invoices:write"
+    );
+
+    // Advancing the injected clock past the key's expiry must reject it.
+    clock.advance(std::time::Duration::from_secs(3_601));
+    let expired_req = Request::builder()
+        .header("x-api-key", issued.plaintext.expose_secret())
+        .body(Body::empty())
+        .unwrap();
+    let expired_resp = svc.oneshot(expired_req).await.unwrap();
+    assert_eq!(
+        expired_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "the scheme must read the injected clock"
     );
 }
 

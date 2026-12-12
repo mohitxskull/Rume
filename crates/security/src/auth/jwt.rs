@@ -646,6 +646,11 @@ impl JwtVerifier {
         self
     }
 
+    /// Current epoch seconds from the verifier's clock.
+    pub fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
+    }
+
     /// Verifies a compact JWT string at `now_epoch_sec`.
     pub async fn verify(&self, token: &str, now_epoch_sec: u64) -> Result<JwtClaims, AuthError> {
         let mut parts = token.split('.');
