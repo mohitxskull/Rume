@@ -664,54 +664,52 @@ async fn jwt_verifier_refreshes_jwks_on_unknown_kid_and_rate_limits_miss_storms(
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        let now = 1_700_000_000;
-        let claims = json!({ "sub": "alice", "exp": now + 300 });
-        let (jwk1, signer1) = generate_rsa_jwk_and_signer("kid-1");
-        let (jwk2, signer2) = generate_rsa_jwk_and_signer("kid-2");
+    let now = 1_700_000_000;
+    let claims = json!({ "sub": "alice", "exp": now + 300 });
+    let (jwk1, signer1) = generate_rsa_jwk_and_signer("kid-1");
+    let (jwk2, signer2) = generate_rsa_jwk_and_signer("kid-2");
 
-        let fetcher = Arc::new(MockJwksFetcher {
-            calls: AtomicUsize::new(0),
-            sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
-        });
+    let fetcher = Arc::new(MockJwksFetcher {
+        calls: AtomicUsize::new(0),
+        sets: vec![JwkSet { keys: vec![jwk1] }, JwkSet { keys: vec![jwk2] }],
+    });
 
-        struct SharedFetcher(Arc<MockJwksFetcher>);
-        impl JwksFetcher for SharedFetcher {
-            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-                self.0.fetch_jwks()
-            }
+    struct SharedFetcher(Arc<MockJwksFetcher>);
+    impl JwksFetcher for SharedFetcher {
+        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+            self.0.fetch_jwks()
         }
+    }
 
-        let verifier = JwtVerifier::from_jwks_fetcher(
-            SharedFetcher(Arc::clone(&fetcher)),
-            config_with(&[JwtAlgorithm::Rs256]),
-            Duration::from_secs(300),
-            Duration::from_secs(30),
-        )
-        .unwrap();
+    let verifier = JwtVerifier::from_jwks_fetcher(
+        SharedFetcher(Arc::clone(&fetcher)),
+        config_with(&[JwtAlgorithm::Rs256]),
+        Duration::from_secs(300),
+        Duration::from_secs(30),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
 
-        // 1st call fetches initial JWKS (kid-1)
-        let tok1 = sign_rs256(&signer1, &json!({"alg": "RS256", "kid": "kid-1"}), &claims);
-        assert!(verifier.verify(&tok1, now).await.is_ok());
-        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+    // 1st call fetches initial JWKS (kid-1)
+    let tok1 = sign_rs256(&signer1, &json!({"alg": "RS256", "kid": "kid-1"}), &claims);
+    assert!(verifier.verify(&tok1, now).await.is_ok());
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
 
-        // Advance past min_refresh_interval (30s) -> unknown kid-2 triggers refresh
-        clock.advance(Duration::from_secs(31));
-        let tok2 = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": "kid-2"}), &claims);
-        assert!(verifier.verify(&tok2, now).await.is_ok());
-        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+    // Advance past min_refresh_interval (30s) -> unknown kid-2 triggers refresh
+    clock.advance(Duration::from_secs(31));
+    let tok2 = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": "kid-2"}), &claims);
+    assert!(verifier.verify(&tok2, now).await.is_ok());
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
 
-        // Miss storm with bogus kids within 30s cooldown must NOT call fetcher again
-        for bogus in ["bogus-1", "bogus-2", "bogus-3"] {
-            let tok_bogus = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": bogus}), &claims);
-            assert!(matches!(
-                verifier.verify(&tok_bogus, now).await,
-                Err(AuthError::InvalidCredentials(_))
-            ));
-        }
-        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
-    })
-    .await;
+    // Miss storm with bogus kids within 30s cooldown must NOT call fetcher again
+    for bogus in ["bogus-1", "bogus-2", "bogus-3"] {
+        let tok_bogus = sign_rs256(&signer2, &json!({"alg": "RS256", "kid": bogus}), &claims);
+        assert!(matches!(
+            verifier.verify(&tok_bogus, now).await,
+            Err(AuthError::InvalidCredentials(_))
+        ));
+    }
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -889,99 +887,97 @@ async fn jwks_ttl_refresh_failure_backs_off_for_min_refresh_interval() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        struct FlakyFetcher {
-            calls: Arc<AtomicUsize>,
-            fail: Arc<AtomicBool>,
-            jwk_set: JwkSet,
+    struct FlakyFetcher {
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+        jwk_set: JwkSet,
+    }
+
+    impl JwksFetcher for FlakyFetcher {
+        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+            let calls = Arc::clone(&self.calls);
+            let fail = Arc::clone(&self.fail);
+            let set = self.jwk_set.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    Err(AuthError::ProviderError("IdP unavailable".to_owned()))
+                } else {
+                    Ok(set)
+                }
+            })
         }
+    }
 
-        impl JwksFetcher for FlakyFetcher {
-            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-                let calls = Arc::clone(&self.calls);
-                let fail = Arc::clone(&self.fail);
-                let set = self.jwk_set.clone();
-                Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    if fail.load(Ordering::SeqCst) {
-                        Err(AuthError::ProviderError("IdP unavailable".to_owned()))
-                    } else {
-                        Ok(set)
-                    }
-                })
-            }
-        }
+    let secret = b"super-secret-jwks-backoff-key-01";
+    let valid_jwk = Jwk {
+        kty: "oct".to_owned(),
+        kid: Some("k1".to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: None,
+        alg: Some("HS256".to_owned()),
+        n: None,
+        e: None,
+        crv: None,
+        x: None,
+        y: None,
+        k: Some(URL_SAFE_NO_PAD.encode(secret)),
+    };
 
-        let secret = b"super-secret-jwks-backoff-key-01";
-        let valid_jwk = Jwk {
-            kty: "oct".to_owned(),
-            kid: Some("k1".to_owned()),
-            key_use: Some("sig".to_owned()),
-            key_ops: None,
-            alg: Some("HS256".to_owned()),
-            n: None,
-            e: None,
-            crv: None,
-            x: None,
-            y: None,
-            k: Some(URL_SAFE_NO_PAD.encode(secret)),
-        };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let fetcher = FlakyFetcher {
+        calls: Arc::clone(&calls),
+        fail: Arc::clone(&fail),
+        jwk_set: JwkSet {
+            keys: vec![valid_jwk],
+        },
+    };
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fail = Arc::new(AtomicBool::new(false));
-        let fetcher = FlakyFetcher {
-            calls: Arc::clone(&calls),
-            fail: Arc::clone(&fail),
-            jwk_set: JwkSet {
-                keys: vec![valid_jwk],
-            },
-        };
+    let mut cfg = JwtValidationConfig::default();
+    cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
+    let verifier = JwtVerifier::from_jwks_fetcher(
+        fetcher,
+        cfg,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
 
-        let mut cfg = JwtValidationConfig::default();
-        cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
-        let verifier = JwtVerifier::from_jwks_fetcher(
-            fetcher,
-            cfg,
-            Duration::from_secs(60),
-            Duration::from_secs(30),
-        )
-        .unwrap();
+    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    let token = format!("{signing_input}.{sig_b64}");
 
-        let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
-        let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
-        mac.update(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        let token = format!("{signing_input}.{sig_b64}");
+    // Initial fetch succeeds (calls = 1).
+    verifier.verify(&token, 1_000).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Initial fetch succeeds (calls = 1).
-        verifier.verify(&token, 1_000).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Advance past cache_ttl (60s) and make IdP fail.
+    clock.advance(Duration::from_secs(61));
+    fail.store(true, Ordering::SeqCst);
 
-        // Advance past cache_ttl (60s) and make IdP fail.
-        clock.advance(Duration::from_secs(61));
-        fail.store(true, Ordering::SeqCst);
+    // First post-TTL request attempts refresh (calls = 2) and falls back consistently to cached
+    // keys rather than failing Request 1 while succeeding Request 2 (`P2-18`).
+    verifier.verify(&token, 1_061).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // First post-TTL request attempts refresh (calls = 2) and falls back consistently to cached
-        // keys rather than failing Request 1 while succeeding Request 2 (`P2-18`).
-        verifier.verify(&token, 1_061).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Second request 5s later (within min_refresh_interval = 30s) must NOT hammer IdP (calls still 2).
+    clock.advance(Duration::from_secs(5));
+    verifier.verify(&token, 1_066).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Second request 5s later (within min_refresh_interval = 30s) must NOT hammer IdP (calls still 2).
-        clock.advance(Duration::from_secs(5));
-        verifier.verify(&token, 1_066).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // After min_refresh_interval elapses, refresh is retried (calls = 3).
-        clock.advance(Duration::from_secs(26));
-        fail.store(false, Ordering::SeqCst);
-        verifier.verify(&token, 1_092).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-    })
-    .await;
+    // After min_refresh_interval elapses, refresh is retried (calls = 3).
+    clock.advance(Duration::from_secs(26));
+    fail.store(false, Ordering::SeqCst);
+    verifier.verify(&token, 1_092).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -989,92 +985,90 @@ async fn jwks_slow_timeout_still_enforces_full_backoff_after_completion() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        tokio::time::pause();
+    tokio::time::pause();
 
-        struct SlowFailFetcher {
-            calls: Arc<AtomicUsize>,
-            slow_fail: Arc<AtomicBool>,
-            jwk_set: JwkSet,
+    struct SlowFailFetcher {
+        calls: Arc<AtomicUsize>,
+        slow_fail: Arc<AtomicBool>,
+        jwk_set: JwkSet,
+    }
+
+    impl JwksFetcher for SlowFailFetcher {
+        fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
+            let calls = Arc::clone(&self.calls);
+            let slow_fail = Arc::clone(&self.slow_fail);
+            let set = self.jwk_set.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if slow_fail.load(Ordering::SeqCst) {
+                    // Simulate a 15s network timeout (> min_refresh_interval = 10s).
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    Err(AuthError::ProviderError("IdP timed out".to_owned()))
+                } else {
+                    Ok(set)
+                }
+            })
         }
+    }
 
-        impl JwksFetcher for SlowFailFetcher {
-            fn fetch_jwks(&self) -> BoxFuture<'_, Result<JwkSet, AuthError>> {
-                let calls = Arc::clone(&self.calls);
-                let slow_fail = Arc::clone(&self.slow_fail);
-                let set = self.jwk_set.clone();
-                Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    if slow_fail.load(Ordering::SeqCst) {
-                        // Simulate a 15s network timeout (> min_refresh_interval = 10s).
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                        Err(AuthError::ProviderError("IdP timed out".to_owned()))
-                    } else {
-                        Ok(set)
-                    }
-                })
-            }
-        }
+    let secret = b"super-secret-jwks-slow-backoff-1";
+    let valid_jwk = Jwk {
+        kty: "oct".to_owned(),
+        kid: Some("k1".to_owned()),
+        key_use: Some("sig".to_owned()),
+        key_ops: None,
+        alg: Some("HS256".to_owned()),
+        n: None,
+        e: None,
+        crv: None,
+        x: None,
+        y: None,
+        k: Some(URL_SAFE_NO_PAD.encode(secret)),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slow_fail = Arc::new(AtomicBool::new(false));
+    let fetcher = SlowFailFetcher {
+        calls: Arc::clone(&calls),
+        slow_fail: Arc::clone(&slow_fail),
+        jwk_set: JwkSet {
+            keys: vec![valid_jwk],
+        },
+    };
+    let mut cfg = JwtValidationConfig::default();
+    cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
+    let verifier = JwtVerifier::from_jwks_fetcher(
+        fetcher,
+        cfg,
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
 
-        let secret = b"super-secret-jwks-slow-backoff-1";
-        let valid_jwk = Jwk {
-            kty: "oct".to_owned(),
-            kid: Some("k1".to_owned()),
-            key_use: Some("sig".to_owned()),
-            key_ops: None,
-            alg: Some("HS256".to_owned()),
-            n: None,
-            e: None,
-            crv: None,
-            x: None,
-            y: None,
-            k: Some(URL_SAFE_NO_PAD.encode(secret)),
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let slow_fail = Arc::new(AtomicBool::new(false));
-        let fetcher = SlowFailFetcher {
-            calls: Arc::clone(&calls),
-            slow_fail: Arc::clone(&slow_fail),
-            jwk_set: JwkSet {
-                keys: vec![valid_jwk],
-            },
-        };
-        let mut cfg = JwtValidationConfig::default();
-        cfg.allowed_algorithms.insert(JwtAlgorithm::Hs256);
-        let verifier = JwtVerifier::from_jwks_fetcher(
-            fetcher,
-            cfg,
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        )
-        .unwrap();
+    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    let token = format!("{signing_input}.{sig_b64}");
 
-        let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"k1"}"#);
-        let payload_b64 = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":9999999999}"#);
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
-        mac.update(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        let token = format!("{signing_input}.{sig_b64}");
+    verifier.verify(&token, 1_000).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        verifier.verify(&token, 1_000).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Expire TTL and trigger a 15s slow timeout failure.
+    clock.advance(Duration::from_secs(61));
+    slow_fail.store(true, Ordering::SeqCst);
+    verifier.verify(&token, 1_061).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Expire TTL and trigger a 15s slow timeout failure.
-        clock.advance(Duration::from_secs(61));
-        slow_fail.store(true, Ordering::SeqCst);
-        verifier.verify(&token, 1_061).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // Immediately (and 5s after completion, well within min_refresh_interval = 10s),
-        // backoff MUST prevent another fetch even though the previous attempt took 15s (`P2-18`).
-        clock.advance(Duration::from_secs(5));
-        verifier.verify(&token, 1_081).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    })
-    .await;
+    // Immediately (and 5s after completion, well within min_refresh_interval = 10s),
+    // backoff MUST prevent another fetch even though the previous attempt took 15s (`P2-18`).
+    clock.advance(Duration::from_secs(5));
+    verifier.verify(&token, 1_081).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
