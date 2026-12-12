@@ -3,15 +3,11 @@
 use std::time::Duration;
 
 use rume_data::persistence::{DbRow, FromDbValue};
-use rume_foundation::time::monotonic_now;
+use rume_foundation::time::Clock;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::QueuedJob;
 use crate::jobs::retry::RetryPolicy;
-
-fn current_epoch_millis() -> i64 {
-    rume_foundation::time::now().timestamp_millis()
-}
 
 /// Per-call differences between the former dialect row parsers.
 #[derive(Default)]
@@ -66,6 +62,7 @@ pub(super) fn parse_queued_row(
     row: &DbRow,
     lease_duration: Duration,
     overrides: RowOverrides,
+    clock: &dyn Clock,
 ) -> Result<QueuedJob, JobError> {
     let id: String = required(row, 0)?;
     let name: String = required(row, 1)?;
@@ -100,11 +97,12 @@ pub(super) fn parse_queued_row(
     };
     let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.max(0) as u64));
 
-    let now = current_epoch_millis();
+    let now = clock.now().timestamp_millis();
+    let monotonic = clock.monotonic_now();
     let available_at = if overrides.available_at_now || available_at_ms <= now {
-        monotonic_now()
+        monotonic
     } else {
-        monotonic_now() + Duration::from_millis((available_at_ms - now).max(0) as u64)
+        monotonic + Duration::from_millis((available_at_ms - now).max(0) as u64)
     };
 
     Ok(QueuedJob {

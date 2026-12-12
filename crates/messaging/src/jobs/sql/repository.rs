@@ -198,6 +198,7 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
                             trace_fallback: dialect == SqlDialect::Postgres,
                             ..RowOverrides::default()
                         },
+                        &*self.clock,
                     )
                 })
                 .transpose()
@@ -264,6 +265,7 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
                         lease_token: Some(new_lease_token),
                         ..RowOverrides::default()
                     },
+                    &*self.clock,
                 )?))
             }
         }
@@ -706,6 +708,7 @@ impl<B: DatabaseBackend> JobQueue for SqlJobQueue<B> {
                             available_at_now: dialect == SqlDialect::Postgres,
                             ..RowOverrides::default()
                         },
+                        &*self.clock,
                     )
                 })
                 .collect()

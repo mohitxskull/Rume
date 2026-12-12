@@ -101,6 +101,7 @@ fn parses_the_seventeen_column_job_row() {
         &sample_row(),
         Duration::from_secs(60),
         RowOverrides::default(),
+        &rume_foundation::time::SystemClock,
     )
     .expect("row parses");
 
@@ -131,6 +132,7 @@ fn claim_overrides_replace_attempt_worker_and_token() {
             lease_token: Some("token-b".into()),
             ..RowOverrides::default()
         },
+        &rume_foundation::time::SystemClock,
     )
     .expect("row parses");
 
