@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::time::{MonotonicInstant, monotonic_now};
+use crate::time::{Clock, MonotonicInstant, SystemClock};
 
 use serde::Serialize;
 use tokio::time::timeout;
@@ -161,6 +161,7 @@ pub struct HealthChecks {
     singleflight:
         Arc<tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<HealthReport>>>>>,
     observer: Option<Arc<dyn HealthCheckObserver>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl HealthChecks {
@@ -176,7 +177,14 @@ impl HealthChecks {
             cache: Arc::new(RwLock::new(BTreeMap::new())),
             singleflight: Arc::new(tokio::sync::Mutex::new(None)),
             observer: None,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for cache TTL and per-check latency measurement.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Register a health check, returning an error if its name is already taken.
@@ -251,7 +259,7 @@ impl HealthChecks {
     /// registered check has a fresh result strictly within `ttl` (`elapsed < ttl`),
     /// marking each returned check with `cached: true`.
     fn get_cached_report(&self, ttl: Duration) -> Option<HealthReport> {
-        let now = monotonic_now();
+        let now = self.clock.monotonic_now();
         let cache = self.cache.read();
         if self.checks.is_empty() {
             return None;
@@ -295,16 +303,19 @@ impl HealthChecks {
             let name = check.name().to_string();
             let check = Arc::clone(check);
             let timeout_duration = self.timeout;
+            let clock = Arc::clone(&self.clock);
             handles.push((
                 name.clone(),
                 tokio::spawn(async move {
-                    let start = monotonic_now();
+                    let start = clock.monotonic_now();
                     match timeout(timeout_duration, check.run()).await {
                         Ok(mut result) => {
                             if result.duration_ms.is_none() {
                                 result.duration_ms = Some(
-                                    monotonic_now().saturating_duration_since(start).as_millis()
-                                        as u64,
+                                    clock
+                                        .monotonic_now()
+                                        .saturating_duration_since(start)
+                                        .as_millis() as u64,
                                 );
                             }
                             result
@@ -316,7 +327,10 @@ impl HealthChecks {
                             meta: BTreeMap::new(),
                             cached: false,
                             duration_ms: Some(
-                                monotonic_now().saturating_duration_since(start).as_millis() as u64,
+                                clock
+                                    .monotonic_now()
+                                    .saturating_duration_since(start)
+                                    .as_millis() as u64,
                             ),
                         },
                     }
@@ -421,7 +435,10 @@ impl HealthChecks {
                 {
                     let mut cache = self.cache.write();
                     for result in &report.checks {
-                        cache.insert(result.name.clone(), (monotonic_now(), result.clone()));
+                        cache.insert(
+                            result.name.clone(),
+                            (self.clock.monotonic_now(), result.clone()),
+                        );
                     }
                 }
 
@@ -486,6 +503,7 @@ impl Clone for HealthChecks {
             cache: Arc::clone(&self.cache),
             singleflight: Arc::clone(&self.singleflight),
             observer: self.observer.clone(),
+            clock: Arc::clone(&self.clock),
         }
     }
 }
@@ -637,30 +655,28 @@ mod tests {
         let clock = Arc::new(crate::time::TestClock::frozen_at(
             chrono::DateTime::from_timestamp(0, 0).expect("valid instant"),
         ));
-        crate::time::scope(clock.clone(), async {
-            let runs = Arc::new(AtomicUsize::new(0));
-            let short_ttl = HealthChecks::new()
-                .cache_ttl(Some(Duration::from_millis(40)))
-                .register(CountingCheck {
-                    name: "db",
-                    runs: Arc::clone(&runs),
-                })
-                .expect("health check registration should succeed");
-            let first = short_ttl.run().await;
-            assert!(!first.checks[0].cached);
-            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let short_ttl = HealthChecks::new()
+            .with_clock(clock.clone())
+            .cache_ttl(Some(Duration::from_millis(40)))
+            .register(CountingCheck {
+                name: "db",
+                runs: Arc::clone(&runs),
+            })
+            .expect("health check registration should succeed");
+        let first = short_ttl.run().await;
+        assert!(!first.checks[0].cached);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-            let cached = short_ttl.run().await;
-            assert!(cached.checks[0].cached);
-            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let cached = short_ttl.run().await;
+        assert!(cached.checks[0].cached);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-            // Advance the scoped clock past TTL instead of sleeping.
-            clock.advance(Duration::from_secs(10));
-            let expired = short_ttl.run().await;
-            assert!(!expired.checks[0].cached);
-            assert_eq!(runs.load(Ordering::SeqCst), 2);
-        })
-        .await;
+        // Advance the injected clock past TTL instead of sleeping.
+        clock.advance(Duration::from_secs(10));
+        let expired = short_ttl.run().await;
+        assert!(!expired.checks[0].cached);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
