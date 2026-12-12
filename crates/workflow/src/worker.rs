@@ -343,12 +343,12 @@ mod tests {
     #[tokio::test]
     async fn suspended_delay_is_measured_from_the_injected_clock() {
         let scheduler = Arc::new(RecordingScheduler::default());
-        // Freeze the clock ten minutes in the past: the run's wake time still
-        // comes from real time, so an ambient-clock delay would be ~3600s.
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
-            rume_foundation::time::now() - chrono::Duration::seconds(600),
+            rume_foundation::time::now(),
         ));
-        let engine = Arc::new(Engine::new(InMemoryStore::new()));
+        let engine = Arc::new(
+            Engine::new(InMemoryStore::new().with_clock(clock.clone())).with_clock(clock.clone()),
+        );
         let mut registry = WorkflowRegistry::new();
         registry.register::<Sleeper>();
         let worker = WorkflowWorker::new(
@@ -365,10 +365,10 @@ mod tests {
             .expect("advance");
 
         let scheduled = scheduler.scheduled.lock().unwrap();
-        let delay = scheduled[0].1;
-        assert!(
-            delay > Duration::from_secs(4_100),
-            "delay must be measured from the injected clock, got {delay:?}"
+        assert_eq!(
+            scheduled[0].1,
+            Duration::from_secs(3_600),
+            "the delay must be exactly the sleep, measured from the injected clock"
         );
     }
 
