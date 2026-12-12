@@ -143,6 +143,14 @@ pub fn evaluate_flag(flag: &FeatureFlag, ctx: &EvaluationContext) -> bool {
         return false;
     }
 
+    // Why: a flag scoped to one tenant must never evaluate for another tenant,
+    // regardless of rollout or targeting rules.
+    if let Some(flag_tenant) = flag.tenant_id.as_deref()
+        && ctx.tenant_id.as_deref() != Some(flag_tenant)
+    {
+        return false;
+    }
+
     for rule in &flag.rules {
         match rule {
             TargetingRule::Tenant(tid) if ctx.tenant_id.as_deref() == Some(tid.as_str()) => {
@@ -168,4 +176,35 @@ pub fn evaluate_flag(flag: &FeatureFlag, ctx: &EvaluationContext) -> bool {
     };
 
     bucket_percentage(&flag.key, subject_id) < pct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_scoped_flag_is_off_for_other_tenants_before_rollout() {
+        let flag = FeatureFlag::new("checkout_v2", true)
+            .with_tenant_id("tenant-a")
+            .with_rollout(100);
+
+        assert!(evaluate_flag(
+            &flag,
+            &EvaluationContext::new().with_tenant("tenant-a")
+        ));
+        assert!(!evaluate_flag(
+            &flag,
+            &EvaluationContext::new().with_tenant("tenant-b")
+        ));
+        assert!(!evaluate_flag(&flag, &EvaluationContext::new()));
+    }
+
+    #[test]
+    fn unscoped_flag_ignores_tenant() {
+        let flag = FeatureFlag::new("checkout_v2", true).with_rollout(100);
+        assert!(evaluate_flag(
+            &flag,
+            &EvaluationContext::new().with_tenant("tenant-b")
+        ));
+    }
 }

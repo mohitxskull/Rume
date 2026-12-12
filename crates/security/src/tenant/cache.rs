@@ -711,55 +711,52 @@ mod tests {
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let config = rume_data::cache::config::CacheConfig::default().with_default_ttl(42);
-            let cache = Cache::new(
-                FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists)),
-                config,
-            );
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
-            let tenant_cache = TenantScopedCache::new(cache)
-                .with_max_keys_per_tenant(1)
-                .with_quota_store(Arc::clone(&quota) as _);
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = rume_data::cache::config::CacheConfig::default().with_default_ttl(42);
+        let cache = Cache::new(
+            FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists)),
+            config,
+        );
+        let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
+        let tenant_cache = TenantScopedCache::new(cache)
+            .with_max_keys_per_tenant(1)
+            .with_quota_store(Arc::clone(&quota) as _);
 
-            // Write with a 1-hour TTL.
-            tenant_cache
-                .set("t1", "k1", &"v1", Some(Duration::from_secs(3600)))
-                .await
-                .expect("initial 1h write succeeds");
+        // Write with a 1-hour TTL.
+        tenant_cache
+            .set("t1", "k1", &"v1", Some(Duration::from_secs(3600)))
+            .await
+            .expect("initial 1h write succeeds");
 
-            // Fail an overwrite with `ttl = None` (which resolves to 42s default).
-            fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
-            let err = tenant_cache
-                .set("t1", "k1", &"v2", None)
-                .await
-                .expect_err("failed overwrite must return Backend error");
-            assert!(matches!(err, CacheError::Backend(_)));
+        // Fail an overwrite with `ttl = None` (which resolves to 42s default).
+        fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = tenant_cache
+            .set("t1", "k1", &"v2", None)
+            .await
+            .expect_err("failed overwrite must return Backend error");
+        assert!(matches!(err, CacheError::Backend(_)));
 
-            // Advance past the 42s default TTL; the original 1h reservation must still be active.
-            clock.advance(Duration::from_secs(60));
-            assert_eq!(
-                tenant_cache.active_key_count("t1").await.expect("count"),
-                1,
-                "failed overwrite with shorter TTL must not shorten the existing reservation"
-            );
+        // Advance past the 42s default TTL; the original 1h reservation must still be active.
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(
+            tenant_cache.active_key_count("t1").await.expect("count"),
+            1,
+            "failed overwrite with shorter TTL must not shorten the existing reservation"
+        );
 
-            // Once writes recover, a successful overwrite with `ttl = None` refreshes to 42s.
-            fail_writes.store(false, std::sync::atomic::Ordering::SeqCst);
-            tenant_cache
-                .set("t1", "k1", &"v3", None)
-                .await
-                .expect("successful overwrite refreshes TTL");
-            clock.advance(Duration::from_secs(43));
-            assert_eq!(
-                tenant_cache.active_key_count("t1").await.expect("count"),
-                0,
-                "successful overwrite must refresh the reservation to the new 42s TTL"
-            );
-        })
-        .await;
+        // Once writes recover, a successful overwrite with `ttl = None` refreshes to 42s.
+        fail_writes.store(false, std::sync::atomic::Ordering::SeqCst);
+        tenant_cache
+            .set("t1", "k1", &"v3", None)
+            .await
+            .expect("successful overwrite refreshes TTL");
+        clock.advance(Duration::from_secs(43));
+        assert_eq!(
+            tenant_cache.active_key_count("t1").await.expect("count"),
+            0,
+            "successful overwrite must refresh the reservation to the new 42s TTL"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -767,59 +764,56 @@ mod tests {
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
-            let write_delay_ms = Arc::clone(&backend.write_delay_ms);
-            let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
-            let tenant_cache = Arc::new(
-                TenantScopedCache::new(cache)
-                    .with_max_keys_per_tenant(1)
-                    .with_quota_store(Arc::clone(&quota) as _),
-            );
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
+        let write_delay_ms = Arc::clone(&backend.write_delay_ms);
+        let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
+        let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
+        let tenant_cache = Arc::new(
+            TenantScopedCache::new(cache)
+                .with_max_keys_per_tenant(1)
+                .with_quota_store(Arc::clone(&quota) as _),
+        );
 
-            // K is tracked with a 10s reservation.
-            tenant_cache
-                .set("t1", "k", &"v1", Some(Duration::from_secs(10)))
-                .await
-                .expect("initial write");
+        // K is tracked with a 10s reservation.
+        tenant_cache
+            .set("t1", "k", &"v1", Some(Duration::from_secs(10)))
+            .await
+            .expect("initial write");
 
-            // K's overwrite stays in flight for 20s while its reservation expires at t=10s and a
-            // different key L takes the only slot at t=15s.
-            write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
-            let overwrite = {
-                let c = Arc::clone(&tenant_cache);
-                async move { c.set("t1", "k", &"v2", Some(Duration::from_secs(60))).await }
-            };
-            let steal = {
-                let c = Arc::clone(&tenant_cache);
-                let delay = Arc::clone(&write_delay_ms);
-                async move {
-                    clock.advance(Duration::from_secs(15));
-                    delay.store(0, std::sync::atomic::Ordering::SeqCst);
-                    c.set("t1", "l", &"vl", Some(Duration::from_secs(60))).await
-                }
-            };
-            let (overwrite_res, steal_res) = tokio::join!(overwrite, steal);
+        // K's overwrite stays in flight for 20s while its reservation expires at t=10s and a
+        // different key L takes the only slot at t=15s.
+        write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
+        let overwrite = {
+            let c = Arc::clone(&tenant_cache);
+            async move { c.set("t1", "k", &"v2", Some(Duration::from_secs(60))).await }
+        };
+        let steal = {
+            let c = Arc::clone(&tenant_cache);
+            let delay = Arc::clone(&write_delay_ms);
+            async move {
+                clock.advance(Duration::from_secs(15));
+                delay.store(0, std::sync::atomic::Ordering::SeqCst);
+                c.set("t1", "l", &"vl", Some(Duration::from_secs(60))).await
+            }
+        };
+        let (overwrite_res, steal_res) = tokio::join!(overwrite, steal);
 
-            steal_res.expect("L takes the slot freed by K's expired reservation");
-            let err = overwrite_res
-                .expect_err("K's finalization must be rejected, not reported as success");
-            assert!(matches!(err, CacheError::QuotaExceeded(_)), "got {err:?}");
-            assert_eq!(
-                tenant_cache.get::<String>("t1", "k").await.expect("get"),
-                None,
-                "untracked K must be evicted so no live entry escapes quota accounting"
-            );
-            assert_eq!(
-                tenant_cache.active_key_count("t1").await.expect("count"),
-                1,
-                "only L remains tracked"
-            );
-        })
-        .await;
+        steal_res.expect("L takes the slot freed by K's expired reservation");
+        let err =
+            overwrite_res.expect_err("K's finalization must be rejected, not reported as success");
+        assert!(matches!(err, CacheError::QuotaExceeded(_)), "got {err:?}");
+        assert_eq!(
+            tenant_cache.get::<String>("t1", "k").await.expect("get"),
+            None,
+            "untracked K must be evicted so no live entry escapes quota accounting"
+        );
+        assert_eq!(
+            tenant_cache.active_key_count("t1").await.expect("count"),
+            1,
+            "only L remains tracked"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -827,60 +821,57 @@ mod tests {
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
-            let write_delay_ms = Arc::clone(&backend.write_delay_ms);
-            let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
-            let tenant_cache = Arc::new(
-                TenantScopedCache::new(cache)
-                    .with_max_keys_per_tenant(1)
-                    .with_quota_store(Arc::clone(&quota) as _),
-            );
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
+        let write_delay_ms = Arc::clone(&backend.write_delay_ms);
+        let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
+        let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
+        let tenant_cache = Arc::new(
+            TenantScopedCache::new(cache)
+                .with_max_keys_per_tenant(1)
+                .with_quota_store(Arc::clone(&quota) as _),
+        );
 
-            // Reserve a brand-new key K (`NewlyReserved`) with a 10s TTL at t=0, but delay its
-            // backend publication for 20s while L steals the expired slot at t=15s.
-            write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
-            let first_write = {
-                let c = Arc::clone(&tenant_cache);
-                async move {
-                    c.set("t1", "k-new", &"v1", Some(Duration::from_secs(10)))
-                        .await
-                }
-            };
-            let steal = {
-                let c = Arc::clone(&tenant_cache);
-                let delay = Arc::clone(&write_delay_ms);
-                async move {
-                    clock.advance(Duration::from_secs(15));
-                    delay.store(0, std::sync::atomic::Ordering::SeqCst);
-                    c.set("t1", "l-steal", &"vl", Some(Duration::from_secs(60)))
-                        .await
-                }
-            };
-            let (first_res, steal_res) = tokio::join!(first_write, steal);
-
-            steal_res.expect("L takes the slot after K's initial reservation expired");
-            let err =
-                first_res.expect_err("NewlyReserved K must fail finalization when slot was stolen");
-            assert!(matches!(err, CacheError::QuotaExceeded(_)), "got {err:?}");
-            assert_eq!(
-                tenant_cache
-                    .get::<String>("t1", "k-new")
+        // Reserve a brand-new key K (`NewlyReserved`) with a 10s TTL at t=0, but delay its
+        // backend publication for 20s while L steals the expired slot at t=15s.
+        write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
+        let first_write = {
+            let c = Arc::clone(&tenant_cache);
+            async move {
+                c.set("t1", "k-new", &"v1", Some(Duration::from_secs(10)))
                     .await
-                    .expect("get"),
-                None,
-                "untracked NewlyReserved key must be evicted on finalization rejection"
-            );
-            assert_eq!(
-                tenant_cache.active_key_count("t1").await.expect("count"),
-                1,
-                "only L remains tracked"
-            );
-        })
-        .await;
+            }
+        };
+        let steal = {
+            let c = Arc::clone(&tenant_cache);
+            let delay = Arc::clone(&write_delay_ms);
+            async move {
+                clock.advance(Duration::from_secs(15));
+                delay.store(0, std::sync::atomic::Ordering::SeqCst);
+                c.set("t1", "l-steal", &"vl", Some(Duration::from_secs(60)))
+                    .await
+            }
+        };
+        let (first_res, steal_res) = tokio::join!(first_write, steal);
+
+        steal_res.expect("L takes the slot after K's initial reservation expired");
+        let err =
+            first_res.expect_err("NewlyReserved K must fail finalization when slot was stolen");
+        assert!(matches!(err, CacheError::QuotaExceeded(_)), "got {err:?}");
+        assert_eq!(
+            tenant_cache
+                .get::<String>("t1", "k-new")
+                .await
+                .expect("get"),
+            None,
+            "untracked NewlyReserved key must be evicted on finalization rejection"
+        );
+        assert_eq!(
+            tenant_cache.active_key_count("t1").await.expect("count"),
+            1,
+            "only L remains tracked"
+        );
     }
 
     #[tokio::test]
@@ -954,50 +945,47 @@ mod tests {
         let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
-            let fail_deletes = Arc::clone(&backend.fail_deletes);
-            let write_delay_ms = Arc::clone(&backend.write_delay_ms);
-            let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
-            let tenant_cache = Arc::new(
-                TenantScopedCache::new(cache)
-                    .with_max_keys_per_tenant(1)
-                    .with_quota_store(Arc::clone(&quota) as _),
-            );
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
+        let fail_deletes = Arc::clone(&backend.fail_deletes);
+        let write_delay_ms = Arc::clone(&backend.write_delay_ms);
+        let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
+        let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
+        let tenant_cache = Arc::new(
+            TenantScopedCache::new(cache)
+                .with_max_keys_per_tenant(1)
+                .with_quota_store(Arc::clone(&quota) as _),
+        );
 
-            write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
-            let first_write = {
-                let c = Arc::clone(&tenant_cache);
-                async move {
-                    c.set("t1", "k-fail-del", &"v1", Some(Duration::from_secs(10)))
-                        .await
-                }
-            };
-            let steal = {
-                let c = Arc::clone(&tenant_cache);
-                let delay = Arc::clone(&write_delay_ms);
-                let fail_del = Arc::clone(&fail_deletes);
-                async move {
-                    clock.advance(Duration::from_secs(15));
-                    delay.store(0, std::sync::atomic::Ordering::SeqCst);
-                    c.set("t1", "l-steal", &"vl", Some(Duration::from_secs(60)))
-                        .await
-                        .expect("L takes expired slot");
-                    fail_del.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-            };
-            let (first_res, ()) = tokio::join!(first_write, steal);
+        write_delay_ms.store(20_000, std::sync::atomic::Ordering::SeqCst);
+        let first_write = {
+            let c = Arc::clone(&tenant_cache);
+            async move {
+                c.set("t1", "k-fail-del", &"v1", Some(Duration::from_secs(10)))
+                    .await
+            }
+        };
+        let steal = {
+            let c = Arc::clone(&tenant_cache);
+            let delay = Arc::clone(&write_delay_ms);
+            let fail_del = Arc::clone(&fail_deletes);
+            async move {
+                clock.advance(Duration::from_secs(15));
+                delay.store(0, std::sync::atomic::Ordering::SeqCst);
+                c.set("t1", "l-steal", &"vl", Some(Duration::from_secs(60)))
+                    .await
+                    .expect("L takes expired slot");
+                fail_del.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let (first_res, ()) = tokio::join!(first_write, steal);
 
-            let err = first_res.expect_err("failed compensating delete must surface error");
-            assert!(
-                matches!(err, CacheError::Backend(_)),
-                "expected Backend error from failed compensating delete, got {err:?}"
-            );
-        })
-        .await;
+        let err = first_res.expect_err("failed compensating delete must surface error");
+        assert!(
+            matches!(err, CacheError::Backend(_)),
+            "expected Backend error from failed compensating delete, got {err:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

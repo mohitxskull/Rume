@@ -55,6 +55,7 @@ pub use rume_enterprise::enterprise;
 pub use rume_foundation::config;
 pub use rume_foundation::env;
 pub use rume_foundation::error;
+pub use rume_foundation::identity;
 #[cfg(feature = "testing")]
 pub use rume_foundation::time::TestClock;
 pub use rume_foundation::time::{Clock, SystemClock, now};
@@ -77,8 +78,13 @@ pub mod realtime {
     pub use rume_realtime::broadcast::presence::{
         RUME_PRESENCE_MIGRATION_ID, migrations, presence_migration,
     };
+    pub use rume_realtime::live::RealtimeLiveSource;
     pub use rume_realtime::realtime::*;
 }
+#[cfg(feature = "dev")]
+pub use rume_app::app::dev;
+#[cfg(feature = "ops")]
+pub use rume_app::app::ops;
 #[cfg(feature = "scim")]
 pub use rume_enterprise::enterprise::scim::http as scim;
 pub use rume_http::resilience;

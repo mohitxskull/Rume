@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant};
 
 use crate::coordination::lock::CoordinationFuture;
 
@@ -37,17 +37,17 @@ impl LeaderLease {
         self
     }
 
-    /// Checks if this leadership lease has expired according to monotonic clock.
-    pub fn is_expired(&self) -> bool {
+    /// Checks if this leadership lease has expired according to `clock`.
+    pub fn is_expired(&self, clock: &dyn Clock) -> bool {
         self.expires_at
-            .map(|exp| monotonic_now() >= exp)
+            .map(|exp| clock.monotonic_now() >= exp)
             .unwrap_or(false)
     }
 
     /// Returns the remaining duration before expiration, or None if already expired or unbounded.
-    pub fn time_remaining(&self) -> Option<Duration> {
+    pub fn time_remaining(&self, clock: &dyn Clock) -> Option<Duration> {
         self.expires_at
-            .and_then(|exp| exp.checked_duration_since(monotonic_now()))
+            .and_then(|exp| exp.checked_duration_since(clock.monotonic_now()))
     }
 }
 

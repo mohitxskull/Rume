@@ -99,7 +99,12 @@ async fn role_store_round_trip<B: DatabaseBackend>(backend: Arc<B>) {
 
 async fn session_store_round_trip<B: DatabaseBackend>(backend: Arc<B>) {
     let store = SqlSessionStore::new(backend);
-    let session = Session::new("conf-session", "user-1", 3600);
+    let session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "conf-session",
+        "user-1",
+        3600,
+    );
     store.save(session).await.expect("save session");
     let loaded = store.load("conf-session").await.unwrap().expect("session");
     assert_eq!(loaded.user_id, "user-1");
@@ -178,15 +183,25 @@ async fn audit_logger_round_trip<B: DatabaseBackend + Clone>(backend: Arc<B>) {
     let logger = SqlAuditLogger::new((*backend).clone());
     logger
         .record(
-            AuditRecord::new("auth.login", "user", AuditStatus::Success)
-                .with_actor("user-1")
-                .with_target("target-1")
-                .with_meta("token", "super-secret"),
+            AuditRecord::new(
+                rume::now().timestamp_millis().max(0) as u64,
+                "auth.login",
+                "user",
+                AuditStatus::Success,
+            )
+            .with_actor("user-1")
+            .with_target("target-1")
+            .with_meta("token", "super-secret"),
         )
         .await
         .expect("record audit entry");
     logger
-        .record(AuditRecord::new("auth.login", "user", AuditStatus::Denied))
+        .record(AuditRecord::new(
+            rume::now().timestamp_millis().max(0) as u64,
+            "auth.login",
+            "user",
+            AuditStatus::Denied,
+        ))
         .await
         .expect("record denied audit entry");
 

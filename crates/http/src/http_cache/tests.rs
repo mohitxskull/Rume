@@ -16,6 +16,7 @@ use super::directives::{is_cacheable_response, response_cache_ttl};
 use super::etag::{compute_etag, etag_matches_strong, etag_matches_weak};
 use super::headers::{RequestAuthority, extract_request_authority};
 use super::layer::HttpCacheLayer;
+use super::policy::TenantKeyPolicy;
 
 #[tokio::test]
 async fn http_cache_returns_304_on_matching_if_none_match_and_caches_in_backend() {
@@ -34,7 +35,7 @@ async fn http_cache_returns_304_on_matching_if_none_match_and_caches_in_backend(
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));
@@ -102,7 +103,10 @@ async fn conditional_if_match_returns_412_on_stale_etag() {
     let app = Router::new()
         .route("/resource/1", get(|| async { "v1" }))
         .route("/resource/1", put(|| async { "updated" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // Prime cache with GET.
     let get_res = app
@@ -172,7 +176,7 @@ async fn head_miss_does_not_poison_subsequent_get_cache() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));
@@ -290,7 +294,10 @@ async fn authenticated_and_private_responses_are_never_replayed_to_other_callers
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // 1. Request with Authorization must bypass cache read/write.
     let r1 = app
@@ -413,7 +420,10 @@ async fn large_body_exceeding_max_cacheable_bytes_passes_through_without_500() {
                 Body::from_stream(stream)
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res_known = app
         .clone()
@@ -462,7 +472,10 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = app
         .oneshot(
@@ -479,7 +492,16 @@ async fn put_with_if_match_wildcard_on_cold_cache_reaches_inner_handler() {
     assert_eq!(put_hits.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "tenancy")]
+/// Adds both the legacy tenant extension (read by the handler) and the
+/// transport-agnostic identity (read by the cache key).
+fn with_tenant(req: &mut Request<Body>, id: &str) {
+    let mut identity = rume_foundation::identity::RequestIdentity::new();
+    identity.set_tenant(Some(
+        rume_foundation::identity::TenantId::new(id).expect("valid tenant id"),
+    ));
+    req.extensions_mut().insert(identity);
+}
+
 #[tokio::test]
 async fn tenant_isolation_and_multi_value_headers_are_preserved() {
     let backend = Arc::new(InMemoryCacheBackend::new());
@@ -495,8 +517,9 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
                     let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
                     let tenant = req
                         .extensions()
-                        .get::<rume_security::tenant::Tenant>()
-                        .map(|t| t.id.clone())
+                        .get::<rume_foundation::identity::RequestIdentity>()
+                        .and_then(|identity| identity.tenant())
+                        .map(|tenant| tenant.as_str().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let mut res = Response::new(Body::from(format!("{tenant}-{n}")));
                     res.headers_mut().append(
@@ -511,16 +534,18 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::tenant_scoped(
+            backend,
+            HttpCacheConfig::default(),
+            TenantKeyPolicy::new("test").expect("valid namespace"),
+        ));
 
     let mut req_a = Request::builder()
         .method(Method::GET)
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_a
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-a", "a"));
+    with_tenant(&mut req_a, "tenant-a");
     let res_a = app.clone().oneshot(req_a).await.unwrap();
     assert_eq!(
         to_bytes(res_a.into_body(), usize::MAX).await.unwrap(),
@@ -532,9 +557,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_b
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-b", "b"));
+    with_tenant(&mut req_b, "tenant-b");
     let res_b = app.clone().oneshot(req_b).await.unwrap();
     assert_eq!(
         to_bytes(res_b.into_body(), usize::MAX).await.unwrap(),
@@ -547,9 +570,7 @@ async fn tenant_isolation_and_multi_value_headers_are_preserved() {
         .uri("/tenant-items")
         .body(Body::empty())
         .unwrap();
-    req_a2
-        .extensions_mut()
-        .insert(rume_security::tenant::Tenant::new("tenant-a", "a"));
+    with_tenant(&mut req_a2, "tenant-a");
     let res_a2 = app.oneshot(req_a2).await.unwrap();
     let multi: Vec<&str> = res_a2
         .headers()
@@ -581,7 +602,10 @@ async fn mid_stream_error_is_not_silently_truncated_to_200_ok() {
                 Body::from_stream(stream)
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = cache_app
         .oneshot(
@@ -696,7 +720,7 @@ async fn cache_authenticated_isolates_users_and_never_emits_public() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::default().with_cache_authenticated(true),
         ));
@@ -810,7 +834,10 @@ async fn response_vary_header_outside_config_vary_headers_bypasses_cache() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -852,7 +879,10 @@ async fn cold_head_does_not_synthesize_empty_body_etag() {
     let backend = Arc::new(InMemoryCacheBackend::new());
     let app = Router::new()
         .route("/doc", get(|| async { "actual-document-body" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let res = app
         .oneshot(
@@ -902,7 +932,7 @@ async fn put_without_vary_header_invalidates_all_vary_variants() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::default().with_vary_headers(vec![header::ACCEPT_LANGUAGE]),
         ));
@@ -995,7 +1025,10 @@ async fn multi_value_if_none_match_header_lines_match_etag() {
     let backend = Arc::new(InMemoryCacheBackend::new());
     let app = Router::new()
         .route("/multi", get(|| async { "payload" }))
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -1058,7 +1091,7 @@ async fn expired_generation_key_never_resurrects_stale_cached_entry() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(10)),
         ));
@@ -1151,7 +1184,10 @@ async fn multi_host_isolation_and_duplicate_host_bypass() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // Host A caches its own entry
     let r_a1 = app
@@ -1228,7 +1264,10 @@ async fn post_invalidates_cached_entries() {
                 }
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let r1 = app
         .clone()
@@ -1305,7 +1344,10 @@ async fn request_and_response_cache_control_directives_enforced() {
                 res
             }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     // 1. Request `Cache-Control: no-store` skips both read and write
     let r_ns = app
@@ -1442,7 +1484,7 @@ async fn etag_parsing_304_preserved_headers_and_authenticated_private_fallback()
                 )
             }),
         )
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new()
                 .with_cache_authenticated(true)
@@ -1597,7 +1639,10 @@ async fn p2_16_conditional_304_preserves_headers_empty_host_is_ambiguous_and_non
             "/item",
             get(|| async { "v1" }).put(|| async { StatusCode::OK }),
         )
-        .layer(HttpCacheLayer::new(backend, HttpCacheConfig::default()));
+        .layer(HttpCacheLayer::anonymous(
+            backend,
+            HttpCacheConfig::default(),
+        ));
 
     let _ = cache_app
         .clone()
@@ -1720,7 +1765,7 @@ async fn post_skips_the_generation_lookup() {
     });
     let app = Router::new()
         .route("/mutate", axum::routing::post(|| async { "ok" }))
-        .layer(HttpCacheLayer::new(
+        .layer(HttpCacheLayer::anonymous(
             backend,
             HttpCacheConfig::new().with_ttl(Duration::from_secs(60)),
         ));
@@ -1741,4 +1786,33 @@ async fn post_skips_the_generation_lookup() {
         0,
         "a POST must not pay for a generation lookup"
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn distinct_tenants_never_share_a_cache_key(
+        a in "[A-Za-z0-9_-]{1,64}",
+        b in "[A-Za-z0-9_-]{1,64}",
+    ) {
+        proptest::prop_assume!(a != b);
+        let config = HttpCacheConfig::default();
+        let policy = TenantKeyPolicy::new("test").expect("valid namespace");
+        let scope = super::layer::CacheScope::Tenant(policy);
+        let mut req_a = Request::builder()
+            .method(Method::GET)
+            .uri("/same/path?q=1")
+            .body(Body::empty())
+            .unwrap();
+        with_tenant(&mut req_a, &a);
+        let mut req_b = Request::builder()
+            .method(Method::GET)
+            .uri("/same/path?q=1")
+            .body(Body::empty())
+            .unwrap();
+        with_tenant(&mut req_b, &b);
+        proptest::prop_assert_ne!(
+            super::cache_key::derive_cache_key(&req_a, None, &config, &scope, 0),
+            super::cache_key::derive_cache_key(&req_b, None, &config, &scope, 0),
+        );
+    }
 }

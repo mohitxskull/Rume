@@ -31,8 +31,16 @@ impl SqlJobQueue<MysqlBackend> {
         Self::from_migrated(MysqlBackend::from_pool(pool)).await
     }
 
+    /// Runs the jobs migrations and creates a queue over an existing MySQL backend.
+    pub async fn migrate_and_connect(
+        backend: &MysqlBackend,
+    ) -> Result<Self, super::error::JobError> {
+        Self::from_migrated(backend.clone()).await
+    }
+
     /// Returns a reference to the underlying MySQL connection pool.
+    #[cfg(feature = "test-utils")]
     pub fn pool(&self) -> &MySqlPool {
-        self.backend().pool()
+        rume_data::persistence::RawPoolAccess::raw_pool(self.backend())
     }
 }

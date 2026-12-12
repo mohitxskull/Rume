@@ -68,14 +68,18 @@ mod tests {
         rume_foundation::time::scope(clock.clone(), future).await
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct InMemoryLeaderElector {
         leases: Mutex<HashMap<String, LeaderLease>>,
+        clock: Arc<dyn Clock>,
     }
 
     impl InMemoryLeaderElector {
-        fn new() -> Self {
-            Self::default()
+        fn new(clock: Arc<dyn Clock>) -> Self {
+            Self {
+                leases: Mutex::default(),
+                clock,
+            }
         }
     }
 
@@ -88,9 +92,9 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = rume_foundation::time::monotonic_now();
+                let now = self.clock.monotonic_now();
                 let next_term = match leases.get(role) {
-                    Some(existing) if !existing.is_expired() => {
+                    Some(existing) if !existing.is_expired(&*self.clock) => {
                         if existing.candidate_id == candidate_id {
                             let updated = LeaderLease::new(role, candidate_id, existing.term)
                                 .with_expires_at(now + ttl);
@@ -118,9 +122,9 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = rume_foundation::time::monotonic_now();
+                let now = self.clock.monotonic_now();
                 if let Some(existing) = leases.get_mut(role)
-                    && !existing.is_expired()
+                    && !existing.is_expired(&*self.clock)
                     && existing.candidate_id == candidate_id
                 {
                     existing.expires_at = Some(now + ttl);
@@ -133,7 +137,10 @@ mod tests {
         fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let leases = self.leases.lock().expect("lock");
-                Ok(leases.get(role).filter(|l| !l.is_expired()).cloned())
+                Ok(leases
+                    .get(role)
+                    .filter(|l| !l.is_expired(&*self.clock))
+                    .cloned())
             })
         }
 
@@ -180,7 +187,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_executes_only_on_elected_leader() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
 
@@ -224,8 +231,8 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
-        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
+        let handle_a = sched_a.with_clock(clock.clone()).start();
+        let handle_b = sched_b.with_clock(clock.clone()).start();
 
         tokio::time::sleep(Duration::from_millis(2200)).await;
 
@@ -248,7 +255,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_fails_over_when_leader_steps_down() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
 
@@ -272,7 +279,7 @@ mod tests {
             )
             .expect("register a");
 
-        let handle_a = with_test_clock(&clock, async { sched_a.start() }).await;
+        let handle_a = sched_a.with_clock(clock.clone()).start();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(count_a.load(Ordering::SeqCst) >= 1, "primary should tick");
 
@@ -296,7 +303,7 @@ mod tests {
             )
             .expect("register b");
 
-        let handle_b = with_test_clock(&clock, async { sched_b.start() }).await;
+        let handle_b = sched_b.with_clock(clock.clone()).start();
         with_test_clock(&clock, handle_a.shutdown(Duration::from_secs(1)))
             .await
             .expect("shutdown a");
@@ -429,7 +436,7 @@ mod tests {
             )
             .expect("register");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
         // Wait past the initial 150ms lease TTL (during which at most 1 tick could legitimately
         // fire if the test happened to start within 150ms of a wall-clock second boundary).
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -514,7 +521,7 @@ mod tests {
             fn ack(
                 &self,
                 _job_id: &str,
-                _lease_token: &str,
+                _lease_token: &rume_data::coordination::LeaseToken,
             ) -> crate::jobs::BoxFuture<'_, Result<(), JobError>> {
                 Box::pin(async { Ok(()) })
             }
@@ -627,7 +634,7 @@ mod tests {
             .register_job(spec, Arc::clone(&queue), || CronPingJob)
             .expect("register_job");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
 
         // Remain in standby across at least 2 full 1-second ticks so the initial
         // `next_scheduled` is firmly in the past.
@@ -681,7 +688,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_isolates_handler_panics_and_continues_next_tick() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let attempts = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
 
@@ -713,7 +720,7 @@ mod tests {
             })
             .expect("register");
 
-        let handle = with_test_clock(&clock, async { sched.start() }).await;
+        let handle = sched.with_clock(clock.clone()).start();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while completed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;

@@ -10,6 +10,7 @@ mod inspect;
 mod middleware;
 mod router;
 mod run;
+mod shutdown;
 
 use axum::routing::Router;
 use run::{PreparedServe, shutdown_observability_guard};
@@ -226,6 +227,7 @@ pub struct ProcessOverrides {
     mode: Option<ApplicationMode>,
     task_name: Option<String>,
     task_list: bool,
+    #[cfg(feature = "dev")]
     dev: Option<crate::app::dev::DevConfig>,
     environment: Option<rume_foundation::state::Environment>,
     inspect_target: Option<inspect::InspectTarget>,
@@ -240,7 +242,10 @@ impl ProcessOverrides {
         let mut overrides = Self::parse(
             |key| std::env::var(key).ok(),
             &args,
+            #[cfg(feature = "dev")]
             crate::app::dev::DevConfig::from_env(),
+            #[cfg(not(feature = "dev"))]
+            None,
         );
         // Why: resolve the environment once at the process boundary using the
         // fail-closed rule, so response rendering never reads process env.
@@ -251,7 +256,8 @@ impl ProcessOverrides {
     fn parse(
         env: impl Fn(&str) -> Option<String>,
         args: &[String],
-        dev: Option<crate::app::dev::DevConfig>,
+        #[cfg(feature = "dev")] dev: Option<crate::app::dev::DevConfig>,
+        #[cfg(not(feature = "dev"))] _dev: Option<()>,
     ) -> Self {
         let has_arg = |name: &str| args.iter().any(|arg| arg == name);
 
@@ -329,6 +335,7 @@ impl ProcessOverrides {
             mode,
             task_name,
             task_list,
+            #[cfg(feature = "dev")]
             dev,
             environment: None,
             inspect_target,
@@ -337,12 +344,16 @@ impl ProcessOverrides {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
+        #[cfg(feature = "dev")]
+        let dev_empty = self.dev.is_none();
+        #[cfg(not(feature = "dev"))]
+        let dev_empty = true;
         self.role.is_none()
             && self.role_error.is_none()
             && self.mode.is_none()
             && self.task_name.is_none()
             && !self.task_list
-            && self.dev.is_none()
+            && dev_empty
             && self.environment.is_none()
             && self.inspect_target.is_none()
     }
@@ -501,7 +512,7 @@ where
 {
     packages: Vec<PackageEntry>,
     package_boots: Vec<(String, &'static str, PackageBoot)>,
-    package_migrations: Migrator,
+    package_migrations: rume_data::persistence::migration::MigrationRegistry,
     #[cfg(feature = "static-embed")]
     package_assets: Vec<PackageAssetMount<E, C, S>>,
     config_defaults: Vec<PackageConfigDefault>,
@@ -516,8 +527,11 @@ type StateMarker<E, C, S> = std::marker::PhantomData<fn() -> (E, C, S)>;
 
 /// Optional operational, development, realtime, and OpenAPI surfaces.
 struct SurfaceConfig {
+    #[cfg(feature = "ops")]
     ops: Option<crate::app::ops::OpsConfig>,
+    #[cfg(feature = "dev")]
     dev: Option<crate::app::dev::DevConfig>,
+    #[cfg(feature = "dev")]
     dev_probes: Vec<Arc<dyn rume_foundation::runtime::DevProbe>>,
     #[cfg(feature = "realtime")]
     realtime: Option<rume_realtime::realtime::RealtimeHub>,
@@ -575,7 +589,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     pub(crate) fn new(ctx: AppContext<E, C, S>) -> Self {
-        let route_registry = Arc::new(std::sync::RwLock::new(ctx.route_registry.clone()));
+        let route_registry = Arc::new(std::sync::RwLock::new((*ctx.route_registry).clone()));
         Self {
             ctx,
             router: Router::new(),
@@ -604,7 +618,7 @@ where
             package_state: PackageState {
                 packages: Vec::new(),
                 package_boots: Vec::new(),
-                package_migrations: Migrator::new(),
+                package_migrations: rume_data::persistence::migration::MigrationRegistry::new(),
                 #[cfg(feature = "static-embed")]
                 package_assets: Vec::new(),
                 config_defaults: Vec::new(),
@@ -613,10 +627,13 @@ where
                 _state: std::marker::PhantomData,
             },
             surface: SurfaceConfig {
+                #[cfg(feature = "ops")]
                 ops: None,
                 // Why: process env is read at the run boundary via
                 // `ProcessOverrides`, never in `new()`.
+                #[cfg(feature = "dev")]
                 dev: None,
+                #[cfg(feature = "dev")]
                 dev_probes: Vec::new(),
                 #[cfg(feature = "realtime")]
                 realtime: None,
@@ -802,19 +819,17 @@ where
 
     /// Migration identifiers already contributed by installed packages.
     pub(crate) fn package_migration_ids(&self) -> impl Iterator<Item = &str> + '_ {
-        self.package_state
-            .package_migrations
-            .migrations()
-            .iter()
-            .map(|migration| migration.id.as_str())
+        self.package_state.package_migrations.ids()
     }
 
     /// Appends package migrations, preserving their declaration order.
-    pub(crate) fn extend_package_migrations(&mut self, migrations: Migrator) {
-        for migration in migrations.migrations() {
-            let current = std::mem::take(&mut self.package_state.package_migrations);
-            self.package_state.package_migrations = current.add_migration(migration.clone());
-        }
+    pub(crate) fn extend_package_migrations(
+        &mut self,
+        migrations: Migrator,
+    ) -> Result<(), rume_data::persistence::migration::DuplicateMigrationId> {
+        self.package_state
+            .package_migrations
+            .extend(migrations.migrations().iter().cloned())
     }
 
     /// Returns the migrations contributed by installed packages in installation order.
@@ -822,7 +837,10 @@ where
     /// Rume does not run migrations itself: the application merges this
     /// [`Migrator`] with its own and decides when to call `run_pending`.
     pub fn package_migrations(&self) -> Migrator {
-        self.package_state.package_migrations.clone()
+        self.package_state
+            .package_migrations
+            .clone()
+            .into_migrator()
     }
 
     /// Package that already owns `namespace`, if any.
@@ -919,6 +937,7 @@ where
                 "unknown runtime role '{value}' (expected all, server, worker, scheduler or relay)"
             )));
         }
+        #[cfg(feature = "dev")]
         if self.surface.dev.is_none() {
             self.surface.dev = process.dev.clone();
         }
@@ -1177,6 +1196,11 @@ where
     /// Attach a [`rume_realtime::realtime::RealtimeHub`] to application extensions and graceful shutdown.
     #[cfg(feature = "realtime")]
     pub fn realtime(mut self, hub: rume_realtime::realtime::RealtimeHub) -> Self {
+        // One drain path: the hub is a normal runtime service and is also
+        // mounted as an extension for handlers.
+        self.runtime
+            .runtime_services
+            .push(Arc::new(hub.clone()) as Arc<dyn rume_foundation::runtime::RuntimeService>);
         self.surface.realtime = Some(hub);
         self
     }
@@ -1185,6 +1209,7 @@ where
     ///
     /// The surface is disabled by default. [`crate::app::ops::OpsConfig`] must
     /// configure authentication; otherwise the application fails to build.
+    #[cfg(feature = "ops")]
     pub fn ops(mut self, config: crate::app::ops::OpsConfig) -> Self {
         self.surface.ops = Some(config);
         self
@@ -1194,6 +1219,7 @@ where
     ///
     /// Requires a bearer token and refuses to mount in production. It records
     /// a bounded ring of request traces for the `rume dev` dashboard.
+    #[cfg(feature = "dev")]
     pub fn dev(mut self, config: crate::app::dev::DevConfig) -> Self {
         self.surface.dev = Some(config);
         self
@@ -1202,6 +1228,7 @@ where
     /// Registers a read-only diagnostic probe for the dev dashboard.
     ///
     /// Probe names must be unique; a duplicate fails the build.
+    #[cfg(feature = "dev")]
     pub fn dev_probe(mut self, probe: impl rume_foundation::runtime::DevProbe) -> Self {
         self.surface.dev_probes.push(Arc::new(probe));
         self
@@ -1238,6 +1265,38 @@ where
     pub fn http_cache(mut self, layer: rume_http::http_cache::HttpCacheLayer) -> Self {
         self.middleware_pipeline.http_cache = Some(layer);
         self
+    }
+
+    /// Apply an anonymous HTTP response cache (tenant identity is ignored).
+    ///
+    /// Use only when responses cannot vary by tenant; otherwise use
+    /// [`RumeBuilder::http_cache_tenant_scoped`].
+    #[cfg(feature = "http-cache")]
+    pub fn http_cache_anonymous(
+        self,
+        backend: std::sync::Arc<dyn rume_data::cache::CacheBackend>,
+        config: rume_http::http_cache::HttpCacheConfig,
+    ) -> Self {
+        self.http_cache(rume_http::http_cache::HttpCacheLayer::anonymous(
+            backend, config,
+        ))
+    }
+
+    /// Apply a tenant-scoped HTTP response cache.
+    ///
+    /// Requests without a resolved tenant bypass the cache, and `policy`
+    /// namespaces the keys of every tenant. The policy is mandatory so a
+    /// tenant-aware cache can never be built tenant-agnostically.
+    #[cfg(feature = "http-cache")]
+    pub fn http_cache_tenant_scoped(
+        self,
+        backend: std::sync::Arc<dyn rume_data::cache::CacheBackend>,
+        config: rume_http::http_cache::HttpCacheConfig,
+        policy: rume_http::http_cache::TenantKeyPolicy,
+    ) -> Self {
+        self.http_cache(rume_http::http_cache::HttpCacheLayer::tenant_scoped(
+            backend, config, policy,
+        ))
     }
 
     /// Register a named one-off application task for [`ApplicationMode::Task`].
@@ -1385,7 +1444,7 @@ where
                 .write()
                 .map_err(|_| BuildError::RouteRegistryPoisoned)?;
             reg.extend(module_routes);
-            self.ctx.route_registry = reg.clone();
+            self.ctx.route_registry = std::sync::Arc::new(reg.clone());
             reg.clone()
         };
 
@@ -1498,7 +1557,11 @@ where
         let on_ready = std::mem::take(&mut self.runtime.on_ready);
         let shutdown_timeout = self.runtime.shutdown_timeout;
         let ctx = self.ctx.clone();
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         // Why: list mode and unknown tasks must be resolved before any module
         // `on_start` runs, so a typo never boots the application.
@@ -1541,6 +1604,10 @@ where
         )
         .await?;
 
+        // Task mode has no serving/runtime participants of its own: the app is
+        // ready as soon as startup hooks complete.
+        crate::app::lifecycle::publish_ready(&serve_ctx);
+
         let (name, handler) = selected;
         let result = handler(serve_ctx.clone())
             .await
@@ -1571,10 +1638,12 @@ where
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
         #[cfg(feature = "tls")]
         let tls = self.transport.tls.take();
-        #[cfg(feature = "realtime")]
-        let realtime = self.surface.realtime.clone();
         let ctx = self.ctx.clone();
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         let (router, serve_ctx) = self.build_router_with_resolved(ctx, &resolved.startup)?;
 
@@ -1591,8 +1660,6 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
-            #[cfg(feature = "realtime")]
-            realtime,
             observability_guard,
         })
     }

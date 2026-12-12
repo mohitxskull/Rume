@@ -193,7 +193,7 @@ async fn cache_health_check_reports_diagnostics() {
     assert_eq!(res_closed.message, "cache is closed");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cache_remember_stampede_singleflight_protection() {
     let (backend, url) = start_cache().await;
     let cache = Arc::new(Cache::new(backend, CacheConfig::new(&url)));

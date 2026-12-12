@@ -397,7 +397,12 @@ where
                 });
             }
         }
-        self.builder.extend_package_migrations(migrations);
+        self.builder
+            .extend_package_migrations(migrations)
+            .map_err(|err| PackageError::DuplicateMigration {
+                package: self.package.clone(),
+                id: err.id,
+            })?;
         Ok(self)
     }
 

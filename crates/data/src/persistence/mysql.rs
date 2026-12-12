@@ -88,7 +88,8 @@ impl MysqlBackend {
     }
 
     /// Returns a reference to the underlying `MySqlPool`.
-    pub fn pool(&self) -> &MySqlPool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn pool(&self) -> &MySqlPool {
         &self.pool
     }
 

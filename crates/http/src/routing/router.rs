@@ -13,7 +13,9 @@ use axum::http::Method;
 use axum::routing::MethodRouter;
 use tower::Layer;
 
-use crate::routing::registry::{RouteInfo, RouteRegistry, extract_path_params, join_path};
+use crate::routing::registry::{
+    RouteInfo, RouteRegistry, SharedRouteRegistry, extract_path_params, join_path,
+};
 use crate::routing::resource::Resource;
 use crate::routing::spec::RouteSpec;
 
@@ -22,7 +24,7 @@ use crate::routing::spec::RouteSpec;
 #[derive(Debug)]
 pub struct Router<S = ()> {
     inner: axum::Router<S>,
-    registry: Arc<RwLock<RouteRegistry>>,
+    registry: SharedRouteRegistry,
 }
 
 impl<S: Clone> Clone for Router<S> {
@@ -56,11 +58,18 @@ where
     pub fn new() -> Self {
         Self {
             inner: axum::Router::new(),
-            registry: Arc::new(RwLock::new(RouteRegistry::new())),
+            registry: crate::routing::registry::shared_route_registry(),
         }
     }
 
     /// Record route metadata into this router's registry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the same method + path is registered twice. Axum already
+    /// panics when two routers serving the same route are merged, so this keeps
+    /// the registry and the HTTP tree consistent instead of silently
+    /// describing only one endpoint.
     pub fn record_route(&self, info: RouteInfo) {
         self.registry.write().register(info);
     }
@@ -470,7 +479,7 @@ impl<S> From<axum::Router<S>> for Router<S> {
     fn from(axum_router: axum::Router<S>) -> Self {
         Self {
             inner: axum_router,
-            registry: Arc::new(RwLock::new(RouteRegistry::new())),
+            registry: crate::routing::registry::shared_route_registry(),
         }
     }
 }

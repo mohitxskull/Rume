@@ -242,7 +242,14 @@ mod tests {
         assert!(after_first.next_attempt_at.is_some());
         assert_eq!(after_first.last_response.as_deref(), Some("HTTP 503"));
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Make the retry due now instead of sleeping through the backoff.
+        let mut due = store
+            .get(&delivery_id)
+            .await
+            .expect("get")
+            .expect("delivery exists");
+        due.next_attempt_at = Some(rume_foundation::time::now() - chrono::Duration::seconds(1));
+        store.upsert(due).await.expect("expedite retry");
         let retried = dispatcher
             .process_due_deliveries(10)
             .await

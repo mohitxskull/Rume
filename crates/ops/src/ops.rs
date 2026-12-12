@@ -14,14 +14,12 @@
 //! # Example
 //!
 //! ```no_run
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use rume_app::app::{OpsAuth, OpsConfig, Rume};
+//! # fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! use rume_ops::ops::{OpsAuth, OpsConfig};
 //!
-//! Rume::new()
-//!     .ops(
-//!         OpsConfig::at("/_ops")
-//!             .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?)),
-//!     );
+//! let config = OpsConfig::at("/_ops")
+//!     .auth(OpsAuth::bearer(std::env::var("OPS_TOKEN")?));
+//! # let _ = config;
 //! # Ok(())
 //! # }
 //! ```
@@ -93,22 +91,18 @@ enum OpsAuthSource {
 ///
 /// `SecretString` zeroizes the backing allocation on drop and never exposes the
 /// value through `Debug` or `Display`.
-#[derive(Clone)]
-struct OpsToken(SecretString);
+#[derive(Clone, Debug)]
+struct OpsToken(rume_foundation::util::Redacted<SecretString>);
 
 impl OpsToken {
     fn new(token: impl Into<String>) -> Self {
-        Self(SecretString::from(token.into()))
+        Self(rume_foundation::util::Redacted::new(SecretString::from(
+            token.into(),
+        )))
     }
 
     fn as_bytes(&self) -> &[u8] {
-        self.0.expose_secret().as_bytes()
-    }
-}
-
-impl std::fmt::Debug for OpsToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
+        self.0.expose_secret().expose_secret().as_bytes()
     }
 }
 
@@ -227,14 +221,7 @@ impl OpsConfig {
             }
             Some(_) => {}
         }
-        if !self.path.starts_with('/')
-            || self.path.contains("..")
-            || self.path.contains(':')
-            || self.path.contains('{')
-            || self.path.contains('}')
-            || self.path.contains('*')
-            || self.path == "/"
-        {
+        if rume_http::routing::normalize_mount_path(&self.path).is_err() {
             return Err(OpsConfigError::InvalidPath {
                 path: self.path.clone(),
             });
@@ -287,6 +274,7 @@ pub struct OpsState {
     environment: String,
     path: String,
     capabilities: Vec<&'static str>,
+    clock: std::sync::Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl OpsState {
@@ -298,16 +286,26 @@ impl OpsState {
         health_checks: HealthChecks,
         environment: Environment,
     ) -> Self {
+        let clock: std::sync::Arc<dyn rume_foundation::time::Clock> =
+            std::sync::Arc::new(rume_foundation::time::SystemClock);
         Self {
             manifest,
             availability,
             lifecycle,
             health_checks,
-            started: rume_foundation::time::monotonic_now(),
+            started: clock.monotonic_now(),
             environment: environment.name().to_string(),
             path: String::new(),
             capabilities: Vec::new(),
+            clock,
         }
+    }
+
+    /// Uses `clock` for the process start instant and uptime.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.started = clock.monotonic_now();
+        self.clock = clock;
+        self
     }
 
     /// Records the mounted path and enabled capabilities for the index route.
@@ -343,7 +341,9 @@ impl OpsState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: rume_foundation::time::monotonic_now()
+            uptime_secs: self
+                .clock
+                .monotonic_now()
                 .saturating_duration_since(self.started)
                 .as_secs(),
             availability: self.availability_name(),
@@ -502,6 +502,16 @@ mod tests {
         router::<()>(config, state()).expect("ops router")
     }
 
+    #[test]
+    fn uptime_is_measured_from_the_injected_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let state = state().with_clock(clock.clone());
+        clock.advance(std::time::Duration::from_secs(42));
+        assert_eq!(state.info().uptime_secs, 42);
+    }
+
     fn authorized(uri: &str) -> Request<Body> {
         Request::builder()
             .uri(uri)
@@ -518,7 +528,7 @@ mod tests {
         assert!(!rendered.contains("super-secret-ops-token"));
 
         let token = OpsToken::new("another-secret");
-        assert_eq!(format!("{token:?}"), "<redacted>");
+        assert_eq!(format!("{token:?}"), "OpsToken(Redacted([REDACTED]))");
         assert_eq!(token.as_bytes(), b"another-secret");
     }
 

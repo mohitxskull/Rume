@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rume_data::cache::CacheBackend;
+use rume_foundation::identity::RequestIdentity;
 use tower::{Layer, Service};
 
 use super::body::{BufferedBody, MAX_CACHEABLE_BODY_BYTES, buffer_or_passthrough_body};
@@ -25,23 +26,68 @@ use super::response::{
     response_from_cached,
 };
 
+use super::policy::TenantKeyPolicy;
+
+/// Whether cached responses are scoped to the request tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheScope {
+    /// Tenant identity is ignored; use only when responses cannot vary by tenant.
+    Anonymous,
+    /// Tenant identity is part of every key under the policy's namespace;
+    /// requests without one bypass the cache.
+    Tenant(TenantKeyPolicy),
+}
+
 /// Tower layer providing HTTP response caching backed by [`CacheBackend`]
 /// and conditional request handling (`ETag`, `If-None-Match`, `If-Match`).
 #[derive(Clone)]
 pub struct HttpCacheLayer {
     backend: Arc<dyn CacheBackend>,
     config: HttpCacheConfig,
+    scope: CacheScope,
 }
 
 impl HttpCacheLayer {
-    /// Creates a new [`HttpCacheLayer`] backed by `backend`.
-    pub fn new(backend: Arc<dyn CacheBackend>, config: HttpCacheConfig) -> Self {
-        Self { backend, config }
+    /// Creates a cache that ignores tenant identity.
+    pub fn anonymous(backend: Arc<dyn CacheBackend>, config: HttpCacheConfig) -> Self {
+        Self {
+            backend,
+            config,
+            scope: CacheScope::Anonymous,
+        }
     }
 
-    /// Creates a new [`HttpCacheLayer`] with [`HttpCacheConfig::default()`].
+    /// Creates a cache whose keys include the request tenant under
+    /// `policy`'s namespace.
+    ///
+    /// A request without a resolved tenant is never cached, so it can never
+    /// read or populate another tenant's entry.
+    ///
+    /// The tenant policy is mandatory: there is no tenant-scoped constructor
+    /// without one.
+    ///
+    /// ```compile_fail,E0061
+    /// # use std::sync::Arc;
+    /// # use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer};
+    /// # fn backend() -> Arc<dyn rume_data::cache::CacheBackend> { unimplemented!() }
+    /// // Missing the mandatory tenant policy: does not compile.
+    /// let _ = HttpCacheLayer::tenant_scoped(backend(), HttpCacheConfig::default());
+    /// ```
+    pub fn tenant_scoped(
+        backend: Arc<dyn CacheBackend>,
+        config: HttpCacheConfig,
+        policy: TenantKeyPolicy,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            scope: CacheScope::Tenant(policy),
+        }
+    }
+
+    /// Creates an anonymous cache with [`HttpCacheConfig::default()`].
     pub fn with_defaults(backend: Arc<dyn CacheBackend>) -> Self {
-        Self::new(backend, HttpCacheConfig::default())
+        Self::anonymous(backend, HttpCacheConfig::default())
     }
 }
 
@@ -53,6 +99,7 @@ impl<S> Layer<S> for HttpCacheLayer {
             inner,
             backend: Arc::clone(&self.backend),
             config: self.config.clone(),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -63,6 +110,7 @@ pub struct HttpCacheService<S> {
     inner: S,
     backend: Arc<dyn CacheBackend>,
     config: HttpCacheConfig,
+    scope: CacheScope,
 }
 
 impl<S> Service<Request<Body>> for HttpCacheService<S>
@@ -87,8 +135,19 @@ where
 
         let backend = Arc::clone(&self.backend);
         let config = self.config.clone();
+        let scope = self.scope.clone();
 
         Box::pin(async move {
+            if matches!(scope, CacheScope::Tenant(_))
+                && req
+                    .extensions()
+                    .get::<RequestIdentity>()
+                    .and_then(|identity| identity.tenant())
+                    .is_none()
+            {
+                // Fail closed: a tenant-scoped cache must never key without a tenant.
+                return Ok(inner.call(req).await?.into_response());
+            }
             let method = req.method().clone();
             let authority = match extract_request_authority(&req) {
                 RequestAuthority::Present(auth) => Some(auth),
@@ -116,7 +175,8 @@ where
                 }
 
                 let generation = load_generation(backend.as_ref(), &gen_key).await;
-                let cache_key = derive_cache_key(&req, authority.as_deref(), &config, generation);
+                let cache_key =
+                    derive_cache_key(&req, authority.as_deref(), &config, &scope, generation);
                 let if_none_match = joined_header_values(req.headers(), &header::IF_NONE_MATCH);
                 if !req_cc.skip_read
                     && let Ok(Some(raw)) = backend.get(&cache_key).await
@@ -249,8 +309,13 @@ where
                             // Why: only an `If-Match` request needs the cache entry,
                             // so the generation lookup stays inside this branch.
                             let generation = load_generation(backend.as_ref(), &gen_key).await;
-                            let cache_key =
-                                derive_cache_key(&req, authority.as_deref(), &config, generation);
+                            let cache_key = derive_cache_key(
+                                &req,
+                                authority.as_deref(),
+                                &config,
+                                &scope,
+                                generation,
+                            );
                             if let Ok(Some(raw)) = backend.get(&cache_key).await
                                 && let Some(cached) = CachedHttpResponse::decode(&raw)
                                 && !etag_matches_strong(&if_match, &cached.etag)

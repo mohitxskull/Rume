@@ -298,11 +298,20 @@ impl MessageBroker for JetStreamBroker {
 
 impl DurableBroker for JetStreamBroker {}
 
+/// Builds a JetStream-safe name that stays unique per subject.
+///
+/// Why: plain character replacement mapped `a.b` and `a-b` to the same
+/// durable consumer. Keep a readable prefix and append a hash of the exact
+/// subject so distinct subjects can never collide.
 fn sanitize(subject: &str) -> String {
-    subject
+    use sha2::Digest as _;
+    let readable: String = subject
         .chars()
+        .take(64)
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+        .collect();
+    let digest = sha2::Sha256::digest(subject.as_bytes());
+    format!("{readable}-{}", hex::encode(&digest[..8]))
 }
 
 fn header_map(headers: Option<async_nats::HeaderMap>) -> BTreeMap<String, String> {
@@ -315,4 +324,22 @@ fn header_map(headers: Option<async_nats::HeaderMap>) -> BTreeMap<String, String
         }
     }
     map
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize;
+
+    #[test]
+    fn sanitized_names_are_injective() {
+        for (a, b) in [("a.b", "a-b"), ("a.b", "a_b"), ("x/y", "x-y")] {
+            assert_ne!(sanitize(a), sanitize(b), "{a} and {b} must not collide");
+        }
+        assert_eq!(sanitize("a.b"), sanitize("a.b"));
+        assert!(
+            sanitize(&"long.".repeat(40))
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        );
+    }
 }

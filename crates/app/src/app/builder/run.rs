@@ -30,7 +30,11 @@ where
         let runtime_services = std::mem::take(&mut self.runtime.runtime_services);
         let shutdown_timeout = self.runtime.shutdown_timeout;
         let shutdown_pre_drain_delay = self.runtime.shutdown_pre_drain_delay;
-        let observability_guard = self.runtime.observability_guard.take();
+        let observability_guard = self
+            .runtime
+            .observability_guard
+            .take()
+            .or_else(rume_observability::take_global_observability_guard);
 
         // Why: background roles must run the same preflight the serving path runs
         // (service/package validation, package config defaults and boot hooks,
@@ -96,6 +100,13 @@ where
             }
         };
 
+        // Why: readiness means every runtime participant is serving, so it is
+        // published only after the supervisor started them - and never after a
+        // shutdown signal already arrived during startup.
+        if !*shutdown_rx.borrow() {
+            crate::app::lifecycle::publish_ready(&serve_ctx);
+        }
+
         let mut failure_rx = handles.failure_watch();
         let failure_availability = serve_ctx.availability.clone();
         let failure_shutdown = shutdown_tx.clone();
@@ -114,8 +125,10 @@ where
 
         let _ = shutdown_rx.wait_for(|&shutting_down| shutting_down).await;
 
-        let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
-            .with_pre_drain_delay(shutdown_pre_drain_delay);
+        let budget = crate::app::builder::shutdown::ShutdownPlan::budget(
+            shutdown_timeout,
+            shutdown_pre_drain_delay,
+        );
         budget.pre_drain().await;
 
         let report = handles.shutdown_with_budget(budget).await;
@@ -135,8 +148,9 @@ where
         .await;
         // Why: the OTel flush must not outlive the shutdown budget; a hung
         // exporter would otherwise stall worker-role exit past the timeout.
-        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        let otel_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Otel,
         );
         if let Some(guard) = observability_guard {
             // Why: dropping the guard un-polled would run its synchronous
@@ -175,8 +189,6 @@ where
             role,
             #[cfg(feature = "tls")]
             tls,
-            #[cfg(feature = "realtime")]
-            realtime,
             observability_guard,
         } = prepared;
 
@@ -227,6 +239,9 @@ where
         // Why: startup is LIFO, so modules must be up before services start;
         // shutdown then drains services before running module hooks.
         let mut supervisor = rume_foundation::runtime::RuntimeSupervisor::new();
+        // Keep the service handles for the early-shutdown signal: each service
+        // decides how to stop accepting work before the drain begins.
+        let shutdown_services = runtime_services.clone();
         for service in runtime_services {
             if role.includes(service.role()) {
                 supervisor = supervisor.add_shared(service);
@@ -253,6 +268,13 @@ where
             }
         };
 
+        // Why: readiness means every runtime participant is serving, so it is
+        // published only after the supervisor started them - and never after a
+        // shutdown signal already arrived during startup.
+        if !*shutdown_rx.borrow() {
+            crate::app::lifecycle::publish_ready(&serve_ctx);
+        }
+
         // Observe fatal service exits: refuse traffic and trigger a controlled
         // shutdown instead of serving with a dead background service.
         let mut failure_rx = runtime_handles.failure_watch();
@@ -274,10 +296,6 @@ where
         // --- Step 7: Serve traffic with immediate lifecycle & availability transition on shutdown ---
         let shutdown_lifecycle = serve_ctx.lifecycle.clone();
         let shutdown_availability = serve_ctx.availability.clone();
-        #[cfg(feature = "realtime")]
-        let shutdown_realtime = realtime.clone();
-        #[cfg(feature = "realtime")]
-        let drain_check_rx = shutdown_rx.clone();
         let (budget_tx, budget_rx) =
             tokio::sync::watch::channel(None::<rume_foundation::runtime::ShutdownBudget>);
         // Why: the HTTP/TLS drain must draw from the same signal-time budget as
@@ -308,16 +326,17 @@ where
             shutdown_availability.set(AvailabilityState::RefusingTraffic);
 
             // One budget for the whole shutdown, created on signal receipt.
-            let budget = rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout)
-                .with_pre_drain_delay(shutdown_pre_drain_delay);
+            let budget = crate::app::builder::shutdown::ShutdownPlan::budget(
+                shutdown_timeout,
+                shutdown_pre_drain_delay,
+            );
             let _ = budget_tx.send(Some(budget));
             budget.pre_drain().await;
 
-            // Why: initiate_shutdown only broadcasts the shutdown signal so the HTTP/TLS
+            // Why: begin_shutdown only broadcasts the shutdown signal so the HTTP/TLS
             // accept loop exits immediately instead of blocking on connection drain.
-            #[cfg(feature = "realtime")]
-            if let Some(hub) = shutdown_realtime {
-                hub.initiate_shutdown();
+            for service in &shutdown_services {
+                service.begin_shutdown();
             }
         };
 
@@ -366,10 +385,9 @@ where
         let budget = (*budget_rx.borrow())
             .unwrap_or_else(|| rume_foundation::runtime::ShutdownBudget::new(shutdown_timeout));
 
-        let services_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget
-                .phase_slice(rume_foundation::runtime::ShutdownPhase::Services)
-                .max(rume_foundation::runtime::MIN_SERVICE_SHUTDOWN),
+        let services_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Services,
         );
         let runtime_report = runtime_handles.shutdown_with_budget(services_budget).await;
         if !runtime_report.all_drained() {
@@ -377,25 +395,6 @@ where
                 failed = ?runtime_report.failed().collect::<Vec<_>>(),
                 "runtime services failed to drain within the shutdown budget"
             );
-        }
-
-        // Why the realtime hub stays special-cased here: `RealtimeHub` also
-        // implements `RuntimeService`, but the builder must (a) mount it as an
-        // `axum::Extension` for handlers, (b) call `initiate_shutdown` as soon as
-        // the signal fires so streams stop accepting work, and (c) distinguish a
-        // signalled drain (`wait_drained`) from a forced shutdown. A supervised
-        // service handle cannot express the Extension mount or that early/late
-        // split without changing serve semantics.
-        #[cfg(feature = "realtime")]
-        if let Some(hub) = realtime {
-            let realtime_budget = rume_foundation::runtime::ShutdownBudget::new(
-                budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Realtime),
-            );
-            if *drain_check_rx.borrow() {
-                let _ = realtime_budget.run(hub.wait_drained()).await;
-            } else {
-                let _ = realtime_budget.run(hub.shutdown()).await;
-            }
         }
 
         // --- Step 8: Post-drain shutdown hooks (modules shut down in reverse topological order) ---
@@ -409,8 +408,9 @@ where
 
         // --- Step 9: Flush and shut down the OpenTelemetry guard this app owns, if any (`RC-06`) ---
         // Why: the provider flush must not outlive the shutdown budget either.
-        let otel_budget = rume_foundation::runtime::ShutdownBudget::new(
-            budget.phase_slice(rume_foundation::runtime::ShutdownPhase::Otel),
+        let otel_budget = crate::app::builder::shutdown::ShutdownPlan::phase(
+            &budget,
+            rume_foundation::runtime::ShutdownPhase::Otel,
         );
         if let Some(guard) = observability_guard {
             // Why: dropping the guard un-polled would run its synchronous
@@ -459,8 +459,6 @@ where
     pub(super) role: rume_foundation::runtime::RuntimeRole,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<rume_http::tls::TlsConfig>,
-    #[cfg(feature = "realtime")]
-    pub(super) realtime: Option<rume_realtime::realtime::RealtimeHub>,
     pub(super) observability_guard: Option<rume_observability::ObservabilityGuard>,
 }
 

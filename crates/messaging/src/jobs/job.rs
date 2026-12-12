@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant};
 
 use crate::jobs::error::JobError;
 use crate::jobs::retry::RetryPolicy;
@@ -140,7 +140,7 @@ pub struct QueuedJob {
     /// Identifier of the worker node actively executing this job.
     pub assigned_worker: Option<String>,
     /// Unique lease token fencing this claim attempt.
-    pub lease_token: Option<String>,
+    pub lease_token: Option<rume_data::coordination::LeaseToken>,
     /// Earliest time when this job is eligible for execution.
     pub available_at: MonotonicInstant,
     /// Lease duration granted for this execution attempt.
@@ -153,11 +153,12 @@ impl QueuedJob {
     /// Time remaining before this job is eligible to run, saturating at zero.
     ///
     /// Use this at Tokio timer boundaries:
-    /// `tokio::time::sleep(job.available_delay()).await`. Never convert
+    /// `tokio::time::sleep(job.available_delay(&clock)).await`. Never convert
     /// [`MonotonicInstant`] into a Tokio instant or compare the two clock
     /// domains directly.
-    pub fn available_delay(&self) -> Duration {
-        self.available_at.saturating_duration_since(monotonic_now())
+    pub fn available_delay(&self, clock: &dyn Clock) -> Duration {
+        self.available_at
+            .saturating_duration_since(clock.monotonic_now())
     }
 }
 

@@ -14,7 +14,7 @@ use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 #[cfg(feature = "jwt-rsa")]
 use rsa::{BoxedUint, PublicKey as RsaPublicKey};
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
@@ -536,6 +536,7 @@ enum VerifierBackend {
 pub struct JwtVerifier {
     backend: VerifierBackend,
     config: JwtValidationConfig,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for JwtVerifier {
@@ -603,6 +604,7 @@ impl JwtVerifier {
         Ok(Self {
             backend: VerifierBackend::StaticHmac(Zeroizing::new(secret.to_vec())),
             config,
+            clock: Arc::new(SystemClock),
         })
     }
 
@@ -613,6 +615,7 @@ impl JwtVerifier {
         Ok(Self {
             backend: VerifierBackend::StaticKeys(keys),
             config,
+            clock: Arc::new(SystemClock),
         })
     }
 
@@ -633,7 +636,19 @@ impl JwtVerifier {
                 refresh_lock: tokio::sync::Mutex::new(()),
             })),
             config,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// Uses `clock` for JWKS cache TTL and refresh backoff.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Current epoch seconds from the verifier's clock.
+    pub fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
     }
 
     /// Verifies a compact JWT string at `now_epoch_sec`.
@@ -747,7 +762,8 @@ impl JwtVerifier {
                 verify_with_key_slice(keys, alg, kid, signing_input, sig_bytes)
             }
             VerifierBackend::Dynamic(dynamic) => {
-                Self::verify_dynamic(dynamic, alg, kid, signing_input, sig_bytes).await
+                Self::verify_dynamic(dynamic, alg, kid, signing_input, sig_bytes, &*self.clock)
+                    .await
             }
         }
     }
@@ -758,8 +774,9 @@ impl JwtVerifier {
         kid: Option<&str>,
         signing_input: &[u8],
         sig_bytes: &[u8],
+        clock: &dyn Clock,
     ) -> Result<(), AuthError> {
-        let now = monotonic_now();
+        let now = clock.monotonic_now();
         let needs_initial_or_ttl_refresh = {
             let cache = dynamic.cache.read().await;
             let ttl_expired = cache
@@ -775,7 +792,7 @@ impl JwtVerifier {
             let _refresh_guard = dynamic.refresh_lock.lock().await;
             let (should_fetch, has_cached_keys) = {
                 let cache = dynamic.cache.read().await;
-                let now_w = monotonic_now();
+                let now_w = clock.monotonic_now();
                 let ttl_expired = cache.fetched_at.is_none_or(|fetched| {
                     now_w.saturating_duration_since(fetched) >= dynamic.cache_ttl
                 });
@@ -795,7 +812,7 @@ impl JwtVerifier {
                     .fetch_jwks()
                     .await
                     .and_then(|set| parse_jwk_set(&set));
-                let completed_at = monotonic_now();
+                let completed_at = clock.monotonic_now();
                 let mut cache = dynamic.cache.write().await;
                 cache.last_refresh_attempt = Some(completed_at);
                 match fetch_result {
@@ -843,7 +860,7 @@ impl JwtVerifier {
                 if has_key_candidate(&cache.keys, alg, Some(kid_str)) {
                     false
                 } else {
-                    let now_w = monotonic_now();
+                    let now_w = clock.monotonic_now();
                     cache.last_refresh_attempt.is_none_or(|last| {
                         now_w.saturating_duration_since(last) >= dynamic.min_refresh_interval
                     })
@@ -856,7 +873,7 @@ impl JwtVerifier {
                     .fetch_jwks()
                     .await
                     .and_then(|set| parse_jwk_set(&set));
-                let completed_at = monotonic_now();
+                let completed_at = clock.monotonic_now();
                 let mut cache = dynamic.cache.write().await;
                 cache.last_refresh_attempt = Some(completed_at);
                 let parsed = fetch_result?;

@@ -1,7 +1,7 @@
 //! Redis-backed distributed locking.
 
 use std::fmt::Debug;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::cache::redis::RedisCacheBackend;
@@ -76,6 +76,7 @@ static RELEASE_LOCK_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
 pub struct RedisDistributedLock {
     pool: RedisPool,
     namespace: RedisNamespace,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl Debug for RedisDistributedLock {
@@ -93,7 +94,14 @@ impl RedisDistributedLock {
             pool,
             namespace: RedisNamespace::new("rume:lock")
                 .expect("the built-in lock namespace is valid"),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for local lease deadlines.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a lock service from a [`RedisCacheBackend`].
@@ -108,6 +116,7 @@ impl RedisDistributedLock {
             pool: backend.pool().clone(),
             namespace: RedisNamespace::new("rume:lock")
                 .expect("the built-in lock namespace is valid"),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
@@ -148,7 +157,7 @@ impl DistributedLock for RedisDistributedLock {
         Box::pin(async move {
             // Why: Compute the conservative deadline before pool checkout and script dispatch
             // so pool wait and network RTT count against the local lease deadline (`RC-01`).
-            let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, deadline) = conservative_lease_deadline(ttl, &*self.clock);
 
             let mut conn = self
                 .pool
@@ -192,7 +201,7 @@ impl DistributedLock for RedisDistributedLock {
             // so wait/network/scheduling delay counts against the local lease, and only advance
             // `guard.expires_at` monotonically once Redis confirms ownership and either extends
             // the lease TTL or confirms the remaining TTL already meets `ttl_ms`.
-            let (ttl_ms, candidate_deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, candidate_deadline) = conservative_lease_deadline(ttl, &*self.clock);
 
             let mut conn = self
                 .pool

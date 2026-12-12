@@ -26,7 +26,7 @@ use rume_foundation::runtime::{
     BoxFuture, RuntimeError, RuntimeHandle, RuntimeRole, RuntimeService, RuntimeStatus,
     RuntimeTaskGuard,
 };
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 use tokio::sync::{mpsc, watch};
 
 use crate::broadcast::channel::{Channel, ChannelKind};
@@ -193,6 +193,7 @@ impl PresenceConnectionsState {
 pub struct PresenceConnections {
     state: Mutex<PresenceConnectionsState>,
     leaves: mpsc::Sender<PresenceMembership>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PresenceConnections {
@@ -201,11 +202,20 @@ impl PresenceConnections {
     /// Feed the receiver to [`PresenceCleanupService::new`] and register the
     /// service with the application runtime.
     pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<PresenceMembership>) {
+        Self::with_clock(capacity, Arc::new(SystemClock))
+    }
+
+    /// Creates the registry with `clock` driving handshake expiry.
+    pub fn with_clock(
+        capacity: usize,
+        clock: Arc<dyn Clock>,
+    ) -> (Arc<Self>, mpsc::Receiver<PresenceMembership>) {
         let (leaves, receiver) = mpsc::channel(capacity.max(1));
         (
             Arc::new(Self {
                 state: Mutex::new(PresenceConnectionsState::default()),
                 leaves,
+                clock,
             }),
             receiver,
         )
@@ -230,7 +240,7 @@ impl PresenceConnections {
     /// `MAX_TRACKED_SOCKETS`.
     pub fn register(&self, socket_id: &str, membership: PresenceMembership) {
         let key = ConnectionKey::for_membership(&membership, socket_id);
-        let now = monotonic_now();
+        let now = self.clock.monotonic_now();
         let mut released = Vec::new();
         let mut state = self.state.lock();
         released.extend(state.reap(now));
@@ -255,7 +265,7 @@ impl PresenceConnections {
     pub fn attach(&self, key: ConnectionKey) {
         let mut state = self.state.lock();
         state.attached.insert(key.clone());
-        state.last_seen.insert(key, monotonic_now());
+        state.last_seen.insert(key, self.clock.monotonic_now());
     }
 
     fn enqueue_leaves(&self, released: Vec<PresenceMembership>) {
@@ -472,6 +482,7 @@ impl RuntimeService for PresenceCleanupService {
 mod tests {
     use std::time::Duration;
 
+    use rume_foundation::time::monotonic_now;
     use serde_json::json;
 
     use super::*;
@@ -575,26 +586,23 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_expiry_follows_the_injected_clock() {
-        use rume_foundation::time::{TestClock, scope};
+        use rume_foundation::time::TestClock;
 
         let clock = std::sync::Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-        let (connections, _receiver) = PresenceConnections::new(8);
+        let (connections, _receiver) = PresenceConnections::with_clock(8, clock.clone());
         let ghost = membership("tenant-a", "presence-teams.7", "user-1");
         let other = membership("tenant-a", "presence-teams.7", "user-2");
 
-        scope(clock.clone(), async {
-            connections.register("ghost", ghost.clone());
-            assert_eq!(connections.tracked_sockets(), 1);
-            clock.advance(ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1));
-            // The next registration reaps with the injected clock reading.
-            connections.register("other", other.clone());
-        })
-        .await;
+        connections.register("ghost", ghost.clone());
+        assert_eq!(connections.tracked_sockets(), 1);
+        clock.advance(ORPHAN_HANDSHAKE_TTL + Duration::from_secs(1));
+        // The next registration reaps with the injected clock reading.
+        connections.register("other", other.clone());
 
         assert_eq!(
             connections.connection_count(&ghost),
             0,
-            "expiry must be driven by the scoped clock, not std::time::Instant"
+            "expiry must be driven by the injected clock, not std::time::Instant"
         );
         assert_eq!(connections.connection_count(&other), 1);
     }

@@ -8,10 +8,8 @@ use axum::extract::State;
 use axum::http::Extensions;
 use axum::response::Html;
 use axum::routing::{get, post};
-use rume_foundation::RequestId;
-use rume_observability::TraceContext;
-use rume_security::auth::AuthUser;
-use rume_security::tenant::Tenant;
+
+use crate::RequestContext;
 
 /// Configuration for [`graphql_routes_from_builder`] and [`GraphQlConfig::apply_limits`].
 ///
@@ -141,26 +139,10 @@ where
     M: ObjectType + 'static,
     S: SubscriptionType + 'static,
 {
-    // Why: forward Axum middleware context (`AuthUser`, `Tenant`, `RequestId`, `TraceContext`)
-    // into `async_graphql::Request::data(...)` so resolvers can enforce auth/tenant boundaries
-    // and correlate traces without re-parsing HTTP headers (`RC-24`).
-    let mut gql_req = req.into_inner();
-    if let Some(request_id) = extensions.get::<RequestId>().cloned() {
-        gql_req = gql_req.data(request_id);
-    }
-    if let Some(trace_ctx) = extensions
-        .get::<TraceContext>()
-        .cloned()
-        .or_else(TraceContext::current)
-    {
-        gql_req = gql_req.data(trace_ctx);
-    }
-    if let Some(user) = extensions.get::<AuthUser>().cloned() {
-        gql_req = gql_req.data(user);
-    }
-    if let Some(tenant) = extensions.get::<Tenant>().cloned() {
-        gql_req = gql_req.data(tenant);
-    }
+    // Why: forward the whole middleware context instead of a fixed allowlist, so
+    // a new Axum extension reaches resolvers through `RequestContext` without
+    // editing this handler (`RC-24`, `tracer:F-02`).
+    let gql_req = req.into_inner().data(RequestContext::new(extensions));
     schema.execute(gql_req).await.into()
 }
 

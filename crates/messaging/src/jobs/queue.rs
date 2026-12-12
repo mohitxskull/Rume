@@ -161,7 +161,11 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
     }
 
     /// Acknowledges successful execution, transitioning the job to completed status.
-    fn ack(&self, job_id: &str, lease_token: &str) -> BoxFuture<'_, Result<(), JobError>>;
+    fn ack(
+        &self,
+        job_id: &str,
+        lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>>;
 
     /// Re-queues a failed job after a backoff delay, fenced by worker lease token.
     fn nack(
@@ -203,7 +207,7 @@ pub trait JobQueue: Debug + Send + Sync + 'static {
     fn renew_lease(
         &self,
         job_id: &str,
-        _lease_token: &str,
+        _lease_token: &rume_data::coordination::LeaseToken,
         _extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         let id = job_id.to_string();
@@ -314,13 +318,17 @@ mod tests {
         fn renew_lease(
             &self,
             _job_id: &str,
-            _worker_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
             _extension: Duration,
         ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async move { Ok(()) })
         }
 
-        fn ack(&self, _job_id: &str, _worker_id: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _lease_token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async move { Ok(()) })
         }
 

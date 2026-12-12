@@ -547,15 +547,31 @@ pub(crate) const CLAIM_PENDING_GRACE_MS: i64 = 5_000;
 ///
 /// It is process-local and loses state on restart; it is never the production
 /// default.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InMemoryStore {
     runs: Arc<RwLock<BTreeMap<RunId, StoredRun>>>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self {
+            runs: Arc::default(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
 }
 
 impl InMemoryStore {
     /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `clock` for run timestamps and lease checks.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Returns a snapshot of an unscoped run.
@@ -751,7 +767,7 @@ impl InMemoryStore {
         run.error = reason;
         run.lease_token = None;
         run.leased_until = None;
-        run.updated_at = rume_foundation::time::now();
+        run.updated_at = self.clock.now();
         true
     }
 
@@ -794,7 +810,7 @@ impl InMemoryStore {
         run.status = RunStatus::Pending;
         run.wake_at = None;
         run.error = None;
-        run.updated_at = rume_foundation::time::now();
+        run.updated_at = self.clock.now();
         strip_failed_tail(&mut run.entries);
         true
     }
@@ -935,7 +951,7 @@ impl Store for InMemoryStore {
         let tenant = tenant.map(str::to_string);
         let lease_token = lease_token.to_string();
         Box::pin(async move {
-            let now = rume_foundation::time::now();
+            let now = self.clock.now();
             let mut runs = self
                 .runs
                 .write()
@@ -1316,6 +1332,41 @@ mod tests {
         assert!(!store.retry(&RunId::from("failed")).await.expect("retry"));
         assert!(!store.retry(&RunId::from("done")).await.expect("retry"));
         assert!(!store.retry(&RunId::from("missing")).await.expect("retry"));
+    }
+
+    #[tokio::test]
+    async fn cancel_and_retry_stamp_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(at(1_000)));
+        let store = InMemoryStore::new().with_clock(clock.clone());
+        seed(&store, "active", "wf", 100).await;
+        seed(&store, "failed", "wf", 200).await;
+        set_status(&store, "failed", RunStatus::Failed, None, Some("boom"), 210).await;
+
+        assert!(
+            store
+                .cancel(&RunId::from("active"), None)
+                .await
+                .expect("cancel")
+        );
+        assert_eq!(
+            store
+                .record(&RunId::from("active"))
+                .expect("record")
+                .updated_at,
+            at(1_000),
+            "cancel must stamp the store clock"
+        );
+
+        clock.advance(Duration::from_secs(5));
+        assert!(store.retry(&RunId::from("failed")).await.expect("retry"));
+        assert_eq!(
+            store
+                .record(&RunId::from("failed"))
+                .expect("record")
+                .updated_at,
+            at(1_005),
+            "retry must stamp the store clock"
+        );
     }
 
     #[tokio::test]

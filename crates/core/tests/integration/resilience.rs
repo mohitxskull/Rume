@@ -11,71 +11,68 @@ async fn circuit_breaker_state_transitions_and_trip() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        tokio::time::pause();
-        let config = CircuitBreakerConfig {
-            failure_threshold: 3,
-            success_threshold: 2,
-            reset_timeout: Duration::from_millis(50),
-            ..Default::default()
-        };
-        let breaker = CircuitBreaker::new(config);
+    tokio::time::pause();
+    let config = CircuitBreakerConfig {
+        failure_threshold: 3,
+        success_threshold: 2,
+        reset_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let breaker = CircuitBreaker::with_clock(config, clock.clone());
 
-        let fail_flag = Arc::new(AtomicUsize::new(0));
+    let fail_flag = Arc::new(AtomicUsize::new(0));
 
-        let flag_clone = Arc::clone(&fail_flag);
-        let router = rume::routing::Router::new()
-            .get("/service", move || {
-                let flag = Arc::clone(&flag_clone);
-                async move {
-                    if flag.load(Ordering::SeqCst) == 1 {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "downstream error")
-                    } else {
-                        (StatusCode::OK, "service healthy")
-                    }
+    let flag_clone = Arc::clone(&fail_flag);
+    let router = rume::routing::Router::new()
+        .get("/service", move || {
+            let flag = Arc::clone(&flag_clone);
+            async move {
+                if flag.load(Ordering::SeqCst) == 1 {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "downstream error")
+                } else {
+                    (StatusCode::OK, "service healthy")
                 }
-            })
-            .layer(CircuitBreakerLayer::new(breaker.clone()));
+            }
+        })
+        .layer(CircuitBreakerLayer::new(breaker.clone()));
 
-        let app = TestApp::new(router);
+    let app = TestApp::new(router);
 
-        // Initial state: Closed
-        assert_eq!(breaker.state(), CircuitState::Closed);
+    // Initial state: Closed
+    assert_eq!(breaker.state(), CircuitState::Closed);
+    let res = app.get("/service").await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Trigger 3 consecutive 500 errors
+    fail_flag.store(1, Ordering::SeqCst);
+    for _ in 0..3 {
         let res = app.get("/service").await;
-        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
-        // Trigger 3 consecutive 500 errors
-        fail_flag.store(1, Ordering::SeqCst);
-        for _ in 0..3 {
-            let res = app.get("/service").await;
-            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        }
+    // Breaker should now be OPEN
+    assert_eq!(breaker.state(), CircuitState::Open);
 
-        // Breaker should now be OPEN
-        assert_eq!(breaker.state(), CircuitState::Open);
+    // Request is rejected immediately with 503 SERVICE_UNAVAILABLE
+    let res = app.get("/service").await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let val: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
+    assert_eq!(val["code"], "CIRCUIT_BREAKER_OPEN");
 
-        // Request is rejected immediately with 503 SERVICE_UNAVAILABLE
-        let res = app.get("/service").await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let val: serde_json::Value = serde_json::from_str(&TestApp::body_text(res).await).unwrap();
-        assert_eq!(val["code"], "CIRCUIT_BREAKER_OPEN");
+    // Fast-forward past reset timeout (50ms) -> transitions to HalfOpen
+    clock.advance(Duration::from_millis(60));
+    assert_eq!(breaker.state(), CircuitState::HalfOpen);
 
-        // Fast-forward past reset timeout (50ms) -> transitions to HalfOpen
-        clock.advance(Duration::from_millis(60));
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+    // Restore downstream service
+    fail_flag.store(0, Ordering::SeqCst);
 
-        // Restore downstream service
-        fail_flag.store(0, Ordering::SeqCst);
+    // 2 successes in HalfOpen close the circuit
+    let res1 = app.get("/service").await;
+    assert_eq!(res1.status(), StatusCode::OK);
+    let res2 = app.get("/service").await;
+    assert_eq!(res2.status(), StatusCode::OK);
 
-        // 2 successes in HalfOpen close the circuit
-        let res1 = app.get("/service").await;
-        assert_eq!(res1.status(), StatusCode::OK);
-        let res2 = app.get("/service").await;
-        assert_eq!(res2.status(), StatusCode::OK);
-
-        assert_eq!(breaker.state(), CircuitState::Closed);
-    })
-    .await;
+    assert_eq!(breaker.state(), CircuitState::Closed);
 }
 
 #[tokio::test]
@@ -219,44 +216,41 @@ async fn test_circuit_breaker_half_open_single_trial_probe() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        tokio::time::pause();
-        let config = CircuitBreakerConfig {
-            failure_threshold: 2,
-            success_threshold: 2,
-            reset_timeout: Duration::from_millis(40),
-            ..Default::default()
-        };
-        let breaker = CircuitBreaker::new(config);
+    tokio::time::pause();
+    let config = CircuitBreakerConfig {
+        failure_threshold: 2,
+        success_threshold: 2,
+        reset_timeout: Duration::from_millis(40),
+        ..Default::default()
+    };
+    let breaker = CircuitBreaker::with_clock(config, clock.clone());
 
-        // Trip the breaker to Open
-        breaker.on_failure();
-        breaker.on_failure();
-        assert_eq!(breaker.state(), CircuitState::Open);
+    // Trip the breaker to Open
+    breaker.on_failure();
+    breaker.on_failure();
+    assert_eq!(breaker.state(), CircuitState::Open);
 
-        // Fast-forward past reset timeout -> HalfOpen
-        clock.advance(Duration::from_millis(50));
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+    // Fast-forward past reset timeout -> HalfOpen
+    clock.advance(Duration::from_millis(50));
+    assert_eq!(breaker.state(), CircuitState::HalfOpen);
 
-        // First request is allowed as trial probe
-        let permit1 = breaker
-            .try_acquire()
-            .expect("first request allowed as trial probe");
+    // First request is allowed as trial probe
+    let permit1 = breaker
+        .try_acquire()
+        .expect("first request allowed as trial probe");
 
-        // Concurrent second request during probe must be rejected!
-        assert!(breaker.try_acquire().is_none());
+    // Concurrent second request during probe must be rejected!
+    assert!(breaker.try_acquire().is_none());
 
-        // Once probe succeeds, subsequent trial can proceed
-        permit1.complete_success();
-        let permit2 = breaker
-            .try_acquire()
-            .expect("second trial allowed after first succeeds");
-        permit2.complete_success();
+    // Once probe succeeds, subsequent trial can proceed
+    permit1.complete_success();
+    let permit2 = breaker
+        .try_acquire()
+        .expect("second trial allowed after first succeeds");
+    permit2.complete_success();
 
-        // Closed after 2 successes
-        assert_eq!(breaker.state(), CircuitState::Closed);
-    })
-    .await;
+    // Closed after 2 successes
+    assert_eq!(breaker.state(), CircuitState::Closed);
 }
 
 #[tokio::test]
@@ -264,53 +258,56 @@ async fn test_circuit_breaker_half_open_abandoned_trial_released() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        tokio::time::pause();
-        // 1. Default (`count_cancellation_as_failure: true`): abandoning a HalfOpen permit
-        //    re-opens the circuit so timed-out probes respect `reset_timeout` (`P2-10`).
-        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+    tokio::time::pause();
+    // 1. Default (`count_cancellation_as_failure: true`): abandoning a HalfOpen permit
+    //    re-opens the circuit so timed-out probes respect `reset_timeout` (`P2-10`).
+    let breaker = CircuitBreaker::with_clock(
+        CircuitBreakerConfig {
             failure_threshold: 2,
             success_threshold: 2,
             reset_timeout: Duration::from_millis(40),
             ..Default::default()
-        });
+        },
+        clock.clone(),
+    );
 
-        breaker.on_failure();
-        breaker.on_failure();
-        assert_eq!(breaker.state(), CircuitState::Open);
+    breaker.on_failure();
+    breaker.on_failure();
+    assert_eq!(breaker.state(), CircuitState::Open);
 
-        clock.advance(Duration::from_millis(50));
-        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+    clock.advance(Duration::from_millis(50));
+    assert_eq!(breaker.state(), CircuitState::HalfOpen);
 
-        let permit = breaker
-            .try_acquire()
-            .expect("first request allowed as trial probe");
-        drop(permit);
-        assert_eq!(breaker.state(), CircuitState::Open);
-        assert!(breaker.try_acquire().is_none());
+    let permit = breaker
+        .try_acquire()
+        .expect("first request allowed as trial probe");
+    drop(permit);
+    assert_eq!(breaker.state(), CircuitState::Open);
+    assert!(breaker.try_acquire().is_none());
 
-        // After cooldown elapses, the circuit transitions back to HalfOpen (never wedged).
-        clock.advance(Duration::from_millis(50));
-        assert!(
-            breaker.try_acquire().is_some(),
-            "abandoned HalfOpen trial should re-open and recover after reset_timeout"
-        );
+    // After cooldown elapses, the circuit transitions back to HalfOpen (never wedged).
+    clock.advance(Duration::from_millis(50));
+    assert!(
+        breaker.try_acquire().is_some(),
+        "abandoned HalfOpen trial should re-open and recover after reset_timeout"
+    );
 
-        // 2. Opt-out (`count_cancellation_as_failure: false`): releases slot immediately.
-        let breaker_no_reopen = CircuitBreaker::new(CircuitBreakerConfig {
+    // 2. Opt-out (`count_cancellation_as_failure: false`): releases slot immediately.
+    let breaker_no_reopen = CircuitBreaker::with_clock(
+        CircuitBreakerConfig {
             failure_threshold: 2,
             success_threshold: 2,
             reset_timeout: Duration::from_millis(40),
             count_cancellation_as_failure: false,
-        });
-        breaker_no_reopen.on_failure();
-        breaker_no_reopen.on_failure();
-        clock.advance(Duration::from_millis(50));
-        let permit = breaker_no_reopen.try_acquire().expect("trial probe");
-        drop(permit);
-        assert!(breaker_no_reopen.try_acquire().is_some());
-    })
-    .await;
+        },
+        clock.clone(),
+    );
+    breaker_no_reopen.on_failure();
+    breaker_no_reopen.on_failure();
+    clock.advance(Duration::from_millis(50));
+    let permit = breaker_no_reopen.try_acquire().expect("trial probe");
+    drop(permit);
+    assert!(breaker_no_reopen.try_acquire().is_some());
 }
 
 #[tokio::test]
@@ -318,28 +315,26 @@ async fn test_rate_limiter_prune_expired_clients() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        tokio::time::pause();
-        let limiter = RateLimiter::new(RateLimitConfig {
-            max_requests: 5,
-            window: Duration::from_millis(30),
-            ..Default::default()
-        });
-
-        assert!(limiter.check("client_temp_1").is_ok());
-        assert!(limiter.check("client_temp_2").is_ok());
-
-        // Fast-forward past sliding window
-        clock.advance(Duration::from_millis(40));
-
-        // Pruning should clean up inactive entries
-        limiter.prune_expired();
-
-        // Fresh requests start with full quota
-        let status = limiter.check("client_temp_1").unwrap();
-        assert_eq!(status.remaining, 4);
+    tokio::time::pause();
+    let limiter = RateLimiter::new(RateLimitConfig {
+        max_requests: 5,
+        window: Duration::from_millis(30),
+        ..Default::default()
     })
-    .await;
+    .with_clock(clock.clone());
+
+    assert!(limiter.check("client_temp_1").is_ok());
+    assert!(limiter.check("client_temp_2").is_ok());
+
+    // Fast-forward past sliding window
+    clock.advance(Duration::from_millis(40));
+
+    // Pruning should clean up inactive entries
+    limiter.prune_expired();
+
+    // Fresh requests start with full quota
+    let status = limiter.check("client_temp_1").unwrap();
+    assert_eq!(status.remaining, 4);
 }
 
 #[tokio::test]
@@ -404,6 +399,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req1.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req1.extensions_mut().insert(identity);
     let res1 = app.request(req1).await;
     assert_eq!(res1.status(), StatusCode::OK);
 
@@ -416,6 +415,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req2.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req2.extensions_mut().insert(identity);
     let res2 = app.request(req2).await;
     assert_eq!(res2.status(), StatusCode::OK);
 
@@ -428,6 +431,10 @@ async fn test_tenant_extension_rate_limiting() {
         .insert(Tenant::new("tenant_123", "acme"));
     req3.extensions_mut()
         .insert(AuthUser::new("user-1").with_tenant_id("tenant_123"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_123").ok());
+    req3.extensions_mut().insert(identity);
     let res3 = app.request(req3).await;
     assert_eq!(res3.status(), StatusCode::TOO_MANY_REQUESTS);
 
@@ -442,6 +449,10 @@ async fn test_tenant_extension_rate_limiting() {
     req_t2
         .extensions_mut()
         .insert(AuthUser::new("user-2").with_tenant_id("tenant_456"));
+    let mut identity = rume::identity::RequestIdentity::new();
+    identity.set_tenant(rume::identity::TenantId::new("tenant_456").ok());
+    identity.set_user_tenant(rume::identity::TenantId::new("tenant_456").ok());
+    req_t2.extensions_mut().insert(identity);
     let res_t2 = app.request(req_t2).await;
     assert_eq!(res_t2.status(), StatusCode::OK);
 }

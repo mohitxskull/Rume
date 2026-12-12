@@ -98,8 +98,8 @@ async fn test_workbench_deployment_validation_multi_instance_concurrent_tenants_
         redis_pool,
     )));
 
-    let job_queue1 = Arc::new(PostgresJobQueue::new(pool1.backend().pool().clone()));
-    let job_queue2 = Arc::new(PostgresJobQueue::new(pool2.backend().pool().clone()));
+    let job_queue1 = Arc::new(PostgresJobQueue::from_backend(pool1.backend()));
+    let job_queue2 = Arc::new(PostgresJobQueue::from_backend(pool2.backend()));
 
     let notification_handler1 = NotificationHandler::new();
     let mut registry1 = JobRegistry::new();

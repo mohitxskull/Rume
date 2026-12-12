@@ -21,8 +21,12 @@ pub trait LeaseRenewer: Send + Sync + 'static {
     /// Lease lifetime; renewal runs at one third of it.
     fn lease_ttl(&self) -> Duration;
 
-    /// Attempts one renewal. `Ok(false)` means the lease was lost.
-    fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+    /// Attempts one renewal with the heartbeat's injected clock.
+    ///
+    /// `Ok(false)` means the lease was lost. The clock is passed explicitly
+    /// because the renewal runs in a spawned task where a task-local clock
+    /// would not be visible.
+    fn renew(&self, clock: &dyn Clock) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
 
 /// Background lease renewal guard.
@@ -42,6 +46,11 @@ impl LeaseHeartbeatGuard {
     /// TTL shorter than one interval), the guard reports loss so in-flight work
     /// is cancelled instead of running split-brain beside a reclaiming worker.
     pub fn spawn<R: LeaseRenewer>(renewer: R) -> Self {
+        Self::spawn_with_clock(renewer, Arc::new(rume_foundation::time::SystemClock))
+    }
+
+    /// Starts renewing `renewer`'s lease with `clock` installed for the renewal task.
+    pub fn spawn_with_clock<R: LeaseRenewer>(renewer: R, clock: Arc<dyn Clock>) -> Self {
         let ttl = renewer.lease_ttl();
         // Why: the interval must stay below the TTL even for very short leases,
         // or a tick would arrive after the server-side expiry.
@@ -50,12 +59,7 @@ impl LeaseHeartbeatGuard {
             (ttl / 2).max(Duration::from_millis(1)),
         );
         let (lost_tx, lost_rx) = watch::channel(false);
-        // Why: `CURRENT_CLOCK` is task-local and is not inherited across
-        // `tokio::spawn`; capture it in the caller and re-install it inside the
-        // heartbeat task so scoped `TestClock`s keep applying to renewal code.
-        let clock = rume_foundation::time::try_clock();
         let task = tokio::spawn(async move {
-            with_clock(clock, async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Consume the immediate first tick so the first renewal waits one interval.
@@ -83,7 +87,7 @@ impl LeaseHeartbeatGuard {
                 // when it returned. The server renewed at call start, so
                 // `now() + ttl` would overrun the real expiry by the full RTT.
                 let call_start = tokio::time::Instant::now();
-                match tokio::time::timeout(remaining, renewer.renew()).await {
+                match tokio::time::timeout(remaining, renewer.renew(&*clock)).await {
                     Ok(Ok(true)) => {
                         deadline = call_start + ttl;
                     }
@@ -110,8 +114,6 @@ impl LeaseHeartbeatGuard {
                     }
                 }
             }
-            })
-            .await;
         });
         Self {
             lost_rx,
@@ -143,17 +145,6 @@ impl Drop for LeaseHeartbeatGuard {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-    }
-}
-
-/// Runs `future` with `clock` installed as the task-local clock, if captured.
-async fn with_clock<F>(clock: Option<Arc<dyn Clock>>, future: F) -> F::Output
-where
-    F: Future,
-{
-    match clock {
-        Some(clock) => rume_foundation::time::scope(clock, future).await,
-        None => future.await,
     }
 }
 
@@ -212,7 +203,10 @@ mod tests {
             self.ttl
         }
 
-        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        fn renew(
+            &self,
+            _clock: &dyn Clock,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let next = self.results.lock().unwrap().pop().unwrap_or(Ok(true));
             async move { next }
@@ -280,7 +274,7 @@ mod tests {
             self.ttl
         }
 
-        async fn renew(&self) -> Result<bool, Self::Error> {
+        async fn renew(&self, _clock: &dyn Clock) -> Result<bool, Self::Error> {
             Err("store unreachable")
         }
     }
@@ -297,7 +291,10 @@ mod tests {
             self.ttl
         }
 
-        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        fn renew(
+            &self,
+            _clock: &dyn Clock,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
             std::future::pending()
         }
     }
@@ -345,7 +342,10 @@ mod tests {
             self.ttl
         }
 
-        fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        fn renew(
+            &self,
+            _clock: &dyn Clock,
+        ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
             let calls = Arc::clone(&self.calls);
             let rtt = self.rtt;
             async move {
@@ -403,7 +403,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn heartbeat_task_inherits_scoped_clock_across_spawn() {
+    async fn heartbeat_renewal_receives_the_injected_clock() {
         struct ClockProbeRenewer {
             ttl: Duration,
             saw_clock: Arc<AtomicBool>,
@@ -417,11 +417,13 @@ mod tests {
                 self.ttl
             }
 
-            fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-                self.saw_clock.store(
-                    rume_foundation::time::try_clock().is_some(),
-                    Ordering::SeqCst,
-                );
+            fn renew(
+                &self,
+                clock: &dyn Clock,
+            ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+                // The injected clock is the one the heartbeat was built with.
+                self.saw_clock
+                    .store(clock.now().timestamp() == 1_000, Ordering::SeqCst);
                 self.done.notify_waiters();
                 async { Ok(true) }
             }
@@ -429,22 +431,24 @@ mod tests {
 
         let saw_clock = Arc::new(AtomicBool::new(false));
         let done = Arc::new(tokio::sync::Notify::new());
-        let clock: Arc<dyn Clock> = Arc::new(rume_foundation::time::SystemClock);
-        let guard = rume_foundation::time::scope(clock, async {
-            LeaseHeartbeatGuard::spawn(ClockProbeRenewer {
+        let clock: Arc<dyn Clock> = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            chrono::DateTime::<chrono::Utc>::from_timestamp(1_000, 0).expect("valid instant"),
+        ));
+        let guard = LeaseHeartbeatGuard::spawn_with_clock(
+            ClockProbeRenewer {
                 ttl: Duration::from_millis(60),
                 saw_clock: Arc::clone(&saw_clock),
                 done: Arc::clone(&done),
-            })
-        })
-        .await;
+            },
+            clock,
+        );
 
         tokio::time::timeout(Duration::from_secs(2), done.notified())
             .await
             .expect("the heartbeat renewal must run");
         assert!(
             saw_clock.load(Ordering::SeqCst),
-            "the scoped clock must be visible inside the spawned heartbeat task"
+            "renewal must receive the injected clock inside the spawned heartbeat task"
         );
         drop(guard);
     }

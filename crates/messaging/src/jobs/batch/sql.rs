@@ -6,7 +6,7 @@
 
 use rume_data::persistence::backend::{DatabaseBackend, DatabaseTransaction, DbValue};
 use rume_data::persistence::migration::{Migration, Migrator};
-use rume_data::persistence::{DbRow, FromDbValue};
+use rume_data::persistence::{DbRow, DialectAssets, FromDbValue};
 use rume_foundation::sql::SqlDialect;
 
 use crate::jobs::error::JobError;
@@ -112,49 +112,51 @@ struct BatchSql {
     cancel: &'static str,
 }
 
+static BATCH_SQL: DialectAssets<BatchSql> = DialectAssets::new(
+    BatchSql {
+        schema: crate::sql::PG_BATCHES_SCHEMA,
+        insert: crate::sql::PG_BATCHES_INSERT,
+        load: crate::sql::PG_BATCHES_LOAD,
+        record_outcome: crate::sql::PG_BATCHES_RECORD_JOB_OUTCOME,
+        record_success: crate::sql::PG_BATCHES_RECORD_SUCCESS,
+        record_failure: crate::sql::PG_BATCHES_RECORD_FAILURE,
+        claim_then: crate::sql::PG_BATCHES_CLAIM_THEN,
+        release_then: crate::sql::PG_BATCHES_RELEASE_THEN,
+        claim_finally: crate::sql::PG_BATCHES_CLAIM_FINALLY,
+        release_finally: crate::sql::PG_BATCHES_RELEASE_FINALLY,
+        cancel: crate::sql::PG_BATCHES_CANCEL,
+    },
+    BatchSql {
+        schema: crate::sql::MYSQL_BATCHES_SCHEMA,
+        insert: crate::sql::MYSQL_BATCHES_INSERT,
+        load: crate::sql::MYSQL_BATCHES_LOAD,
+        record_outcome: crate::sql::MYSQL_BATCHES_RECORD_JOB_OUTCOME,
+        record_success: crate::sql::MYSQL_BATCHES_RECORD_SUCCESS,
+        record_failure: crate::sql::MYSQL_BATCHES_RECORD_FAILURE,
+        claim_then: crate::sql::MYSQL_BATCHES_CLAIM_THEN,
+        release_then: crate::sql::MYSQL_BATCHES_RELEASE_THEN,
+        claim_finally: crate::sql::MYSQL_BATCHES_CLAIM_FINALLY,
+        release_finally: crate::sql::MYSQL_BATCHES_RELEASE_FINALLY,
+        cancel: crate::sql::MYSQL_BATCHES_CANCEL,
+    },
+    BatchSql {
+        schema: crate::sql::SQLITE_BATCHES_SCHEMA,
+        insert: crate::sql::SQLITE_BATCHES_INSERT,
+        load: crate::sql::SQLITE_BATCHES_LOAD,
+        record_outcome: crate::sql::SQLITE_BATCHES_RECORD_JOB_OUTCOME,
+        record_success: crate::sql::SQLITE_BATCHES_RECORD_SUCCESS,
+        record_failure: crate::sql::SQLITE_BATCHES_RECORD_FAILURE,
+        claim_then: crate::sql::SQLITE_BATCHES_CLAIM_THEN,
+        release_then: crate::sql::SQLITE_BATCHES_RELEASE_THEN,
+        claim_finally: crate::sql::SQLITE_BATCHES_CLAIM_FINALLY,
+        release_finally: crate::sql::SQLITE_BATCHES_RELEASE_FINALLY,
+        cancel: crate::sql::SQLITE_BATCHES_CANCEL,
+    },
+);
+
 impl BatchSql {
-    fn for_dialect(dialect: SqlDialect) -> Self {
-        match dialect {
-            SqlDialect::Postgres => Self {
-                schema: crate::sql::PG_BATCHES_SCHEMA,
-                insert: crate::sql::PG_BATCHES_INSERT,
-                load: crate::sql::PG_BATCHES_LOAD,
-                record_outcome: crate::sql::PG_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: crate::sql::PG_BATCHES_RECORD_SUCCESS,
-                record_failure: crate::sql::PG_BATCHES_RECORD_FAILURE,
-                claim_then: crate::sql::PG_BATCHES_CLAIM_THEN,
-                release_then: crate::sql::PG_BATCHES_RELEASE_THEN,
-                claim_finally: crate::sql::PG_BATCHES_CLAIM_FINALLY,
-                release_finally: crate::sql::PG_BATCHES_RELEASE_FINALLY,
-                cancel: crate::sql::PG_BATCHES_CANCEL,
-            },
-            SqlDialect::MySql => Self {
-                schema: crate::sql::MYSQL_BATCHES_SCHEMA,
-                insert: crate::sql::MYSQL_BATCHES_INSERT,
-                load: crate::sql::MYSQL_BATCHES_LOAD,
-                record_outcome: crate::sql::MYSQL_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: crate::sql::MYSQL_BATCHES_RECORD_SUCCESS,
-                record_failure: crate::sql::MYSQL_BATCHES_RECORD_FAILURE,
-                claim_then: crate::sql::MYSQL_BATCHES_CLAIM_THEN,
-                release_then: crate::sql::MYSQL_BATCHES_RELEASE_THEN,
-                claim_finally: crate::sql::MYSQL_BATCHES_CLAIM_FINALLY,
-                release_finally: crate::sql::MYSQL_BATCHES_RELEASE_FINALLY,
-                cancel: crate::sql::MYSQL_BATCHES_CANCEL,
-            },
-            SqlDialect::Sqlite => Self {
-                schema: crate::sql::SQLITE_BATCHES_SCHEMA,
-                insert: crate::sql::SQLITE_BATCHES_INSERT,
-                load: crate::sql::SQLITE_BATCHES_LOAD,
-                record_outcome: crate::sql::SQLITE_BATCHES_RECORD_JOB_OUTCOME,
-                record_success: crate::sql::SQLITE_BATCHES_RECORD_SUCCESS,
-                record_failure: crate::sql::SQLITE_BATCHES_RECORD_FAILURE,
-                claim_then: crate::sql::SQLITE_BATCHES_CLAIM_THEN,
-                release_then: crate::sql::SQLITE_BATCHES_RELEASE_THEN,
-                claim_finally: crate::sql::SQLITE_BATCHES_CLAIM_FINALLY,
-                release_finally: crate::sql::SQLITE_BATCHES_RELEASE_FINALLY,
-                cancel: crate::sql::SQLITE_BATCHES_CANCEL,
-            },
-        }
+    fn for_dialect(dialect: SqlDialect) -> &'static Self {
+        BATCH_SQL.for_dialect(dialect)
     }
 }
 
@@ -231,7 +233,7 @@ impl<B: DatabaseBackend> SqlBatchRepository<B> {
             return Err(JobError::Fatal(format!("batch {id} not found")));
         };
         let mut batch = parse_batch_row(&row)?;
-        enqueue_terminal_callbacks(&tx, &mut batch, &sql).await?;
+        enqueue_terminal_callbacks(&tx, &mut batch, sql).await?;
         tx.commit().await.map_err(fatal)?;
         Ok(batch)
     }

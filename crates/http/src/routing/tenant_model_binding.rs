@@ -13,7 +13,6 @@ use axum::extract::{FromRef, FromRequestParts, Path};
 use axum::http::request::Parts;
 use rume_data::model::{Column, DatabaseBackend, Model, TenantScope, persistence_to_app_error};
 use rume_foundation::error::AppError;
-use rume_security::tenant::TenantContext;
 
 /// Extracts a path key, loads the matching model **within the request tenant**,
 /// and 404s when the row is missing or belongs to another tenant.
@@ -75,12 +74,14 @@ where
         let Path(key) = Path::<M::Key>::from_request_parts(parts, state)
             .await
             .map_err(|_| AppError::bad_request("invalid path parameter"))?;
-        let tenant =
-            TenantContext::<rume_security::tenant::Tenant>::from_request_parts(parts, state)
-                .await?
-                .into_inner();
+        let tenant = parts
+            .extensions
+            .get::<rume_foundation::identity::RequestIdentity>()
+            .and_then(|identity| identity.tenant())
+            .map(|tenant| tenant.as_str().to_string())
+            .ok_or_else(|| AppError::bad_request("tenant identity required"))?;
 
-        let scope = TenantScope::<M>::new(tenant.id).map_err(persistence_to_app_error)?;
+        let scope = TenantScope::<M>::new(tenant).map_err(persistence_to_app_error)?;
         let query = M::query()
             .filter(Column::<M::Key>::new(M::TABLE, M::PRIMARY_KEY).eq(key))
             .for_tenant(&scope)

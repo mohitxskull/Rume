@@ -643,7 +643,76 @@ fn compare_attr(attr: &AttrVal<'_>, op: ScimFilterOp, value: &ScimFilterValue) -
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    fn arb_filter() -> impl Strategy<Value = ScimFilter> {
+        let leaf = prop_oneof![
+            Just(ScimFilter::Presence {
+                attr: "userName".to_string(),
+            }),
+            Just(ScimFilter::Presence {
+                attr: "displayName".to_string(),
+            }),
+            (
+                "[A-Za-z]{0,8}",
+                prop_oneof![
+                    Just(ScimFilterOp::Eq),
+                    Just(ScimFilterOp::Ne),
+                    Just(ScimFilterOp::Co),
+                    Just(ScimFilterOp::Sw),
+                    Just(ScimFilterOp::Ew),
+                ],
+            )
+                .prop_map(|(value, op)| ScimFilter::Compare {
+                    attr: "userName".to_string(),
+                    op,
+                    value: ScimFilterValue::String(value),
+                }),
+        ];
+        leaf.prop_recursive(4, 32, 4, |inner| {
+            prop_oneof![
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| ScimFilter::And(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| ScimFilter::Or(Box::new(a), Box::new(b))),
+                inner.prop_map(|a| ScimFilter::Not(Box::new(a))),
+            ]
+        })
+    }
+
+    proptest! {
+        /// The combinators must obey ordinary boolean algebra for every user:
+        /// an independent truth-table oracle, not a copy of `eval`.
+        #[test]
+        fn boolean_combinators_match_an_independent_truth_table(
+            a in arb_filter(),
+            b in arb_filter(),
+            user_name in ".{0,12}",
+        ) {
+            let user = ScimUser::new("u1", user_name.clone());
+            let matches_a = a.matches_user(&user);
+            let matches_b = b.matches_user(&user);
+
+            prop_assert_eq!(
+                ScimFilter::And(Box::new(a.clone()), Box::new(b.clone())).matches_user(&user),
+                matches_a && matches_b
+            );
+            prop_assert_eq!(
+                ScimFilter::Or(Box::new(a.clone()), Box::new(b.clone())).matches_user(&user),
+                matches_a || matches_b
+            );
+            prop_assert_eq!(
+                ScimFilter::Not(Box::new(a)).matches_user(&user),
+                !matches_a
+            );
+            prop_assert_eq!(
+                ScimFilter::Presence { attr: "userName".to_string() }.matches_user(&user),
+                !user_name.is_empty()
+            );
+        }
+    }
 
     #[test]
     fn scim_ne_evaluates_multi_valued_and_absent_attributes_per_rfc7644() {

@@ -530,7 +530,7 @@ async fn test_w3c_trace_context_automatic_propagation_across_http_outbox_jobs_an
         idempotency_key: None,
         tenant_id: None,
         assigned_worker: Some("worker-1".into()),
-        lease_token: Some("token-1".into()),
+        lease_token: Some(rume::coordination::LeaseToken::mint("token-1")),
         available_at: rume_foundation::time::monotonic_now(),
         lease_duration: std::time::Duration::from_secs(60),
         trace_context: Some(incoming_traceparent.clone()),

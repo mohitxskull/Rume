@@ -75,7 +75,7 @@ impl DevConfig {
         self
     }
 
-    /// Builds a dev config from `RUME_DEV_TOKEN` / `RUME_DEV_PATH`.
+    /// Builds a dev config from `RUME_DEV_TOKEN` / `RUME_DASHBOARD_PATH`.
     ///
     /// `rume dev` sets `RUME_DEV_TOKEN` for its child processes, so the
     /// dashboard endpoints activate without app boilerplate. The router still
@@ -84,7 +84,8 @@ impl DevConfig {
         let token = std::env::var("RUME_DEV_TOKEN")
             .ok()
             .filter(|token| !token.is_empty())?;
-        let path = std::env::var("RUME_DEV_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
+        let path =
+            std::env::var("RUME_DASHBOARD_PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
         Some(Self::at(path).token(token))
     }
 
@@ -117,14 +118,7 @@ impl DevConfig {
         if self.token.expose_secret().trim().is_empty() {
             return Err(DevConfigError::MissingToken);
         }
-        if !self.path.starts_with('/')
-            || self.path.contains("..")
-            || self.path.contains(':')
-            || self.path.contains('{')
-            || self.path.contains('}')
-            || self.path.contains('*')
-            || self.path == "/"
-        {
+        if rume_http::routing::normalize_mount_path(&self.path).is_err() {
             return Err(DevConfigError::InvalidPath {
                 path: self.path.clone(),
             });
@@ -204,7 +198,6 @@ struct DevInner {
     availability: Availability,
     lifecycle: Lifecycle,
     health_checks: HealthChecks,
-    started: MonotonicInstant,
     role: RuntimeRole,
     environment: String,
     path: String,
@@ -262,6 +255,8 @@ impl DevSurfaceConfig {
 #[derive(Clone)]
 pub struct DevState {
     inner: Arc<DevInner>,
+    started: MonotonicInstant,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl DevState {
@@ -280,13 +275,15 @@ impl DevState {
             capacity,
             probes,
         } = surface;
+        let clock: std::sync::Arc<dyn rume_foundation::time::Clock> =
+            std::sync::Arc::new(rume_foundation::time::SystemClock);
+        let started = clock.monotonic_now();
         Self {
             inner: Arc::new(DevInner {
                 manifest,
                 availability,
                 lifecycle,
                 health_checks,
-                started: rume_foundation::time::monotonic_now(),
                 role,
                 environment: environment.name().to_string(),
                 path,
@@ -295,7 +292,16 @@ impl DevState {
                 next_id: AtomicU64::new(1),
                 probes,
             }),
+            started,
+            clock,
         }
+    }
+
+    /// Uses `clock` for the start instant, uptime and request trace timestamps.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.started = clock.monotonic_now();
+        self.clock = clock;
+        self
     }
 
     /// Base path of the dev surface.
@@ -329,8 +335,10 @@ impl DevState {
                 "release"
             },
             pid: std::process::id(),
-            uptime_secs: rume_foundation::time::monotonic_now()
-                .saturating_duration_since(self.inner.started)
+            uptime_secs: self
+                .clock
+                .monotonic_now()
+                .saturating_duration_since(self.started)
                 .as_secs(),
             availability: format!("{:?}", self.inner.availability.state()).to_ascii_lowercase(),
             lifecycle: format!("{:?}", self.inner.lifecycle.state()).to_ascii_lowercase(),
@@ -459,7 +467,7 @@ pub async fn record_request(
         .map(|id| id.as_str().to_string());
     let trace_id =
         rume_observability::TraceContext::current().map(|context| context.trace_id().to_string());
-    let started = rume_foundation::time::monotonic_now();
+    let started = state.clock.monotonic_now();
 
     let response = next.run(request).await;
 
@@ -469,12 +477,14 @@ pub async fn record_request(
             method,
             path,
             status: response.status().as_u16(),
-            duration_ms: rume_foundation::time::monotonic_now()
+            duration_ms: state
+                .clock
+                .monotonic_now()
                 .saturating_duration_since(started)
                 .as_millis() as u64,
             request_id,
             trace_id,
-            at_unix_ms: rume_foundation::time::now().timestamp_millis(),
+            at_unix_ms: state.clock.now().timestamp_millis(),
         })
         .await;
 
@@ -615,6 +625,16 @@ mod tests {
 
     fn app(config: DevConfig, state: DevState) -> Router<()> {
         router::<()>(config, state, &Environment::new("test")).expect("dev router")
+    }
+
+    #[test]
+    fn uptime_is_measured_from_the_injected_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let state = state().with_clock(clock.clone());
+        clock.advance(std::time::Duration::from_secs(7));
+        assert_eq!(state.info().uptime_secs, 7);
     }
 
     #[derive(Debug)]

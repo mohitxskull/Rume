@@ -39,8 +39,8 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// A bearer token that never appears in `Debug` output and is zeroized on drop.
-#[derive(Clone)]
-pub struct McpToken(SecretString);
+#[derive(Clone, Debug)]
+pub struct McpToken(rume_foundation::util::Redacted<SecretString>);
 
 impl McpToken {
     /// Validates and wraps an HTTP bearer token.
@@ -58,22 +58,19 @@ impl McpToken {
                     .to_string(),
             );
         }
-        Ok(Self(SecretString::from(token)))
+        Ok(Self(rume_foundation::util::Redacted::new(
+            SecretString::from(token),
+        )))
     }
 
     /// Constant-time comparison against a presented token.
     fn matches(&self, candidate: &str) -> bool {
         self.0
             .expose_secret()
+            .expose_secret()
             .as_bytes()
             .ct_eq(candidate.as_bytes())
             .into()
-    }
-}
-
-impl fmt::Debug for McpToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("McpToken([REDACTED])")
     }
 }
 
@@ -572,7 +569,7 @@ mod tests {
     fn mcp_token_debug_never_exposes_the_secret() {
         let secret = "super-secret-bearer";
         let token = McpToken::new(secret).expect("valid token");
-        assert_eq!(format!("{token:?}"), "McpToken([REDACTED])");
+        assert_eq!(format!("{token:?}"), "McpToken(Redacted([REDACTED]))");
 
         let config = HttpTransportConfig::new(
             "127.0.0.1:9401".parse().expect("address"),

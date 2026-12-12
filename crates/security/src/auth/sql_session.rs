@@ -4,14 +4,44 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::sql;
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue, DialectAssets};
+use rume_foundation::time::{Clock, SystemClock};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
-
-fn current_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
+/// Every SQL statement of the session store, one set per dialect.
+#[derive(Clone, Copy)]
+struct SessionSql {
+    prune_expired: &'static str,
+    load: &'static str,
+    upsert: &'static str,
+    delete: &'static str,
+    delete_user: &'static str,
 }
+
+static SESSION_SQL: DialectAssets<SessionSql> = DialectAssets::new(
+    SessionSql {
+        prune_expired: sql::PG_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::PG_AUTH_SESSION_LOAD,
+        upsert: sql::PG_AUTH_SESSION_UPSERT,
+        delete: sql::PG_AUTH_SESSION_DELETE,
+        delete_user: sql::PG_AUTH_SESSION_DELETE_USER,
+    },
+    SessionSql {
+        prune_expired: sql::MYSQL_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::MYSQL_AUTH_SESSION_LOAD,
+        upsert: sql::MYSQL_AUTH_SESSION_UPSERT,
+        delete: sql::MYSQL_AUTH_SESSION_DELETE,
+        delete_user: sql::MYSQL_AUTH_SESSION_DELETE_USER,
+    },
+    SessionSql {
+        prune_expired: sql::SQLITE_AUTH_SESSION_PRUNE_EXPIRED,
+        load: sql::SQLITE_AUTH_SESSION_LOAD,
+        upsert: sql::SQLITE_AUTH_SESSION_UPSERT,
+        delete: sql::SQLITE_AUTH_SESSION_DELETE,
+        delete_user: sql::SQLITE_AUTH_SESSION_DELETE_USER,
+    },
+);
 
 fn decode_session_row(row: &DbRow) -> Result<Session, AuthError> {
     let map_err =
@@ -65,21 +95,29 @@ fn upsert_params(session: &Session, created_at: u64) -> Result<[DbValue; 9], Aut
 #[derive(Debug, Clone)]
 pub struct SqlSessionStore<B: DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<B: DatabaseBackend> SqlSessionStore<B> {
     /// Creates a new [`SqlSessionStore`] backed by `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` for session expiry and write timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Deletes all expired sessions as of `now_epoch_sec`, returning the number removed.
     pub async fn prune_expired(&self, now_epoch_sec: u64) -> Result<u64, AuthError> {
-        let stmt = self.backend.dialect().select(
-            sql::PG_AUTH_SESSION_PRUNE_EXPIRED,
-            sql::MYSQL_AUTH_SESSION_PRUNE_EXPIRED,
-            sql::SQLITE_AUTH_SESSION_PRUNE_EXPIRED,
-        );
+        let stmt = SESSION_SQL
+            .for_dialect(self.backend.dialect())
+            .prune_expired;
         self.backend
             .execute_params(stmt, &[DbValue::from(now_epoch_sec)])
             .await
@@ -88,15 +126,15 @@ impl<B: DatabaseBackend> SqlSessionStore<B> {
 }
 
 impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
+    }
+
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
         let raw_id = id.to_owned();
         let id = hash_session_id(id);
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_SESSION_LOAD,
-                sql::MYSQL_AUTH_SESSION_LOAD,
-                sql::SQLITE_AUTH_SESSION_LOAD,
-            );
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).load;
             let Some(row) = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::from(id)])
@@ -106,7 +144,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 return Ok(None);
             };
             let mut session = decode_session_row(&row)?;
-            if session.is_expired() {
+            if session.is_expired(&*self.clock) {
                 return Ok(None);
             }
             // The stored ID is a hash; callers only ever see the cookie value.
@@ -117,12 +155,8 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
 
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
         Box::pin(async move {
-            let params = upsert_params(&session, current_epoch_secs())?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_SESSION_UPSERT,
-                sql::MYSQL_AUTH_SESSION_UPSERT,
-                sql::SQLITE_AUTH_SESSION_UPSERT,
-            );
+            let params = upsert_params(&session, self.clock.now().timestamp().max(0) as u64)?;
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).upsert;
             self.backend
                 .execute_params(stmt, &params)
                 .await
@@ -134,11 +168,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn destroy(&self, id: &str) -> BoxFuture<'_, Result<(), AuthError>> {
         let id = hash_session_id(id);
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_SESSION_DELETE,
-                sql::MYSQL_AUTH_SESSION_DELETE,
-                sql::SQLITE_AUTH_SESSION_DELETE,
-            );
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).delete;
             self.backend
                 .execute_params(stmt, &[DbValue::from(id)])
                 .await
@@ -150,11 +180,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
     fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>> {
         let user_id = user_id.to_owned();
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_SESSION_DELETE_USER,
-                sql::MYSQL_AUTH_SESSION_DELETE_USER,
-                sql::SQLITE_AUTH_SESSION_DELETE_USER,
-            );
+            let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).delete_user;
             self.backend
                 .execute_params(stmt, &[DbValue::from(user_id)])
                 .await
@@ -172,11 +198,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let load_stmt = dialect.select(
-                sql::PG_AUTH_SESSION_LOAD,
-                sql::MYSQL_AUTH_SESSION_LOAD,
-                sql::SQLITE_AUTH_SESSION_LOAD,
-            );
+            let load_stmt = SESSION_SQL.for_dialect(dialect).load;
             let Some(row) = tx
                 .fetch_optional(load_stmt, &[DbValue::from(old_id.as_str())])
                 .await
@@ -187,16 +209,12 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             };
 
             let old_session = decode_session_row(&row)?;
-            if old_session.is_expired() {
+            if old_session.is_expired(&*self.clock) {
                 let _ = tx.rollback().await;
                 return Err(AuthError::InvalidCredentials("session expired".into()));
             }
 
-            let delete_stmt = dialect.select(
-                sql::PG_AUTH_SESSION_DELETE,
-                sql::MYSQL_AUTH_SESSION_DELETE,
-                sql::SQLITE_AUTH_SESSION_DELETE,
-            );
+            let delete_stmt = SESSION_SQL.for_dialect(dialect).delete;
             let affected = tx
                 .execute_params(delete_stmt, &[DbValue::from(old_id.as_str())])
                 .await
@@ -212,12 +230,8 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 id: crate::auth::session::random_b64_token(32),
                 ..old_session
             };
-            let params = upsert_params(&new_session, current_epoch_secs())?;
-            let upsert_stmt = dialect.select(
-                sql::PG_AUTH_SESSION_UPSERT,
-                sql::MYSQL_AUTH_SESSION_UPSERT,
-                sql::SQLITE_AUTH_SESSION_UPSERT,
-            );
+            let params = upsert_params(&new_session, self.clock.now().timestamp().max(0) as u64)?;
+            let upsert_stmt = SESSION_SQL.for_dialect(dialect).upsert;
             tx.execute_params(upsert_stmt, &params)
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
@@ -255,14 +269,24 @@ mod tests {
         let store = SqlSessionStore::new(backend);
         let now = now_secs();
 
-        let active = Session::new("sess-active", "user-1", 600)
-            .with_tenant_id("tenant-1")
-            .with_role("admin")
-            .with_permission("users:write")
-            .with_data("theme", "dark");
+        let active = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-active",
+            "user-1",
+            600,
+        )
+        .with_tenant_id("tenant-1")
+        .with_role("admin")
+        .with_permission("users:write")
+        .with_data("theme", "dark");
         store.save(active.clone()).await.unwrap();
 
-        let mut expired = Session::new("sess-expired", "user-2", 0);
+        let mut expired = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-expired",
+            "user-2",
+            0,
+        );
         expired.expires_at = now.saturating_sub(10);
         store.save(expired).await.unwrap();
 
@@ -288,7 +312,12 @@ mod tests {
         let store = SqlSessionStore::new(Arc::clone(&backend));
 
         store
-            .save(Session::new("sess-plaintext-01", "user-9", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-01",
+                "user-9",
+                600,
+            ))
             .await
             .unwrap();
 
@@ -304,11 +333,21 @@ mod tests {
         assert_eq!(loaded.id, "sess-plaintext-01");
 
         store
-            .save(Session::new("sess-plaintext-02", "user-9", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-02",
+                "user-9",
+                600,
+            ))
             .await
             .unwrap();
         store
-            .save(Session::new("sess-plaintext-03", "user-10", 600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-plaintext-03",
+                "user-10",
+                600,
+            ))
             .await
             .unwrap();
 
@@ -331,7 +370,12 @@ mod tests {
         ));
 
         // Expired session fails.
-        let mut expired = Session::new("sess-exp", "user-exp", 0);
+        let mut expired = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-exp",
+            "user-exp",
+            0,
+        );
         expired.expires_at = now.saturating_sub(5);
         store.save(expired).await.unwrap();
         assert!(matches!(
@@ -340,11 +384,16 @@ mod tests {
         ));
 
         // Active session rotates to a new ID, preserves payload, and invalidates old ID.
-        let session = Session::new("sess-old", "user-42", 600)
-            .with_tenant_id("tenant-a")
-            .with_role("editor")
-            .with_permission("docs:edit")
-            .with_data("k", "v");
+        let session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-old",
+            "user-42",
+            600,
+        )
+        .with_tenant_id("tenant-a")
+        .with_role("editor")
+        .with_permission("docs:edit")
+        .with_data("k", "v");
         store.save(session).await.unwrap();
 
         let rotated = store.regenerate_id("sess-old").await.unwrap();

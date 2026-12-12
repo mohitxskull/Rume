@@ -242,6 +242,8 @@ impl Sut {
         job.lease_token
             .clone()
             .expect("claimed job must carry a lease token")
+            .as_str()
+            .to_string()
     }
 }
 
@@ -304,7 +306,7 @@ impl StateMachineTest for JobQueueStateMachine {
             }
             JobTransition::Ack(slot) => {
                 let job = state.in_flight.remove(slot);
-                let token = Sut::lease_token(&job);
+                let token = rume_data::coordination::LeaseToken::mint(Sut::lease_token(&job));
                 let ack = state.queue.ack(&job.id, &token);
                 runtime.block_on(ack).expect("ack with live lease token");
                 state.active.remove(&job.priority);
@@ -331,7 +333,8 @@ impl StateMachineTest for JobQueueStateMachine {
             }
             JobTransition::StaleAck(slot) => {
                 let job = &state.in_flight[slot];
-                let stale = state.queue.ack(&job.id, "stale-lease-token");
+                let stale_token = rume_data::coordination::LeaseToken::mint("stale-lease-token");
+                let stale = state.queue.ack(&job.id, &stale_token);
                 let error = runtime.block_on(stale).expect_err("stale token rejected");
                 assert!(
                     matches!(&error, JobError::Fatal(_)),
@@ -356,8 +359,7 @@ impl StateMachineTest for JobQueueStateMachine {
 
 async fn setup_queue() -> SqliteJobQueue {
     let backend = SqliteBackend::in_memory().await.expect("in-memory sqlite");
-    let pool = backend.pool().clone();
-    let queue = SqliteJobQueue::connect_and_migrate(pool)
+    let queue = SqliteJobQueue::migrate_and_connect(&backend)
         .await
         .expect("jobs migrations");
     // A lease far longer than the test run keeps claims from expiring.

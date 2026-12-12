@@ -102,9 +102,11 @@ async fn test_process_crash_during_worker_execution_and_recovery() {
         .await
         .expect("connect to pg");
 
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("schema initialized");
+    let queue = PostgresJobQueue::migrate_and_connect(
+        &rume::persistence::PostgresBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("schema initialized");
 
     // 1. Enqueue durable job
     let job_id = queue
@@ -202,9 +204,11 @@ async fn test_zombie_worker_stale_ack_is_fenced() {
         .await
         .expect("connect to pg");
 
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("schema initialized");
+    let queue = PostgresJobQueue::migrate_and_connect(
+        &rume::persistence::PostgresBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("schema initialized");
 
     let job_id = queue
         .enqueue(CrashTestJob {
@@ -293,9 +297,11 @@ async fn test_process_crash_after_side_effect_before_ack() {
         .await
         .expect("connect to pg");
 
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("schema initialized");
+    let queue = PostgresJobQueue::migrate_and_connect(
+        &rume::persistence::PostgresBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("schema initialized");
 
     let job_id = queue
         .enqueue(CrashTestJob {
@@ -1500,6 +1506,8 @@ async fn test_mysql_worker_crash_is_reclaimed() {
     );
 }
 
+// SIGTERM is a Unix signal; Windows has no equivalent to deliver to the child.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_http_graceful_sigterm_drains_in_flight_request() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1641,9 +1649,11 @@ async fn test_batch_callback_survives_crash_after_last_job() {
         .connect(&config.url)
         .await
         .expect("connect to pg");
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("jobs schema");
+    let queue = PostgresJobQueue::migrate_and_connect(
+        &rume::persistence::PostgresBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("jobs schema");
     let store = SqlBatchStore::from_migrated(PostgresBackend::from_pool(pool.clone()))
         .await
         .expect("batch schema");
@@ -1698,7 +1708,7 @@ async fn test_batch_callback_survives_crash_after_last_job() {
     while let Some(job) = queue.dequeue_for("callback-worker").await.expect("dequeue") {
         callbacks.push(job.name.clone());
         queue
-            .ack(&job.id, job.lease_token.as_deref().expect("lease token"))
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack callback");
     }

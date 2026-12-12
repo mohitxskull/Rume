@@ -398,6 +398,60 @@ async fn runtime_services_start_in_order_and_drain_in_reverse() {
 }
 
 #[tokio::test]
+async fn readiness_is_published_only_after_runtime_services_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rume_foundation::runtime::{
+        BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
+    };
+
+    #[derive(Debug)]
+    struct ReadinessProbe {
+        availability: Availability,
+        saw_ready: std::sync::Arc<AtomicBool>,
+    }
+
+    impl RuntimeService for ReadinessProbe {
+        fn name(&self) -> &'static str {
+            "readiness-probe"
+        }
+
+        fn start(&self) -> RuntimeFuture<'_, Result<RuntimeHandle, RuntimeError>> {
+            let availability = self.availability.clone();
+            let saw_ready = std::sync::Arc::clone(&self.saw_ready);
+            Box::pin(async move {
+                saw_ready.store(
+                    availability.state() == AvailabilityState::Ready,
+                    Ordering::SeqCst,
+                );
+                Ok(RuntimeHandle::new("readiness-probe", move |_timeout| {
+                    Box::pin(async move { true })
+                }))
+            })
+        }
+    }
+
+    let ctx = test_ctx();
+    let availability = ctx.availability.clone();
+    let saw_ready = std::sync::Arc::new(AtomicBool::new(true));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    RumeBuilder::new(ctx)
+        .service(ReadinessProbe {
+            availability,
+            saw_ready: std::sync::Arc::clone(&saw_ready),
+        })
+        .run_with_listener_and_signal(listener, std::future::ready(()))
+        .await
+        .expect("application runs");
+
+    assert!(
+        !saw_ready.load(Ordering::SeqCst),
+        "readiness must not be published before runtime services start"
+    );
+}
+
+#[tokio::test]
 async fn failed_runtime_service_start_rolls_back_started_modules() {
     use rume_foundation::runtime::{
         BoxFuture as RuntimeFuture, RuntimeError, RuntimeHandle, RuntimeService,
@@ -2412,7 +2466,7 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderName, Request, StatusCode};
     use rume_data::cache::InMemoryCacheBackend;
-    use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer};
+    use rume_http::http_cache::{HttpCacheConfig, HttpCacheLayer, TenantKeyPolicy};
     use rume_security::tenant::Tenant;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
@@ -2429,13 +2483,20 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned)
             {
+                let mut identity = rume_foundation::identity::RequestIdentity::new();
+                identity.set_tenant(rume_foundation::identity::TenantId::new(tid.clone()).ok());
+                req.extensions_mut().insert(identity);
                 req.extensions_mut().insert(Tenant::new(tid.clone(), tid));
             }
             next.run(req).await
         },
     );
 
-    let cache = HttpCacheLayer::new(backend, HttpCacheConfig::default());
+    let cache = HttpCacheLayer::tenant_scoped(
+        backend,
+        HttpCacheConfig::default(),
+        TenantKeyPolicy::new("test").expect("valid namespace"),
+    );
 
     let router = RumeBuilder::new(test_ctx())
         .get("/tenant-data", move |req: axum::extract::Request| {
@@ -2511,6 +2572,7 @@ async fn builder_layer_before_http_cache_isolates_tenant_cached_responses() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "ops")]
 #[tokio::test]
 async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
     use crate::app::ops::{OpsAuth, OpsConfig};
@@ -2551,9 +2613,11 @@ async fn ops_surface_mounts_outside_user_middleware_and_fails_closed() {
     assert!(matches!(err, BuildError::Ops(_)));
 }
 
+#[cfg(feature = "dev")]
 #[derive(Debug)]
 struct NamedDevProbe(&'static str);
 
+#[cfg(feature = "dev")]
 impl rume_foundation::runtime::DevProbe for NamedDevProbe {
     fn name(&self) -> &'static str {
         self.0
@@ -2564,6 +2628,7 @@ impl rume_foundation::runtime::DevProbe for NamedDevProbe {
     }
 }
 
+#[cfg(feature = "dev")]
 #[tokio::test]
 async fn duplicate_dev_probes_fail_the_build() {
     use crate::app::dev::DevConfig;
@@ -2578,6 +2643,7 @@ async fn duplicate_dev_probes_fail_the_build() {
     assert!(matches!(err, BuildError::Dev(_)));
 }
 
+#[cfg(feature = "dev")]
 #[tokio::test]
 async fn dev_surface_mounts_with_token_and_records_request_traces() {
     use crate::app::dev::DevConfig;
@@ -2653,4 +2719,71 @@ async fn dev_surface_mounts_with_token_and_records_request_traces() {
         .unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
     assert!(body.contains("\"/hello\""), "trace missing: {body}");
+}
+
+/// Every free `pub fn migrations` in the workspace must be reviewed.
+///
+/// Adding a new one fails this test until it is registered in an aggregate and
+/// listed here, which is the coverage check for the migration registry.
+#[test]
+fn every_migrations_function_is_reviewed_for_aggregation() {
+    use std::path::Path;
+
+    let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("workspace root");
+
+    fn walk(dir: &Path, root: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                // Free functions only: `pub fn migrations(&self)` methods are
+                // indented and are not migration producers.
+                if source
+                    .lines()
+                    .any(|line| line.starts_with("pub fn migrations("))
+                {
+                    found.push(
+                        path.strip_prefix(root)
+                            .expect("walk stays under the root")
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(&root.join("crates"), &root, &mut found);
+    found.sort();
+
+    // Reviewed 2026-12-11. Each entry is registered by its owning aggregate:
+    // rume-data's core/auth/audit migrations, rume-app's package migrations, or
+    // the owning crate's own migrator (workflow, saga, messaging, presence,
+    // flags, metering).
+    let reviewed = [
+        "crates/messaging/src/jobs/batch/sql.rs",
+        "crates/messaging/src/jobs/sql/mod.rs",
+        "crates/messaging/src/outbox/mod.rs",
+        "crates/messaging/src/webhooks/store.rs",
+        "crates/realtime/src/broadcast/presence/sql.rs",
+        "crates/security/src/auth/mod.rs",
+        "crates/security/src/flags/sql.rs",
+        "crates/security/src/metering/sql.rs",
+        "crates/security/src/security/audit.rs",
+        "crates/workflow/src/saga/coordinator/sql_store.rs",
+        "crates/workflow/src/sql.rs",
+    ]
+    .map(str::to_string)
+    .to_vec();
+
+    assert_eq!(
+        found, reviewed,
+        "a new `pub fn migrations` must be registered in an aggregate and listed here"
+    );
 }

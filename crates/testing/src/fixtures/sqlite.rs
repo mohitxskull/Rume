@@ -1,7 +1,11 @@
 use super::TestTransactionFixture;
 use super::*;
 
-/// An isolated SQLite database backed by a temporary file on disk, automatically deleted on Drop.
+/// An isolated SQLite database backed by a temporary file on disk.
+///
+/// The file is removed deterministically by [`SqliteTestFixture::close`]. `Drop`
+/// makes a best-effort removal, which cannot succeed on Windows while a
+/// connection is still open.
 #[cfg(feature = "sqlite")]
 pub struct SqliteTestFixture {
     path: PathBuf,

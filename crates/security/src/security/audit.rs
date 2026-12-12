@@ -43,17 +43,17 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// Creates a new audit log record with an automatic UUID v4 and current timestamp.
+    /// Creates a new audit log record with an automatic UUID v4 and the given
+    /// epoch-millisecond timestamp.
     pub fn new(
+        now_epoch_ms: u64,
         action: impl Into<String>,
         target_type: impl Into<String>,
         status: AuditStatus,
     ) -> Self {
-        let timestamp_ms = rume_foundation::time::now().timestamp_millis().max(0) as u64;
-
         Self {
             id: rume_foundation::id::uuid_v4().to_string(),
-            timestamp_ms,
+            timestamp_ms: now_epoch_ms,
             actor_id: None,
             action: action.into(),
             target_type: target_type.into(),
@@ -124,6 +124,14 @@ pub struct SqlAuditLogger<B: DatabaseBackend> {
     backend: B,
 }
 
+/// Audit-log schema DDL, one asset per dialect.
+static AUDIT_SCHEMA: rume_data::persistence::DialectAssets<&'static str> =
+    rume_data::persistence::DialectAssets::new(
+        crate::sql::PG_AUDIT_SCHEMA,
+        crate::sql::MYSQL_AUDIT_SCHEMA,
+        crate::sql::SQLITE_AUDIT_SCHEMA,
+    );
+
 impl<B: DatabaseBackend> SqlAuditLogger<B> {
     /// Schema DDL for audit log table in PostgreSQL.
     pub const POSTGRES_SCHEMA: &'static str = crate::sql::PG_AUDIT_SCHEMA;
@@ -139,11 +147,7 @@ impl<B: DatabaseBackend> SqlAuditLogger<B> {
     // Why: Removed the unused generic `SCHEMA` alias because audit table DDL is
     // dialect-specific and callers must resolve it via `schema_for_dialect`.
     pub fn schema_for_dialect(dialect: rume_data::persistence::SqlDialect) -> &'static str {
-        match dialect {
-            rume_data::persistence::SqlDialect::Postgres => Self::POSTGRES_SCHEMA,
-            rume_data::persistence::SqlDialect::MySql => Self::MYSQL_SCHEMA,
-            rume_data::persistence::SqlDialect::Sqlite => Self::SQLITE_SCHEMA,
-        }
+        AUDIT_SCHEMA.for_dialect(dialect)
     }
 
     /// Creates a new SQL audit logger.
@@ -222,6 +226,12 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn audit_record_keeps_the_supplied_timestamp() {
+        let record = AuditRecord::new(1_234, "user.login", "user", AuditStatus::Success);
+        assert_eq!(record.timestamp_ms, 1_234);
+    }
+
     #[tokio::test]
     async fn secret_metadata_is_redacted_before_it_is_stored() {
         let backend = SqliteBackend::in_memory().await.expect("sqlite");
@@ -229,7 +239,12 @@ mod tests {
             .await
             .expect("migrate");
 
-        let mut record = AuditRecord::new("auth.login", "session", AuditStatus::Success);
+        let mut record = AuditRecord::new(
+            rume_foundation::time::system_now_epoch_millis(),
+            "auth.login",
+            "session",
+            AuditStatus::Success,
+        );
         record.metadata.insert("password".into(), "hunter2".into());
         record
             .metadata

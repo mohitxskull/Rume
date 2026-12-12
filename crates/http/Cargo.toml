@@ -16,7 +16,6 @@ zeroize.workspace = true
 rume-foundation.workspace = true
 rume-observability.workspace = true
 rume-data = { workspace = true, optional = true }
-rume-security = { workspace = true, optional = true }
 axum = { workspace = true, features = ["multipart"] }
 tower.workspace = true
 tower-http = { workspace = true, features = ["fs"] }
@@ -48,6 +47,8 @@ futures-util.workspace = true
 
 [dev-dependencies]
 insta = { version = "1.49.0", features = ["json"] }
+proptest.workspace = true
+proptest-state-machine.workspace = true
 rume-messaging = { workspace = true, features = ["webhooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower-http = { workspace = true, features = ["decompression-gzip", "decompression-br", "decompression-zstd"] }
@@ -57,16 +58,14 @@ tempfile.workspace = true
 default = []
 # Persistence-backed helpers (`http_cache`, `pagination`, model binding).
 data = ["dep:rume-data"]
-# Tenant-aware request identity (`resilience`, `http_cache`, tenant model binding).
-tenancy = ["dep:rume-security"]
 # Typed model binding extractor (`routing::model_binding`).
 model = ["data", "rume-data/model"]
 # Outbound HTTP client (`client`) backed by reqwest.
 http-client = ["dep:reqwest"]
 # `/metrics` scrape route and Prometheus/OpenMetrics rendering.
 metrics = ["rume-observability/otel", "rume-data?/metrics"]
-redis = ["data", "dep:redis", "rume-data/redis", "rume-security?/redis"]
-postgres = ["data", "rume-data/postgres"]
+redis = ["data", "dep:redis", "rume-data/redis"]
+postgres = ["rume-data?/postgres"]
 dns-srv = ["dep:hickory-resolver"]
 tls = [
     "dep:tokio-rustls",

@@ -1,7 +1,7 @@
 //! Redis-backed leader election.
 
 use std::fmt::Debug;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::cache::redis::RedisCacheBackend;
@@ -85,6 +85,7 @@ static RESIGN_LEADER_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
 pub struct RedisLeaderElector {
     pool: RedisPool,
     namespace: RedisNamespace,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl Debug for RedisLeaderElector {
@@ -102,7 +103,14 @@ impl RedisLeaderElector {
             pool,
             namespace: RedisNamespace::new("rume:leader")
                 .expect("the built-in leader namespace is valid"),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for local lease deadlines.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a leader elector from a [`RedisCacheBackend`].
@@ -111,6 +119,7 @@ impl RedisLeaderElector {
             pool: backend.pool().clone(),
             namespace: RedisNamespace::new("rume:leader")
                 .expect("the built-in leader namespace is valid"),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
@@ -152,7 +161,7 @@ impl LeaderElector for RedisLeaderElector {
         Box::pin(async move {
             // Why: Compute the conservative deadline before pool checkout and script dispatch
             // so pool wait and network RTT count against the local leader lease (`RC-01`).
-            let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, deadline) = conservative_lease_deadline(ttl, &*self.clock);
 
             let mut conn = self
                 .pool
@@ -201,8 +210,8 @@ impl LeaderElector for RedisLeaderElector {
             // both the election term and the effective retained TTL (`max(PTTL, requested_ttl)`)
             // from Lua so `expires_at` reflects the actual retained Redis lease without post-RTT
             // inflation.
-            let pre_rtt = rume_foundation::time::monotonic_now();
-            let (ttl_ms, _) = conservative_lease_deadline(ttl);
+            let pre_rtt = self.clock.monotonic_now();
+            let (ttl_ms, _) = conservative_lease_deadline(ttl, &*self.clock);
 
             let mut conn = self
                 .pool

@@ -44,41 +44,80 @@ pub fn escape_html(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// The safety class of an `href` value, as determined by [`classify_href`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HrefClass<'a> {
+    /// An absolute URL with a scheme (the text before the first `:`).
+    ///
+    /// The scheme is returned exactly as written; compare it
+    /// case-insensitively.
+    Absolute {
+        /// Scheme without its trailing `:`.
+        scheme: &'a str,
+    },
+    /// A relative reference (path, query or fragment) with no authority.
+    Relative,
+}
+
+/// Classifies `href` for safe embedding in an HTML link or asset URL.
+///
+/// Returns `None` for values that are empty, contain whitespace, control
+/// characters or a backslash, start with `//` (protocol-relative), or start
+/// with a syntactically invalid scheme. Browsers treat `\` as `/` for special
+/// schemes, so a backslash can smuggle an authority into a URL that looks
+/// relative.
+pub fn classify_href(href: &str) -> Option<HrefClass<'_>> {
+    if href.is_empty()
+        || href
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return None;
+    }
+    // `//host` is protocol-relative: the browser takes `host` as the authority.
+    if href.starts_with("//") {
+        return None;
+    }
+    let delimiter = href.find(['/', '?', '#']);
+    if let Some(colon) = href.find(':') {
+        // Only a `:` before the first `/`, `?` or `#` introduces a scheme;
+        // everything after those delimiters is path, query or fragment text.
+        if delimiter.is_none_or(|delimiter| colon < delimiter) {
+            let scheme = &href[..colon];
+            let mut chars = scheme.chars();
+            let valid = chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+            if !valid {
+                return None;
+            }
+            return Some(HrefClass::Absolute { scheme });
+        }
+    }
+    Some(HrefClass::Relative)
+}
+
+/// Schemes that [`is_safe_href`] allows for absolute URLs.
+const ALLOWED_HREF_SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
+
 /// Whether `href` is a relative path/anchor or an allowlisted absolute scheme.
 ///
-/// Control characters and whitespace are ignored when deciding, matching how
-/// browsers normalize URLs before executing them. Protocol-relative URLs
-/// (`//host`, `/\host`, `\\host`) are rejected because browsers treat them as
-/// absolute http(s) URLs.
+/// This is the link policy on top of [`classify_href`]: protocol-relative URLs
+/// (`//host`, `/\host`, `\\host`) and executable schemes (`javascript:`,
+/// `data:`, `vbscript:`) are rejected.
 pub fn is_safe_href(href: &str) -> bool {
-    let normalized: String = href
-        .chars()
-        .filter(|ch| !ch.is_ascii_control() && !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if normalized.is_empty() {
-        return false;
+    match classify_href(href) {
+        Some(HrefClass::Relative) => true,
+        Some(HrefClass::Absolute { scheme }) => ALLOWED_HREF_SCHEMES
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed)),
+        None => false,
     }
-    if normalized.starts_with("http://")
-        || normalized.starts_with("https://")
-        || normalized.starts_with("mailto:")
-    {
-        return true;
-    }
-    if normalized.starts_with("//") || normalized.starts_with("/\\") || normalized.starts_with('\\')
-    {
-        return false;
-    }
-    normalized.starts_with('/')
-        || normalized.starts_with("./")
-        || normalized.starts_with("../")
-        || normalized.starts_with('#')
-        || normalized.starts_with('?')
-        || !normalized.contains(':')
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -99,6 +138,9 @@ mod tests {
             "//evil.com",
             "/\\evil.com",
             "\\evil.com",
+            "\\/evil.example",
+            "\\\\evil.example",
+            "http:\\evil.example",
             "",
         ] {
             assert!(
@@ -109,15 +151,51 @@ mod tests {
         for safe in [
             "https://example.com/x",
             "http://example.com",
+            "HTTP://example.com",
             "mailto:a@b.c",
+            "tel:+1-555-0100",
             "/path",
             "./rel",
             "../up",
             "#frag",
             "?q=1",
             "plain",
+            "a/b:c",
         ] {
             assert!(is_safe_href(safe), "{safe:?} must be allowed");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn classifier_accepts_only_authority_free_or_scheme_urls(href in ".*") {
+            if let Some(class) = classify_href(&href) {
+                prop_assert!(!href.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\'));
+                prop_assert!(!href.starts_with("//"));
+                if let HrefClass::Absolute { scheme } = class {
+                    prop_assert!(scheme.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()));
+                }
+            }
+        }
+
+        #[test]
+        fn safe_hrefs_have_allowed_scheme_or_empty_authority(href in ".*") {
+            if is_safe_href(&href) {
+                match classify_href(&href).expect("an accepted href classifies") {
+                    HrefClass::Relative => {
+                        prop_assert!(!href.starts_with("//"));
+                        prop_assert!(!href.contains('\\'));
+                    }
+                    HrefClass::Absolute { scheme } => {
+                        prop_assert!(
+                            ALLOWED_HREF_SCHEMES
+                                .iter()
+                                .any(|allowed| scheme.eq_ignore_ascii_case(allowed)),
+                            "unexpected scheme {scheme:?} for {href:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

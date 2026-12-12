@@ -190,6 +190,38 @@ async fn s3_presign_put_includes_content_type_in_signed_headers() {
 }
 
 #[tokio::test]
+async fn s3_presign_reads_the_injected_clock() {
+    let fixed_time = chrono::DateTime::parse_from_rfc3339("2026-11-26T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let store = S3ObjectStore::new(S3Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com".to_string(),
+        region: "us-east-1".to_string(),
+        bucket: "my-bucket".to_string(),
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        session_token: None,
+        path_style: false,
+        ..Default::default()
+    })
+    .expect("s3 config")
+    .with_clock(Arc::new(rume_foundation::time::TestClock::frozen_at(
+        fixed_time,
+    )));
+
+    let key = ObjectKey::new("folder/test.txt").expect("valid key");
+    let from_clock = store.presign_get(&key, 300).await.expect("presign_get");
+    let explicit = store
+        .presign_at("GET", &key, 300, fixed_time)
+        .expect("presign_at");
+    assert_eq!(
+        from_clock.url, explicit.url,
+        "presign_get must sign with the store clock"
+    );
+    assert_eq!(from_clock.expires_in_secs, 300);
+}
+
+#[tokio::test]
 async fn s3_list_paginates_truncated_responses_with_continuation_token() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

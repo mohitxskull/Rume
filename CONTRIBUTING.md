@@ -30,7 +30,7 @@ cargo run -j 4 -p xtask -- lint
 ```
 
 Container tests read `TEST_*_URL` variables (for example `TEST_POSTGRES_URL`)
-and are skipped when a service is not configured. `docker-compose.test.yml`
+and are skipped when a service is not configured. `docker/compose.test.yml`
 defines the local stack.
 
 The repository's `AGENTS.md` (local-only, never committed) documents additional

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::future::BoxFuture;
+use rume_foundation::time::{Clock, SystemClock};
 
 use super::super::{
     SCIM_GROUP_SCHEMA, SCIM_USER_SCHEMA, ScimFilter, ScimGroup, ScimListResponse, ScimMeta,
@@ -50,6 +51,7 @@ struct StoreInner {
 pub struct InMemoryScimStore {
     inner: Arc<RwLock<StoreInner>>,
     capacity: usize,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for InMemoryScimStore {
@@ -69,7 +71,14 @@ impl InMemoryScimStore {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::default())),
             capacity,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for resource `meta` timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -102,12 +111,13 @@ fn paginate<T>(mut items: Vec<T>, query: &ScimListQuery) -> ScimListResponse<T> 
 }
 
 fn stamp_meta(
+    clock: &dyn Clock,
     resource_type: &str,
     id: &str,
     created: Option<&str>,
     version: String,
 ) -> Option<ScimMeta> {
-    let now = rume_foundation::time::now().to_rfc3339();
+    let now = clock.now().to_rfc3339();
     Some(ScimMeta {
         resource_type: resource_type.to_string(),
         created: Some(created.unwrap_or(&now).to_string()),
@@ -155,7 +165,7 @@ impl ScimStore for InMemoryScimStore {
                     detail: format!("User with userName '{}' already exists", user.user_name),
                 });
             }
-            user.meta = stamp_meta("User", &user.id, None, next_version());
+            user.meta = stamp_meta(&*self.clock, "User", &user.id, None, next_version());
             inner
                 .users
                 .insert(resource_key(tenant_id, &user.id), user.clone());
@@ -231,7 +241,13 @@ impl ScimStore for InMemoryScimStore {
                 user.schemas.push(SCIM_USER_SCHEMA.to_string());
             }
             validate_user_bounds(&user)?;
-            user.meta = stamp_meta("User", &key.1, created.as_deref(), next_version());
+            user.meta = stamp_meta(
+                &*self.clock,
+                "User",
+                &key.1,
+                created.as_deref(),
+                next_version(),
+            );
             inner.users.insert(key, user.clone());
             Ok(user)
         })
@@ -279,7 +295,13 @@ impl ScimStore for InMemoryScimStore {
                 });
             }
             let created = user.meta.as_ref().and_then(|m| m.created.clone());
-            user.meta = stamp_meta("User", &key.1, created.as_deref(), next_version());
+            user.meta = stamp_meta(
+                &*self.clock,
+                "User",
+                &key.1,
+                created.as_deref(),
+                next_version(),
+            );
             inner.users.insert(key, user.clone());
             Ok(user)
         })
@@ -324,7 +346,13 @@ impl ScimStore for InMemoryScimStore {
                 let group_key = resource_key(tenant_id, &group_id);
                 if let Some(group) = inner.groups.get_mut(&group_key) {
                     let created = group.meta.as_ref().and_then(|m| m.created.clone());
-                    group.meta = stamp_meta("Group", &group_id, created.as_deref(), next_version());
+                    group.meta = stamp_meta(
+                        &*self.clock,
+                        "Group",
+                        &group_id,
+                        created.as_deref(),
+                        next_version(),
+                    );
                 }
             }
             Ok(())
@@ -397,7 +425,7 @@ impl ScimStore for InMemoryScimStore {
                     ),
                 });
             }
-            group.meta = stamp_meta("Group", &group.id, None, next_version());
+            group.meta = stamp_meta(&*self.clock, "Group", &group.id, None, next_version());
             inner
                 .groups
                 .insert(resource_key(tenant_id, &group.id), group.clone());
@@ -477,7 +505,13 @@ impl ScimStore for InMemoryScimStore {
             }
             group.members = dedup_members(group.members);
             validate_group_bounds(&group)?;
-            group.meta = stamp_meta("Group", &key.1, created.as_deref(), next_version());
+            group.meta = stamp_meta(
+                &*self.clock,
+                "Group",
+                &key.1,
+                created.as_deref(),
+                next_version(),
+            );
             inner.groups.insert(key, group.clone());
             Ok(group)
         })
@@ -528,7 +562,13 @@ impl ScimStore for InMemoryScimStore {
                 });
             }
             let created = group.meta.as_ref().and_then(|m| m.created.clone());
-            group.meta = stamp_meta("Group", &key.1, created.as_deref(), next_version());
+            group.meta = stamp_meta(
+                &*self.clock,
+                "Group",
+                &key.1,
+                created.as_deref(),
+                next_version(),
+            );
             inner.groups.insert(key, group.clone());
             Ok(group)
         })
@@ -711,6 +751,37 @@ mod tests {
         assert_eq!(g2.members.len(), 1);
 
         store.delete_group(TENANT, &group.id, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn meta_timestamps_come_from_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            chrono::DateTime::from_timestamp(1_000, 0).expect("instant"),
+        ));
+        let store = InMemoryScimStore::new().with_clock(clock.clone());
+
+        let user = store
+            .create_user(TENANT, ScimUser::new("", "alice"))
+            .await
+            .expect("create");
+        let created = clock.now().to_rfc3339();
+        let meta = user.meta.expect("meta");
+        assert_eq!(meta.created.as_deref(), Some(created.as_str()));
+        assert_eq!(meta.last_modified.as_deref(), Some(created.as_str()));
+
+        clock.advance(std::time::Duration::from_secs(5));
+        let replaced = store
+            .replace_user(TENANT, &user.id, ScimUser::new(&user.id, "alice"), None)
+            .await
+            .expect("replace");
+        let meta = replaced.meta.expect("meta");
+        assert_eq!(
+            meta.created.as_deref(),
+            Some(created.as_str()),
+            "created must be preserved"
+        );
+        let modified = clock.now().to_rfc3339();
+        assert_eq!(meta.last_modified.as_deref(), Some(modified.as_str()));
     }
 
     #[tokio::test]

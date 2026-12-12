@@ -913,7 +913,7 @@ pub fn derive_fill(input: TokenStream) -> TokenStream {
 mod tests {
     use super::{
         SqlFileItem, extract_migration_version, ident_from_validated, organize_sql_items,
-        resolve_manifest_subdir, validate_namespace_ident, validate_query_ident, walk_sql_files,
+        validate_namespace_ident, validate_query_ident,
     };
 
     #[test]

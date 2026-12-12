@@ -142,13 +142,23 @@ async fn session_cookie_lifecycle_and_expiration() {
     let store = start_session_store().await;
 
     // Create session for Bob (expires in 3600 seconds)
-    let session = Session::new("sess_bob_active", "user_bob", 3600)
-        .with_role("editor")
-        .with_permission("articles:publish");
+    let session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "sess_bob_active",
+        "user_bob",
+        3600,
+    )
+    .with_role("editor")
+    .with_permission("articles:publish");
     store.save(session).await.unwrap();
 
     // Create expired session (0 TTL)
-    let expired_session = Session::new("sess_bob_expired", "user_bob", 0);
+    let expired_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "sess_bob_expired",
+        "user_bob",
+        0,
+    );
     store.save(expired_session).await.unwrap();
 
     let session_scheme = SessionScheme::new(store.clone());
@@ -416,7 +426,12 @@ async fn test_session_scheme_subdomain_cookie_tossing_protection() {
     // When a request carries a tossed invalid cookie followed by a valid host cookie,
     // SessionScheme must inspect subsequent cookies and succeed.
     let session_store = start_session_store().await;
-    let valid_session = Session::new("sess_valid_123", "valid_user_123", 3600);
+    let valid_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "sess_valid_123",
+        "valid_user_123",
+        3600,
+    );
     let valid_id = valid_session.id.clone();
     session_store.save(valid_session).await.unwrap();
 

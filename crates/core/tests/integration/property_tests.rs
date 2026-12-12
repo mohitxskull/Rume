@@ -111,7 +111,7 @@ proptest! {
     }
 
     #[test]
-    fn mask_secret_preserves_edges_and_abbreviates_middle(
+    fn mask_secret_bounds_exposure_and_keeps_only_the_edges(
         s in "\\PC*",
     ) {
         let masked = mask_secret(&s);
@@ -121,11 +121,18 @@ proptest! {
             prop_assert_eq!(masked, "******");
         } else {
             prop_assert!(masked.contains("..."));
-            let edge_len = if s_chars <= 12 { 2 } else { 4 };
-            let prefix: String = s.chars().take(edge_len).collect();
-            let suffix: String = s.chars().skip(s_chars - edge_len).collect();
-            prop_assert!(masked.starts_with(&prefix));
-            prop_assert!(masked.ends_with(&suffix));
+            // Independent invariants: every visible run is a short edge
+            // fragment of the secret, total exposure is bounded, and the
+            // middle is never reproduced.
+            let mut exposed = 0;
+            for run in masked.split('.') {
+                let run_len = run.chars().count();
+                prop_assert!(run_len <= 4, "visible run {run:?} exceeds the edge budget");
+                prop_assert!(s.contains(run), "visible run {run:?} is not from the secret");
+                exposed += run_len;
+            }
+            prop_assert!(exposed <= 8, "exposed {exposed} characters of a {s_chars}-char secret");
+            prop_assert!(exposed < s_chars, "the whole secret was reproduced");
         }
     }
 

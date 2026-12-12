@@ -407,14 +407,29 @@ pub(crate) fn normalize_otlp_http_endpoint(base: &str, signal_path: &str) -> Str
     }
 }
 
-static GLOBAL_OBSERVABILITY_GUARD: std::sync::OnceLock<ObservabilityGuard> =
-    std::sync::OnceLock::new();
+static GLOBAL_OBSERVABILITY_GUARD: std::sync::Mutex<Option<ObservabilityGuard>> =
+    std::sync::Mutex::new(None);
+
+fn global_guard() -> std::sync::MutexGuard<'static, Option<ObservabilityGuard>> {
+    GLOBAL_OBSERVABILITY_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes the process-global observability guard so the caller owns its shutdown.
+///
+/// Returns `None` when [`try_init_tracing`] was not called or the guard was
+/// already taken. The application shutdown path uses this so a guard created by
+/// the one-liner `init_tracing()` is flushed exactly once.
+pub fn take_global_observability_guard() -> Option<ObservabilityGuard> {
+    global_guard().take()
+}
 
 /// Flushes and shuts down the global observability providers installed by [`try_init_tracing`].
 ///
 /// Safe to call multiple times or when [`try_init_tracing`] was never called.
 pub fn shutdown_global_observability() {
-    if let Some(guard) = GLOBAL_OBSERVABILITY_GUARD.get() {
+    if let Some(guard) = take_global_observability_guard() {
         guard.shutdown();
     }
 }
@@ -424,7 +439,7 @@ pub fn shutdown_global_observability() {
 ///
 /// Safe to call multiple times or when [`try_init_tracing`] was never called.
 pub async fn shutdown_global_observability_async() {
-    if let Some(guard) = GLOBAL_OBSERVABILITY_GUARD.get() {
+    if let Some(guard) = take_global_observability_guard() {
         guard.shutdown_async().await;
     }
 }
@@ -436,7 +451,7 @@ pub async fn shutdown_global_observability_async() {
 /// has already been set.
 pub fn try_init_tracing() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let guard = ObservabilityBuilder::from_env().try_init()?;
-    let _ = GLOBAL_OBSERVABILITY_GUARD.set(guard);
+    *global_guard() = Some(guard);
     Ok(())
 }
 
@@ -458,6 +473,38 @@ pub(crate) fn test_global_otel_lock() -> &'static tokio::sync::Mutex<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_guard_can_be_taken_and_reports_shutdown() {
+        use opentelemetry_sdk::logs::SdkLoggerProvider;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::sync::atomic::AtomicBool;
+
+        // Why: the slot is process-global; serialize with the other global tests.
+        let _global_guard = test_global_otel_lock().blocking_lock();
+        let reader = Arc::new(ManualReader::builder().build());
+        *global_guard() = Some(ObservabilityGuard {
+            tracer_provider: SdkTracerProvider::builder().build(),
+            meter_provider: crate::metrics::configure_meter_provider_builder(
+                SdkMeterProvider::builder(),
+                Arc::clone(&reader),
+            )
+            .build(),
+            logger_provider: SdkLoggerProvider::builder().build(),
+            manual_reader: reader,
+            shut_down: AtomicBool::new(false),
+        });
+
+        let taken = take_global_observability_guard().expect("global guard is taken");
+        assert!(!taken.is_shut_down());
+        taken.shutdown();
+        assert!(taken.is_shut_down());
+        assert!(
+            take_global_observability_guard().is_none(),
+            "the guard is taken exactly once"
+        );
+    }
 
     #[test]
     fn observability_try_init_tracing_is_idempotent_and_non_panicking() {

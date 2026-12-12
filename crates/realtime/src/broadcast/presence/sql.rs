@@ -6,12 +6,13 @@
 //! background sweeper, and a query can never observe a member from another
 //! tenant.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use rume_data::persistence::SqlDialect;
 use rume_data::persistence::backend::{DatabaseBackend, DbValue};
 use rume_data::persistence::error::PersistenceError;
 use rume_data::persistence::migration::Migration;
+use rume_data::persistence::{DialectAssets, SqlDialect};
 use rume_messaging::events::BoxFuture;
 
 use crate::broadcast::registry::Member;
@@ -28,6 +29,36 @@ const PRESENCE_TABLE: &str = "rume_presence_members";
 const PRESENCE_SCHEMA: &str = include_str!("../../../sql/presence/schema.sql");
 const PRESENCE_MYSQL_SCHEMA: &str = include_str!("../../../sql/presence/mysql/schema.sql");
 const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
+
+const PRESENCE_UPSERT_CONFLICT: &str = "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
+     VALUES ({values}) \
+     ON CONFLICT (tenant_id, channel, member_id) \
+     DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at";
+const PRESENCE_UPSERT_MYSQL: &str = "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
+     VALUES ({values}) AS new \
+     ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at";
+
+/// Presence-table SQL, one set per dialect.
+#[derive(Clone, Copy)]
+struct PresenceSql {
+    schema: &'static str,
+    upsert: &'static str,
+}
+
+static PRESENCE_SQL: DialectAssets<PresenceSql> = DialectAssets::new(
+    PresenceSql {
+        schema: PRESENCE_SCHEMA,
+        upsert: PRESENCE_UPSERT_CONFLICT,
+    },
+    PresenceSql {
+        schema: PRESENCE_MYSQL_SCHEMA,
+        upsert: PRESENCE_UPSERT_MYSQL,
+    },
+    PresenceSql {
+        schema: PRESENCE_SCHEMA,
+        upsert: PRESENCE_UPSERT_CONFLICT,
+    },
+);
 
 /// Returns the presence-table [`Migration`] for `dialect`.
 ///
@@ -47,7 +78,9 @@ const PRESENCE_DOWN: &str = include_str!("../../../sql/presence/down.sql");
 /// DDL because it does not support `CREATE INDEX IF NOT EXISTS` or unbounded
 /// `TEXT` primary-key columns.
 pub fn presence_migration(dialect: SqlDialect) -> Migration {
-    let up_sql = dialect.select(PRESENCE_SCHEMA, PRESENCE_MYSQL_SCHEMA, PRESENCE_SCHEMA);
+    // Why: an explicit match makes a new dialect a compile error at this
+    // decision point instead of silently reusing one of the three arms.
+    let up_sql: &'static str = PRESENCE_SQL.for_dialect(dialect).schema;
     Migration::from_sql(
         RUME_PRESENCE_MIGRATION_ID,
         "Initialize Rume presence members table",
@@ -71,19 +104,11 @@ fn placeholders(dialect: SqlDialect, count: usize) -> String {
 
 fn join_sql(dialect: SqlDialect) -> String {
     let values = placeholders(dialect, 5);
-    match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => format!(
-            "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
-             VALUES ({values}) \
-             ON CONFLICT (tenant_id, channel, member_id) \
-             DO UPDATE SET member_json = excluded.member_json, expires_at = excluded.expires_at"
-        ),
-        SqlDialect::MySql => format!(
-            "INSERT INTO {PRESENCE_TABLE} (tenant_id, channel, member_id, member_json, expires_at) \
-             VALUES ({values}) AS new \
-             ON DUPLICATE KEY UPDATE member_json = new.member_json, expires_at = new.expires_at"
-        ),
-    }
+    PRESENCE_SQL
+        .for_dialect(dialect)
+        .upsert
+        .replace("{values}", &values)
+        .replace("{PRESENCE_TABLE}", PRESENCE_TABLE)
 }
 
 fn prune_sql(dialect: SqlDialect) -> String {
@@ -159,6 +184,7 @@ fn sql_presence_error(operation: &'static str, err: PersistenceError) -> Presenc
 pub struct SqlPresenceStore<B: DatabaseBackend> {
     backend: B,
     default_ttl: Duration,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: DatabaseBackend> SqlPresenceStore<B> {
@@ -168,7 +194,14 @@ impl<B: DatabaseBackend> SqlPresenceStore<B> {
         Self {
             backend,
             default_ttl: DEFAULT_PRESENCE_TTL,
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for member expiry instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets the TTL applied by [`PresenceStore::join`].
@@ -204,7 +237,7 @@ impl<B: DatabaseBackend> SqlPresenceStore<B> {
     pub async fn purge_expired(&self) -> Result<u64, PresenceError> {
         let dialect = self.backend.dialect();
         let sql = purge_expired_sql(dialect);
-        let params = [DbValue::from(now_ms())];
+        let params = [DbValue::from(now_ms(&*self.clock))];
         self.backend
             .execute_params(&sql, &params)
             .await
@@ -248,7 +281,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let expires_at = expiry_from(now, self.default_ttl);
             let member_json = encode_member(&member)?;
             let dialect = self.backend.dialect();
@@ -300,7 +333,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
     ) -> BoxFuture<'a, Result<Vec<Member>, PresenceError>> {
         Box::pin(async move {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let dialect = self.backend.dialect();
 
             self.prune(&tenant_id, &channel, now).await?;
@@ -350,7 +383,7 @@ impl<B: DatabaseBackend> PresenceStore for SqlPresenceStore<B> {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let (tenant_id, channel) = presence_key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let expires_at = expiry_from(now, ttl);
             let dialect = self.backend.dialect();
 
@@ -384,7 +417,7 @@ mod tests {
 
     use rume_data::persistence::migration::Migrator;
     use rume_data::persistence::sqlite::SqliteBackend;
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use serde_json::json;
 
     use super::*;
@@ -451,50 +484,73 @@ mod tests {
     #[tokio::test]
     async fn members_expire_after_their_ttl() {
         let clock = test_clock();
-        let store = test_store(Duration::from_secs(30)).await;
+        let store = test_store(Duration::from_secs(30))
+            .await
+            .with_clock(clock.clone());
 
-        scope(clock.clone(), async {
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+
+        clock.advance(Duration::from_secs(29));
+        assert_eq!(
             store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+                .members("acme", "presence-teams.7")
                 .await
-                .expect("join");
+                .expect("members")
+                .len(),
+            1,
+            "a member is alive until its TTL elapses"
+        );
 
-            clock.advance(Duration::from_secs(29));
-            assert_eq!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .len(),
-                1,
-                "a member is alive until its TTL elapses"
-            );
-
-            clock.advance(Duration::from_secs(2));
-            assert!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .is_empty(),
-                "a member must expire once the clock passes its TTL"
-            );
-        })
-        .await;
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("members")
+                .is_empty(),
+            "a member must expire once the clock passes its TTL"
+        );
     }
 
     #[tokio::test]
     async fn heartbeat_extends_expiry_and_rejects_expired_members() {
         let clock = test_clock();
-        let store = test_store(Duration::from_secs(30)).await;
+        let store = test_store(Duration::from_secs(30))
+            .await
+            .with_clock(clock.clone());
 
-        scope(clock.clone(), async {
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+
+        clock.advance(Duration::from_secs(20));
+        store
+            .heartbeat(
+                "acme",
+                "presence-teams.7",
+                "user-1",
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("heartbeat");
+
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(
             store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+                .members("acme", "presence-teams.7")
                 .await
-                .expect("join");
+                .expect("members")
+                .len(),
+            1,
+            "heartbeat must extend the member beyond the original TTL"
+        );
 
-            clock.advance(Duration::from_secs(20));
+        clock.advance(Duration::from_secs(11));
+        assert_eq!(
             store
                 .heartbeat(
                     "acme",
@@ -502,34 +558,9 @@ mod tests {
                     "user-1",
                     Duration::from_secs(30),
                 )
-                .await
-                .expect("heartbeat");
-
-            clock.advance(Duration::from_secs(20));
-            assert_eq!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .len(),
-                1,
-                "heartbeat must extend the member beyond the original TTL"
-            );
-
-            clock.advance(Duration::from_secs(11));
-            assert_eq!(
-                store
-                    .heartbeat(
-                        "acme",
-                        "presence-teams.7",
-                        "user-1",
-                        Duration::from_secs(30),
-                    )
-                    .await,
-                Err(PresenceError::NotJoined)
-            );
-        })
-        .await;
+                .await,
+            Err(PresenceError::NotJoined)
+        );
     }
 
     #[tokio::test]
@@ -612,18 +643,17 @@ mod tests {
     #[tokio::test]
     async fn purge_expired_reports_removed_members() {
         let clock = test_clock();
-        let store = test_store(Duration::from_secs(5)).await;
+        let store = test_store(Duration::from_secs(5))
+            .await
+            .with_clock(clock.clone());
 
-        scope(clock.clone(), async {
-            store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
-                .await
-                .expect("join");
-            clock.advance(Duration::from_secs(6));
-            assert_eq!(store.purge_expired().await.expect("purge"), 1);
-            assert_eq!(store.purge_expired().await.expect("second purge"), 0);
-        })
-        .await;
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(store.purge_expired().await.expect("purge"), 1);
+        assert_eq!(store.purge_expired().await.expect("second purge"), 0);
     }
 
     #[tokio::test]

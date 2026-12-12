@@ -371,32 +371,86 @@ pub const WEBHOOK_DELIVERIES_MIGRATION_ID: &str = "20261204_102_rume_webhook_del
 /// Migration identifier for the webhook delivery lease columns.
 pub const WEBHOOK_DELIVERY_LEASES_MIGRATION_ID: &str = "20261206_101_rume_webhook_delivery_leases";
 
+/// Every SQL asset of the webhook-delivery store, one set per dialect.
+///
+/// Adding a dialect is a compile error in [`DialectAssets::for_dialect`];
+/// adding an asset is a compile error until all three sets provide it.
+#[derive(Clone, Copy)]
+struct WebhookDeliverySql {
+    schema: &'static str,
+    lease_schema: &'static str,
+    lease_down: &'static str,
+    upsert: &'static str,
+    get: &'static str,
+    list_by_endpoint: &'static str,
+    list_due: &'static str,
+    claim_select: &'static str,
+    claim_update: &'static str,
+    claim_fail: &'static str,
+    renew_lease: &'static str,
+    complete: &'static str,
+}
+
+static WEBHOOK_DELIVERY_SQL: rume_data::persistence::DialectAssets<WebhookDeliverySql> =
+    rume_data::persistence::DialectAssets::new(
+        WebhookDeliverySql {
+            schema: sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
+            lease_schema: sql::PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+            lease_down: sql::PG_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            upsert: sql::PG_WEBHOOK_DELIVERIES_UPSERT,
+            get: sql::PG_WEBHOOK_DELIVERIES_GET,
+            list_by_endpoint: sql::PG_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+            list_due: sql::PG_WEBHOOK_DELIVERIES_LIST_DUE,
+            claim_select: sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
+            claim_update: sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+            claim_fail: sql::PG_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+            renew_lease: sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            complete: sql::PG_WEBHOOK_DELIVERIES_COMPLETE,
+        },
+        WebhookDeliverySql {
+            schema: sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
+            lease_schema: sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+            lease_down: sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            upsert: sql::MYSQL_WEBHOOK_DELIVERIES_UPSERT,
+            get: sql::MYSQL_WEBHOOK_DELIVERIES_GET,
+            list_by_endpoint: sql::MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+            list_due: sql::MYSQL_WEBHOOK_DELIVERIES_LIST_DUE,
+            claim_select: sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
+            claim_update: sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+            claim_fail: sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+            renew_lease: sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            complete: sql::MYSQL_WEBHOOK_DELIVERIES_COMPLETE,
+        },
+        WebhookDeliverySql {
+            schema: sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
+            lease_schema: sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
+            lease_down: sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN,
+            upsert: sql::SQLITE_WEBHOOK_DELIVERIES_UPSERT,
+            get: sql::SQLITE_WEBHOOK_DELIVERIES_GET,
+            list_by_endpoint: sql::SQLITE_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
+            list_due: sql::SQLITE_WEBHOOK_DELIVERIES_LIST_DUE,
+            claim_select: sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE,
+            claim_update: sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
+            claim_fail: sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_FAIL,
+            renew_lease: sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
+            complete: sql::SQLITE_WEBHOOK_DELIVERIES_COMPLETE,
+        },
+    );
+
 /// Returns the webhook-delivery schema migrations for `dialect`.
 pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
     vec![
         Migration::from_sql(
             WEBHOOK_DELIVERIES_MIGRATION_ID,
             "Initialize Rume webhook deliveries table",
-            dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_SCHEMA,
-                sql::MYSQL_WEBHOOK_DELIVERIES_SCHEMA,
-                sql::SQLITE_WEBHOOK_DELIVERIES_SCHEMA,
-            ),
+            WEBHOOK_DELIVERY_SQL.for_dialect(dialect).schema,
         ),
         Migration::from_sql(
             WEBHOOK_DELIVERY_LEASES_MIGRATION_ID,
             "Add lease fencing to Rume webhook deliveries",
-            dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_SCHEMA,
-            ),
+            WEBHOOK_DELIVERY_SQL.for_dialect(dialect).lease_schema,
         )
-        .with_down(dialect.select(
-            sql::PG_WEBHOOK_DELIVERIES_LEASE_DOWN,
-            sql::MYSQL_WEBHOOK_DELIVERIES_LEASE_DOWN,
-            sql::SQLITE_WEBHOOK_DELIVERIES_LEASE_DOWN,
-        )),
+        .with_down(WEBHOOK_DELIVERY_SQL.for_dialect(dialect).lease_down),
     ]
 }
 
@@ -427,11 +481,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn upsert(&self, record: WebhookDeliveryRecord) -> BoxFuture<'_, Result<(), WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_UPSERT,
-                sql::MYSQL_WEBHOOK_DELIVERIES_UPSERT,
-                sql::SQLITE_WEBHOOK_DELIVERIES_UPSERT,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL.for_dialect(dialect).upsert;
             let next_attempt_val = match record.next_attempt_at {
                 Some(dt) => DbValue::Text(format_ts(dialect, dt)),
                 None => DbValue::Null,
@@ -467,11 +517,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn get(&self, id: &str) -> BoxFuture<'_, Result<Option<WebhookDeliveryRecord>, WebhookError>> {
         let id = id.to_string();
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_WEBHOOK_DELIVERIES_GET,
-                sql::MYSQL_WEBHOOK_DELIVERIES_GET,
-                sql::SQLITE_WEBHOOK_DELIVERIES_GET,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL.for_dialect(self.backend.dialect()).get;
             let row = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::Text(id)])
@@ -487,11 +533,9 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         let endpoint_id = endpoint_id.to_string();
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LIST_BY_ENDPOINT,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL
+                .for_dialect(self.backend.dialect())
+                .list_by_endpoint;
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::Text(endpoint_id)])
@@ -508,11 +552,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     ) -> BoxFuture<'_, Result<Vec<WebhookDeliveryRecord>, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_LIST_DUE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_LIST_DUE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_LIST_DUE,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL.for_dialect(dialect).list_due;
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             let rows = self
                 .backend
@@ -553,23 +593,9 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
             }
             .map_err(|e| WebhookError::Store(e.to_string()))?;
 
-            let (select, update, fail) = match dialect {
-                SqlDialect::Postgres => (
-                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
-                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
-                    sql::PG_WEBHOOK_DELIVERIES_CLAIM_FAIL,
-                ),
-                SqlDialect::MySql => (
-                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_SELECT,
-                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
-                    sql::MYSQL_WEBHOOK_DELIVERIES_CLAIM_FAIL,
-                ),
-                SqlDialect::Sqlite => (
-                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE,
-                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_DUE_UPDATE,
-                    sql::SQLITE_WEBHOOK_DELIVERIES_CLAIM_FAIL,
-                ),
-            };
+            let assets = WEBHOOK_DELIVERY_SQL.for_dialect(dialect);
+            let (select, update, fail) =
+                (assets.claim_select, assets.claim_update, assets.claim_fail);
 
             let rows = match tx.fetch_all(select, &[DbValue::Int(limit_i64)]).await {
                 Ok(rows) => rows,
@@ -617,6 +643,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                     SqlDialect::MySql => vec![
                         DbValue::Int(i64::from(attempt)),
                         DbValue::Text(token.clone()),
+                        lease.clone(),
                         lease,
                         DbValue::Text(record.id.clone()),
                     ],
@@ -632,10 +659,28 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                     return Err(WebhookError::Store(err.to_string()));
                 }
 
-                record.status = WebhookDeliveryStatus::InFlight;
-                record.attempt = attempt;
-                record.lease_token = Some(token);
-                record.updated_at = rume_foundation::time::now();
+                // Why: the lease is stamped by the database clock, so re-read the
+                // row instead of guessing. `next_attempt_at` is the lease the
+                // dispatcher presents when completing the delivery; returning the
+                // pre-claim value would let a stale worker pass the fence.
+                let refreshed = match tx
+                    .fetch_optional(assets.get, &[DbValue::Text(record.id.clone())])
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        return Err(WebhookError::Store(err.to_string()));
+                    }
+                };
+                let Some(refreshed) = refreshed else {
+                    let _ = tx.rollback().await;
+                    return Err(WebhookError::Store(format!(
+                        "claimed webhook delivery {} disappeared",
+                        record.id
+                    )));
+                };
+                record = decode_delivery_row(&refreshed)?;
                 claimed.push(record);
             }
 
@@ -656,11 +701,7 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
         let lease_token = lease_token.to_string();
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_RENEW_LEASE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_RENEW_LEASE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_RENEW_LEASE,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL.for_dialect(dialect).renew_lease;
             let params = match dialect {
                 SqlDialect::MySql => vec![
                     DbValue::Int(i64::try_from(lease_duration.as_micros()).unwrap_or(i64::MAX)),
@@ -690,15 +731,11 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
     fn complete_delivery(
         &self,
         record: WebhookDeliveryRecord,
-        _expected_lease: Option<DateTime<Utc>>,
+        expected_lease: Option<DateTime<Utc>>,
     ) -> BoxFuture<'_, Result<bool, WebhookError>> {
         Box::pin(async move {
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_WEBHOOK_DELIVERIES_COMPLETE,
-                sql::MYSQL_WEBHOOK_DELIVERIES_COMPLETE,
-                sql::SQLITE_WEBHOOK_DELIVERIES_COMPLETE,
-            );
+            let stmt = WEBHOOK_DELIVERY_SQL.for_dialect(dialect).complete;
             let next_attempt_val = match record.next_attempt_at {
                 Some(dt) => DbValue::Text(format_ts(dialect, dt)),
                 None => DbValue::Null,
@@ -719,6 +756,10 @@ impl<B: DatabaseBackend> WebhookDeliveryStore for SqlWebhookDeliveryStore<B> {
                 DbValue::Text(format_ts(dialect, record.updated_at)),
                 DbValue::Text(record.id),
                 lease_token_val,
+                match expected_lease {
+                    Some(dt) => DbValue::Text(format_ts(dialect, dt)),
+                    None => DbValue::Null,
+                },
             ];
             let affected = self
                 .backend
@@ -829,6 +870,16 @@ mod tests {
                 .expect("stale complete"),
             "the previous worker's token must not finalize the reclaimed delivery"
         );
+        // A worker holding the token but a different lease must not finalize.
+        let lease = fresh.next_attempt_at.expect("claimed lease");
+        assert!(
+            !store
+                .complete_delivery(fresh.clone(), Some(lease + chrono::Duration::seconds(1)))
+                .await
+                .expect("mismatched lease complete"),
+            "a stale lease timestamp must not finalize the delivery"
+        );
+
         fresh.status = WebhookDeliveryStatus::Delivered;
         fresh.next_attempt_at = None;
         assert!(

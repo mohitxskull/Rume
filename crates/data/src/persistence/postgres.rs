@@ -121,7 +121,7 @@ impl PostgresBackend {
     }
 
     /// Returns a reference to the underlying `PgPool`.
-    pub fn pool(&self) -> &PgPool {
+    pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
     }
 

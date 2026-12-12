@@ -10,6 +10,7 @@ use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use rume_foundation::time::{Clock, SystemClock};
 use rume_security::auth::{AuthUser, Session, SignedTokenClaims, TokenSigner};
 use rume_security::tenant::Tenant;
 
@@ -27,10 +28,6 @@ pub const SOCKET_ID_QUERY_PARAM: &str = "socket_id";
 
 /// Maximum accepted socket ID length in bytes.
 pub const MAX_SOCKET_ID_LEN: usize = 128;
-
-fn now_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
 
 fn epoch_to_datetime(epoch_secs: u64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(i64::try_from(epoch_secs).ok()?, 0)
@@ -79,21 +76,37 @@ pub trait TicketNonceStore: std::fmt::Debug + Send + Sync {
 ///
 /// Expired entries are pruned opportunistically on each `consume` call, so the
 /// map is bounded by the number of unexpired tickets seen by this process.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryTicketNonceStore {
     seen: Mutex<HashMap<String, u64>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for InMemoryTicketNonceStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryTicketNonceStore {
     /// Creates an empty nonce store.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            seen: Mutex::new(HashMap::new()),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` to decide which nonces have expired.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
 impl TicketNonceStore for InMemoryTicketNonceStore {
     fn consume(&self, nonce: &str, expires_at: u64) -> Result<bool, RealtimeError> {
-        let now = now_epoch_secs();
+        let now = self.clock.now().timestamp().max(0) as u64;
         let mut seen = self.seen.lock();
         seen.retain(|_, expires| *expires > now);
         match seen.entry(nonce.to_string()) {
@@ -111,6 +124,7 @@ impl TicketNonceStore for InMemoryTicketNonceStore {
 pub struct RealtimeTicketSigner {
     signer: TokenSigner,
     nonce_store: Option<Arc<dyn TicketNonceStore>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl RealtimeTicketSigner {
@@ -125,7 +139,14 @@ impl RealtimeTicketSigner {
         Ok(Self {
             signer,
             nonce_store: None,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// Uses `clock` for ticket issuance and verification timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Adds a previous signing key so tickets signed before a rotation still verify.
@@ -145,7 +166,8 @@ impl RealtimeTicketSigner {
 
     /// Enables single-use ticket replay rejection with an in-memory store.
     pub fn with_in_memory_ticket_nonce_store(self) -> Self {
-        self.with_ticket_nonce_store(Arc::new(InMemoryTicketNonceStore::new()))
+        let clock = Arc::clone(&self.clock);
+        self.with_ticket_nonce_store(Arc::new(InMemoryTicketNonceStore::new().with_clock(clock)))
     }
 
     /// Issues a signed ticket string for `(subject, tenant_id)` with optional room scope.
@@ -174,7 +196,7 @@ impl RealtimeTicketSigner {
     ) -> Result<String, RealtimeError> {
         let tenant_id = tenant_id.into();
         RealtimeHub::validate_segment("tenant_id", &tenant_id)?;
-        let now = now_epoch_secs();
+        let now = self.clock.now().timestamp().max(0) as u64;
         let mut metadata = std::collections::BTreeMap::new();
         metadata.insert("tenant_id".to_string(), tenant_id);
         if let Some(r) = room {
@@ -206,7 +228,11 @@ impl RealtimeTicketSigner {
     pub fn verify(&self, token: &str) -> Result<RealtimeTicket, RealtimeError> {
         let claims = self
             .signer
-            .verify(token, REALTIME_TICKET_PURPOSE, now_epoch_secs())
+            .verify(
+                token,
+                REALTIME_TICKET_PURPOSE,
+                self.clock.now().timestamp().max(0) as u64,
+            )
             .map_err(|e| RealtimeError::Unauthorized(e.to_string()))?;
         if let Some(store) = &self.nonce_store
             && !store.consume(&claims.nonce, claims.expires_at)?
@@ -242,19 +268,16 @@ impl RealtimeTicketSigner {
 pub(crate) fn expiry_deadline(
     expires_at: Option<DateTime<Utc>>,
     max_ttl: Option<Duration>,
+    clock: &dyn Clock,
 ) -> Option<tokio::time::Instant> {
-    let remaining = expires_at.map(|at| {
-        (at - rume_foundation::time::now())
-            .to_std()
-            .unwrap_or(Duration::ZERO)
-    });
+    let remaining = expires_at.map(|at| (at - clock.now()).to_std().unwrap_or(Duration::ZERO));
     let ttl = match (remaining, max_ttl) {
         (Some(remaining), Some(cap)) => Some(remaining.min(cap)),
         (Some(remaining), None) => Some(remaining),
         (None, Some(cap)) => Some(cap),
         (None, None) => None,
     };
-    ttl.map(|ttl| tokio::time::Instant::now() + ttl)
+    ttl.and_then(|ttl| tokio::time::Instant::now().checked_add(ttl))
 }
 
 /// Axum extractor authenticating a real-time WebSocket or SSE request and binding its `tenant_id`.
@@ -588,7 +611,11 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
         }
 
         if let Some(session) = parts.extensions.get::<Session>() {
-            if session.is_expired() {
+            // Why: `FromRequestParts` has no injectable clock; sessions were
+            // already validated by the upstream session middleware, so this
+            // explicit system-clock check is a last-line guard, never a
+            // task-local fallback.
+            if session.is_expired(&rume_foundation::time::SystemClock) {
                 return Err(RealtimeError::Unauthorized("session expired".to_string()));
             }
             let tenant_id = session.tenant_id.clone().ok_or_else(|| {
@@ -632,4 +659,16 @@ pub fn redact_ticket_query(uri: &str) -> String {
         })
         .collect();
     format!("{path}?{}", redacted_pairs.join("&"))
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn expiry_deadline_does_not_overflow_on_extreme_ttls() {
+        assert!(expiry_deadline(None, Some(Duration::MAX), &SystemClock).is_none());
+        assert!(expiry_deadline(None, Some(Duration::from_secs(30)), &SystemClock).is_some());
+        assert!(expiry_deadline(None, None, &SystemClock).is_none());
+    }
 }

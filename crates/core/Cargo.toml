@@ -58,9 +58,14 @@ default = [
     "mfa",
     "realtime",
     "http-data",
-    "tenancy",
+    "ops",
+    "dev",
 ]
-model = ["rume-data/model", "rume-http/model", "tenancy"]
+model = ["rume-data/model", "rume-http/model"]
+# Protected `/_ops` runtime inspection surface.
+ops = ["rume-app/ops"]
+# Development-only `/_rume/dev` dashboard surface.
+dev = ["rume-app/dev"]
 otel = [
     "rume-observability/otel",
     "rume-data/metrics",
@@ -69,18 +74,26 @@ otel = [
     "rume-app/otel",
     "rume-testing?/metrics",
 ]
-testing = [
-    "dep:rume-testing",
-    "rume-security/test-utils",
+testing = ["dep:rume-testing", "rume-security/test-utils"]
+# Capabilities the integration/container suites exercise. Kept separate from
+# `testing` (the harness) so a test declares what it needs.
+test-capabilities = [
+    "test-utils",
     "http-client",
     "otel",
     "realtime",
-    "rume-security/password",
-    "rume-security/jwt-rsa",
-    "rume-security/jwt-ecdsa",
-    "rume-security/mfa",
+    "webhooks",
     "http-data",
-    "tenancy",
+    "password",
+    "jwt-rsa",
+    "jwt-ecdsa",
+    "mfa",
+    "model",
+    "workflow",
+    "grpc",
+    "graphql",
+    "enterprise",
+    "scim",
 ]
 postgres = [
     "rume-data/postgres",
@@ -133,8 +146,9 @@ mysql = [
 realtime = ["dep:rume-realtime", "rume-app/realtime"]
 # Persistence-backed HTTP helpers (`http_cache`, `pagination`).
 http-data = ["rume-http/data", "rume-app/http-cache"]
+# Test-only helpers (raw driver pool access). Never enable in production.
+test-utils = ["rume-data/test-utils"]
 # Tenant-aware HTTP request identity.
-tenancy = ["rume-http/tenancy"]
 saml = ["dep:rume-enterprise", "rume-enterprise/saml"]
 enterprise = ["saml", "rume-enterprise/enterprise"]
 schemars = ["rume-foundation/schemars"]
@@ -149,6 +163,12 @@ graphql = ["dep:rume-graphql"]
 views = ["dep:rume-views"]
 ui = ["views", "dep:rume-ui"]
 workflow = ["dep:rume-workflow"]
+# Capability bundles: pure unions with no behavior of their own.
+# `web` = typed model + HTML views; `auth` = the JWT/password/MFA stack;
+# `observability` = OTel SDK, metrics and the /metrics helper.
+web = ["model", "views"]
+auth = ["password", "jwt-rsa", "jwt-ecdsa", "mfa"]
+observability = ["otel"]
 # Everything except `testing` (which is test-only by design).
 full = [
     "model",
@@ -181,7 +201,6 @@ full = [
     "mfa",
     "realtime",
     "http-data",
-    "tenancy",
 ]
 
 [dev-dependencies]
@@ -232,25 +251,17 @@ name = "integration"
 path = "tests/integration.rs"
 # The integration suite exercises the whole facade; isolated backend legs
 # build it only when these are enabled (the all-features leg does).
-required-features = [
-    "testing",
-    "model",
-    "workflow",
-    "grpc",
-    "graphql",
-    "enterprise",
-    "scim",
-]
+required-features = ["testing", "test-capabilities"]
 
 [[test]]
 name = "containers"
 path = "tests/containers.rs"
-required-features = ["testing"]
+required-features = ["testing", "test-capabilities"]
 
 [[test]]
 name = "dst"
 path = "tests/dst.rs"
-required-features = ["testing", "workflow"]
+required-features = ["testing", "workflow", "sqlite"]
 
 [[bench]]
 name = "hot_path"

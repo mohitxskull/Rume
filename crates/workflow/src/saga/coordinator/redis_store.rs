@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::coordination::lock::effective_lease_ttl_ms;
 use rume_data::redis::{RedisNamespace, RedisPool};
 
 use super::BoxFuture;
@@ -21,7 +21,7 @@ const MAX_INCOMPLETE_IDS: usize = 10_000;
 
 /// Clamps a lease TTL in milliseconds so `now_ms + ttl` can never overflow `BIGINT`.
 fn clamp_ttl_ms(ttl: Duration) -> i64 {
-    i64::try_from(conservative_lease_deadline(ttl).0)
+    i64::try_from(effective_lease_ttl_ms(ttl))
         .unwrap_or(i64::MAX)
         .min(i64::MAX / 2)
 }

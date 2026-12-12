@@ -315,8 +315,12 @@ fn capabilities(env: EnvLookup<'_>) -> Vec<String> {
         "manifest".to_string(),
         "modules".to_string(),
         "openapi".to_string(),
-        "realtime".to_string(),
     ];
+    // Why: only claim capabilities this build actually compiled in; the
+    // realtime surface is behind a feature (`S-MANIFEST-CAPS`).
+    if cfg!(feature = "realtime") {
+        caps.push("realtime".to_string());
+    }
     for (enabled, name) in [
         (cfg!(feature = "tls"), "tls"),
         (cfg!(feature = "acme"), "acme"),
@@ -351,6 +355,26 @@ fn capabilities(env: EnvLookup<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_only_claim_compiled_features() {
+        let caps = capabilities(&|_| None);
+        assert_eq!(
+            caps.contains(&"realtime".to_string()),
+            cfg!(feature = "realtime"),
+            "the manifest must not claim the realtime surface when it is not compiled in: {caps:?}"
+        );
+        // Structural surfaces are always present.
+        for always in ["http", "manifest", "modules", "openapi"] {
+            assert!(
+                caps.contains(&always.to_string()),
+                "missing {always}: {caps:?}"
+            );
+        }
+        // Environment-configured adapters are reported from the environment.
+        let with_redis = capabilities(&|key| (key == "REDIS_URL").then(|| "redis://x".to_string()));
+        assert!(with_redis.contains(&"redis".to_string()));
+    }
 
     #[test]
     fn display_relative_uses_dot_for_the_base_itself() {

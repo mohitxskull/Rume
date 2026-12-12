@@ -47,7 +47,7 @@ where
     /// Health check registry.
     pub health_checks: HealthChecks,
     /// Application-scoped route registry (for `rume list:routes`).
-    pub route_registry: RouteRegistry,
+    pub route_registry: std::sync::Arc<RouteRegistry>,
     /// Explicit typed service bindings (in-process or remote transports).
     pub services: ServiceRegistry,
     /// Application state (db pool, redis, HTTP client, …). Defaults to `()`.
@@ -109,7 +109,7 @@ where
             availability,
             lifecycle: crate::app::state::Lifecycle::new(),
             health_checks,
-            route_registry: RouteRegistry::new(),
+            route_registry: std::sync::Arc::new(RouteRegistry::new()),
             services: ServiceRegistry::new(),
             state,
         }
@@ -225,7 +225,7 @@ where
             availability: self.availability.unwrap_or_default(),
             lifecycle: crate::app::state::Lifecycle::new(),
             health_checks: self.health_checks.unwrap_or_default(),
-            route_registry: self.route_registry.unwrap_or_default(),
+            route_registry: std::sync::Arc::new(self.route_registry.unwrap_or_default()),
             services: self.services.unwrap_or_default(),
             state: self.state,
         }
@@ -234,6 +234,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clone_shares_the_route_registry_handle() {
+        let ctx = AppContext::<(), (), ()>::new(
+            (),
+            (),
+            rume_foundation::paths::ProjectPaths::from_current_dir(),
+            crate::app::state::Availability::new(),
+            rume_http::routing::HealthChecks::new(),
+            (),
+        );
+        let cloned = ctx.clone();
+        // Why: a per-request clone must be O(1), not a copy of every route.
+        assert!(std::sync::Arc::ptr_eq(
+            &ctx.route_registry,
+            &cloned.route_registry
+        ));
+        assert_eq!(std::sync::Arc::strong_count(&ctx.route_registry), 2);
+    }
+
     use super::*;
     use crate::app::state::LifecycleState;
 

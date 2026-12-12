@@ -73,8 +73,6 @@ pub use context::ViewContext;
 pub use fragment::Fragment;
 pub use html::{Html, escape_attribute, escape_text};
 pub use island::{Island, IslandAssets, IslandError, MAX_ISLAND_NAME_LEN, render_island};
-#[cfg(feature = "live")]
-pub use live::RealtimeLiveSource;
 pub use live::{
     LIVE_CLIENT_JS, LiveError, LiveEvent, LiveFragment, LiveFuture, LiveRecvFuture, LiveRegistry,
     LiveSource, MemoryLiveSender, MemoryLiveSource, PATCH_EVENT, Patch, PatchMode, live_sse,

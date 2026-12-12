@@ -330,18 +330,28 @@ async fn test_audit_logging() {
     let backend = SqliteBackend::in_memory().await.unwrap();
     let logger = SqlAuditLogger::from_migrated(backend).await.unwrap();
 
-    let record = AuditRecord::new("user.login", "user", AuditStatus::Success)
-        .with_actor("user-999")
-        .with_target("user-999")
-        .with_ip("192.168.1.100")
-        .with_meta("device", "firefox");
+    let record = AuditRecord::new(
+        rume::now().timestamp_millis().max(0) as u64,
+        "user.login",
+        "user",
+        AuditStatus::Success,
+    )
+    .with_actor("user-999")
+    .with_target("user-999")
+    .with_ip("192.168.1.100")
+    .with_meta("device", "firefox");
 
     logger.record(record).await.unwrap();
 
-    let failed_record = AuditRecord::new("payment.charge", "invoice", AuditStatus::Denied)
-        .with_actor("user-999")
-        .with_target("inv-42")
-        .with_meta("reason", "insufficient_funds");
+    let failed_record = AuditRecord::new(
+        rume::now().timestamp_millis().max(0) as u64,
+        "payment.charge",
+        "invoice",
+        AuditStatus::Denied,
+    )
+    .with_actor("user-999")
+    .with_target("inv-42")
+    .with_meta("reason", "insufficient_funds");
 
     logger.record(failed_record).await.unwrap();
 
@@ -369,11 +379,16 @@ async fn test_audit_logging_sql_injection_resilience_and_id_preservation() {
     let backend = SqliteBackend::in_memory().await.unwrap();
     let logger = SqlAuditLogger::from_migrated(backend).await.unwrap();
 
-    let malicious_record = AuditRecord::new("user.inject", "account", AuditStatus::Failure)
-        .with_actor("corp\\attacker\\' OR '1'='1; --")
-        .with_target("tgt\\target\\")
-        .with_ip("127.0.0.1\\")
-        .with_meta("key", "val\\' OR '1'='1");
+    let malicious_record = AuditRecord::new(
+        rume::now().timestamp_millis().max(0) as u64,
+        "user.inject",
+        "account",
+        AuditStatus::Failure,
+    )
+    .with_actor("corp\\attacker\\' OR '1'='1; --")
+    .with_target("tgt\\target\\")
+    .with_ip("127.0.0.1\\")
+    .with_meta("key", "val\\' OR '1'='1");
     let record_id = malicious_record.id.clone();
 
     logger

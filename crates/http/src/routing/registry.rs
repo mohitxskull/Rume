@@ -119,6 +119,35 @@ pub struct RouteRegistry {
     routes: Vec<RouteInfo>,
 }
 
+/// Shared handle to the application's route registry.
+///
+/// `AppContext` and `Router` must hold the *same* handle, so metadata recorded
+/// while mounting a route is visible to the running application and to the
+/// OpenAPI document without manual synchronization.
+pub type SharedRouteRegistry = std::sync::Arc<parking_lot::RwLock<RouteRegistry>>;
+
+/// Creates an empty shared route registry.
+pub fn shared_route_registry() -> SharedRouteRegistry {
+    std::sync::Arc::new(parking_lot::RwLock::new(RouteRegistry::new()))
+}
+
+/// Two routes registered for the same method and path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConflict {
+    /// HTTP method.
+    pub method: axum::http::Method,
+    /// Route path.
+    pub path: String,
+}
+
+impl std::fmt::Display for RouteConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "duplicate route {} {}", self.method, self.path)
+    }
+}
+
+impl std::error::Error for RouteConflict {}
+
 impl RouteRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
@@ -130,9 +159,37 @@ impl RouteRegistry {
         self.routes.push(info);
     }
 
-    /// Append all routes from another registry.
+    /// Registers a route, rejecting a duplicate method + path.
+    ///
+    /// Prefer this over [`Self::register`] at composition points: a duplicate
+    /// means two modules mounted the same endpoint and the OpenAPI document
+    /// would silently describe only one of them.
+    pub fn try_register(&mut self, info: RouteInfo) -> Result<(), RouteConflict> {
+        if self
+            .routes
+            .iter()
+            .any(|existing| existing.method == info.method && existing.path == info.path)
+        {
+            return Err(RouteConflict {
+                method: info.method,
+                path: info.path,
+            });
+        }
+        self.routes.push(info);
+        Ok(())
+    }
+
+    /// Append all routes from another registry, rejecting conflicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a duplicate method + path: merging two routers that both serve
+    /// the same endpoint is already a panic in Axum.
     pub fn extend(&mut self, other: RouteRegistry) {
-        self.routes.extend(other.routes);
+        for route in other.routes {
+            self.try_register(route)
+                .unwrap_or_else(|conflict| panic!("{conflict}: endpoint mounted twice"));
+        }
     }
 
     /// Return all registered routes.
@@ -303,5 +360,22 @@ mod tests {
         assert_eq!(join_path("api", "users"), "/api/users");
         assert_eq!(join_path("", "/users"), "/users");
         assert_eq!(join_path("/v1", ""), "/v1");
+    }
+
+    #[test]
+    fn try_register_rejects_duplicate_method_and_path() {
+        let route = || RouteInfo {
+            method: axum::http::Method::GET,
+            path: "/items".to_string(),
+            name: None,
+            params: Vec::new(),
+            matchers: Vec::new(),
+            request_schema: None,
+        };
+        let mut registry = RouteRegistry::new();
+        registry.try_register(route()).expect("first registration");
+        let conflict = registry.try_register(route()).expect_err("duplicate");
+        assert_eq!(conflict.to_string(), "duplicate route GET /items");
+        assert_eq!(registry.len(), 1);
     }
 }

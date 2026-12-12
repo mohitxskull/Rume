@@ -1,6 +1,7 @@
 //! Production PostgreSQL-backed distributed locking and leader election using SQLx.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Safety horizon before expired coordination rows are pruned.
@@ -40,6 +41,7 @@ const COORD_RESIGN_LEADER_SQL: &str =
 #[derive(Clone)]
 pub struct PostgresDistributedLock {
     pool: PgPool,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl Debug for PostgresDistributedLock {
@@ -54,13 +56,23 @@ impl PostgresDistributedLock {
 
     /// Creates a new distributed lock service from a `PgPool`.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for local lease deadlines.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a lock service from a [`PostgresBackend`].
     pub fn from_backend(backend: &PostgresBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
@@ -99,7 +111,7 @@ impl DistributedLock for PostgresDistributedLock {
         Box::pin(async move {
             // Why: Compute the conservative deadline before dispatching `LOCK_ACQUIRE_SQL`
             // so pool checkout and query RTT count against the local lease deadline (`RC-01`).
-            let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, deadline) = conservative_lease_deadline(ttl, &*self.clock);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
             let lease_id = rume_foundation::id::uuid_v4().to_string();
 
@@ -133,7 +145,7 @@ impl DistributedLock for PostgresDistributedLock {
             // network/scheduling delay counts against the local lease, and only advance
             // `guard.expires_at` monotonically on confirmed extension (never shortening an
             // existing longer deadline).
-            let (ttl_ms, candidate_deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, candidate_deadline) = conservative_lease_deadline(ttl, &*self.clock);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
 
             let res = sqlx::query(LOCK_RENEW_SQL)
@@ -174,6 +186,7 @@ impl DistributedLock for PostgresDistributedLock {
 #[derive(Clone)]
 pub struct PostgresLeaderElector {
     pool: PgPool,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl Debug for PostgresLeaderElector {
@@ -188,13 +201,23 @@ impl PostgresLeaderElector {
 
     /// Creates a new leader election service from a `PgPool`.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for local lease deadlines.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a leader election service from a [`PostgresBackend`].
     pub fn from_backend(backend: &PostgresBackend) -> Self {
         Self {
             pool: backend.pool().clone(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
     }
 
@@ -234,7 +257,7 @@ impl LeaderElector for PostgresLeaderElector {
         Box::pin(async move {
             // Why: Compute the conservative deadline before dispatching `LEADER_ACQUIRE_SQL`
             // so pool checkout and query RTT count against the local leader lease (`RC-01`).
-            let (ttl_ms, deadline) = conservative_lease_deadline(ttl);
+            let (ttl_ms, deadline) = conservative_lease_deadline(ttl, &*self.clock);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
 
             let row = sqlx::query(LEADER_ACQUIRE_SQL)
@@ -275,8 +298,8 @@ impl LeaderElector for PostgresLeaderElector {
             // Why: Capture `pre_rtt` before dispatching `LEADER_RENEW_SQL` (`RC-01`) and read the
             // retained `remaining_ms` from `RETURNING term, remaining_ms` so `expires_at` reflects
             // the monotonic `GREATEST(expires_at, now + $1)` lease without post-RTT inflation.
-            let pre_rtt = rume_foundation::time::monotonic_now();
-            let (ttl_ms, _) = conservative_lease_deadline(ttl);
+            let pre_rtt = self.clock.monotonic_now();
+            let (ttl_ms, _) = conservative_lease_deadline(ttl, &*self.clock);
             let ttl_ms = i64::try_from(ttl_ms).unwrap_or(i64::MAX);
 
             let row = sqlx::query(LEADER_RENEW_SQL)

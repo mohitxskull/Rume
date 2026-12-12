@@ -13,11 +13,25 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use rume::coordination::LeaseToken;
 use rume::jobs::{Job, JobQueue, SqliteJobQueue};
 use rume::persistence::{DatabaseBackend, DbValue};
 use rume::sql::SqlitePool;
 
 use super::fault_injector::FaultInjector;
+
+/// Seeds whose run reached the dead-letter path.
+static SEEDS_WITH_DEAD_LETTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Asserts the dead-letter invariant was actually exercised by the sweep, so it
+/// cannot pass vacuously.
+pub fn assert_dead_letter_was_exercised() {
+    assert!(
+        SEEDS_WITH_DEAD_LETTER.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no seed reached the dead-letter path; the DST invariant is vacuous"
+    );
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DstJob {
@@ -43,9 +57,10 @@ pub fn run(seed: u64) {
         let pool = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("sqlite");
-        let queue = SqliteJobQueue::connect_and_migrate(pool)
-            .await
-            .expect("jobs schema");
+        let queue =
+            SqliteJobQueue::migrate_and_connect(&rume::persistence::SqliteBackend::from_pool(pool))
+                .await
+                .expect("jobs schema");
         let workers = ["worker-a", "worker-b", "worker-c"];
         let job_count = 3 + faults.below(4);
         let mut enqueued = BTreeSet::new();
@@ -81,20 +96,31 @@ pub fn run(seed: u64) {
                     // Renew a live lease: must succeed while not expired.
                     0 => {
                         queue
-                            .renew_lease(&job_id, &entry.token, Duration::from_secs(30))
+                            .renew_lease(
+                                &job_id,
+                                &LeaseToken::mint(entry.token.clone()),
+                                Duration::from_secs(30),
+                            )
                             .await
                             .expect("renew live lease");
                     }
                     // A stale token can never renew.
                     1 => {
                         let stale = queue
-                            .renew_lease(&job_id, "stale-token", Duration::from_secs(30))
+                            .renew_lease(
+                                &job_id,
+                                &LeaseToken::mint("stale-token"),
+                                Duration::from_secs(30),
+                            )
                             .await;
                         assert!(stale.is_err(), "seed {seed}: stale token renewed a lease");
                     }
                     // Complete: only the current owner, with a live lease, may ack.
                     2 => {
-                        match queue.ack(&job_id, &entry.token).await {
+                        match queue
+                            .ack(&job_id, &LeaseToken::mint(entry.token.clone()))
+                            .await
+                        {
                             Ok(()) => {
                                 // At-most-once side effect under the idempotency key.
                                 if idempotent_done.insert(job_id.clone()) {
@@ -149,7 +175,7 @@ pub fn run(seed: u64) {
                     job.id.clone(),
                     Held {
                         worker: worker.clone(),
-                        token,
+                        token: token.as_str().to_string(),
                     },
                 );
                 // Re-delivery after a crash must not repeat a completed side effect.
@@ -193,6 +219,9 @@ pub fn run(seed: u64) {
             .into_iter()
             .map(|job| job.id)
             .collect();
+        if !dead_lettered.is_empty() {
+            SEEDS_WITH_DEAD_LETTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         for id in &enqueued {
             if completed.contains(id) || dead_lettered.contains(id) {
                 continue;
@@ -230,7 +259,7 @@ pub fn run(seed: u64) {
             "seed {seed}: the same job was handed to two workers"
         );
         queue
-            .ack(&first.id, first.lease_token.as_deref().expect("token"))
+            .ack(&first.id, first.lease_token.as_ref().expect("token"))
             .await
             .expect("ack extra");
     });

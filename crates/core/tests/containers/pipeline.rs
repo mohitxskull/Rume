@@ -83,7 +83,7 @@ impl Job for FulfillOrderJob {
 struct FulfillOrderHandler {
     jobs_processed: Arc<AtomicUsize>,
     metrics: Arc<MetricsRegistry>,
-    notify: Arc<tokio::sync::Notify>,
+    delivered: Arc<tokio::sync::Semaphore>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -95,13 +95,13 @@ impl rume::jobs::JobHandler<FulfillOrderJob> for FulfillOrderHandler {
     ) -> rume::jobs::BoxFuture<'a, Result<(), JobError>> {
         let jp = Arc::clone(&self.jobs_processed);
         let m = Arc::clone(&self.metrics);
-        let notify = Arc::clone(&self.notify);
+        let delivered = Arc::clone(&self.delivered);
         Box::pin(async move {
             assert_eq!(job.tenant_id, "acme-corp");
             assert_eq!(job.order_id, "ord_9901");
             jp.fetch_add(1, Ordering::SeqCst);
             m.record_http_request("POST", 201, Duration::from_millis(15));
-            notify.notify_one();
+            delivered.add_permits(1);
             Ok(())
         })
     }
@@ -128,9 +128,11 @@ async fn realistic_enterprise_pipeline_end_to_end() {
         .await
         .expect("pg pool");
     let queue = Arc::new(
-        PostgresJobQueue::connect_and_migrate(pg_pool)
-            .await
-            .expect("init jobs schema"),
+        PostgresJobQueue::migrate_and_connect(&rume::persistence::PostgresBackend::from_pool(
+            pg_pool,
+        ))
+        .await
+        .expect("init jobs schema"),
     );
 
     let metrics = Arc::new(MetricsRegistry::new());
@@ -215,19 +217,19 @@ async fn realistic_enterprise_pipeline_end_to_end() {
     // 6. Background Worker Execution & Metrics Recording
     let mut registry = JobRegistry::new();
     let jobs_processed = Arc::new(AtomicUsize::new(0));
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::new(tokio::sync::Semaphore::new(0));
 
     registry.register(FulfillOrderHandler {
         jobs_processed: Arc::clone(&jobs_processed),
         metrics: Arc::clone(&metrics),
-        notify: Arc::clone(&notify),
+        delivered: Arc::clone(&notify),
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
     let mut worker_handle = worker.start();
 
     // Deterministically await background job execution
-    notify.notified().await;
+    let _permit = notify.acquire().await.expect("job ran");
 
     let drained = worker_handle.try_shutdown(Duration::from_secs(2)).await;
     assert!(
@@ -432,7 +434,7 @@ async fn enterprise_create_order_endpoint(
 struct IdempotentFulfillmentHandler {
     backend: Arc<PostgresBackend>,
     executions: Arc<AtomicUsize>,
-    notify: Arc<tokio::sync::Notify>,
+    delivered: Arc<tokio::sync::Semaphore>,
 }
 
 impl rume::jobs::JobHandler<FulfillEnterpriseOrderJob> for IdempotentFulfillmentHandler {
@@ -443,7 +445,7 @@ impl rume::jobs::JobHandler<FulfillEnterpriseOrderJob> for IdempotentFulfillment
     ) -> rume::jobs::BoxFuture<'a, Result<(), JobError>> {
         let backend = Arc::clone(&self.backend);
         let executions = Arc::clone(&self.executions);
-        let notify = Arc::clone(&self.notify);
+        let delivered = Arc::clone(&self.delivered);
         Box::pin(async move {
             let sql = format!(
                 "INSERT INTO enterprise_fulfillments (order_id, tenant_id, dispatch_count) VALUES ('{}', '{}', 1) \
@@ -455,7 +457,7 @@ impl rume::jobs::JobHandler<FulfillEnterpriseOrderJob> for IdempotentFulfillment
                 .await
                 .map_err(|e| JobError::Retryable(e.to_string()))?;
             executions.fetch_add(1, Ordering::SeqCst);
-            notify.notify_one();
+            delivered.add_permits(1);
             Ok(())
         })
     }
@@ -539,12 +541,14 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
         .expect("create enterprise_fulfillments table");
 
     // Initialize PostgreSQL job queue sharing the EXACT same database pool
-    let pg_pool = pg_backend.pool().clone();
+    let pg_pool = rume::persistence::RawPoolAccess::raw_pool(pg_backend.as_ref()).clone();
     let queue = Arc::new(
-        PostgresJobQueue::connect_and_migrate(pg_pool)
-            .await
-            .expect("init jobs schema")
-            .with_lease_duration(Duration::from_millis(1500)),
+        PostgresJobQueue::migrate_and_connect(&rume::persistence::PostgresBackend::from_pool(
+            pg_pool,
+        ))
+        .await
+        .expect("init jobs schema")
+        .with_lease_duration(Duration::from_millis(1500)),
     );
 
     let pool = Arc::new(DatabasePool::new(
@@ -736,21 +740,22 @@ async fn test_postgres_unified_enterprise_failure_pipeline() {
 
     // Verify background worker processes both duplicate jobs idempotently
     let fulfillment_executions = Arc::new(AtomicUsize::new(0));
-    let notify_fulfillment = Arc::new(tokio::sync::Notify::new());
+    let notify_fulfillment = Arc::new(tokio::sync::Semaphore::new(0));
 
     let mut registry = JobRegistry::new();
     registry.register(IdempotentFulfillmentHandler {
         backend: Arc::clone(&pg_backend),
         executions: Arc::clone(&fulfillment_executions),
-        notify: Arc::clone(&notify_fulfillment),
+        delivered: Arc::clone(&notify_fulfillment),
     });
 
     let worker = JobWorker::new(Arc::clone(&queue), Arc::new(registry));
     let mut worker_handle = worker.start();
 
-    // Await both duplicate job deliveries
-    notify_fulfillment.notified().await;
-    notify_fulfillment.notified().await;
+    // Await both duplicate job deliveries. A counting semaphore never coalesces
+    // two completions the way `Notify::notify_one` can (which could hang here).
+    let _first = notify_fulfillment.acquire().await.expect("first delivery");
+    let _second = notify_fulfillment.acquire().await.expect("second delivery");
 
     assert!(worker_handle.try_shutdown(Duration::from_secs(3)).await);
     assert_eq!(fulfillment_executions.load(Ordering::SeqCst), 2);
@@ -1087,8 +1092,10 @@ async fn test_postgres_phase5_resilience_matrix_disconnection_leader_crash_drain
     // 4. Coordinated Application Shutdown Under Active Workers and Relays
     // -------------------------------------------------------------------------
     let recovered_queue = Arc::new(
-        PostgresJobQueue::new(recovered_backend.pool().clone())
-            .with_lease_duration(Duration::from_millis(1500)),
+        PostgresJobQueue::new(
+            rume::persistence::RawPoolAccess::raw_pool(recovered_backend.as_ref()).clone(),
+        )
+        .with_lease_duration(Duration::from_millis(1500)),
     );
 
     // Enqueue one slow background job: drain must wait for genuinely in-flight work.

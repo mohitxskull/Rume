@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use crate::sql;
 use rume_data::persistence::migration::{Migration, Migrator};
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, SqlDialect};
-
-use super::meter::{
-    BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord, current_epoch_secs,
+use rume_data::persistence::{
+    DatabaseBackend, DatabaseTransaction, DbValue, DialectAssets, SqlDialect,
 };
+
+use super::meter::{BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord};
 
 const CURRENT_WINDOW: &str = "current";
 const CURRENT_PERIOD_START: &str = "1970-01-01T00:00:00Z";
@@ -17,16 +17,66 @@ const MYSQL_CURRENT_PERIOD_START: &str = "1970-01-01 00:00:00";
 /// Migration identifier for the usage metering tables.
 pub const USAGE_METERING_MIGRATION_ID: &str = "20261204_104_rume_usage_metering";
 
+/// Every SQL asset of the usage-metering store, one set per dialect.
+#[derive(Clone, Copy)]
+struct UsageMeteringSql {
+    schema: &'static str,
+    increment: &'static str,
+    get: &'static str,
+    batch_list_pending: &'static str,
+    batch_claim: &'static str,
+    list_nonzero: &'static str,
+    decrement: &'static str,
+    batch_insert: &'static str,
+    batch_mark_exported: &'static str,
+    batch_release_claim: &'static str,
+}
+
+static USAGE_METERING_SQL: DialectAssets<UsageMeteringSql> = DialectAssets::new(
+    UsageMeteringSql {
+        schema: sql::PG_USAGE_METERING_SCHEMA,
+        increment: sql::PG_USAGE_METERING_INCREMENT,
+        get: sql::PG_USAGE_METERING_GET,
+        batch_list_pending: sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
+        batch_claim: sql::PG_USAGE_METERING_BATCH_CLAIM,
+        list_nonzero: sql::PG_USAGE_METERING_LIST_NONZERO,
+        decrement: sql::PG_USAGE_METERING_DECREMENT,
+        batch_insert: sql::PG_USAGE_METERING_BATCH_INSERT,
+        batch_mark_exported: sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
+        batch_release_claim: sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
+    },
+    UsageMeteringSql {
+        schema: sql::MYSQL_USAGE_METERING_SCHEMA,
+        increment: sql::MYSQL_USAGE_METERING_INCREMENT,
+        get: sql::MYSQL_USAGE_METERING_GET,
+        batch_list_pending: sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
+        batch_claim: sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
+        list_nonzero: sql::MYSQL_USAGE_METERING_LIST_NONZERO,
+        decrement: sql::MYSQL_USAGE_METERING_DECREMENT,
+        batch_insert: sql::MYSQL_USAGE_METERING_BATCH_INSERT,
+        batch_mark_exported: sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
+        batch_release_claim: sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
+    },
+    UsageMeteringSql {
+        schema: sql::SQLITE_USAGE_METERING_SCHEMA,
+        increment: sql::SQLITE_USAGE_METERING_INCREMENT,
+        get: sql::SQLITE_USAGE_METERING_GET,
+        batch_list_pending: sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
+        batch_claim: sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
+        list_nonzero: sql::SQLITE_USAGE_METERING_LIST_NONZERO,
+        decrement: sql::SQLITE_USAGE_METERING_DECREMENT,
+        batch_insert: sql::SQLITE_USAGE_METERING_BATCH_INSERT,
+        batch_mark_exported: sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
+        batch_release_claim: sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
+    },
+);
+
 /// Returns the usage-metering schema migrations for `dialect`.
 pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
     vec![Migration::from_sql(
         USAGE_METERING_MIGRATION_ID,
         "Initialize Rume usage metering tables",
-        dialect.select(
-            sql::PG_USAGE_METERING_SCHEMA,
-            sql::MYSQL_USAGE_METERING_SCHEMA,
-            sql::SQLITE_USAGE_METERING_SCHEMA,
-        ),
+        USAGE_METERING_SQL.for_dialect(dialect).schema,
     )]
 }
 
@@ -54,12 +104,22 @@ fn counter_id(tenant_id: &str, metric: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SqlUsageMeter<B: DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: DatabaseBackend> SqlUsageMeter<B> {
     /// Creates a new [`SqlUsageMeter`] backed by `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for record timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Runs the usage-metering migrations and returns a meter over `backend`.
@@ -88,11 +148,9 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 MeteringError::Store(format!("usage quantity exceeds i64::MAX: {e}"))
             })?;
             let id = counter_id(tenant_id, metric);
-            let stmt = self.backend.dialect().select(
-                sql::PG_USAGE_METERING_INCREMENT,
-                sql::MYSQL_USAGE_METERING_INCREMENT,
-                sql::SQLITE_USAGE_METERING_INCREMENT,
-            );
+            let stmt = USAGE_METERING_SQL
+                .for_dialect(self.backend.dialect())
+                .increment;
             let params = [
                 DbValue::from(id),
                 DbValue::from(tenant_id),
@@ -116,11 +174,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
     ) -> BoxFuture<'a, Result<u64, MeteringError>> {
         Box::pin(async move {
             let id = counter_id(tenant_id, metric);
-            let stmt = self.backend.dialect().select(
-                sql::PG_USAGE_METERING_GET,
-                sql::MYSQL_USAGE_METERING_GET,
-                sql::SQLITE_USAGE_METERING_GET,
-            );
+            let stmt = USAGE_METERING_SQL.for_dialect(self.backend.dialect()).get;
             let row = self
                 .backend
                 .fetch_optional(stmt, &[DbValue::from(id)])
@@ -161,11 +215,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
 
             let mut batches_to_export: Vec<(String, Vec<UsageRecord>)> = Vec::new();
 
-            let pending_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_LIST_PENDING,
-                sql::MYSQL_USAGE_METERING_BATCH_LIST_PENDING,
-                sql::SQLITE_USAGE_METERING_BATCH_LIST_PENDING,
-            );
+            let pending_stmt = USAGE_METERING_SQL.for_dialect(dialect).batch_list_pending;
             let pending_rows = match tx.fetch_all(pending_stmt, &[]).await {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -173,11 +223,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                     return Err(MeteringError::Store(e.to_string()));
                 }
             };
-            let claim_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_CLAIM,
-                sql::MYSQL_USAGE_METERING_BATCH_CLAIM,
-                sql::SQLITE_USAGE_METERING_BATCH_CLAIM,
-            );
+            let claim_stmt = USAGE_METERING_SQL.for_dialect(dialect).batch_claim;
             for row in &pending_rows {
                 let batch_id: String = match row.get("batch_id") {
                     Ok(v) => v,
@@ -219,11 +265,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 batches_to_export.push((batch_id, records));
             }
 
-            let list_stmt = dialect.select(
-                sql::PG_USAGE_METERING_LIST_NONZERO,
-                sql::MYSQL_USAGE_METERING_LIST_NONZERO,
-                sql::SQLITE_USAGE_METERING_LIST_NONZERO,
-            );
+            let list_stmt = USAGE_METERING_SQL.for_dialect(dialect).list_nonzero;
             let rows = match tx.fetch_all(list_stmt, &[]).await {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -233,7 +275,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             };
 
             if !rows.is_empty() {
-                let now = current_epoch_secs();
+                let now = self.clock.now().timestamp().max(0) as u64;
                 let mut ids_and_records = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let parsed = (|| -> Result<(String, String, String, i64), MeteringError> {
@@ -274,11 +316,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                 }
 
                 if !ids_and_records.is_empty() {
-                    let dec_stmt = dialect.select(
-                        sql::PG_USAGE_METERING_DECREMENT,
-                        sql::MYSQL_USAGE_METERING_DECREMENT,
-                        sql::SQLITE_USAGE_METERING_DECREMENT,
-                    );
+                    let dec_stmt = USAGE_METERING_SQL.for_dialect(dialect).decrement;
                     for (id, count, _) in &ids_and_records {
                         let params = [
                             DbValue::from(*count),
@@ -301,11 +339,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
                         }
                     };
                     let batch_id = rume_foundation::id::uuid_v4().to_string();
-                    let insert_batch_stmt = dialect.select(
-                        sql::PG_USAGE_METERING_BATCH_INSERT,
-                        sql::MYSQL_USAGE_METERING_BATCH_INSERT,
-                        sql::SQLITE_USAGE_METERING_BATCH_INSERT,
-                    );
+                    let insert_batch_stmt = USAGE_METERING_SQL.for_dialect(dialect).batch_insert;
                     if let Err(err) = tx
                         .execute_params(
                             insert_batch_stmt,
@@ -334,16 +368,8 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             }
 
             // Phase 2 (OUTSIDE any DB transaction): export each claimed batch to `sink`.
-            let mark_exported_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_MARK_EXPORTED,
-                sql::MYSQL_USAGE_METERING_BATCH_MARK_EXPORTED,
-                sql::SQLITE_USAGE_METERING_BATCH_MARK_EXPORTED,
-            );
-            let release_claim_stmt = dialect.select(
-                sql::PG_USAGE_METERING_BATCH_RELEASE_CLAIM,
-                sql::MYSQL_USAGE_METERING_BATCH_RELEASE_CLAIM,
-                sql::SQLITE_USAGE_METERING_BATCH_RELEASE_CLAIM,
-            );
+            let mark_exported_stmt = USAGE_METERING_SQL.for_dialect(dialect).batch_mark_exported;
+            let release_claim_stmt = USAGE_METERING_SQL.for_dialect(dialect).batch_release_claim;
 
             let mut exported_records = 0usize;
             for (idx, (batch_id, records)) in batches_to_export.iter().enumerate() {

@@ -95,7 +95,7 @@ impl BearerTokenScheme {
                 let mapper = mapper.clone();
                 let token = token.to_owned();
                 Box::pin(async move {
-                    let now = rume_foundation::time::now().timestamp().max(0) as u64;
+                    let now = verifier.now_epoch_secs();
                     let claims = verifier.verify(&token, now).await?;
                     let user = mapper.map(claims)?;
                     Ok(Some(user))
@@ -148,6 +148,7 @@ pub struct ApiKeyScheme {
     header_name: String,
     keys: Arc<HashMap<[u8; 32], AuthUser>>,
     store: Option<Arc<dyn crate::auth::api_key::ApiKeyStore>>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl ApiKeyScheme {
@@ -157,7 +158,14 @@ impl ApiKeyScheme {
             header_name: "x-api-key".to_string(),
             keys: Arc::new(HashMap::new()),
             store: None,
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` when checking stored key validity.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets the custom header name for the API key.
@@ -222,7 +230,7 @@ impl AuthenticationScheme for ApiKeyScheme {
             }
 
             if let Some(store) = &self.store {
-                let now = rume_foundation::time::now().timestamp().max(0) as u64;
+                let now = self.clock.now().timestamp().max(0) as u64;
                 if let Some(record) = store.verify_key(key_str, now).await? {
                     let _ = store.touch_last_used(&record.id, now).await;
                     let mut user = AuthUser::new(record.user_id).with_permissions(record.scopes);

@@ -24,21 +24,11 @@ fn hash_header_values(headers: &axum::http::HeaderMap, name: &HeaderName) -> Opt
     Some(hex::encode(hasher.finalize()))
 }
 
-#[cfg(feature = "tenancy")]
 fn extract_tenant_id(req: &Request<Body>) -> Option<&str> {
     req.extensions()
-        .get::<rume_security::tenant::Tenant>()
-        .map(|t| t.id.as_str())
-        .or_else(|| {
-            req.extensions()
-                .get::<rume_security::tenant::TenantContext>()
-                .map(|tc| tc.id.as_str())
-        })
-}
-
-#[cfg(not(feature = "tenancy"))]
-fn extract_tenant_id(_req: &Request<Body>) -> Option<&str> {
-    None
+        .get::<rume_foundation::identity::RequestIdentity>()
+        .and_then(|identity| identity.tenant())
+        .map(rume_foundation::identity::TenantId::as_str)
 }
 
 pub(super) fn derive_generation_key(req: &Request<Body>, authority: Option<&str>) -> String {
@@ -91,6 +81,7 @@ pub(super) fn derive_cache_key(
     req: &Request<Body>,
     authority: Option<&str>,
     config: &HttpCacheConfig,
+    scope: &super::layer::CacheScope,
     generation: u128,
 ) -> String {
     let pq = req
@@ -98,9 +89,19 @@ pub(super) fn derive_cache_key(
         .path_and_query()
         .map(|v| v.as_str())
         .unwrap_or_else(|| req.uri().path());
-    let tenant_id = extract_tenant_id(req);
+    let tenant_id = match scope {
+        super::layer::CacheScope::Anonymous => None,
+        super::layer::CacheScope::Tenant(_) => extract_tenant_id(req),
+    };
 
     let mut key = String::from("rume:http_cache:");
+    match scope {
+        super::layer::CacheScope::Anonymous => key.push_str("anon:"),
+        super::layer::CacheScope::Tenant(policy) => {
+            key.push_str("tenant:");
+            push_framed(&mut key, policy.namespace());
+        }
+    }
     key.push_str(&generation.to_string());
     key.push(':');
     match authority {

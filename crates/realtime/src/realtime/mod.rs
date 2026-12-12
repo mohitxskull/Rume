@@ -68,8 +68,13 @@ mod tests {
         next: axum::middleware::Next,
     ) -> axum::response::Response {
         req.extensions_mut().insert(
-            rume_security::auth::Session::new("sess-0001", "session-user", 60)
-                .with_tenant_id("tenant-session"),
+            rume_security::auth::Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0001",
+                "session-user",
+                60,
+            )
+            .with_tenant_id("tenant-session"),
         );
         next.run(req).await
     }
@@ -875,9 +880,15 @@ mod tests {
             .uri("/sse/room")
             .body(())
             .unwrap();
-        req_session
-            .extensions_mut()
-            .insert(Session::new("sess-0001", "u2", 60).with_tenant_id("t2"));
+        req_session.extensions_mut().insert(
+            Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0001",
+                "u2",
+                60,
+            )
+            .with_tenant_id("t2"),
+        );
         let (mut parts_s, _) = req_session.into_parts();
         let auth_s = RealtimeAuth::from_request_parts(&mut parts_s, &())
             .await

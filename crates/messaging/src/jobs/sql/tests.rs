@@ -101,6 +101,7 @@ fn parses_the_seventeen_column_job_row() {
         &sample_row(),
         Duration::from_secs(60),
         RowOverrides::default(),
+        &rume_foundation::time::SystemClock,
     )
     .expect("row parses");
 
@@ -131,6 +132,7 @@ fn claim_overrides_replace_attempt_worker_and_token() {
             lease_token: Some("token-b".into()),
             ..RowOverrides::default()
         },
+        &rume_foundation::time::SystemClock,
     )
     .expect("row parses");
 
@@ -166,4 +168,26 @@ fn jobs_migrations_are_registered_for_every_dialect() {
     }
     assert_ne!(schemas[0], schemas[1]);
     assert_ne!(schemas[1], schemas[2]);
+}
+
+#[test]
+fn available_delay_reads_the_supplied_clock() {
+    let clock = rume_foundation::time::TestClock::frozen_at(rume_foundation::time::now());
+    let mut job = parse_queued_row(
+        &sample_row(),
+        Duration::from_secs(60),
+        RowOverrides::default(),
+        &clock,
+    )
+    .expect("row parses");
+
+    job.available_at = clock.monotonic_now() + Duration::from_secs(5);
+    assert_eq!(job.available_delay(&clock), Duration::from_secs(5));
+
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        job.available_delay(&clock),
+        Duration::ZERO,
+        "the supplied clock must decide when the job is eligible"
+    );
 }

@@ -9,17 +9,20 @@
 //! interpreted inside an authenticated tenant, and members must never leak
 //! across tenants even when two tenants use the same channel name.
 //!
-//! Time is read through [`rume_foundation::time`], so tests scope a
+//! Time is read through each store's injected [`Clock`](rume_foundation::time::Clock),
+//! so tests inject a
 //! [`TestClock`](rume_foundation::time::TestClock) and advance it instead of
 //! sleeping.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use parking_lot::RwLock;
 use rume_foundation::error::AppError;
+use rume_foundation::time::{Clock, SystemClock};
 use rume_messaging::events::BoxFuture;
 use thiserror::Error;
 
@@ -139,6 +142,7 @@ struct PresenceEntry {
 pub struct InMemoryPresenceStore {
     default_ttl: Duration,
     channels: RwLock<HashMap<(String, String), HashMap<String, PresenceEntry>>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for InMemoryPresenceStore {
@@ -153,7 +157,14 @@ impl InMemoryPresenceStore {
         Self {
             default_ttl,
             channels: RwLock::new(HashMap::new()),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for member expiry instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Returns the TTL applied by [`PresenceStore::join`].
@@ -170,7 +181,7 @@ impl InMemoryPresenceStore {
         ttl: Duration,
     ) -> Result<(), PresenceError> {
         let key = presence_key(tenant_id, channel)?;
-        let expires_at_ms = expiry_ms(ttl);
+        let expires_at_ms = expiry_ms(&*self.clock, ttl);
         self.channels.write().entry(key).or_default().insert(
             member.id.clone(),
             PresenceEntry {
@@ -183,7 +194,7 @@ impl InMemoryPresenceStore {
 
     /// Prunes every expired member and returns how many were removed.
     pub fn purge_expired(&self) -> usize {
-        let now = now_ms();
+        let now = now_ms(&*self.clock);
         let mut channels = self.channels.write();
         let mut removed = 0usize;
         channels.retain(|_, entries| {
@@ -235,7 +246,7 @@ impl PresenceStore for InMemoryPresenceStore {
     ) -> BoxFuture<'a, Result<Vec<Member>, PresenceError>> {
         Box::pin(async move {
             let key = presence_key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let mut channels = self.channels.write();
             let (mut members, empty) = match channels.get_mut(&key) {
                 Some(entries) => {
@@ -264,8 +275,8 @@ impl PresenceStore for InMemoryPresenceStore {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let key = presence_key(tenant_id, channel)?;
-            let now = now_ms();
-            let expires_at_ms = expiry_ms(ttl);
+            let now = now_ms(&*self.clock);
+            let expires_at_ms = expiry_ms(&*self.clock, ttl);
             let mut channels = self.channels.write();
             let Some(entries) = channels.get_mut(&key) else {
                 return Err(PresenceError::NotJoined);
@@ -308,6 +319,7 @@ pub struct RedisPresenceStore {
     pool: RedisPool,
     namespace: RedisNamespace,
     default_ttl: Duration,
+    clock: Arc<dyn Clock>,
 }
 
 #[cfg(feature = "redis")]
@@ -329,7 +341,14 @@ impl RedisPresenceStore {
             namespace: RedisNamespace::new(REDIS_PRESENCE_KEY_PREFIX)
                 .expect("the built-in presence namespace is valid"),
             default_ttl: DEFAULT_PRESENCE_TTL,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for member expiry instead of the system clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets the TTL applied by [`PresenceStore::join`].
@@ -408,7 +427,7 @@ impl PresenceStore for RedisPresenceStore {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let key = self.key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let expiry = expiry_at_ms(now, self.default_ttl);
             let payload = encode_member(&member)?;
             // Why: prune expired entries and read the live payloads first, so a
@@ -453,7 +472,7 @@ impl PresenceStore for RedisPresenceStore {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let key = self.key(tenant_id, channel)?;
-            let entries = self.live_entries(&key, now_ms()).await?;
+            let entries = self.live_entries(&key, now_ms(&*self.clock)).await?;
             let payloads = payloads_for_member(&entries, member_id);
             if payloads.is_empty() {
                 return Ok(());
@@ -476,7 +495,7 @@ impl PresenceStore for RedisPresenceStore {
     ) -> BoxFuture<'a, Result<Vec<Member>, PresenceError>> {
         Box::pin(async move {
             let key = self.key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let entries = self.live_entries(&key, now).await?;
             Ok(members_from_scores(entries, now))
         })
@@ -491,7 +510,7 @@ impl PresenceStore for RedisPresenceStore {
     ) -> BoxFuture<'a, Result<(), PresenceError>> {
         Box::pin(async move {
             let key = self.key(tenant_id, channel)?;
-            let now = now_ms();
+            let now = now_ms(&*self.clock);
             let expiry = expiry_at_ms(now, ttl);
             let entries = self.live_entries(&key, now).await?;
             let Some(payload) = find_member_payload(&entries, member_id).map(str::to_string) else {
@@ -621,13 +640,13 @@ fn redis_presence_error(operation: &'static str, err: redis::RedisError) -> Pres
     PresenceError::Backend
 }
 
-fn now_ms() -> i64 {
-    rume_foundation::time::now().timestamp_millis()
+fn now_ms(clock: &dyn Clock) -> i64 {
+    clock.now().timestamp_millis()
 }
 
-fn expiry_ms(ttl: Duration) -> i64 {
+fn expiry_ms(clock: &dyn Clock, ttl: Duration) -> i64 {
     let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-    now_ms().saturating_add(ttl_ms)
+    now_ms(clock).saturating_add(ttl_ms)
 }
 
 fn presence_key(tenant_id: &str, channel: &str) -> Result<(String, String), PresenceError> {
@@ -649,7 +668,7 @@ fn presence_key(tenant_id: &str, channel: &str) -> Result<(String, String), Pres
 mod tests {
     use std::sync::Arc;
 
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use serde_json::json;
 
     use super::*;
@@ -708,58 +727,77 @@ mod tests {
     #[tokio::test]
     async fn members_expire_after_their_ttl() {
         let clock = test_clock();
-        let store = InMemoryPresenceStore::new(Duration::from_secs(30));
+        let store = InMemoryPresenceStore::new(Duration::from_secs(30)).with_clock(clock.clone());
 
-        scope(clock.clone(), async {
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+        assert_eq!(
             store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+                .members("acme", "presence-teams.7")
                 .await
-                .expect("join");
-            assert_eq!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .len(),
-                1
-            );
+                .expect("members")
+                .len(),
+            1
+        );
 
-            clock.advance(Duration::from_secs(29));
-            assert_eq!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .len(),
-                1,
-                "a member is alive until its TTL elapses"
-            );
+        clock.advance(Duration::from_secs(29));
+        assert_eq!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("members")
+                .len(),
+            1,
+            "a member is alive until its TTL elapses"
+        );
 
-            clock.advance(Duration::from_secs(2));
-            assert!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .is_empty(),
-                "a member must expire once the clock passes its TTL"
-            );
-        })
-        .await;
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            store
+                .members("acme", "presence-teams.7")
+                .await
+                .expect("members")
+                .is_empty(),
+            "a member must expire once the clock passes its TTL"
+        );
     }
 
     #[tokio::test]
     async fn heartbeat_extends_expiry_and_rejects_expired_members() {
         let clock = test_clock();
-        let store = InMemoryPresenceStore::new(Duration::from_secs(30));
+        let store = InMemoryPresenceStore::new(Duration::from_secs(30)).with_clock(clock.clone());
 
-        scope(clock.clone(), async {
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+
+        clock.advance(Duration::from_secs(20));
+        store
+            .heartbeat(
+                "acme",
+                "presence-teams.7",
+                "user-1",
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("heartbeat");
+
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(
             store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+                .members("acme", "presence-teams.7")
                 .await
-                .expect("join");
+                .expect("members")
+                .len(),
+            1,
+            "heartbeat must extend the member beyond the original TTL"
+        );
 
-            clock.advance(Duration::from_secs(20));
+        clock.advance(Duration::from_secs(11));
+        assert_eq!(
             store
                 .heartbeat(
                     "acme",
@@ -767,34 +805,9 @@ mod tests {
                     "user-1",
                     Duration::from_secs(30),
                 )
-                .await
-                .expect("heartbeat");
-
-            clock.advance(Duration::from_secs(20));
-            assert_eq!(
-                store
-                    .members("acme", "presence-teams.7")
-                    .await
-                    .expect("members")
-                    .len(),
-                1,
-                "heartbeat must extend the member beyond the original TTL"
-            );
-
-            clock.advance(Duration::from_secs(11));
-            assert_eq!(
-                store
-                    .heartbeat(
-                        "acme",
-                        "presence-teams.7",
-                        "user-1",
-                        Duration::from_secs(30),
-                    )
-                    .await,
-                Err(PresenceError::NotJoined)
-            );
-        })
-        .await;
+                .await,
+            Err(PresenceError::NotJoined)
+        );
     }
 
     #[tokio::test]
@@ -824,18 +837,15 @@ mod tests {
     #[tokio::test]
     async fn purge_expired_reports_removed_members() {
         let clock = test_clock();
-        let store = InMemoryPresenceStore::new(Duration::from_secs(5));
+        let store = InMemoryPresenceStore::new(Duration::from_secs(5)).with_clock(clock.clone());
 
-        scope(clock.clone(), async {
-            store
-                .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
-                .await
-                .expect("join");
-            clock.advance(Duration::from_secs(6));
-            assert_eq!(store.purge_expired(), 1);
-            assert_eq!(store.purge_expired(), 0);
-        })
-        .await;
+        store
+            .join("acme", "presence-teams.7", Member::new("user-1", json!({})))
+            .await
+            .expect("join");
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(store.purge_expired(), 1);
+        assert_eq!(store.purge_expired(), 0);
     }
 
     #[tokio::test]

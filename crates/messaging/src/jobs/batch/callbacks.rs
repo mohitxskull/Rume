@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rume_foundation::time::monotonic_now;
+use rume_foundation::time::Clock;
 
 use crate::jobs::error::JobError;
 use crate::jobs::job::{QueuedJob, RawJob};
@@ -50,6 +50,7 @@ impl JobBatch {
         &self,
         store: &S,
         registry: &JobRegistry,
+        clock: &dyn Clock,
     ) -> Result<(), JobError> {
         if let Some((name, payload, idemp_key)) = self.then_callback_spec()
             && store.try_claim_then(&self.id).await?
@@ -67,7 +68,7 @@ impl JobBatch {
                 tenant_id: None,
                 assigned_worker: None,
                 lease_token: None,
-                available_at: monotonic_now(),
+                available_at: clock.monotonic_now(),
                 lease_duration: Duration::from_secs(60),
                 trace_context: None,
             };
@@ -103,7 +104,7 @@ impl JobBatch {
                 tenant_id: None,
                 assigned_worker: None,
                 lease_token: None,
-                available_at: monotonic_now(),
+                available_at: clock.monotonic_now(),
                 lease_duration: Duration::from_secs(60),
                 trace_context: None,
             };

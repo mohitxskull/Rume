@@ -98,7 +98,11 @@ pub async fn sse_handler(
         room,
         socket_id,
         control_rx: hub.subscribe_control(),
-        expiry: expiry_deadline(auth.expires_at, hub.config().max_connection_ttl()),
+        expiry: expiry_deadline(
+            auth.expires_at,
+            hub.config().max_connection_ttl(),
+            hub.clock(),
+        ),
         write_timeout: hub.config().sse_write_timeout(),
         lag_tracker: LagTracker::new(hub.config().max_consecutive_lagged()),
         done: false,

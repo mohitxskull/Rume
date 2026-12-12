@@ -51,7 +51,11 @@ pub async fn ws_handler(
     let sub = hub.subscribe(&auth.tenant_id, &room).await?;
     // Why: track before upgrading so an over-capacity request is rejected with a
     // plain HTTP error instead of a 101 that is immediately closed.
-    let expiry = expiry_deadline(auth.expires_at, hub.config().max_connection_ttl());
+    let expiry = expiry_deadline(
+        auth.expires_at,
+        hub.config().max_connection_ttl(),
+        hub.clock(),
+    );
     let max_message_size = hub.config().max_message_size();
     let max_frame_size = hub.config().max_frame_size();
     let max_write_buffer_size = hub.config().max_write_buffer_size();
@@ -141,7 +145,8 @@ async fn handle_ws_socket(
     let mut pings_in_window = 0u32;
 
     loop {
-        let pong_deadline = awaiting_pong_since.map(|t| t + hb_timeout);
+        // Why: an overflowing (absurdly large) timeout means "no deadline", not a panic.
+        let pong_deadline = awaiting_pong_since.and_then(|t| t.checked_add(hb_timeout));
 
         // Why: fair (unbiased) `select!` ensures continuous outbound broadcasts on `sub.recv()`
         // cannot starve incoming `Pong` frames on `socket.recv()` and trigger false heartbeat timeouts.

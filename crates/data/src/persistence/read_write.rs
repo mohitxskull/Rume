@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::sync_compat::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rume_foundation::health::{HealthCheck, HealthCheckResult, HealthStatus};
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 
 use crate::persistence::backend::{DatabaseBackend, DbValue};
 use crate::persistence::error::PersistenceError;
@@ -84,10 +85,20 @@ struct RyowTracker {
 }
 
 /// Health state of one replica, used to keep a dead replica out of rotation temporarily.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ReplicaHealth {
     // 0 means healthy; otherwise `elapsed_nanos_of_next_probe + 1`.
     unhealthy_until_plus_one: AtomicU64,
+}
+
+impl Default for ReplicaHealth {
+    fn default() -> Self {
+        Self {
+            // Why not `derive(Default)`: under `--cfg rume_loom` the atomic is
+            // loom's instrumented type, which is only constructed explicitly.
+            unhealthy_until_plus_one: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Connection pool router that sends writes to a primary pool and round-robins reads
@@ -100,6 +111,7 @@ pub struct ReadWritePool<B: DatabaseBackend> {
     config: ReadWriteConfig,
     next_replica: Arc<AtomicUsize>,
     created_at: MonotonicInstant,
+    clock: Arc<dyn Clock>,
     ryow: Arc<RyowTracker>,
     replica_health: Arc<Vec<ReplicaHealth>>,
 }
@@ -112,6 +124,7 @@ impl<B: DatabaseBackend> Clone for ReadWritePool<B> {
             config: self.config.clone(),
             next_replica: Arc::clone(&self.next_replica),
             created_at: self.created_at,
+            clock: Arc::clone(&self.clock),
             ryow: Arc::clone(&self.ryow),
             replica_health: Arc::clone(&self.replica_health),
         }
@@ -120,10 +133,26 @@ impl<B: DatabaseBackend> Clone for ReadWritePool<B> {
 
 impl<B: DatabaseBackend> ReadWritePool<B> {
     /// Creates a new [`ReadWritePool`] with a primary pool, zero or more replicas, and config.
+    ///
+    /// The pool uses the system clock; call [`ReadWritePool::with_clock`] to
+    /// inject a test clock explicitly.
     pub fn new(
         primary: DatabasePool<B>,
         replicas: Vec<DatabasePool<B>>,
         config: ReadWriteConfig,
+    ) -> Self {
+        Self::with_clock(primary, replicas, config, Arc::new(SystemClock))
+    }
+
+    /// Creates a [`ReadWritePool`] driven by `clock`.
+    ///
+    /// Injecting the clock makes the read-your-writes window deterministic in
+    /// tests instead of depending on wall-clock sleeps.
+    pub fn with_clock(
+        primary: DatabasePool<B>,
+        replicas: Vec<DatabasePool<B>>,
+        config: ReadWriteConfig,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         let replica_health = Arc::new(
             replicas
@@ -136,14 +165,16 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             replicas,
             config,
             next_replica: Arc::new(AtomicUsize::new(0)),
-            created_at: monotonic_now(),
+            created_at: clock.monotonic_now(),
+            clock,
             ryow: Arc::new(RyowTracker::default()),
             replica_health,
         }
     }
 
     fn elapsed_nanos(&self) -> u64 {
-        monotonic_now()
+        self.clock
+            .monotonic_now()
             .saturating_duration_since(self.created_at)
             .as_nanos()
             .min(u64::MAX as u128) as u64
@@ -212,30 +243,18 @@ impl<B: DatabaseBackend> ReadWritePool<B> {
             return &self.primary;
         }
 
-        let start = self.next_replica.fetch_add(1, Ordering::Relaxed) % len;
         if !self.config.skip_unhealthy_replicas {
+            let start = self.next_replica.fetch_add(1, Ordering::Relaxed) % len;
             return &self.replicas[start];
         }
 
         let now = self.elapsed_nanos();
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            let candidate = &self.replicas[idx];
-            if candidate.status().is_closed {
-                continue;
-            }
-            // A replica that failed a read and its probe stays out of rotation until the
-            // probe interval elapses; the next read then doubles as its health probe.
-            let until_plus_one = self.replica_health[idx]
-                .unhealthy_until_plus_one
-                .load(Ordering::Acquire);
-            if until_plus_one != 0 && until_plus_one - 1 > now {
-                continue;
-            }
-            return candidate;
+        match select_replica_index(len, &self.next_replica, &self.replica_health, now, |idx| {
+            self.replicas[idx].status().is_closed
+        }) {
+            Some(idx) => &self.replicas[idx],
+            None => &self.primary,
         }
-
-        &self.primary
     }
 
     /// Selects the pool to use for a token-less read: see [`Self::read_pool_for`].
@@ -542,6 +561,40 @@ impl<B: DatabaseBackend> HealthCheck for ReadWriteHealthCheck<B> {
     }
 }
 
+/// Chooses a replica by round-robin, skipping closed pools and replicas whose
+/// health probe is still in the future.
+///
+/// Split out of [`ReadWritePool::replica_or_primary`] so the atomic protocol can
+/// be modelled under loom without constructing database pools.
+fn select_replica_index(
+    len: usize,
+    next_replica: &AtomicUsize,
+    replica_health: &[ReplicaHealth],
+    elapsed_nanos: u64,
+    is_closed: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let start = next_replica.fetch_add(1, Ordering::Relaxed) % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if is_closed(idx) {
+            continue;
+        }
+        // A replica that failed a read and its probe stays out of rotation until the
+        // probe interval elapses; the next read then doubles as its health probe.
+        let until_plus_one = replica_health[idx]
+            .unhealthy_until_plus_one
+            .load(Ordering::Acquire);
+        if until_plus_one != 0 && until_plus_one - 1 > elapsed_nanos {
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::time::Duration;
@@ -632,6 +685,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_write_pool_replica_health_probe_uses_the_injected_clock() {
+        use rume_foundation::time::TestClock;
+
+        let primary = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("primary"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let replica = DatabasePool::new(
+            SqliteBackend::in_memory().await.expect("replica"),
+            DatabaseConfig::new("sqlite::memory:"),
+        );
+        let probe_interval = Duration::from_secs(10);
+        let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
+        let pool = ReadWritePool::with_clock(
+            primary.clone(),
+            vec![replica.clone()],
+            ReadWriteConfig::default()
+                .with_skip_unhealthy_replicas(true)
+                .with_replica_probe_interval(probe_interval),
+            clock.clone(),
+        );
+
+        assert!(std::ptr::eq(pool.read_pool(), &pool.replicas()[0]));
+        pool.mark_replica_unhealthy(&pool.replicas()[0]);
+        assert!(
+            std::ptr::eq(pool.read_pool(), pool.primary()),
+            "an unhealthy replica must be skipped"
+        );
+
+        // Before the probe interval elapses the replica stays out of rotation.
+        clock.advance(probe_interval - Duration::from_millis(1));
+        assert!(std::ptr::eq(pool.read_pool(), pool.primary()));
+
+        // After it, the next read doubles as the health probe.
+        clock.advance(Duration::from_millis(1));
+        assert!(
+            std::ptr::eq(pool.read_pool(), &pool.replicas()[0]),
+            "the injected clock must decide when the replica is probed again"
+        );
+    }
+
+    #[tokio::test]
     async fn read_write_pool_falls_back_to_primary_when_no_replicas() {
         let primary = DatabasePool::new(
             SqliteBackend::in_memory().await.expect("primary"),
@@ -680,7 +775,10 @@ mod tests {
             skip_unhealthy_replicas: true,
             replica_probe_interval: Duration::from_secs(30),
         };
-        let pool = ReadWritePool::new(primary, vec![replica], config);
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let pool = ReadWritePool::with_clock(primary, vec![replica], config, clock.clone());
 
         // Before any write, reads go to replica.
         let before = pool
@@ -700,7 +798,7 @@ mod tests {
         assert_eq!(during.0, "primary");
 
         // Once ryow_window elapses, reads return to replica.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.advance(Duration::from_millis(100));
         let after = pool
             .fetch_one_as::<TagRow>("SELECT name FROM tag LIMIT 1", &[])
             .await
@@ -780,5 +878,50 @@ mod tests {
         assert_eq!(row.0, "primary");
 
         pool.probe_replicas().await;
+    }
+
+    /// Loom exhaustively interleaves a concurrent health marker write with
+    /// replica selection: a published marker always removes the replica from
+    /// rotation before its probe interval, and the marker's atomics are
+    /// race-free.
+    #[cfg(rume_loom)]
+    #[test]
+    fn loom_replica_selection_skips_a_published_unhealthy_marker() {
+        loom::model(|| {
+            let probe_interval_nanos = 10u64;
+            let health = Arc::new(vec![ReplicaHealth::default()]);
+            let next = Arc::new(AtomicUsize::new(0));
+
+            let marker = {
+                let health = Arc::clone(&health);
+                loom::thread::spawn(move || {
+                    health[0]
+                        .unhealthy_until_plus_one
+                        .store(probe_interval_nanos + 1, Ordering::Release);
+                })
+            };
+            let selector = {
+                let health = Arc::clone(&health);
+                let next = Arc::clone(&next);
+                loom::thread::spawn(move || {
+                    // Any selection is allowed here only if the marker was not
+                    // yet visible; the post-join assertions pin the rest.
+                    let _ = select_replica_index(1, &next, &health, 0, |_| false);
+                })
+            };
+            marker.join().expect("marker thread");
+            selector.join().expect("selector thread");
+
+            assert_eq!(
+                select_replica_index(1, &next, &health, 0, |_| false),
+                None,
+                "a published marker must keep the replica out of rotation"
+            );
+            assert_eq!(
+                select_replica_index(1, &next, &health, probe_interval_nanos, |_| false),
+                Some(0),
+                "after the probe interval the replica returns to rotation"
+            );
+        });
     }
 }

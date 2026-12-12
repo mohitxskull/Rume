@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::persistence::dialect::DialectAssets;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::row::DbRow;
 
@@ -18,6 +19,13 @@ const BACKEND_AUDIT_INSERT_POSTGRES: &str = include_str!("../../../sql/postgres/
 const BACKEND_AUDIT_INSERT_MYSQL: &str = include_str!("../../../sql/mysql/audit_insert.sql");
 /// Default audit log insert SQL for SQLite backend.
 const BACKEND_AUDIT_INSERT_SQLITE: &str = include_str!("../../../sql/sqlite/audit_insert.sql");
+
+/// Audit-log insert statement, one asset per dialect.
+static BACKEND_AUDIT_INSERT: DialectAssets<&'static str> = DialectAssets::new(
+    BACKEND_AUDIT_INSERT_POSTGRES,
+    BACKEND_AUDIT_INSERT_MYSQL,
+    BACKEND_AUDIT_INSERT_SQLITE,
+);
 
 /// A portable SQL parameter value supported across database backends.
 ///
@@ -329,11 +337,7 @@ pub trait DatabaseBackend: Debug + Send + Sync + 'static {
         metadata: &str,
         created_at: i64,
     ) -> BoxFuture<'_, Result<(), PersistenceError>> {
-        let stmt = match self.dialect() {
-            rume_foundation::sql::SqlDialect::Postgres => BACKEND_AUDIT_INSERT_POSTGRES,
-            rume_foundation::sql::SqlDialect::MySql => BACKEND_AUDIT_INSERT_MYSQL,
-            rume_foundation::sql::SqlDialect::Sqlite => BACKEND_AUDIT_INSERT_SQLITE,
-        };
+        let stmt: &'static str = BACKEND_AUDIT_INSERT.for_dialect(self.dialect());
         let params = vec![
             DbValue::from(id),
             DbValue::from(action),

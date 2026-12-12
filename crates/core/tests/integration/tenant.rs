@@ -424,69 +424,66 @@ async fn test_in_memory_tenant_quota_ttl_expiration() {
     let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
         rume_foundation::time::now(),
     ));
-    rume_foundation::time::scope(clock.clone(), async move {
-        use rume::tenant::quota::{InMemoryTenantQuotaStore, TenantQuotaStore};
-        use std::time::Duration;
+    use rume::tenant::quota::{InMemoryTenantQuotaStore, TenantQuotaStore};
+    use std::time::Duration;
 
-        tokio::time::pause();
+    tokio::time::pause();
 
-        let store = InMemoryTenantQuotaStore::new();
-        let tenant_id = "tenant_ttl_test";
-        let max_keys = 2;
+    let store = InMemoryTenantQuotaStore::new().with_clock(clock.clone());
+    let tenant_id = "tenant_ttl_test";
+    let max_keys = 2;
 
-        // 1. Record k1 with 30ms TTL
-        assert!(
-            store
-                .record_key(tenant_id, "k1", Some(Duration::from_millis(30)), max_keys)
-                .await
-                .unwrap()
-        );
+    // 1. Record k1 with 30ms TTL
+    assert!(
+        store
+            .record_key(tenant_id, "k1", Some(Duration::from_millis(30)), max_keys)
+            .await
+            .unwrap()
+    );
 
-        // 2. Record k2 with 2000ms TTL
-        assert!(
-            store
-                .record_key(tenant_id, "k2", Some(Duration::from_secs(2)), max_keys)
-                .await
-                .unwrap()
-        );
+    // 2. Record k2 with 2000ms TTL
+    assert!(
+        store
+            .record_key(tenant_id, "k2", Some(Duration::from_secs(2)), max_keys)
+            .await
+            .unwrap()
+    );
 
-        assert_eq!(store.count(tenant_id).await.unwrap(), 2);
+    assert_eq!(store.count(tenant_id).await.unwrap(), 2);
 
-        // 3. While both active, k3 is rejected because max_keys (2) is reached
-        assert!(
-            !store
-                .record_key(tenant_id, "k3", None, max_keys)
-                .await
-                .unwrap()
-        );
+    // 3. While both active, k3 is rejected because max_keys (2) is reached
+    assert!(
+        !store
+            .record_key(tenant_id, "k3", None, max_keys)
+            .await
+            .unwrap()
+    );
 
-        // 4. Advance controlled clock past k1's 30ms TTL (while k2's 2s TTL remains valid)
-        clock.advance(Duration::from_millis(50));
+    // 4. Advance controlled clock past k1's 30ms TTL (while k2's 2s TTL remains valid)
+    clock.advance(Duration::from_millis(50));
 
-        // Active count must now reflect 1 (expired k1 is pruned/excluded)
-        assert_eq!(store.count(tenant_id).await.unwrap(), 1);
+    // Active count must now reflect 1 (expired k1 is pruned/excluded)
+    assert_eq!(store.count(tenant_id).await.unwrap(), 1);
 
-        // 5. k3 can now be recorded successfully
-        assert!(
-            store
-                .record_key(tenant_id, "k3", None, max_keys)
-                .await
-                .unwrap()
-        );
-        assert_eq!(store.count(tenant_id).await.unwrap(), 2);
+    // 5. k3 can now be recorded successfully
+    assert!(
+        store
+            .record_key(tenant_id, "k3", None, max_keys)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.count(tenant_id).await.unwrap(), 2);
 
-        // 6. Refreshing k2 with new TTL succeeds even at max_keys
-        assert!(
-            store
-                .record_key(tenant_id, "k2", Some(Duration::from_secs(5)), max_keys)
-                .await
-                .unwrap()
-        );
-    })
-    .await;
+    // 6. Refreshing k2 with new TTL succeeds even at max_keys
+    assert!(
+        store
+            .record_key(tenant_id, "k2", Some(Duration::from_secs(5)), max_keys)
+            .await
+            .unwrap()
+    );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_same_key_quota_updates() {
     use rume::tenant::quota::{InMemoryTenantQuotaStore, TenantQuotaStore};
     use std::time::Duration;

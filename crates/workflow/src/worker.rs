@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rume_foundation::time::{Clock, SystemClock};
 use rume_messaging::jobs::{
     BoxFuture as JobBoxFuture, Job, JobContext, JobError, JobHandler, JobQueue,
 };
@@ -211,6 +212,7 @@ pub struct WorkflowWorker<S: Store> {
     engine: Arc<Engine<S>>,
     registry: Arc<WorkflowRegistry<S>>,
     scheduler: Arc<dyn WorkflowScheduler>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S: Store + Clone> WorkflowWorker<S> {
@@ -224,7 +226,14 @@ impl<S: Store + Clone> WorkflowWorker<S> {
             engine,
             registry,
             scheduler,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` to compute the delay before a suspended run resumes.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -255,7 +264,7 @@ impl<S: Store + Clone> JobHandler<AdvanceJob> for WorkflowWorker<S> {
                 Ok(AdvanceOutcome::Suspended {
                     wake_at: Some(wake_at),
                 }) => {
-                    let delay = (wake_at - rume_foundation::time::now())
+                    let delay = (wake_at - self.clock.now())
                         .to_std()
                         .unwrap_or(Duration::ZERO);
                     self.scheduler
@@ -329,6 +338,38 @@ mod tests {
 
     fn ctx() -> JobContext {
         JobContext::new("job-1", 1, 3)
+    }
+
+    #[tokio::test]
+    async fn suspended_delay_is_measured_from_the_injected_clock() {
+        let scheduler = Arc::new(RecordingScheduler::default());
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let engine = Arc::new(
+            Engine::new(InMemoryStore::new().with_clock(clock.clone())).with_clock(clock.clone()),
+        );
+        let mut registry = WorkflowRegistry::new();
+        registry.register::<Sleeper>();
+        let worker = WorkflowWorker::new(
+            Arc::clone(&engine),
+            Arc::new(registry),
+            Arc::clone(&scheduler) as Arc<dyn WorkflowScheduler>,
+        )
+        .with_clock(clock);
+        let id = engine.start(&Sleeper).await.expect("start");
+
+        worker
+            .handle(&ctx(), AdvanceJob::new(id, "sleeper"))
+            .await
+            .expect("advance");
+
+        let scheduled = scheduler.scheduled.lock().unwrap();
+        assert_eq!(
+            scheduled[0].1,
+            Duration::from_secs(3_600),
+            "the delay must be exactly the sleep, measured from the injected clock"
+        );
     }
 
     #[tokio::test]

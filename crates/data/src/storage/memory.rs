@@ -1,8 +1,9 @@
 //! In-memory object storage backend for tests and ephemeral workloads.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
+use rume_foundation::time::{Clock, SystemClock};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -10,15 +11,31 @@ use super::{
 };
 
 /// Process-local [`ObjectStore`] keeping objects in memory.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryObjectStore {
     objects: RwLock<BTreeMap<String, (Vec<u8>, ObjectMeta)>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for InMemoryObjectStore {
+    fn default() -> Self {
+        Self {
+            objects: RwLock::default(),
+            clock: Arc::new(SystemClock),
+        }
+    }
 }
 
 impl InMemoryObjectStore {
     /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `clock` for object `last_modified` timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Returns the number of stored objects.
@@ -37,13 +54,18 @@ fn etag(data: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn meta(key: &ObjectKey, data: &[u8], content_type: Option<String>) -> ObjectMeta {
+fn meta(
+    key: &ObjectKey,
+    data: &[u8],
+    content_type: Option<String>,
+    clock: &dyn Clock,
+) -> ObjectMeta {
     ObjectMeta {
         key: key.as_str().to_owned(),
         size: data.len() as u64,
         content_type,
         etag: Some(etag(data)),
-        last_modified_epoch_secs: Some(rume_foundation::time::now().timestamp()),
+        last_modified_epoch_secs: Some(clock.now().timestamp()),
     }
 }
 
@@ -56,7 +78,7 @@ impl ObjectStore for InMemoryObjectStore {
     ) -> BoxFuture<'_, Result<ObjectMeta, ObjectStoreError>> {
         let key = key.clone();
         Box::pin(async move {
-            let meta = meta(&key, &data, options.content_type);
+            let meta = meta(&key, &data, options.content_type, &*self.clock);
             let mut objects = self
                 .objects
                 .write()
@@ -187,5 +209,31 @@ mod tests {
             Err(ObjectStoreError::NotFound(_))
         ));
         assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn last_modified_comes_from_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let store = InMemoryObjectStore::new().with_clock(clock.clone());
+        let key = ObjectKey::new("images/logo.png").expect("key");
+
+        let meta = store
+            .put(&key, b"png".to_vec(), PutObjectOptions::default())
+            .await
+            .expect("put");
+        assert_eq!(meta.last_modified_epoch_secs, Some(clock.now().timestamp()));
+
+        clock.advance(std::time::Duration::from_secs(5));
+        let meta = store
+            .put(&key, b"png".to_vec(), PutObjectOptions::default())
+            .await
+            .expect("put");
+        assert_eq!(
+            meta.last_modified_epoch_secs,
+            Some(clock.now().timestamp()),
+            "the store clock must decide the timestamp"
+        );
     }
 }

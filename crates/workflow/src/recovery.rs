@@ -52,6 +52,7 @@ pub struct WorkflowRecovery<S: Store> {
     limit: usize,
     interval: Duration,
     status: watch::Sender<RuntimeStatus>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<S: Store> WorkflowRecovery<S> {
@@ -67,7 +68,14 @@ impl<S: Store> WorkflowRecovery<S> {
                 let (status, _) = watch::channel(RuntimeStatus::Running);
                 status
             },
+            clock: Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for the supervised recovery loop.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets how long a claimed run is held before it may be claimed again.
@@ -133,7 +141,7 @@ impl<S: Store> WorkflowRecovery<S> {
                 break;
             }
 
-            let next_status = match self.run_once(rume_foundation::time::now()).await {
+            let next_status = match self.run_once(self.clock.now()).await {
                 Ok(report) if report.failed > 0 => RuntimeStatus::Failed(format!(
                     "{} recovered advance job(s) could not be scheduled",
                     report.failed
@@ -163,6 +171,7 @@ impl<S: Store> Clone for WorkflowRecovery<S> {
             limit: self.limit,
             interval: self.interval,
             status: self.status.clone(),
+            clock: Arc::clone(&self.clock),
         }
     }
 }
@@ -197,17 +206,9 @@ impl<S: Store> RuntimeService for WorkflowRecovery<S> {
                 recovery.status.clone(),
                 shutdown_rx.clone(),
             );
-            // Why: `CURRENT_CLOCK` is task-local and is not inherited across
-            // `tokio::spawn`; re-install the clock captured in the caller's task
-            // so a scoped `TestClock` still drives the recovery loop.
-            let clock = rume_foundation::time::try_clock();
             let join = tokio::spawn(async move {
                 let _guard = guard;
-                if let Some(clock) = clock {
-                    rume_foundation::time::scope(clock, recovery.run_loop(shutdown_rx)).await;
-                } else {
-                    recovery.run_loop(shutdown_rx).await;
-                }
+                recovery.run_loop(shutdown_rx).await;
             });
 
             Ok(RuntimeHandle::monitored(

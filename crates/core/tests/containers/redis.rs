@@ -311,21 +311,24 @@ async fn test_redis_sliding_window_rate_limiter() {
     };
 
     let limiter = RedisRateLimiter::new(pool, config);
+    // Why: the Redis instance is shared by the parallel container tests; a fixed
+    // client key lets another suite's requests consume this window.
+    let client = format!("client-{}", uuid::Uuid::new_v4());
 
     // 1st request -> remaining = 2
-    let s1 = limiter.check("client-10.0.0.1").await.expect("check 1");
+    let s1 = limiter.check(&client).await.expect("check 1");
     assert_eq!(s1.remaining, 2);
 
     // 2nd request -> remaining = 1
-    let s2 = limiter.check("client-10.0.0.1").await.expect("check 2");
+    let s2 = limiter.check(&client).await.expect("check 2");
     assert_eq!(s2.remaining, 1);
 
     // 3rd request -> remaining = 0
-    let s3 = limiter.check("client-10.0.0.1").await.expect("check 3");
+    let s3 = limiter.check(&client).await.expect("check 3");
     assert_eq!(s3.remaining, 0);
 
     // 4th request -> RateLimited
-    let err = limiter.check("client-10.0.0.1").await;
+    let err = limiter.check(&client).await;
     match err {
         Err(ResilienceError::RateLimited { retry_after_secs }) => {
             assert!(retry_after_secs >= 1);
@@ -346,7 +349,7 @@ async fn test_redis_sliding_window_rate_limiter() {
     // admitted probe is equivalent to the single post-sleep check.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let s_after = loop {
-        match limiter.check("client-10.0.0.1").await {
+        match limiter.check(&client).await {
             Ok(status) => break status,
             Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -698,9 +701,14 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     let server_1 = RedisSessionStore::new(pool.clone());
     let server_2 = RedisSessionStore::new(pool.clone());
 
-    let mut session = Session::new("session_xyz", "user_admin", 10)
-        .with_role("admin")
-        .with_permission("users:write");
+    let mut session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_xyz",
+        "user_admin",
+        10,
+    )
+    .with_role("admin")
+    .with_permission("users:write");
     session
         .data
         .insert("ip".to_string(), "192.168.1.1".to_string());
@@ -731,7 +739,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     // 4. Session TTL expiration (deterministic — no wall-clock sleep):
     // Verify `save` applies a positive Redis TTL, then force immediate key expiration
     // via `PEXPIREAT ... 1` before confirming `load` returns `None`.
-    let short_session = Session::new("session_temp", "user_guest", 60);
+    let short_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_temp",
+        "user_guest",
+        60,
+    );
     server_1.save(short_session).await.expect("save temp");
     assert!(server_2.load("session_temp").await.unwrap().is_some());
 
@@ -769,7 +782,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
 
     // 5. Session ID regeneration (rotation):
     //    (a) all-empty collections & None tenant_id (Lua cjson empty table handling)
-    let empty_session = Session::new("session_empty_old", "user_empty", 300);
+    let empty_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_empty_old",
+        "user_empty",
+        300,
+    );
     server_1
         .save(empty_session)
         .await
@@ -793,13 +811,18 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
     assert_eq!(loaded_empty, rotated_empty);
 
     //    (b) fully populated Session (tenant_id, roles, permissions, data)
-    let reg_session = Session::new("session_old", "user_rot", 300)
-        .with_tenant_id("tenant-acme")
-        .with_role("editor")
-        .with_role("reviewer")
-        .with_permission("posts:publish")
-        .with_data("ip", "10.0.0.42")
-        .with_data("ua", "rume-container-test");
+    let reg_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_old",
+        "user_rot",
+        300,
+    )
+    .with_tenant_id("tenant-acme")
+    .with_role("editor")
+    .with_role("reviewer")
+    .with_permission("posts:publish")
+    .with_data("ip", "10.0.0.42")
+    .with_data("ua", "rume-container-test");
     server_1.save(reg_session).await.expect("save before regen");
     let rotated = server_1
         .regenerate_id("session_old")
@@ -839,7 +862,12 @@ async fn test_redis_session_store_save_load_ttl_and_destroy() {
         rume::auth::AuthError::InvalidCredentials(_)
     ));
 
-    let expired_session = Session::new("session_to_expire", "user_exp", 1);
+    let expired_session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_to_expire",
+        "user_exp",
+        1,
+    );
     server_1.save(expired_session).await.expect("save expired");
     // Poll the read path until the 1-second session TTL has elapsed.
     let server_ref = &server_1;
@@ -896,7 +924,12 @@ async fn test_redis_cache_clear_does_not_wipe_sessions() {
 
     // Session store on the same Redis logical database
     let session_store = RedisSessionStore::new(pool.clone());
-    let session = Session::new("session_survive_clear", "user_persist", 3600);
+    let session = Session::new(
+        rume::now().timestamp().max(0) as u64,
+        "session_survive_clear",
+        "user_persist",
+        3600,
+    );
     session_store.save(session).await.expect("save session");
 
     // Cache operations on the same Redis
@@ -1065,7 +1098,7 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 
 #[tokio::test]
 async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
     let pool = common::containers::create_isolated_redis_pool().await;
@@ -1080,100 +1113,98 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     // Why: scope a frozen TestClock (starting at wall-clock now so the Redis key
     // TTL stays in the future) and advance it instead of sleeping for expiry.
     let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-    scope(clock.clone(), async {
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-2", json!({ "name": "B" })),
-            )
-            .await
-            .expect("join user-2");
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-1", json!({ "name": "A" })),
-            )
-            .await
-            .expect("join user-1");
-        store
-            .join(
-                "other",
-                "presence-teams.7",
-                Member::new("user-3", json!({ "name": "C" })),
-            )
-            .await
-            .expect("join other tenant");
+    let store = store.with_clock(clock.clone());
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-2", json!({ "name": "B" })),
+        )
+        .await
+        .expect("join user-2");
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join user-1");
+    store
+        .join(
+            "other",
+            "presence-teams.7",
+            Member::new("user-3", json!({ "name": "C" })),
+        )
+        .await
+        .expect("join other tenant");
 
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("acme members"),
-            vec![
-                Member::new("user-1", json!({ "name": "A" })),
-                Member::new("user-2", json!({ "name": "B" })),
-            ],
-            "members are ordered by id and scoped to the tenant"
-        );
-        assert_eq!(
-            store
-                .members("other", "presence-teams.7")
-                .await
-                .expect("other tenant members"),
-            vec![Member::new("user-3", json!({ "name": "C" }))],
-            "another tenant must never see acme's members"
-        );
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("acme members"),
+        vec![
+            Member::new("user-1", json!({ "name": "A" })),
+            Member::new("user-2", json!({ "name": "B" })),
+        ],
+        "members are ordered by id and scoped to the tenant"
+    );
+    assert_eq!(
+        store
+            .members("other", "presence-teams.7")
+            .await
+            .expect("other tenant members"),
+        vec![Member::new("user-3", json!({ "name": "C" }))],
+        "another tenant must never see acme's members"
+    );
 
+    store
+        .heartbeat(
+            "acme",
+            "presence-teams.7",
+            "user-1",
+            Duration::from_secs(1200),
+        )
+        .await
+        .expect("heartbeat user-1");
+    assert_eq!(
         store
             .heartbeat(
                 "acme",
                 "presence-teams.7",
-                "user-1",
+                "missing",
                 Duration::from_secs(1200),
             )
-            .await
-            .expect("heartbeat user-1");
-        assert_eq!(
-            store
-                .heartbeat(
-                    "acme",
-                    "presence-teams.7",
-                    "missing",
-                    Duration::from_secs(1200),
-                )
-                .await,
-            Err(PresenceError::NotJoined)
-        );
+            .await,
+        Err(PresenceError::NotJoined)
+    );
 
+    store
+        .leave("acme", "presence-teams.7", "user-2")
+        .await
+        .expect("leave user-2");
+    store
+        .leave("acme", "presence-teams.7", "user-2")
+        .await
+        .expect("idempotent leave");
+    assert_eq!(
         store
-            .leave("acme", "presence-teams.7", "user-2")
+            .members("acme", "presence-teams.7")
             .await
-            .expect("leave user-2");
-        store
-            .leave("acme", "presence-teams.7", "user-2")
-            .await
-            .expect("idempotent leave");
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("members after leave"),
-            vec![Member::new("user-1", json!({ "name": "A" }))]
-        );
+            .expect("members after leave"),
+        vec![Member::new("user-1", json!({ "name": "A" }))]
+    );
 
-        clock.advance(Duration::from_secs(1201));
-        assert!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("expired members")
-                .is_empty(),
-            "members expire once the clock passes their TTL"
-        );
-    })
-    .await;
+    clock.advance(Duration::from_secs(1201));
+    assert!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("expired members")
+            .is_empty(),
+        "members expire once the clock passes their TTL"
+    );
 }
 
 #[tokio::test]

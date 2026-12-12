@@ -3,9 +3,10 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 
 use crate::cache::error::CacheError;
 
@@ -136,10 +137,17 @@ impl TagIndex {
 type TagIndexLock = std::sync::Arc<tokio::sync::RwLock<TagIndex>>;
 
 /// Thread-safe in-memory cache backend suitable for testing and single-instance deployments.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InMemoryCacheBackend {
     entries: CacheMap,
     tag_index: TagIndexLock,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for InMemoryCacheBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryCacheBackend {
@@ -162,7 +170,17 @@ impl InMemoryCacheBackend {
     /// # }
     /// ```
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: CacheMap::default(),
+            tag_index: TagIndexLock::default(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` for TTL expiry.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -170,7 +188,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn get(&self, key: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((val, expires_at)) = map.get(&key) {
@@ -193,7 +211,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| self.clock.monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -216,7 +234,7 @@ impl CacheBackend for InMemoryCacheBackend {
             // the newly written value (`RC-34`).
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             // Why: `MonotonicInstant` addition saturates, so huge TTLs (e.g.
             // `Duration::MAX`) never panic on overflow.
             let expires_at = ttl.map(|t| now + t);
@@ -242,7 +260,7 @@ impl CacheBackend for InMemoryCacheBackend {
             // the synchronous inserts so cancellation can never publish mismatched state.
             let mut tag_index = self.tag_index.write().await;
             let mut map = self.entries.write().await;
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let expires_at = ttl.map(|t| now + t);
             tag_index.remove_key(&key);
             map.insert(key.clone(), (value, expires_at));
@@ -272,7 +290,7 @@ impl CacheBackend for InMemoryCacheBackend {
     fn exists(&self, key: &str) -> BoxFuture<'_, Result<bool, CacheError>> {
         let key = key.to_string();
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let expired = {
                 let map = self.entries.read().await;
                 if let Some((_, expires_at)) = map.get(&key) {
@@ -292,7 +310,7 @@ impl CacheBackend for InMemoryCacheBackend {
                 let mut map = self.entries.write().await;
                 if map
                     .get(&key)
-                    .is_some_and(|(_, exp)| exp.is_some_and(|e| monotonic_now() >= e))
+                    .is_some_and(|(_, exp)| exp.is_some_and(|e| self.clock.monotonic_now() >= e))
                 {
                     map.remove(&key);
                     tag_index.remove_key(&key);
@@ -319,7 +337,7 @@ impl CacheBackend for InMemoryCacheBackend {
             for key in keys {
                 if let Some((_, expires_at)) = map.remove(&key) {
                     if let Some(exp) = expires_at
-                        && monotonic_now() >= exp
+                        && self.clock.monotonic_now() >= exp
                     {
                         continue;
                     }
@@ -504,22 +522,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttl_expiry_is_driven_by_the_scoped_clock() {
+    async fn ttl_expiry_is_driven_by_the_injected_clock() {
         let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let backend = InMemoryCacheBackend::new();
-            backend
-                .set("k", b"v".to_vec(), Some(Duration::from_secs(5)))
-                .await
-                .unwrap();
-            assert_eq!(backend.get("k").await.unwrap(), Some(b"v".to_vec()));
+        let backend = InMemoryCacheBackend::new().with_clock(clock.clone());
+        backend
+            .set("k", b"v".to_vec(), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(backend.get("k").await.unwrap(), Some(b"v".to_vec()));
 
-            clock.advance(Duration::from_secs(6));
-            assert_eq!(backend.get("k").await.unwrap(), None);
-            assert!(!backend.exists("k").await.unwrap());
-        })
-        .await;
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(backend.get("k").await.unwrap(), None);
+        assert!(!backend.exists("k").await.unwrap());
     }
 }

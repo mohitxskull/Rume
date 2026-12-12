@@ -65,6 +65,7 @@ pub fn migrations(dialect: SqlDialect) -> Vec<Migration> {
 pub struct SqlJobQueue<B: DatabaseBackend> {
     backend: B,
     default_lease_duration: Duration,
+    clock: std::sync::Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: DatabaseBackend> SqlJobQueue<B> {
@@ -75,7 +76,14 @@ impl<B: DatabaseBackend> SqlJobQueue<B> {
         Self {
             backend,
             default_lease_duration: Duration::from_secs(60),
+            clock: std::sync::Arc::new(rume_foundation::time::SystemClock),
         }
+    }
+
+    /// Uses `clock` for row timestamps and availability.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets the worker claim lease duration.

@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 use crate::auth::identity::AuthUser;
 use crate::auth::session::Session;
 use rume_foundation::error::AppError;
+use rume_foundation::time::{Clock, SystemClock};
 use rume_foundation::util::safe_equal;
 
 /// Maximum number of matching CSRF cookie candidates inspected per request.
@@ -25,7 +26,6 @@ pub const MIN_CSRF_SECRET_LEN: usize = 32;
 /// Default CSRF token lifetime (12 hours).
 const DEFAULT_CSRF_TOKEN_TTL: Duration = Duration::from_secs(12 * 3600);
 /// Default session cookie name used to derive per-session CSRF binding context.
-const DEFAULT_SESSION_COOKIE_NAME: &str = "rume_session";
 /// Fallback binding context used by the standalone token helpers.
 const ANON_BINDING_CONTEXT: &str = "anon";
 /// Server-issued HttpOnly cookie carrying the anonymous browser binding token.
@@ -46,10 +46,6 @@ pub enum CsrfConfigError {
         /// Length of the supplied secret.
         actual: usize,
     },
-}
-
-fn now_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -104,40 +100,21 @@ impl SameSitePolicy {
 ///
 /// Fields are private and every value is validated on construction, so an
 /// invalid secret length or `SameSite=None` without `Secure` cannot be built.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CsrfConfig {
     header_name: String,
     cookie_name: String,
     exempt_prefixes: BTreeSet<String>,
     /// Optional secret key for HMAC-signing tokens to defeat subdomain cookie tossing.
-    secret: Option<Zeroizing<Vec<u8>>>,
+    secret: Option<rume_foundation::util::Redacted<Zeroizing<Vec<u8>>>>,
     token_ttl: Duration,
-    session_cookie_name: Option<String>,
     allow_unauthenticated: bool,
     auto_inject_cookie: bool,
     cookie_path: String,
     cookie_same_site: SameSitePolicy,
     cookie_secure: bool,
     cookie_http_only: bool,
-}
-
-impl std::fmt::Debug for CsrfConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CsrfConfig")
-            .field("header_name", &self.header_name)
-            .field("cookie_name", &self.cookie_name)
-            .field("exempt_prefixes", &self.exempt_prefixes)
-            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
-            .field("token_ttl", &self.token_ttl)
-            .field("session_cookie_name", &self.session_cookie_name)
-            .field("allow_unauthenticated", &self.allow_unauthenticated)
-            .field("auto_inject_cookie", &self.auto_inject_cookie)
-            .field("cookie_path", &self.cookie_path)
-            .field("cookie_same_site", &self.cookie_same_site)
-            .field("cookie_secure", &self.cookie_secure)
-            .field("cookie_http_only", &self.cookie_http_only)
-            .finish()
-    }
+    clock: Arc<dyn Clock>,
 }
 
 impl CsrfConfig {
@@ -168,14 +145,24 @@ impl CsrfConfig {
             exempt_prefixes: BTreeSet::new(),
             secret: None,
             token_ttl: DEFAULT_CSRF_TOKEN_TTL,
-            session_cookie_name: Some(DEFAULT_SESSION_COOKIE_NAME.to_string()),
             allow_unauthenticated: false,
             auto_inject_cookie: false,
             cookie_path: "/".to_string(),
             cookie_same_site: SameSitePolicy::Strict,
             cookie_secure: true,
             cookie_http_only: false,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for token issuance and expiry checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
     }
 }
 
@@ -211,7 +198,7 @@ impl CsrfConfig {
                 actual: secret.len(),
             });
         }
-        self.secret = Some(Zeroizing::new(secret));
+        self.secret = Some(rume_foundation::util::Redacted::new(Zeroizing::new(secret)));
         Ok(self)
     }
 
@@ -221,19 +208,12 @@ impl CsrfConfig {
         self
     }
 
-    /// Sets the session cookie name used to bind CSRF tokens to the caller's session.
-    /// Pass `None` to skip cookie-based session lookup and fall back to [`AuthUser`] or `"anon"`.
-    pub fn with_session_cookie_name(mut self, name: Option<String>) -> Self {
-        self.session_cookie_name = name;
-        self
-    }
-
     /// Auto-generates a cryptographically strong 32-byte HMAC secret for token signing.
     pub fn with_random_secret(mut self) -> Self {
         let mut secret = Vec::with_capacity(32);
         secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
         secret.extend_from_slice(rume_foundation::id::uuid_v4().as_bytes());
-        self.secret = Some(Zeroizing::new(secret));
+        self.secret = Some(rume_foundation::util::Redacted::new(Zeroizing::new(secret)));
         self
     }
 
@@ -301,12 +281,13 @@ impl CsrfConfig {
     /// Generates a cryptographically strong CSRF token bound to `session_id` and the current
     /// timestamp (`{nonce}.{issued_at_hex}.{sig_hex}` when HMAC secret is configured).
     pub fn generate_token_for_session(&self, session_id: &str) -> String {
-        self.generate_token_at(session_id, now_epoch_secs())
+        self.generate_token_at(session_id, self.now_epoch_secs())
     }
 
     fn generate_token_at(&self, binding_context: &str, issued_at_secs: u64) -> String {
         let nonce = rume_foundation::id::uuid_v4().simple().to_string();
         if let Some(secret) = &self.secret {
+            let secret = secret.expose_secret();
             let sig = compute_csrf_hmac(secret, binding_context, issued_at_secs, &nonce);
             format!("{nonce}.{issued_at_secs:x}.{sig}")
         } else {
@@ -327,13 +308,14 @@ impl CsrfConfig {
     ///
     /// Fails closed if no secret is configured unless `allow_unauthenticated` is explicitly enabled.
     pub fn verify_token_for_session(&self, token: &str, session_id: &str) -> bool {
-        self.verify_token_at(token, session_id, now_epoch_secs())
+        self.verify_token_at(token, session_id, self.now_epoch_secs())
     }
 
     fn verify_token_at(&self, token: &str, binding_context: &str, now_secs: u64) -> bool {
         let Some(secret) = &self.secret else {
             return self.allow_unauthenticated && !token.is_empty();
         };
+        let secret = secret.expose_secret();
         if secret.len() < MIN_CSRF_SECRET_LEN {
             return false;
         }
@@ -412,10 +394,7 @@ enum CsrfBindingError {
     AnonymousBindingMissing,
 }
 
-fn derive_session_binding(
-    req: &Request<Body>,
-    _config: &CsrfConfig,
-) -> Result<String, CsrfBindingError> {
+fn derive_session_binding(req: &Request<Body>) -> Result<String, CsrfBindingError> {
     // Why: bind to the identity the auth layer actually verified. Raw session
     // cookies are client-controlled and may be tossed; deriving from them lets
     // an attacker mint a CSRF token for a victim's identity.
@@ -574,7 +553,7 @@ where
                 // never block or lock out a safe request; it only disables cookie
                 // injection because there is no trustworthy binding to sign.
                 let mut anon_cookie_to_inject = None;
-                let session_binding = match derive_session_binding(&req, &config) {
+                let session_binding = match derive_session_binding(&req) {
                     Ok(binding) => Some(binding),
                     Err(CsrfBindingError::AnonymousBindingMissing) => {
                         if config.auto_inject_cookie {
@@ -645,7 +624,7 @@ where
             }
 
             // Fail closed only for non-exempt, mutating requests.
-            let session_binding = match derive_session_binding(&req, &config) {
+            let session_binding = match derive_session_binding(&req) {
                 Ok(binding) => binding,
                 Err(CsrfBindingError::ConflictingAnonymousCookies) => {
                     let err = AppError::Public {
@@ -864,6 +843,27 @@ mod tests {
         assert!(!config.verify_token_at(&tok_timed, "session-A", issued_at + 301));
     }
 
+    #[test]
+    fn test_csrf_token_expiry_is_driven_by_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let config = CsrfConfig::base()
+            .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
+            .unwrap()
+            .with_token_ttl(Duration::from_secs(300))
+            .with_clock(clock.clone());
+
+        let token = config.generate_token_for_session("session-A");
+        assert!(config.verify_token_for_session(&token, "session-A"));
+
+        clock.advance(Duration::from_secs(301));
+        assert!(
+            !config.verify_token_for_session(&token, "session-A"),
+            "the injected clock must decide expiry"
+        );
+    }
+
     #[tokio::test]
     async fn test_csrf_service_rejects_cross_session_token_tossing() {
         use axum::Router;
@@ -887,7 +887,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-A-01", "user-A", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "sess-A-01",
+                        "user-A",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -903,7 +908,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token_for_a)
                     .header(COOKIE, format!("csrf_token={token_for_a}"))
-                    .extension(Session::new("sess-B-01", "user-B", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "sess-B-01",
+                        "user-B",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1257,7 +1267,12 @@ mod tests {
                     .uri("/mutate")
                     .header("x-csrf-token", &token)
                     .header(COOKIE, format!("csrf_token={token}"))
-                    .extension(Session::new("session-new", "user-1", 60))
+                    .extension(Session::new(
+                        rume_foundation::time::system_now_epoch_secs(),
+                        "session-new",
+                        "user-1",
+                        60,
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1387,5 +1402,63 @@ mod tests {
             resp_beyond.headers().get(SET_COOKIE).is_some(),
             "GET must cap CSRF cookie verification at MAX_CSRF_COOKIE_CANDIDATES"
         );
+    }
+
+    fn any_method() -> impl proptest::prelude::Strategy<Value = Method> {
+        use proptest::prelude::*;
+
+        prop_oneof![
+            Just(Method::GET),
+            Just(Method::HEAD),
+            Just(Method::OPTIONS),
+            Just(Method::TRACE),
+            Just(Method::POST),
+            Just(Method::PUT),
+            Just(Method::PATCH),
+            Just(Method::DELETE),
+            "[A-Z][A-Z0-9_-]{2,10}".prop_map(|token| {
+                Method::from_bytes(token.as_bytes()).expect("valid method token")
+            }),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Without a CSRF token, exactly the methods RFC 9110 defines as safe pass.
+        #[test]
+        fn csrf_rejects_exactly_the_unsafe_methods_without_a_token(method in any_method()) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                use axum::Router;
+                use axum::routing::any;
+                use tower::ServiceExt;
+
+                let app = Router::new()
+                    .route("/mutate", any(|| async { StatusCode::OK }))
+                    .layer(
+                        CsrfLayer::new(b"0123456789abcdef0123456789abcdef")
+                            .expect("valid secret"),
+                    );
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri("/mutate")
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("service call");
+                proptest::prop_assert_eq!(
+                    resp.status() == StatusCode::OK,
+                    method.is_safe(),
+                    "method {} must be accepted exactly when it is safe",
+                    method
+                );
+                Ok(())
+            })?;
+        }
     }
 }

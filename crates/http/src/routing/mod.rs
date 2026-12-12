@@ -23,12 +23,13 @@ pub mod metrics;
 /// Typed `ModelPath` extractor (requires the `model` feature).
 #[cfg(feature = "model")]
 pub mod model_binding;
+pub mod mount_path;
 pub mod registry;
 pub mod resource;
 pub mod router;
 pub mod spec;
 /// Tenant-scoped `TenantModelPath` extractor (requires `model` and `tenancy`).
-#[cfg(all(feature = "model", feature = "tenancy"))]
+#[cfg(feature = "model")]
 pub mod tenant_model_binding;
 pub mod validated_param;
 pub mod versioning;
@@ -44,11 +45,14 @@ pub use matchers::Matcher;
 pub use metrics::{metrics_handler, metrics_routes, metrics_routes_at};
 #[cfg(feature = "model")]
 pub use model_binding::ModelPath;
-pub use registry::{RouteInfo, RouteRegistry};
+pub use mount_path::{MountPathError, normalize_mount_path};
+pub use registry::{
+    RouteConflict, RouteInfo, RouteRegistry, SharedRouteRegistry, shared_route_registry,
+};
 pub use resource::Resource;
 pub use router::Router;
 pub use spec::{ParamValidationLayer, RouteSpec};
-#[cfg(all(feature = "model", feature = "tenancy"))]
+#[cfg(feature = "model")]
 pub use tenant_model_binding::TenantModelPath;
 pub use validated_param::ValidatedParam;
 pub use versioning::{

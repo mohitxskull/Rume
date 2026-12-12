@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant};
 
 use crate::coordination::error::CoordinationError;
 
@@ -57,17 +57,17 @@ impl LockGuard {
         });
     }
 
-    /// Checks if this lock guard's lease has expired according to monotonic clock.
-    pub fn is_expired(&self) -> bool {
+    /// Checks if this lock guard's lease has expired according to `clock`.
+    pub fn is_expired(&self, clock: &dyn Clock) -> bool {
         self.expires_at
-            .map(|exp| monotonic_now() >= exp)
+            .map(|exp| clock.monotonic_now() >= exp)
             .unwrap_or(false)
     }
 
     /// Returns the remaining duration before expiration, or None if already expired or unbounded.
-    pub fn time_remaining(&self) -> Option<Duration> {
+    pub fn time_remaining(&self, clock: &dyn Clock) -> Option<Duration> {
         self.expires_at
-            .and_then(|exp| exp.checked_duration_since(monotonic_now()))
+            .and_then(|exp| exp.checked_duration_since(clock.monotonic_now()))
     }
 }
 
@@ -94,16 +94,20 @@ pub(crate) fn checked_lease_deadline(
     }
 }
 
-/// Computes the effective millisecond TTL (`>= 1`) and a conservative local deadline
-/// captured before dispatching a backend lease operation.
-pub fn conservative_lease_deadline(ttl: Duration) -> (u64, MonotonicInstant) {
+/// Clamps `ttl` to the effective millisecond TTL (`>= 1`) used by every backend.
+pub fn effective_lease_ttl_ms(ttl: Duration) -> u64 {
     // Why: clamp `ttl_ms` to `MAX_SAFE_LEASE_FALLBACK` (1 year, well below `i64::MAX / 2`)
     // so extreme durations such as `Duration::MAX` cannot overflow Postgres `BIGINT`
     // (`epoch_ms + ttl_ms`) or Redis `PX` millisecond limits (`RC-18`).
-    let ttl_ms = ttl
-        .as_millis()
-        .clamp(1, MAX_SAFE_LEASE_FALLBACK.as_millis()) as u64;
-    let deadline = checked_lease_deadline(monotonic_now(), Duration::from_millis(ttl_ms));
+    ttl.as_millis()
+        .clamp(1, MAX_SAFE_LEASE_FALLBACK.as_millis()) as u64
+}
+
+/// Computes the effective millisecond TTL (`>= 1`) and a conservative local deadline
+/// captured before dispatching a backend lease operation.
+pub fn conservative_lease_deadline(ttl: Duration, clock: &dyn Clock) -> (u64, MonotonicInstant) {
+    let ttl_ms = effective_lease_ttl_ms(ttl);
+    let deadline = checked_lease_deadline(clock.monotonic_now(), Duration::from_millis(ttl_ms));
     (ttl_ms, deadline)
 }
 
@@ -157,7 +161,7 @@ mod tests {
                 let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(Some(
                     LockGuard::new(resource, "lease-1", token)
-                        .with_expires_at(monotonic_now() + ttl),
+                        .with_expires_at(rume_foundation::time::SystemClock.monotonic_now() + ttl),
                 ))
             })
         }
@@ -167,7 +171,8 @@ mod tests {
             guard: &'a mut LockGuard,
             ttl: Duration,
         ) -> CoordinationFuture<'a, ()> {
-            let (_, deadline) = conservative_lease_deadline(ttl);
+            let (_, deadline) =
+                conservative_lease_deadline(ttl, &rume_foundation::time::SystemClock);
             Box::pin(async move {
                 guard.fencing_token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
                 guard.advance_expires_at(deadline);
@@ -235,10 +240,13 @@ mod tests {
 
     #[test]
     fn precomputed_conservative_deadline_expires_if_reply_is_delayed() {
-        let before = monotonic_now();
-        let (ttl_ms, candidate) =
-            conservative_lease_deadline(Duration::from_millis(10) + Duration::from_micros(900));
-        let after = monotonic_now();
+        let clock = rume_foundation::time::SystemClock;
+        let before = clock.monotonic_now();
+        let (ttl_ms, candidate) = conservative_lease_deadline(
+            Duration::from_millis(10) + Duration::from_micros(900),
+            &clock,
+        );
+        let after = clock.monotonic_now();
         assert_eq!(ttl_ms, 10, "sub-millisecond fraction must truncate");
         assert!(
             candidate >= before + Duration::from_millis(ttl_ms)
@@ -252,44 +260,42 @@ mod tests {
         guard.advance_expires_at(delayed_pre_rtt_candidate);
 
         assert!(
-            guard.is_expired(),
+            guard.is_expired(&clock),
             "delayed reply must leave guard locally expired when precomputed deadline passed"
         );
     }
 
     #[tokio::test]
-    async fn lease_expiry_is_driven_by_the_scoped_clock() {
+    async fn lease_expiry_is_driven_by_the_injected_clock() {
         let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
             rume_foundation::time::now(),
         ));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let guard = LockGuard::new("res", "lease-1", 1)
-                .with_expires_at(monotonic_now() + Duration::from_secs(5));
-            assert!(!guard.is_expired());
-            assert!(guard.time_remaining().is_some());
+        let guard = LockGuard::new("res", "lease-1", 1)
+            .with_expires_at(clock.monotonic_now() + Duration::from_secs(5));
+        assert!(!guard.is_expired(&*clock));
+        assert!(guard.time_remaining(&*clock).is_some());
 
-            clock.advance(Duration::from_secs(6));
-            assert!(guard.is_expired());
-            assert_eq!(guard.time_remaining(), None);
-        })
-        .await;
+        clock.advance(Duration::from_secs(6));
+        assert!(guard.is_expired(&*clock));
+        assert_eq!(guard.time_remaining(&*clock), None);
     }
 
     #[test]
     fn checked_lease_deadline_does_not_panic_on_duration_max() {
-        let now = monotonic_now();
+        let now = rume_foundation::time::SystemClock.monotonic_now();
         let deadline = checked_lease_deadline(now, Duration::MAX);
         assert!(deadline >= now);
     }
 
     #[test]
     fn conservative_lease_deadline_clamps_duration_max_below_backend_limits() {
-        let (ttl_ms, deadline) = conservative_lease_deadline(Duration::MAX);
+        let clock = rume_foundation::time::SystemClock;
+        let (ttl_ms, deadline) = conservative_lease_deadline(Duration::MAX, &clock);
         assert!(
             ttl_ms <= (i64::MAX as u64) / 2,
             "ttl_ms ({ttl_ms}) must stay safely below i64::MAX / 2"
         );
         assert_eq!(ttl_ms, MAX_SAFE_LEASE_FALLBACK.as_millis() as u64);
-        assert!(deadline >= monotonic_now());
+        assert!(deadline >= clock.monotonic_now());
     }
 }

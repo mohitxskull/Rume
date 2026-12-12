@@ -87,11 +87,11 @@ async fn job_batch_fires_then_and_finally_on_all_success() {
     assert_eq!(b2.status, BatchStatus::Completed);
     assert_eq!(b2.pending_jobs, 0);
 
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("dispatch callbacks");
     // Second call must be idempotent (only one worker claims callbacks).
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("idempotent dispatch");
 
@@ -135,7 +135,7 @@ async fn job_batch_skips_then_and_fires_finally_on_failure() {
     assert_eq!(b2.status, BatchStatus::Failed);
     assert_eq!(b2.pending_jobs, 0);
 
-    b2.dispatch_callbacks(&store, &registry)
+    b2.dispatch_callbacks(&store, &registry, &rume_foundation::time::SystemClock)
         .await
         .expect("dispatch callbacks");
 
@@ -149,9 +149,11 @@ async fn sqlite_batch_store_tracks_lifecycle_and_dispatches_callbacks_to_queue()
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let queue = crate::jobs::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    let queue = crate::jobs::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let store =
         SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
             .await
@@ -258,7 +260,11 @@ async fn partial_enqueue_failure_accounts_for_unenqueued_jobs_and_allows_callbac
         ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
             Box::pin(async { Ok(None) })
         }
-        fn ack(&self, _job_id: &str, _token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
         fn nack(
@@ -398,7 +404,11 @@ async fn batch_callbacks_attach_deterministic_idempotency_keys() {
         ) -> BoxFuture<'_, Result<Option<QueuedJob>, JobError>> {
             Box::pin(async { Ok(None) })
         }
-        fn ack(&self, _job_id: &str, _token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+        fn ack(
+            &self,
+            _job_id: &str,
+            _token: &rume_data::coordination::LeaseToken,
+        ) -> BoxFuture<'_, Result<(), JobError>> {
             Box::pin(async { Ok(()) })
         }
         fn nack(
@@ -474,9 +484,11 @@ async fn sqlite_batch_deduplicates_job_outcomes_and_splits_then_finally_claims()
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    crate::jobs::sqlite::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let store =
         SqlBatchStore::from_migrated(rume_data::persistence::SqliteBackend::from_pool(pool))
             .await
@@ -555,9 +567,11 @@ async fn sqlite_batch_dispatch_tx_rolls_back_jobs_and_record_together() {
     let pool = rume_data::sql::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite memory");
-    let queue = crate::jobs::sqlite::SqliteJobQueue::connect_and_migrate(pool.clone())
-        .await
-        .expect("init jobs schema");
+    let queue = crate::jobs::sqlite::SqliteJobQueue::migrate_and_connect(
+        &rume_data::persistence::SqliteBackend::from_pool(pool.clone()),
+    )
+    .await
+    .expect("init jobs schema");
     let backend = SqliteBackend::from_pool(pool);
     let store = SqlBatchStore::from_migrated(backend.clone())
         .await

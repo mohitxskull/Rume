@@ -257,6 +257,7 @@ async fn e2e_metrics_endpoint_exposes_prometheus_and_openmetrics_from_live_reque
     let app = Rume::new()
         .get("/hello", || async { "world" })
         .metrics("/metrics", registry.clone())
+        .expect("valid metrics mount path")
         .layer(MetricsLayer::new(registry.clone()))
         .test_app()
         .unwrap();

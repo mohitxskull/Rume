@@ -510,7 +510,10 @@ impl<Q: JobQueue> JobWorker<Q> {
     /// retrying transient defer errors briefly and marking the drain dirty if deferral fails.
     async fn defer_during_drain(&self, job: QueuedJob) {
         let job_id = job.id.clone();
-        let token = job.lease_token.clone().unwrap_or_default();
+        let token = job
+            .lease_token
+            .clone()
+            .unwrap_or_else(|| rume_data::coordination::LeaseToken::mint(String::new()));
         let mut deferred = false;
         for attempt in 0..3u32 {
             match self.queue.defer(job.clone(), &token, Duration::ZERO).await {
@@ -655,7 +658,9 @@ impl<Q: JobQueue> JobWorker<Q> {
                         match Arc::clone(q_sem).try_acquire_owned() {
                             Ok(qp) => Some(qp),
                             Err(_) => {
-                                let token = job.lease_token.clone().unwrap_or_default();
+                                let token = job.lease_token.clone().unwrap_or_else(|| {
+                                    rume_data::coordination::LeaseToken::mint(String::new())
+                                });
                                 if let Err(err) = self
                                     .queue
                                     .defer(job, &token, Duration::from_millis(50))
@@ -864,7 +869,10 @@ impl<Q: JobQueue> JobWorker<Q> {
             return;
         }
 
-        let token = job.lease_token.clone().unwrap_or_default();
+        let token = job
+            .lease_token
+            .clone()
+            .unwrap_or_else(|| rume_data::coordination::LeaseToken::mint(String::new()));
 
         // Why: guard against poison-pill infinite crash loops. When a worker crashes
         // mid-execution without acking/nacking, lease expiry causes the next claim to
@@ -953,7 +961,7 @@ impl<Q: JobQueue> JobWorker<Q> {
         let hb = spawn_lease_heartbeat(LeaseHeartbeatParams {
             queue: Arc::clone(&queue),
             job_id: job_id.clone(),
-            token: token.clone(),
+            token: token.as_str().to_string(),
             stopping,
             shutdown_rx,
             lost_leases: Arc::clone(&lost_leases),

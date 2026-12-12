@@ -1,6 +1,8 @@
 //! Migration registry and execution runner: the [`Migrator`] type plus the run/rollback
 //! loops over the dialect-specific backends and the MySQL session-locking helpers.
 
+use std::sync::Arc;
+
 #[cfg(feature = "mysql")]
 use super::preflight::{
     COMMIT_SQL, MYSQL_CLOCK, MYSQL_MIGRATION_LOCK, MYSQL_MIGRATION_UNLOCK, MYSQL_START_TRANSACTION,
@@ -120,17 +122,31 @@ pub struct MigrationSummary {
 }
 
 /// Migration registry and execution runner.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Migrator {
     migrations: Vec<Migration>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
+}
+
+impl Default for Migrator {
+    fn default() -> Self {
+        Self {
+            migrations: Vec::new(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
 }
 
 impl Migrator {
     /// Creates an empty migrator registry.
     pub fn new() -> Self {
-        Self {
-            migrations: Vec::new(),
-        }
+        Self::default()
+    }
+
+    /// Uses `clock` for ledger timestamps when the database clock is unavailable.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Registers the Rume core persistence and audit log migrations appropriate for the given dialect.
@@ -388,7 +404,7 @@ impl Migrator {
                         })?;
                 }
 
-                let now = parse_clock_or_now(tx.query_scalar(PG_CLOCK).await);
+                let now = parse_clock_or_now(tx.query_scalar(PG_CLOCK).await, &*self.clock);
                 let next_order = next_applied_order_tx(&tx).await?;
                 let params = [
                     DbValue::from(migration.id.as_str()),
@@ -462,6 +478,7 @@ impl Migrator {
                                     let now = parse_clock_or_now(
                                         mysql_conn_query_scalar_params(conn, MYSQL_CLOCK, &[])
                                             .await,
+                                        &*self.clock,
                                     );
                                     let next_order = next_applied_order_mysql(conn).await?;
                                     let params = [
@@ -502,6 +519,7 @@ impl Migrator {
                                 }
                                 let now = parse_clock_or_now(
                                     mysql_conn_query_scalar_params(conn, MYSQL_CLOCK, &[]).await,
+                                    &*self.clock,
                                 );
                                 let next_order = next_applied_order_mysql(conn).await?;
                                 let params = [
@@ -574,7 +592,7 @@ impl Migrator {
                                 message: err.to_string(),
                             })?;
                     }
-                    let now = parse_clock_or_now(tx.query_scalar(SQLITE_CLOCK).await);
+                    let now = parse_clock_or_now(tx.query_scalar(SQLITE_CLOCK).await, &*self.clock);
                     let next_order = next_applied_order_tx(&tx).await?;
                     let params = [
                         DbValue::from(migration.id.as_str()),
@@ -620,7 +638,7 @@ impl Migrator {
                 // Why: every current `SqlDialect` variant returns early above; this fallback
                 // is unreachable today but records injectable wall-clock time if a future
                 // dialect variant is added without its own early-return branch.
-                let now = rume_foundation::time::now().timestamp();
+                let now = self.clock.now().timestamp();
                 let next_order = next_applied_order_tx(&tx).await?;
                 let params = [
                     DbValue::from(migration.id.as_str()),

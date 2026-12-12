@@ -30,9 +30,11 @@ mod mysql_tests {
             .await
             .expect("connect mysql");
 
-        let queue = MysqlJobQueue::connect_and_migrate(pool.clone())
-            .await
-            .expect("init mysql jobs schema");
+        let queue = MysqlJobQueue::migrate_and_connect(
+            &rume::persistence::MysqlBackend::from_pool(pool.clone()),
+        )
+        .await
+        .expect("init mysql jobs schema");
         queue
             .enqueue(MysqlSmokeJob {
                 label: "hello".into(),
@@ -45,7 +47,7 @@ mod mysql_tests {
             .expect("dequeue mysql job")
             .expect("job present");
         queue
-            .ack(&job.id, job.lease_token.as_deref().unwrap_or_default())
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack mysql job");
 

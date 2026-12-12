@@ -594,6 +594,7 @@ impl DevChild for ProcessChild {
 }
 
 /// How long a child gets to exit after SIGTERM before it is killed.
+#[cfg(unix)]
 const TERMINATION_GRACE: Duration = Duration::from_secs(3);
 
 #[cfg(test)]

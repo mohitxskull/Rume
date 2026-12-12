@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rume_foundation::sql::SqlDialect;
 
 use crate::persistence::backend::{BoxFuture, DatabaseBackend, DatabaseTransaction, DbValue};
+use crate::persistence::dialect::DialectAssets;
 use crate::persistence::error::PersistenceError;
 use crate::persistence::pool::DatabasePool;
 
@@ -15,6 +16,28 @@ const SEEDS_SCHEMA_MYSQL: &str = include_str!("../../sql/mysql/seeds_schema.sql"
 const SEEDS_SCHEMA_SQL: &str = include_str!("../../sql/common/seeds_schema.sql");
 const SEEDS_INSERT_POSTGRES: &str = include_str!("../../sql/postgres/seed_insert.sql");
 const SEEDS_INSERT_SQL: &str = include_str!("../../sql/common/seeds_insert.sql");
+
+/// Seed-ledger SQL, one set per dialect.
+#[derive(Clone, Copy)]
+struct SeedSql {
+    create_table: &'static str,
+    insert: &'static str,
+}
+
+static SEED_SQL: DialectAssets<SeedSql> = DialectAssets::new(
+    SeedSql {
+        create_table: SEEDS_SCHEMA_SQL,
+        insert: SEEDS_INSERT_POSTGRES,
+    },
+    SeedSql {
+        create_table: SEEDS_SCHEMA_MYSQL,
+        insert: SEEDS_INSERT_SQL,
+    },
+    SeedSql {
+        create_table: SEEDS_SCHEMA_SQL,
+        insert: SEEDS_INSERT_SQL,
+    },
+);
 
 /// A single idempotent or one-shot database seeder.
 pub trait Seeder: Send + Sync {
@@ -103,9 +126,18 @@ impl Seeder for SqlFileSeeder {
 }
 
 /// Registry that validates seeder dependencies and executes pending seeders in topological order.
-#[derive(Default)]
 pub struct SeedRegistry {
     seeders: Vec<Arc<dyn Seeder>>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
+}
+
+impl Default for SeedRegistry {
+    fn default() -> Self {
+        Self {
+            seeders: Vec::new(),
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
 }
 
 impl std::fmt::Debug for SeedRegistry {
@@ -121,6 +153,12 @@ impl SeedRegistry {
     /// Creates an empty seeder registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `clock` for the applied-at timestamps written to `_rume_seeds`.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Registers a seeder with the registry.
@@ -267,7 +305,7 @@ impl SeedRegistry {
                 continue;
             }
 
-            let applied_at = current_timestamp_string();
+            let applied_at = self.clock.now().timestamp().max(0).to_string();
             pool.transaction(move |tx| async move {
                 seeder.run(&tx).await?;
                 tx.execute_params(
@@ -288,21 +326,11 @@ impl SeedRegistry {
 }
 
 fn create_seeds_table_ddl(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::MySql => SEEDS_SCHEMA_MYSQL,
-        SqlDialect::Postgres | SqlDialect::Sqlite => SEEDS_SCHEMA_SQL,
-    }
+    SEED_SQL.for_dialect(dialect).create_table
 }
 
 fn insert_seed_query(dialect: SqlDialect) -> &'static str {
-    match dialect {
-        SqlDialect::Postgres => SEEDS_INSERT_POSTGRES,
-        SqlDialect::MySql | SqlDialect::Sqlite => SEEDS_INSERT_SQL,
-    }
-}
-
-fn current_timestamp_string() -> String {
-    rume_foundation::time::now().timestamp().max(0).to_string()
+    SEED_SQL.for_dialect(dialect).insert
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -492,5 +520,37 @@ mod tests {
             .map(|r| r.get::<String>("name").unwrap())
             .collect();
         assert_eq!(recorded, vec!["ok_seed".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn applied_at_comes_from_the_owned_clock() {
+        let pool = setup_sqlite_pool().await;
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let expected = clock.now().timestamp().max(0).to_string();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = SeedRegistry::new().with_clock(clock.clone());
+        registry.register(RecordingSeeder {
+            name: "users",
+            deps: vec![],
+            sql: "INSERT INTO seed_items (id, label) VALUES (1, 'user')",
+            log: Arc::clone(&log),
+        });
+
+        registry.run_all(&pool).await.unwrap();
+
+        let rows = pool
+            .fetch_all(
+                "SELECT applied_at FROM _rume_seeds WHERE name = 'users'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let applied_at: String = rows[0].get("applied_at").unwrap();
+        assert_eq!(
+            applied_at, expected,
+            "the ledger timestamp must come from the registry clock"
+        );
     }
 }

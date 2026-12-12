@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::sql;
-use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue};
+use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbValue, DialectAssets};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::BoxFuture;
@@ -13,6 +13,56 @@ use super::{Role, RoleStore, to_sql_tenant};
 
 const PG_ROLE_TENANT_LOOKUP: &str = include_str!("../../../sql/postgres/role_tenant_lookup.sql");
 const ROLE_TENANT_LOOKUP: &str = include_str!("../../../sql/common/role_tenant_lookup.sql");
+
+/// Every RBAC statement, one set per dialect.
+#[derive(Clone, Copy)]
+struct RbacSql {
+    auth_role_insert: &'static str,
+    auth_role_grant_permission: &'static str,
+    auth_role_delete: &'static str,
+    auth_role_revoke_permission: &'static str,
+    auth_user_role_assign: &'static str,
+    auth_user_role_unassign: &'static str,
+    auth_user_effective_permissions: &'static str,
+    auth_user_roles_list: &'static str,
+    role_tenant_lookup: &'static str,
+}
+
+static RBAC_SQL: DialectAssets<RbacSql> = DialectAssets::new(
+    RbacSql {
+        auth_role_insert: sql::PG_AUTH_ROLE_INSERT,
+        auth_role_grant_permission: sql::PG_AUTH_ROLE_GRANT_PERMISSION,
+        auth_role_delete: sql::PG_AUTH_ROLE_DELETE,
+        auth_role_revoke_permission: sql::PG_AUTH_ROLE_REVOKE_PERMISSION,
+        auth_user_role_assign: sql::PG_AUTH_USER_ROLE_ASSIGN,
+        auth_user_role_unassign: sql::PG_AUTH_USER_ROLE_UNASSIGN,
+        auth_user_effective_permissions: sql::PG_AUTH_USER_EFFECTIVE_PERMISSIONS,
+        auth_user_roles_list: sql::PG_AUTH_USER_ROLES_LIST,
+        role_tenant_lookup: PG_ROLE_TENANT_LOOKUP,
+    },
+    RbacSql {
+        auth_role_insert: sql::MYSQL_AUTH_ROLE_INSERT,
+        auth_role_grant_permission: sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
+        auth_role_delete: sql::MYSQL_AUTH_ROLE_DELETE,
+        auth_role_revoke_permission: sql::MYSQL_AUTH_ROLE_REVOKE_PERMISSION,
+        auth_user_role_assign: sql::MYSQL_AUTH_USER_ROLE_ASSIGN,
+        auth_user_role_unassign: sql::MYSQL_AUTH_USER_ROLE_UNASSIGN,
+        auth_user_effective_permissions: sql::MYSQL_AUTH_USER_EFFECTIVE_PERMISSIONS,
+        auth_user_roles_list: sql::MYSQL_AUTH_USER_ROLES_LIST,
+        role_tenant_lookup: ROLE_TENANT_LOOKUP,
+    },
+    RbacSql {
+        auth_role_insert: sql::SQLITE_AUTH_ROLE_INSERT,
+        auth_role_grant_permission: sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
+        auth_role_delete: sql::SQLITE_AUTH_ROLE_DELETE,
+        auth_role_revoke_permission: sql::SQLITE_AUTH_ROLE_REVOKE_PERMISSION,
+        auth_user_role_assign: sql::SQLITE_AUTH_USER_ROLE_ASSIGN,
+        auth_user_role_unassign: sql::SQLITE_AUTH_USER_ROLE_UNASSIGN,
+        auth_user_effective_permissions: sql::SQLITE_AUTH_USER_EFFECTIVE_PERMISSIONS,
+        auth_user_roles_list: sql::SQLITE_AUTH_USER_ROLES_LIST,
+        role_tenant_lookup: ROLE_TENANT_LOOKUP,
+    },
+);
 
 /// SQL-backed [`RoleStore`] using `rume-data` queries.
 #[derive(Debug, Clone)]
@@ -38,11 +88,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let insert_stmt = dialect.select(
-                sql::PG_AUTH_ROLE_INSERT,
-                sql::MYSQL_AUTH_ROLE_INSERT,
-                sql::SQLITE_AUTH_ROLE_INSERT,
-            );
+            let insert_stmt = RBAC_SQL.for_dialect(dialect).auth_role_insert;
             tx.execute_params(
                 insert_stmt,
                 &[
@@ -55,11 +101,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
             .await
             .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let grant_stmt = dialect.select(
-                sql::PG_AUTH_ROLE_GRANT_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
-            );
+            let grant_stmt = RBAC_SQL.for_dialect(dialect).auth_role_grant_permission;
             for perm in &role.permissions {
                 tx.execute_params(
                     grant_stmt,
@@ -81,11 +123,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
 
     fn delete_role<'a>(&'a self, role_id: &'a str) -> BoxFuture<'a, Result<bool, AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_DELETE,
-                sql::MYSQL_AUTH_ROLE_DELETE,
-                sql::SQLITE_AUTH_ROLE_DELETE,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_role_delete;
             let affected = self
                 .backend
                 .execute_params(stmt, &[DbValue::from(role_id)])
@@ -101,11 +141,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_GRANT_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_GRANT_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_GRANT_PERMISSION,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_role_grant_permission;
             self.backend
                 .execute_params(stmt, &[DbValue::from(role_id), DbValue::from(permission)])
                 .await
@@ -120,11 +158,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         permission: &'a str,
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_ROLE_REVOKE_PERMISSION,
-                sql::MYSQL_AUTH_ROLE_REVOKE_PERMISSION,
-                sql::SQLITE_AUTH_ROLE_REVOKE_PERMISSION,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_role_revoke_permission;
             self.backend
                 .execute_params(stmt, &[DbValue::from(role_id), DbValue::from(permission)])
                 .await
@@ -142,11 +178,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
             let dialect = self.backend.dialect();
-            let stmt = dialect.select(
-                sql::PG_AUTH_USER_ROLE_ASSIGN,
-                sql::MYSQL_AUTH_USER_ROLE_ASSIGN,
-                sql::SQLITE_AUTH_USER_ROLE_ASSIGN,
-            );
+            let stmt = RBAC_SQL.for_dialect(dialect).auth_user_role_assign;
             let affected = self
                 .backend
                 .execute_params(
@@ -165,11 +197,7 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
                 // Why: `INSERT ... SELECT ... WHERE r.tenant_id IN ('', tenant)` returns 0 rows
                 // both for idempotent re-assignment and for missing/cross-tenant roles. Disambiguate
                 // so cross-tenant assignments fail closed instead of silently succeeding.
-                let lookup_stmt = dialect.select(
-                    PG_ROLE_TENANT_LOOKUP,
-                    ROLE_TENANT_LOOKUP,
-                    ROLE_TENANT_LOOKUP,
-                );
+                let lookup_stmt = RBAC_SQL.for_dialect(dialect).role_tenant_lookup;
                 let rows = self
                     .backend
                     .fetch_all(lookup_stmt, &[DbValue::from(role_id)])
@@ -199,11 +227,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<(), AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_ROLE_UNASSIGN,
-                sql::MYSQL_AUTH_USER_ROLE_UNASSIGN,
-                sql::SQLITE_AUTH_USER_ROLE_UNASSIGN,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_user_role_unassign;
             self.backend
                 .execute_params(
                     stmt,
@@ -226,11 +252,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<BTreeSet<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_EFFECTIVE_PERMISSIONS,
-                sql::MYSQL_AUTH_USER_EFFECTIVE_PERMISSIONS,
-                sql::SQLITE_AUTH_USER_EFFECTIVE_PERMISSIONS,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_user_effective_permissions;
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(user_id), DbValue::from(tenant_sql)])
@@ -255,11 +279,9 @@ impl<B: DatabaseBackend> RoleStore for SqlRoleStore<B> {
     ) -> BoxFuture<'a, Result<Vec<String>, AuthError>> {
         Box::pin(async move {
             let tenant_sql = to_sql_tenant(tenant_id)?;
-            let stmt = self.backend.dialect().select(
-                sql::PG_AUTH_USER_ROLES_LIST,
-                sql::MYSQL_AUTH_USER_ROLES_LIST,
-                sql::SQLITE_AUTH_USER_ROLES_LIST,
-            );
+            let stmt = RBAC_SQL
+                .for_dialect(self.backend.dialect())
+                .auth_user_roles_list;
             let rows = self
                 .backend
                 .fetch_all(stmt, &[DbValue::from(user_id), DbValue::from(tenant_sql)])

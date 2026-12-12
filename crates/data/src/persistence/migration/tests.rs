@@ -711,3 +711,16 @@ fn non_transactional_migration_flag_is_opt_in() {
     assert!(!normal.non_transactional);
     assert!(normal.non_transactional().non_transactional);
 }
+
+#[test]
+fn clock_fallback_uses_the_injected_clock() {
+    let clock = rume_foundation::time::TestClock::frozen_at(
+        chrono::DateTime::from_timestamp(1_234, 0).expect("instant"),
+    );
+    let err = Err(PersistenceError::QueryFailed("no db clock".into()));
+    assert_eq!(
+        super::preflight::parse_clock_or_now(err, &clock),
+        1_234,
+        "the ledger fallback must read the injected clock"
+    );
+}

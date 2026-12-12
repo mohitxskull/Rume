@@ -22,11 +22,6 @@ const MAX_DISCOVERY_RESPONSE_BYTES: usize = 1024 * 1024;
 #[cfg(feature = "http-client")]
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[cfg(test)]
-fn current_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
-
 fn random_b64_token() -> String {
     let mut bytes = [0u8; 32];
     rume_foundation::id::fill_bytes(&mut bytes);
@@ -796,7 +791,7 @@ mod tests {
             issuer: Some("https://idp.example.com".to_owned()),
             jwks_uri: None,
         });
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
 
         let (_, state) = client
             .begin_authorization(&store, 300, now, Some("/dashboard".to_owned()))
@@ -843,7 +838,7 @@ mod tests {
             issuer: Some("https://idp.example.com".to_owned()),
             jwks_uri: None,
         });
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
 
         let (_, state) = client
             .begin_authorization(&store, 300, now, None)
@@ -901,7 +896,7 @@ mod tests {
             jwks_uri: None,
         });
 
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
         let (url, auth_state) = client
             .begin_authorization(&store, 300, now, Some("/dashboard".to_owned()))
             .await
@@ -975,7 +970,7 @@ mod tests {
             jwks_uri: None,
         });
 
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
         let (_, auth_state) = client
             .begin_authorization(&store, 60, now, None)
             .await
@@ -1012,7 +1007,7 @@ mod tests {
             jwks_uri: None,
         });
 
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
         let (_, oidc_state) = oidc_client
             .begin_authorization(&store, 300, now, None)
             .await
@@ -1255,7 +1250,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_oauth2_state_store_enforces_max_entries_and_prunes_expired() {
         let store = InMemoryOAuth2StateStore::new().with_max_entries(2);
-        let now = current_epoch_secs();
+        let now = rume_foundation::time::system_now_epoch_secs();
         let make = |state: &str, expires_at: u64| OAuth2AuthState {
             state: state.to_owned(),
             nonce: "n".to_owned(),

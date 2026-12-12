@@ -8,10 +8,14 @@ pub(crate) mod directives;
 pub(crate) mod etag;
 mod headers;
 mod layer;
+mod policy;
 mod response;
+#[cfg(test)]
+mod tenant_state_machine;
 #[cfg(test)]
 mod tests;
 
 pub use conditional::{ConditionalRequestLayer, ConditionalRequestService};
 pub use config::HttpCacheConfig;
-pub use layer::{HttpCacheLayer, HttpCacheService};
+pub use layer::{CacheScope, HttpCacheLayer, HttpCacheService};
+pub use policy::{MAX_TENANT_NAMESPACE_LEN, TenantKeyPolicy, TenantKeyPolicyError};

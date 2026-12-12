@@ -56,29 +56,27 @@ impl SqlDialect {
     /// `.sqlite`.
     pub fn from_database_url(url: &str) -> Result<Self, ParseSqlDialectError> {
         let url = url.trim();
-        if url.starts_with("postgres") {
-            Ok(Self::Postgres)
-        } else if url.starts_with("mysql") || url.starts_with("mariadb") {
-            Ok(Self::MySql)
-        } else if url.starts_with("sqlite") || url.ends_with(".db") || url.ends_with(".sqlite") {
-            Ok(Self::Sqlite)
-        } else {
-            Err(ParseSqlDialectError {
-                value: url.to_string(),
-            })
-        }
-    }
 
-    /// Selects the value belonging to this dialect.
-    ///
-    /// Replaces the hand-written `select_sql(postgres, mysql, sqlite)` helpers
-    /// that were duplicated across stores.
-    pub fn select<T>(self, postgres: T, mysql: T, sqlite: T) -> T {
-        match self {
-            Self::Postgres => postgres,
-            Self::MySql => mysql,
-            Self::Sqlite => sqlite,
+        // Why: the scheme is authoritative. Matching substrings made
+        // `postgres-backup.sqlite` look like Postgres and `MySQLite.db` fail.
+        if let Some((scheme, _)) = url.split_once(':') {
+            match scheme.to_ascii_lowercase().as_str() {
+                "postgres" | "postgresql" => return Ok(Self::Postgres),
+                "mysql" | "mariadb" => return Ok(Self::MySql),
+                "sqlite" => return Ok(Self::Sqlite),
+                _ => {}
+            }
         }
+
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let path = path.to_ascii_lowercase();
+        if path.ends_with(".sqlite") || path.ends_with(".sqlite3") || path.ends_with(".db") {
+            return Ok(Self::Sqlite);
+        }
+
+        Err(ParseSqlDialectError {
+            value: url.to_string(),
+        })
     }
 }
 
@@ -167,13 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn selects_the_value_for_the_dialect() {
-        assert_eq!(SqlDialect::Postgres.select("pg", "my", "lite"), "pg");
-        assert_eq!(SqlDialect::MySql.select("pg", "my", "lite"), "my");
-        assert_eq!(SqlDialect::Sqlite.select("pg", "my", "lite"), "lite");
-    }
-
-    #[test]
     fn infers_dialect_from_database_urls() {
         assert_eq!(
             SqlDialect::from_database_url("postgres://user:pass@db/app").unwrap(),
@@ -204,5 +195,32 @@ mod tests {
             SqlDialect::Sqlite
         );
         assert!(SqlDialect::from_database_url("oracle://db").is_err());
+    }
+
+    #[test]
+    fn database_url_scheme_wins_over_filename_substrings() {
+        // Extension-first heuristics must not be fooled by a scheme-like prefix.
+        assert_eq!(
+            SqlDialect::from_database_url("postgres-backup.sqlite").unwrap(),
+            SqlDialect::Sqlite
+        );
+        assert_eq!(
+            SqlDialect::from_database_url("MySQLite.db").unwrap(),
+            SqlDialect::Sqlite
+        );
+        // An explicit scheme is authoritative even when the path has another extension.
+        assert_eq!(
+            SqlDialect::from_database_url("postgres://db/app.sqlite").unwrap(),
+            SqlDialect::Postgres
+        );
+        assert_eq!(
+            SqlDialect::from_database_url("SQLITE:memory:").unwrap(),
+            SqlDialect::Sqlite
+        );
+        assert_eq!(
+            SqlDialect::from_database_url("file:data/app.db").unwrap(),
+            SqlDialect::Sqlite
+        );
+        assert!(SqlDialect::from_database_url("app.sql").is_err());
     }
 }

@@ -114,7 +114,7 @@ impl LeaderElector for InMemoryLeaderElector {
             let mut leases = self.leases.lock().expect("lock");
             let now = rume_foundation::time::monotonic_now();
             let next_term = match leases.get(role) {
-                Some(existing) if !existing.is_expired() => {
+                Some(existing) if !existing.is_expired(&rume::time::SystemClock) => {
                     if existing.candidate_id == candidate_id {
                         let updated = LeaderLease::new(role, candidate_id, existing.term)
                             .with_expires_at(now + ttl);
@@ -143,7 +143,7 @@ impl LeaderElector for InMemoryLeaderElector {
             let mut leases = self.leases.lock().expect("lock");
             let now = rume_foundation::time::monotonic_now();
             if let Some(existing) = leases.get_mut(role)
-                && !existing.is_expired()
+                && !existing.is_expired(&rume::time::SystemClock)
                 && existing.candidate_id == candidate_id
                 && existing.term == term
             {
@@ -157,7 +157,10 @@ impl LeaderElector for InMemoryLeaderElector {
     fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let leases = self.leases.lock().expect("lock");
-            Ok(leases.get(role).filter(|l| !l.is_expired()).cloned())
+            Ok(leases
+                .get(role)
+                .filter(|l| !l.is_expired(&rume::time::SystemClock))
+                .cloned())
         })
     }
 
@@ -241,7 +244,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     let pool = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("sqlite in-memory");
-    let queue = SqliteJobQueue::connect_and_migrate(pool.clone())
+    let queue = SqliteJobQueue::migrate_and_connect(&SqliteBackend::from_pool(pool.clone()))
         .await
         .expect("init jobs schema");
 
@@ -269,7 +272,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     let first_payload: PriorityJob = serde_json::from_slice(&first.payload).expect("decode first");
     assert_eq!(first_payload.label, "high");
     queue
-        .ack(&first.id, first.lease_token.as_deref().unwrap_or_default())
+        .ack(&first.id, first.lease_token.as_ref().expect("lease token"))
         .await
         .expect("ack first");
 
@@ -284,7 +287,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
     queue
         .ack(
             &second.id,
-            second.lease_token.as_deref().unwrap_or_default(),
+            second.lease_token.as_ref().expect("lease token"),
         )
         .await
         .expect("ack second");
@@ -313,7 +316,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
             .expect("dequeue batch item")
             .expect("batch item present");
         queue
-            .ack(&job.id, job.lease_token.as_deref().unwrap_or_default())
+            .ack(&job.id, job.lease_token.as_ref().expect("lease token"))
             .await
             .expect("ack batch item");
         batch_store
@@ -355,7 +358,7 @@ async fn milestone_d_job_queue_priority_batch_and_cron_e2e() {
         queue
             .ack(
                 &callback.id,
-                callback.lease_token.as_deref().unwrap_or_default(),
+                callback.lease_token.as_ref().expect("lease token"),
             )
             .await
             .expect("ack callback");

@@ -10,10 +10,10 @@
 //! - an expired lease is treated as absent.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 
 use crate::coordination::leader::{LeaderElector, LeaderLease};
 use crate::coordination::lock::CoordinationFuture;
@@ -30,15 +30,31 @@ struct RoleState {
 ///
 /// Used by tests and deterministic simulations that need real lease/fencing
 /// semantics without a Redis or Postgres server.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryLeaderElector {
     roles: Mutex<BTreeMap<String, RoleState>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for InMemoryLeaderElector {
+    fn default() -> Self {
+        Self {
+            roles: Mutex::default(),
+            clock: Arc::new(SystemClock),
+        }
+    }
 }
 
 impl InMemoryLeaderElector {
     /// Creates an empty elector.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `clock` for lease expiry.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn is_active(lease: &LeaderLease, now: MonotonicInstant) -> bool {
@@ -58,7 +74,7 @@ impl LeaderElector for InMemoryLeaderElector {
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let mut roles = self
                 .roles
                 .lock()
@@ -87,7 +103,7 @@ impl LeaderElector for InMemoryLeaderElector {
         ttl: Duration,
     ) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let mut roles = self
                 .roles
                 .lock()
@@ -117,7 +133,7 @@ impl LeaderElector for InMemoryLeaderElector {
 
     fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let roles = self
                 .roles
                 .lock()
@@ -137,7 +153,7 @@ impl LeaderElector for InMemoryLeaderElector {
         term: u64,
     ) -> CoordinationFuture<'a, bool> {
         Box::pin(async move {
-            let now = monotonic_now();
+            let now = self.clock.monotonic_now();
             let mut roles = self
                 .roles
                 .lock()
@@ -165,7 +181,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::DateTime;
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
 
     use super::*;
 
@@ -178,111 +194,102 @@ mod tests {
     #[tokio::test]
     async fn terms_are_never_reused_after_resign() {
         let clock = clock();
-        scope(clock.clone(), async {
-            let elector = InMemoryLeaderElector::new();
-            let first = elector
-                .try_acquire("role", "a", Duration::from_secs(5))
+        let elector = InMemoryLeaderElector::new().with_clock(clock.clone());
+        let first = elector
+            .try_acquire("role", "a", Duration::from_secs(5))
+            .await
+            .expect("acquire")
+            .expect("first leader");
+        assert_eq!(first.term, 1);
+        assert!(
+            elector
+                .resign("role", "a", first.term)
                 .await
-                .expect("acquire")
-                .expect("first leader");
-            assert_eq!(first.term, 1);
-            assert!(
-                elector
-                    .resign("role", "a", first.term)
-                    .await
-                    .expect("resign")
-            );
+                .expect("resign")
+        );
 
-            // A fresh election after a voluntary resignation must not reuse term 1.
-            let second = elector
-                .try_acquire("role", "b", Duration::from_secs(5))
-                .await
-                .expect("acquire")
-                .expect("second leader");
-            assert_eq!(second.term, 2);
+        // A fresh election after a voluntary resignation must not reuse term 1.
+        let second = elector
+            .try_acquire("role", "b", Duration::from_secs(5))
+            .await
+            .expect("acquire")
+            .expect("second leader");
+        assert_eq!(second.term, 2);
 
-            // A stale resign for the old term must not evict the new leader.
-            assert!(
-                !elector
-                    .resign("role", "a", first.term)
-                    .await
-                    .expect("stale resign")
-            );
-            let current = elector
-                .get_leader("role")
+        // A stale resign for the old term must not evict the new leader.
+        assert!(
+            !elector
+                .resign("role", "a", first.term)
                 .await
-                .expect("get leader")
-                .expect("leader still present");
-            assert_eq!(current.candidate_id, "b");
-            assert_eq!(current.term, 2);
-        })
-        .await;
+                .expect("stale resign")
+        );
+        let current = elector
+            .get_leader("role")
+            .await
+            .expect("get leader")
+            .expect("leader still present");
+        assert_eq!(current.candidate_id, "b");
+        assert_eq!(current.term, 2);
     }
 
     #[tokio::test]
     async fn expired_lease_allows_takeover_with_higher_term() {
         let clock = clock();
-        scope(clock.clone(), async {
-            let elector = InMemoryLeaderElector::new();
-            let old = elector
-                .try_acquire("role", "a", Duration::from_secs(5))
+        let elector = InMemoryLeaderElector::new().with_clock(clock.clone());
+        let old = elector
+            .try_acquire("role", "a", Duration::from_secs(5))
+            .await
+            .expect("acquire")
+            .expect("leader");
+        clock.advance(Duration::from_secs(6));
+        let new = elector
+            .try_acquire("role", "b", Duration::from_secs(5))
+            .await
+            .expect("acquire")
+            .expect("takeover");
+        assert!(new.term > old.term, "{} must fence {}", new.term, old.term);
+        // The expired holder can no longer renew or resign the new term.
+        assert!(
+            elector
+                .renew("role", "a", old.term, Duration::from_secs(5))
                 .await
-                .expect("acquire")
-                .expect("leader");
-            clock.advance(Duration::from_secs(6));
-            let new = elector
-                .try_acquire("role", "b", Duration::from_secs(5))
-                .await
-                .expect("acquire")
-                .expect("takeover");
-            assert!(new.term > old.term, "{} must fence {}", new.term, old.term);
-            // The expired holder can no longer renew or resign the new term.
-            assert!(
-                elector
-                    .renew("role", "a", old.term, Duration::from_secs(5))
-                    .await
-                    .expect("renew")
-                    .is_none()
-            );
-            assert!(!elector.resign("role", "a", old.term).await.expect("resign"));
-        })
-        .await;
+                .expect("renew")
+                .is_none()
+        );
+        assert!(!elector.resign("role", "a", old.term).await.expect("resign"));
     }
 
     #[tokio::test]
     async fn renew_is_term_fenced_and_never_shortens_the_lease() {
         let clock = clock();
-        scope(clock.clone(), async {
-            let elector = InMemoryLeaderElector::new();
-            let lease = elector
-                .try_acquire("role", "a", Duration::from_secs(5))
-                .await
-                .expect("acquire")
-                .expect("leader");
+        let elector = InMemoryLeaderElector::new().with_clock(clock.clone());
+        let lease = elector
+            .try_acquire("role", "a", Duration::from_secs(5))
+            .await
+            .expect("acquire")
+            .expect("leader");
 
-            // Wrong term is rejected even for the current candidate.
-            assert!(
-                elector
-                    .renew("role", "a", lease.term + 1, Duration::from_secs(5))
-                    .await
-                    .expect("renew")
-                    .is_none()
-            );
-
-            clock.advance(Duration::from_secs(4));
-            // A shorter requested TTL must not shorten the remaining second.
-            let renewed = elector
-                .renew("role", "a", lease.term, Duration::from_millis(10))
+        // Wrong term is rejected even for the current candidate.
+        assert!(
+            elector
+                .renew("role", "a", lease.term + 1, Duration::from_secs(5))
                 .await
                 .expect("renew")
-                .expect("renewed");
-            let remaining = renewed
-                .expires_at
-                .expect("deadline")
-                .checked_duration_since(clock.monotonic_now())
-                .expect("future deadline");
-            assert!(remaining >= Duration::from_secs(1));
-        })
-        .await;
+                .is_none()
+        );
+
+        clock.advance(Duration::from_secs(4));
+        // A shorter requested TTL must not shorten the remaining second.
+        let renewed = elector
+            .renew("role", "a", lease.term, Duration::from_millis(10))
+            .await
+            .expect("renew")
+            .expect("renewed");
+        let remaining = renewed
+            .expires_at
+            .expect("deadline")
+            .checked_duration_since(clock.monotonic_now())
+            .expect("future deadline");
+        assert!(remaining >= Duration::from_secs(1));
     }
 }

@@ -159,7 +159,10 @@ impl TestJobQueue {
     /// error text as the reason.
     pub async fn drain(&self, registry: &JobRegistry) {
         while let Some(job) = self.dequeue_for("test-drain").await.expect("dequeue") {
-            let token = job.lease_token.clone().unwrap_or_default();
+            let token = job
+                .lease_token
+                .clone()
+                .unwrap_or_else(|| rume_data::coordination::LeaseToken::mint(String::new()));
             match registry.dispatch(&job).await {
                 Ok(()) => self.ack(&job.id, &token).await.expect("ack"),
                 Err(err) => self
@@ -204,8 +207,8 @@ impl TestJobQueue {
                     continue;
                 }
                 let lease_expired = job.assigned_worker.is_some() && now >= job.available_at;
-                let ready = job.available_delay().is_zero()
-                    && (job.assigned_worker.is_none() || lease_expired);
+                let ready =
+                    now >= job.available_at && (job.assigned_worker.is_none() || lease_expired);
                 if !ready {
                     continue;
                 }
@@ -218,7 +221,9 @@ impl TestJobQueue {
             };
             let job = &mut lock[index];
             job.assigned_worker = Some(worker_id);
-            job.lease_token = Some(Uuid::new_v4().to_string());
+            job.lease_token = Some(rume_data::coordination::LeaseToken::mint(
+                Uuid::new_v4().to_string(),
+            ));
             job.attempt += 1;
             job.available_at = now + job.lease_duration;
             Ok(Some(job.clone()))
@@ -334,9 +339,13 @@ impl JobQueue for TestJobQueue {
         })
     }
 
-    fn ack(&self, job_id: &str, lease_token: &str) -> BoxFuture<'_, Result<(), JobError>> {
+    fn ack(
+        &self,
+        job_id: &str,
+        lease_token: &rume_data::coordination::LeaseToken,
+    ) -> BoxFuture<'_, Result<(), JobError>> {
         let id = job_id.to_string();
-        let token = lease_token.to_string();
+        let token = lease_token.as_str().to_string();
         Box::pin(async move {
             {
                 let lock = self
@@ -389,11 +398,11 @@ impl JobQueue for TestJobQueue {
     fn renew_lease(
         &self,
         job_id: &str,
-        lease_token: &str,
+        lease_token: &rume_data::coordination::LeaseToken,
         extension: Duration,
     ) -> BoxFuture<'_, Result<(), JobError>> {
         let id = job_id.to_string();
-        let token = lease_token.to_string();
+        let token = lease_token.as_str().to_string();
         Box::pin(async move {
             let mut lock = self
                 .jobs
@@ -564,8 +573,9 @@ mod tests {
         let job = queue.dequeue_for("worker").await.unwrap().expect("job");
         let token = job.lease_token.clone().expect("lease token");
 
+        let stale = rume_data::coordination::LeaseToken::mint("stale-token");
         queue
-            .ack(&job.id, "stale-token")
+            .ack(&job.id, &stale)
             .await
             .expect_err("stale lease must be rejected");
         queue.ack(&job.id, &token).await.expect("ack");

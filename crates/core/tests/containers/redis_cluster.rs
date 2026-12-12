@@ -157,7 +157,12 @@ async fn session_multi_key_scripts_are_cluster_safe() {
         .expect("session prefix");
 
     store
-        .save(Session::new("session-1", "user-1", 60))
+        .save(Session::new(
+            rume::now().timestamp().max(0) as u64,
+            "session-1",
+            "user-1",
+            60,
+        ))
         .await
         .expect("save");
     // Why: regenerate_id copies the payload to the new key and deletes the old

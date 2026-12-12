@@ -5,19 +5,62 @@ use std::sync::Arc;
 
 use crate::tenant::error::TenantError;
 use crate::tenant::model::Tenant;
+use rume_data::persistence::DialectAssets;
 
 use super::{BoxFuture, TenantStore};
+
+/// Every tenant statement selected by dialect.
+#[derive(Clone, Copy)]
+struct TenantSql {
+    find_by_id: &'static str,
+    find_by_slug: &'static str,
+    upsert: &'static str,
+    deactivate: &'static str,
+}
+
+static TENANT_SQL: DialectAssets<TenantSql> = DialectAssets::new(
+    TenantSql {
+        find_by_id: crate::sql::PG_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
+        upsert: crate::sql::PG_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::PG_AUTH_TENANT_DEACTIVATE,
+    },
+    TenantSql {
+        find_by_id: crate::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
+        // Why: MySQL takes the locking update/insert path before this lookup;
+        // the value keeps the set complete for every dialect.
+        upsert: crate::sql::SQLITE_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
+    },
+    TenantSql {
+        find_by_id: crate::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
+        find_by_slug: crate::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
+        upsert: crate::sql::SQLITE_AUTH_TENANT_UPSERT,
+        deactivate: crate::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
+    },
+);
 
 /// SQL-backed [`TenantStore`] using `rume-data` queries.
 #[derive(Debug, Clone)]
 pub struct SqlTenantStore<B: rume_data::persistence::DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: rume_data::persistence::DatabaseBackend> SqlTenantStore<B> {
     /// Creates a new [`SqlTenantStore`] backed by `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for the `created_at` stamp on upserts.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn row_to_tenant(row: rume_data::persistence::DbRow) -> Result<Tenant, TenantError> {
@@ -43,11 +86,7 @@ impl<B: rume_data::persistence::DatabaseBackend> SqlTenantStore<B> {
 impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<B> {
     fn find_by_id<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = self.backend.dialect().select(
-                crate::sql::PG_AUTH_TENANT_FIND_BY_ID,
-                crate::sql::MYSQL_AUTH_TENANT_FIND_BY_ID,
-                crate::sql::SQLITE_AUTH_TENANT_FIND_BY_ID,
-            );
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).find_by_id;
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(id)])
@@ -62,11 +101,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
         slug: &'a str,
     ) -> BoxFuture<'a, Result<Option<Tenant>, TenantError>> {
         Box::pin(async move {
-            let sql = self.backend.dialect().select(
-                crate::sql::PG_AUTH_TENANT_FIND_BY_SLUG,
-                crate::sql::MYSQL_AUTH_TENANT_FIND_BY_SLUG,
-                crate::sql::SQLITE_AUTH_TENANT_FIND_BY_SLUG,
-            );
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).find_by_slug;
             let row = self
                 .backend
                 .fetch_optional(sql, &[rume_data::persistence::DbValue::from(slug)])
@@ -80,7 +115,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
         Box::pin(async move {
             let metadata_json = serde_json::to_string(&tenant.metadata)
                 .map_err(|e| TenantError::Internal(format!("failed to serialize metadata: {e}")))?;
-            let created_at = rume_foundation::time::now().timestamp().max(0);
+            let created_at = self.clock.now().timestamp().max(0);
 
             fn map_tenant_upsert_error(
                 err: rume_data::persistence::PersistenceError,
@@ -160,15 +195,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
                 return Ok(());
             }
 
-            let sql = match self.backend.dialect() {
-                rume_data::persistence::SqlDialect::Postgres => crate::sql::PG_AUTH_TENANT_UPSERT,
-                // Why: MySQL returned above; SQLite (and any future non-PG arm) uses the
-                // portable upsert.
-                rume_data::persistence::SqlDialect::MySql
-                | rume_data::persistence::SqlDialect::Sqlite => {
-                    crate::sql::SQLITE_AUTH_TENANT_UPSERT
-                }
-            };
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).upsert;
             let params = [
                 rume_data::persistence::DbValue::from(tenant.id.as_str()),
                 rume_data::persistence::DbValue::from(tenant.slug.as_str()),
@@ -185,11 +212,7 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 
     fn deactivate<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, TenantError>> {
         Box::pin(async move {
-            let sql = self.backend.dialect().select(
-                crate::sql::PG_AUTH_TENANT_DEACTIVATE,
-                crate::sql::MYSQL_AUTH_TENANT_DEACTIVATE,
-                crate::sql::SQLITE_AUTH_TENANT_DEACTIVATE,
-            );
+            let sql = TENANT_SQL.for_dialect(self.backend.dialect()).deactivate;
             let affected = self
                 .backend
                 .execute_params(sql, &[rume_data::persistence::DbValue::from(id)])
@@ -203,6 +226,40 @@ impl<B: rume_data::persistence::DatabaseBackend> TenantStore for SqlTenantStore<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upsert_stamps_created_at_from_the_injected_clock() {
+        use rume_data::persistence::sqlite::SqliteBackend;
+        use rume_data::persistence::{DatabaseBackend, DbValue};
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.unwrap());
+        backend
+            .execute(crate::sql::SQLITE_AUTH_SCHEMA)
+            .await
+            .unwrap();
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let now = clock.now().timestamp().max(0);
+        let store = SqlTenantStore::new(Arc::clone(&backend)).with_clock(clock.clone());
+
+        store.upsert(&Tenant::new("t1", "acme")).await.unwrap();
+
+        let row = backend
+            .fetch_optional(
+                "SELECT created_at FROM rume_tenants WHERE id = ?",
+                &[DbValue::from("t1")],
+            )
+            .await
+            .unwrap()
+            .expect("tenant row");
+        let created_at: i64 = row.get("created_at").unwrap();
+        assert_eq!(
+            created_at, now,
+            "created_at must come from the store clock, not the task-local"
+        );
+    }
+
     #[tokio::test]
     async fn sql_tenant_store_rejects_duplicate_slug_for_different_id_on_sqlite_and_mysql() {
         use rume_data::persistence::backend::BoxFuture as DbBoxFuture;

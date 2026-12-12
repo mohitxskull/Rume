@@ -14,7 +14,7 @@ use tower::{Layer, Service};
 
 use crate::resilience::error::ResilienceError;
 use rume_foundation::error::AppError;
-use rume_foundation::time::{MonotonicInstant, monotonic_now};
+use rume_foundation::time::{Clock, MonotonicInstant, SystemClock};
 
 /// Configuration for rate limiting policies.
 #[derive(Debug, Clone)]
@@ -122,6 +122,7 @@ enum RateLimiterBackend {
 pub struct RateLimiter {
     config: RateLimitConfig,
     backend: RateLimiterBackend,
+    clock: Arc<dyn Clock>,
 }
 
 impl RateLimiter {
@@ -140,7 +141,16 @@ impl RateLimiter {
                 shards: shards.into(),
                 hasher_state: std::collections::hash_map::RandomState::new(),
             },
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for the sliding-window timestamps of in-memory limits.
+    ///
+    /// Injecting the clock keeps windows deterministic in tests.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a cluster-wide distributed rate limiter backed by Redis.
@@ -151,6 +161,7 @@ impl RateLimiter {
             backend: RateLimiterBackend::Redis(crate::resilience::redis::RedisRateLimiter::new(
                 pool, config,
             )),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -174,9 +185,10 @@ impl RateLimiter {
         shards: &[RwLock<Shard>],
         hasher_state: &std::collections::hash_map::RandomState,
         key: &str,
+        clock: &dyn Clock,
     ) -> Result<RateLimitStatus, ResilienceError> {
         let mut shard = Self::shard_for(shards, hasher_state, key).write();
-        let now = monotonic_now();
+        let now = clock.monotonic_now();
         // Why: never use `now.checked_sub(config.window).unwrap_or(now)` — when
         // monotonic uptime (or paused Tokio clock) is shorter than `config.window`,
         // `checked_sub` returns `None` and falling back to `now` makes `t > now`
@@ -263,7 +275,7 @@ impl RateLimiter {
             RateLimiterBackend::InMemory {
                 shards,
                 hasher_state,
-            } => Self::check_in_memory(&self.config, shards, hasher_state, key),
+            } => Self::check_in_memory(&self.config, shards, hasher_state, key, &*self.clock),
             #[cfg(feature = "redis")]
             // Why: `check` is synchronous but the Redis backend is async. The previous code used
             // `tokio::task::block_in_place(|| Handle::current().block_on(r.check(key)))`, which
@@ -283,7 +295,7 @@ impl RateLimiter {
             RateLimiterBackend::InMemory {
                 shards,
                 hasher_state,
-            } => Self::check_in_memory(&self.config, shards, hasher_state, key),
+            } => Self::check_in_memory(&self.config, shards, hasher_state, key, &*self.clock),
             #[cfg(feature = "redis")]
             RateLimiterBackend::Redis(r) => r.check(key).await,
         }
@@ -293,7 +305,7 @@ impl RateLimiter {
     pub fn prune_expired(&self) {
         match &self.backend {
             RateLimiterBackend::InMemory { shards, .. } => {
-                let now = monotonic_now();
+                let now = self.clock.monotonic_now();
                 let window = self.config.window;
                 for shard in shards.iter() {
                     let mut shard = shard.write();
@@ -421,19 +433,13 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
 
         // Extract client key:
-        // 1. Resolved tenant context from request extensions (if present)
-        #[cfg(feature = "tenancy")]
-        let resolved_tenant_id = req
+        // 1. Resolved tenant identity from request extensions (if present)
+        let identity = req
             .extensions()
-            .get::<rume_security::tenant::Tenant>()
-            .map(|t| t.id.as_str())
-            .or_else(|| {
-                req.extensions()
-                    .get::<rume_security::tenant::TenantContext>()
-                    .map(|tc| tc.id.as_str())
-            });
-        #[cfg(not(feature = "tenancy"))]
-        let resolved_tenant_id: Option<&str> = None;
+            .get::<rume_foundation::identity::RequestIdentity>();
+        let resolved_tenant_id = identity
+            .and_then(|identity| identity.tenant())
+            .map(rume_foundation::identity::TenantId::as_str);
 
         // 2. Client identity from socket peer (ConnectInfo) or trusted proxy
         let socket_ip = req
@@ -466,22 +472,9 @@ where
         // authenticated `AuthUser` matches the resolved tenant; all unauthenticated requests (even
         // when a resolved `Tenant` extension is present) share one per-client IP bucket
         // (`ip_anon:<ip_key>`) that does not reset when the resolved tenant changes.
-        #[cfg(feature = "tenancy")]
-        let authenticated_for_tenant = resolved_tenant_id.is_some_and(|tid| {
-            req.extensions()
-                .get::<rume_security::auth::identity::AuthUser>()
-                .and_then(|u| {
-                    u.tenant_id
-                        .as_deref()
-                        .or_else(|| u.metadata.get("tenant_id").map(String::as_str))
-                        .or_else(|| u.metadata.get("organization_id").map(String::as_str))
-                })
-                == Some(tid)
+        let authenticated_for_tenant = identity.is_some_and(|identity| {
+            identity.tenant().is_some() && identity.tenant() == identity.user_tenant()
         });
-        // Why: without the tenancy feature there is no authenticated tenant
-        // identity to verify against, so every request stays in the per-IP bucket.
-        #[cfg(not(feature = "tenancy"))]
-        let authenticated_for_tenant = false;
 
         let client_key = match (resolved_tenant_id, authenticated_for_tenant) {
             (Some(tid), true) => format!("tenant_auth:{}:{tid}", tid.len()),
@@ -808,27 +801,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sliding_window_is_driven_by_the_scoped_clock() {
+    async fn sliding_window_is_driven_by_the_injected_clock() {
         let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-        rume_foundation::time::scope(clock.clone(), async move {
-            let limiter = RateLimiter::new(RateLimitConfig {
-                max_requests: 1,
-                window: Duration::from_secs(10),
-                ..RateLimitConfig::default()
-            });
-
-            assert!(limiter.check("client").is_ok());
-            assert!(matches!(
-                limiter.check("client"),
-                Err(ResilienceError::RateLimited { .. })
-            ));
-
-            clock.advance(Duration::from_secs(11));
-            assert!(
-                limiter.check("client").is_ok(),
-                "advancing the scoped clock must expire the sliding window"
-            );
+        let limiter = RateLimiter::new(RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(10),
+            ..RateLimitConfig::default()
         })
-        .await;
+        .with_clock(clock.clone());
+
+        assert!(limiter.check("client").is_ok());
+        assert!(matches!(
+            limiter.check("client"),
+            Err(ResilienceError::RateLimited { .. })
+        ));
+
+        clock.advance(Duration::from_secs(11));
+        assert!(
+            limiter.check("client").is_ok(),
+            "advancing the injected clock must expire the sliding window"
+        );
     }
 }

@@ -10,6 +10,7 @@
 //! (<https://www.rfc-editor.org/rfc/rfc9457>).
 
 use std::borrow::Cow;
+use std::fmt;
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -159,21 +160,21 @@ impl std::error::Error for InternalSource {}
 /// assert_eq!(conflict.status_code(), axum::http::StatusCode::CONFLICT);
 /// assert_eq!(internal.status_code(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
 /// ```
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum AppError {
     /// The requested resource does not exist.
     #[error("not found")]
     NotFound,
 
     /// The requested resource does not exist, with a detail message.
-    #[error("not found: {message}")]
+    #[error("not found")]
     NotFoundWithDetail {
         /// Detail message.
         message: String,
     },
 
     /// The request was malformed.
-    #[error("bad request: {message}")]
+    #[error("bad request")]
     BadRequest {
         /// Stable machine-readable error code.
         code: &'static str,
@@ -197,7 +198,7 @@ pub enum AppError {
     },
 
     /// The request conflicts with the current state.
-    #[error("conflict: {message}")]
+    #[error("conflict")]
     Conflict {
         /// Stable machine-readable error code.
         code: &'static str,
@@ -408,6 +409,26 @@ fn title_for(status: StatusCode) -> &'static str {
         return "Validation Failed";
     }
     status.canonical_reason().unwrap_or("Error")
+}
+
+impl fmt::Debug for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Why: `Debug` is commonly interpolated into responses and logs. It
+        // must never expose diagnostic payloads that `public_message` redacts,
+        // so it prints the variant and machine code only.
+        let (variant, code) = match self {
+            Self::NotFound => ("NotFound", "NOT_FOUND"),
+            Self::NotFoundWithDetail { .. } => ("NotFoundWithDetail", "NOT_FOUND"),
+            Self::BadRequest { code, .. } => ("BadRequest", *code),
+            Self::Unauthorized => ("Unauthorized", "UNAUTHORIZED"),
+            Self::Forbidden => ("Forbidden", "FORBIDDEN"),
+            Self::Validation { .. } => ("Validation", "VALIDATION_FAILED"),
+            Self::Conflict { code, .. } => ("Conflict", *code),
+            Self::Internal { .. } => ("Internal", "INTERNAL_ERROR"),
+            Self::Public { code, .. } => ("Public", *code),
+        };
+        write!(f, "AppError::{variant}({code})")
+    }
 }
 
 impl AppError {
@@ -924,6 +945,29 @@ mod tests {
                 err.public_message(&prod),
                 std::borrow::Cow::Borrowed(_)
             ));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn debug_and_display_never_expose_diagnostic_payloads(secret in "[A-Za-z0-9]{8,64}") {
+            let secret = format!("SECRET_{secret}");
+            let errors = [
+                AppError::internal(secret.clone()),
+                AppError::not_found(secret.clone()),
+                AppError::bad_request(secret.clone()),
+                AppError::conflict(secret.clone()),
+                AppError::Validation {
+                    details: vec![ValidationErrorDetail {
+                        field: "field".into(),
+                        message: secret.clone(),
+                    }],
+                },
+            ];
+            for err in errors {
+                proptest::prop_assert!(!format!("{err}").contains(&secret), "Display leaked the payload");
+                proptest::prop_assert!(!format!("{err:?}").contains(&secret), "Debug leaked the payload");
+            }
         }
     }
 }

@@ -270,7 +270,9 @@ pub(crate) fn render_dev_rume_dependency(rume_dependency: &str) -> String {
 /// generated project does not pull every backend driver.
 fn render_dialect_rume_dependency(rume_dependency: &str, dialect: NewProjectDialect) -> String {
     // `model` powers the `#[derive(Model)]` models the model generator emits.
-    let mut features = vec!["model"];
+    // `dev` is required by the generated `app.rs` (`DevConfig` / `.dev(...)`);
+    // with `default-features = false` it is no longer implied.
+    let mut features = vec!["model", "dev"];
     let keep_default_features = match dialect {
         NewProjectDialect::Sqlite => true,
         NewProjectDialect::Postgres => {
@@ -393,7 +395,7 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "name=demo dep=rume = { version = \"0.1.0\", features = [\"model\"] } d=sqlite (?,?,?)"
+            "name=demo dep=rume = { version = \"0.1.0\", features = [\"model\", \"dev\"] } d=sqlite (?,?,?)"
         );
 
         let pg_context = TemplateContext {

@@ -67,8 +67,9 @@ The application-side surface is opt-in via `RumeBuilder::dev` and lives at
 
 `DevConfig` refuses to mount when the environment is production, requires a
 token, and rejects a path that is not absolute, is `/`, or contains `..` or `:`.
-`DevConfig::from_env` reads `RUME_DEV_TOKEN` and `RUME_DEV_PATH`, which `rume dev`
-sets for its children. Request traces carry method, path, status, duration,
+`DevConfig::from_env` reads `RUME_DEV_TOKEN` and `RUME_DASHBOARD_PATH`
+(`RUME_DEV_PATH` is reserved for the framework checkout used by `rume new`).
+`rume dev` sets `RUME_DEV_TOKEN` for its child processes. Request traces carry method, path, status, duration,
 request ID, trace ID, and timestamp only; the manifest is redacted and no
 secrets are recorded.
 

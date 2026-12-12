@@ -70,14 +70,17 @@ impl<S: Store + Clone> LeaseRenewer for StoreLeaseRenewer<S> {
         self.lease
     }
 
-    fn renew(&self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+    fn renew(
+        &self,
+        clock: &dyn rume_foundation::time::Clock,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         let store = self.store.clone();
         let id = self.id.clone();
         let tenant = self.tenant.clone();
         let token = self.token.clone();
         let lease = self.lease;
         async move {
-            let now = rume_foundation::time::now();
+            let now = clock.now();
             match tenant {
                 Some(tenant) => {
                     store
@@ -117,6 +120,7 @@ pub enum Advance<O> {
 pub struct Engine<S> {
     store: S,
     config: EngineConfig,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<S: Store> Engine<S> {
@@ -127,7 +131,19 @@ impl<S: Store> Engine<S> {
 
     /// Creates an engine over `store` with explicit tuning.
     pub fn with_config(store: S, config: EngineConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for run creation and lease claiming.
+    ///
+    /// Injecting the clock keeps advances deterministic in tests.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Returns the engine configuration.
@@ -161,7 +177,7 @@ impl<S: Store> Engine<S> {
     ) -> Result<RunId, Error> {
         let id = RunId::generate();
         let input = serde_json::to_vec(workflow)?;
-        let now = rume_foundation::time::now();
+        let now = self.clock.now();
 
         let run = NewRun {
             id: id.clone(),
@@ -193,7 +209,7 @@ impl<S: Store> Engine<S> {
             id: id.clone(),
             name: W::NAME.to_string(),
             input,
-            created_at: rume_foundation::time::now(),
+            created_at: self.clock.now(),
         };
         self.store
             .create_in_tx(tx, run)
@@ -247,7 +263,7 @@ impl<S: Store> Engine<S> {
         S: Clone,
     {
         let lease = self.config.advance_lease;
-        let now = rume_foundation::time::now();
+        let now = self.clock.now();
         let claimed = match tenant {
             Some(tenant) => {
                 self.store
@@ -723,6 +739,27 @@ mod tests {
                 .cancel_for_tenant("tenant-a", &id, None)
                 .await
                 .expect("cancel a")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_creation_uses_the_injected_clock() {
+        use chrono::TimeZone as _;
+
+        let frozen = chrono::Utc
+            .timestamp_opt(1_000, 0)
+            .single()
+            .expect("valid instant");
+        let clock: Arc<dyn rume_foundation::time::Clock> =
+            Arc::new(rume_foundation::time::TestClock::frozen_at(frozen));
+        let store = InMemoryStore::default();
+        let engine = Engine::new(store.clone()).with_clock(clock);
+
+        let id = engine.start(&Counter).await.expect("start");
+        let record = store.load(&id).await.expect("load").expect("run exists");
+        assert_eq!(
+            record.created_at, frozen,
+            "the engine must read its injected clock"
         );
     }
 }

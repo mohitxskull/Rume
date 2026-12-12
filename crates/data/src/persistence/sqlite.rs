@@ -48,6 +48,24 @@ impl Debug for SqliteBackend {
     }
 }
 
+/// A SQLite statement whose placeholder arity was validated on construction.
+///
+/// The backend's query methods only accept this type, so a new call site
+/// cannot reach the driver without the placeholder check.
+#[derive(Debug, Clone, Copy)]
+struct ValidatedSqliteStatement<'a>(&'a str);
+
+impl<'a> ValidatedSqliteStatement<'a> {
+    fn new(sql: &'a str, param_count: usize) -> Result<Self, PersistenceError> {
+        validate_sqlite_placeholders(sql, param_count)?;
+        Ok(Self(sql))
+    }
+
+    fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 impl SqliteBackend {
     /// Creates a new in-memory SQLite backend.
     pub async fn in_memory() -> Result<Self, PersistenceError> {
@@ -155,7 +173,8 @@ impl SqliteBackend {
     }
 
     /// Returns a reference to the underlying `SqlitePool`.
-    pub fn pool(&self) -> &SqlitePool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
@@ -242,16 +261,17 @@ impl DatabaseBackend for SqliteBackend {
         let statement = statement.to_string();
         let params_vec = params.to_vec();
         Box::pin(async move {
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
             let mut conn = self.acquire().await?;
             if params_vec.is_empty() {
-                let res = sqlx::raw_sql(AssertSqlSafe(statement.clone()))
+                let res = sqlx::raw_sql(AssertSqlSafe(statement.as_str()))
                     .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_error)?;
                 Ok(res.rows_affected())
             } else {
-                let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+                let query =
+                    bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
                 let res = query.execute(&mut *conn).await.map_err(map_sqlx_error)?;
                 Ok(res.rows_affected())
             }
@@ -266,9 +286,10 @@ impl DatabaseBackend for SqliteBackend {
         let query = query.trim().to_string();
         let params_vec = params.to_vec();
         Box::pin(async move {
-            validate_sqlite_placeholders(&query, params_vec.len())?;
+            let query = ValidatedSqliteStatement::new(&query, params_vec.len())?;
             let mut conn = self.acquire().await?;
-            let query_obj = bind_sqlite_params(sqlx::query(AssertSqlSafe(query)), &params_vec);
+            let query_obj =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(query.as_str())), &params_vec);
             let row: Option<SqliteRow> = query_obj
                 .fetch_optional(&mut *conn)
                 .await
@@ -286,9 +307,10 @@ impl DatabaseBackend for SqliteBackend {
         let statement = statement.to_string();
         let params_vec = params.to_vec();
         Box::pin(async move {
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
             let mut conn = self.acquire().await?;
-            let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+            let query =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
             let rows: Vec<SqliteRow> = query.fetch_all(&mut *conn).await.map_err(map_sqlx_error)?;
             rows.iter().map(sqlx_sqlite_row_to_db_row).collect()
         })
@@ -302,9 +324,10 @@ impl DatabaseBackend for SqliteBackend {
         let statement = statement.to_string();
         let params_vec = params.to_vec();
         Box::pin(async move {
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
             let mut conn = self.acquire().await?;
-            let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+            let query =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
             let row: Option<SqliteRow> = query
                 .fetch_optional(&mut *conn)
                 .await
@@ -474,14 +497,15 @@ impl DatabaseTransaction for SqliteTransaction {
                 &statement,
                 &sqlparser::dialect::SQLiteDialect {},
             )?;
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
             let res = if params_vec.is_empty() {
-                sqlx::raw_sql(AssertSqlSafe(statement))
+                sqlx::raw_sql(AssertSqlSafe(statement.as_str()))
                     .execute(&mut **tx)
                     .await
                     .map_err(map_sqlx_error)?
             } else {
-                let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+                let query =
+                    bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
                 query.execute(&mut **tx).await.map_err(map_sqlx_error)?
             };
             Ok(res.rows_affected())
@@ -509,8 +533,9 @@ impl DatabaseTransaction for SqliteTransaction {
                 &query,
                 &sqlparser::dialect::SQLiteDialect {},
             )?;
-            validate_sqlite_placeholders(&query, params_vec.len())?;
-            let query_obj = bind_sqlite_params(sqlx::query(AssertSqlSafe(query)), &params_vec);
+            let query = ValidatedSqliteStatement::new(&query, params_vec.len())?;
+            let query_obj =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(query.as_str())), &params_vec);
             let row: Option<SqliteRow> = query_obj
                 .fetch_optional(&mut **tx)
                 .await
@@ -536,8 +561,9 @@ impl DatabaseTransaction for SqliteTransaction {
                 &statement,
                 &sqlparser::dialect::SQLiteDialect {},
             )?;
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
-            let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
+            let query =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
             let rows: Vec<SqliteRow> = query.fetch_all(&mut **tx).await.map_err(map_sqlx_error)?;
             rows.iter().map(sqlx_sqlite_row_to_db_row).collect()
         })
@@ -560,8 +586,9 @@ impl DatabaseTransaction for SqliteTransaction {
                 &statement,
                 &sqlparser::dialect::SQLiteDialect {},
             )?;
-            validate_sqlite_placeholders(&statement, params_vec.len())?;
-            let query = bind_sqlite_params(sqlx::query(AssertSqlSafe(statement)), &params_vec);
+            let statement = ValidatedSqliteStatement::new(&statement, params_vec.len())?;
+            let query =
+                bind_sqlite_params(sqlx::query(AssertSqlSafe(statement.as_str())), &params_vec);
             let row: Option<SqliteRow> = query
                 .fetch_optional(&mut **tx)
                 .await

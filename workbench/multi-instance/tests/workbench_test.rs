@@ -81,7 +81,7 @@ async fn test_workbench_full_lifecycle_multitenant_outbox_jobs_and_drain() {
     // =========================================================================
     // 2. Job Queue, Handlers, and Background Worker Setup
     // =========================================================================
-    let job_queue = Arc::new(PostgresJobQueue::new(pool.backend().pool().clone()));
+    let job_queue = Arc::new(PostgresJobQueue::from_backend(pool.backend()));
     let notification_handler = NotificationHandler::new();
     let mut registry = JobRegistry::new();
     registry.register(notification_handler.clone());
@@ -534,7 +534,7 @@ async fn test_workbench_sql_injection_resilience_and_special_characters() {
 
     let tenant_resolver =
         HeaderTenantResolver::new().add_tenant(Tenant::new("acme-corp", "acme-corp"));
-    let job_queue = Arc::new(PostgresJobQueue::new(pool.backend().pool().clone()));
+    let job_queue = Arc::new(PostgresJobQueue::from_backend(pool.backend()));
     let notification_handler = NotificationHandler::new();
     let app = build_app(
         WorkbenchState {

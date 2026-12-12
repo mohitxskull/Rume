@@ -6,6 +6,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+use rume_foundation::time::{Clock, SystemClock};
 
 /// Hashes a raw bearer session ID for storage and lookup.
 ///
@@ -23,10 +26,6 @@ pub fn hash_session_id(raw: &str) -> String {
 
 /// Pinned boxed future type alias for async session store operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-fn current_timestamp() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
 
 /// Shortest caller-supplied session ID accepted by [`Session::new`].
 ///
@@ -98,7 +97,12 @@ impl Session {
     /// # Panics
     ///
     /// Panics when `id` is shorter than [`MIN_SESSION_ID_LEN`].
-    pub fn new(id: impl Into<String>, user_id: impl Into<String>, ttl_secs: u64) -> Self {
+    pub fn new(
+        now_epoch_sec: u64,
+        id: impl Into<String>,
+        user_id: impl Into<String>,
+        ttl_secs: u64,
+    ) -> Self {
         let id = id.into();
         assert!(
             id.len() >= MIN_SESSION_ID_LEN,
@@ -110,15 +114,15 @@ impl Session {
             tenant_id: None,
             roles: Vec::new(),
             permissions: Vec::new(),
-            expires_at: current_timestamp().saturating_add(ttl_secs),
+            expires_at: now_epoch_sec.saturating_add(ttl_secs),
             absolute_expires_at: None,
             data: BTreeMap::new(),
         }
     }
 
     /// Issues a session with a fresh 256-bit base64url ID.
-    pub fn issue(user_id: impl Into<String>, ttl_secs: u64) -> Self {
-        Self::new(random_b64_token(32), user_id, ttl_secs)
+    pub fn issue(now_epoch_sec: u64, user_id: impl Into<String>, ttl_secs: u64) -> Self {
+        Self::new(now_epoch_sec, random_b64_token(32), user_id, ttl_secs)
     }
 
     /// Sets a hard deadline that sliding expiry can never extend past.
@@ -136,9 +140,9 @@ impl Session {
         }
     }
 
-    /// Checks if this session has passed its expiration timestamp.
-    pub fn is_expired(&self) -> bool {
-        current_timestamp() >= self.effective_expires_at()
+    /// Checks if this session has passed its expiration timestamp on `clock`.
+    pub fn is_expired(&self, clock: &dyn Clock) -> bool {
+        clock.now().timestamp().max(0) as u64 >= self.effective_expires_at()
     }
 
     /// Appends a role to this session.
@@ -188,6 +192,13 @@ pub trait SessionStore: Send + Sync + 'static {
     /// Revokes every active session belonging to `user_id`.
     fn destroy_all_for_user(&self, user_id: &str) -> BoxFuture<'_, Result<u64, AuthError>>;
 
+    /// Current epoch seconds used for sliding TTL policy.
+    ///
+    /// Defaults to the system clock; stores that own a clock override it.
+    fn now_epoch_secs(&self) -> u64 {
+        SystemClock.now().timestamp().max(0) as u64
+    }
+
     /// Saves a session after applying sliding + absolute TTL policy.
     fn save_with_ttl(
         &self,
@@ -197,7 +208,7 @@ pub trait SessionStore: Send + Sync + 'static {
     where
         Self: Sized,
     {
-        let now = current_timestamp();
+        let now = self.now_epoch_secs();
         session.expires_at = ttl.expiry_for(now, session.absolute_expires_at);
         self.save(session)
     }
@@ -330,6 +341,7 @@ const DEFAULT_MAX_SESSION_ENTRIES: usize = 100_000;
 pub struct InMemorySessionStore {
     inner: std::sync::Arc<tokio::sync::RwLock<InMemorySessionMap>>,
     max_entries: usize,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for InMemorySessionStore {
@@ -337,6 +349,7 @@ impl Default for InMemorySessionStore {
         Self {
             inner: std::sync::Arc::new(tokio::sync::RwLock::new(InMemorySessionMap::default())),
             max_entries: DEFAULT_MAX_SESSION_ENTRIES,
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -352,9 +365,19 @@ impl InMemorySessionStore {
         self.max_entries = max_entries.max(1);
         self
     }
+
+    /// Uses `clock` for session expiry and pruning.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
 }
 
 impl SessionStore for InMemorySessionStore {
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
+    }
+
     fn load(&self, id: &str) -> BoxFuture<'_, Result<Option<Session>, AuthError>> {
         let raw_id = id.to_string();
         let id = hash_session_id(id);
@@ -362,7 +385,7 @@ impl SessionStore for InMemorySessionStore {
             let expired = {
                 let state = self.inner.read().await;
                 if let Some(session) = state.sessions.get(&id) {
-                    if session.is_expired() {
+                    if session.is_expired(&*self.clock) {
                         true
                     } else {
                         let mut session = session.clone();
@@ -375,7 +398,11 @@ impl SessionStore for InMemorySessionStore {
             };
             if expired {
                 let mut state = self.inner.write().await;
-                if state.sessions.get(&id).is_some_and(Session::is_expired) {
+                if state
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|session| session.is_expired(&*self.clock))
+                {
                     state.remove(&id);
                 }
             }
@@ -388,7 +415,7 @@ impl SessionStore for InMemorySessionStore {
         let mut session = session;
         session.id = hash_session_id(&raw_id);
         Box::pin(async move {
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let mut state = self.inner.write().await;
             state.prune_expired(now);
             if !state.sessions.contains_key(&session.id) && state.sessions.len() >= self.max_entries
@@ -436,7 +463,7 @@ impl SessionStore for InMemorySessionStore {
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
         let old_id = hash_session_id(old_id);
         Box::pin(async move {
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let mut state = self.inner.write().await;
             let Some(existing) = state.sessions.get(&old_id).cloned() else {
                 return Err(AuthError::InvalidCredentials(
@@ -444,7 +471,7 @@ impl SessionStore for InMemorySessionStore {
                 ));
             };
 
-            if existing.is_expired() {
+            if existing.is_expired(&*self.clock) {
                 state.remove(&old_id);
                 return Err(AuthError::InvalidCredentials(
                     "cannot regenerate expired session".into(),
@@ -478,10 +505,84 @@ impl SessionStore for InMemorySessionStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_expiry_is_driven_by_the_injected_clock() {
+        let clock = rume_foundation::time::TestClock::frozen_at(rume_foundation::time::now());
+        let now = clock.now().timestamp().max(0) as u64;
+        let mut session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            10,
+        );
+        session.expires_at = now + 10;
+
+        assert!(!session.is_expired(&clock));
+        clock.advance(std::time::Duration::from_secs(11));
+        assert!(session.is_expired(&clock));
+    }
+
+    #[tokio::test]
+    async fn in_memory_session_store_reads_the_injected_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let store = InMemorySessionStore::new().with_clock(clock.clone());
+        let now = clock.now().timestamp().max(0) as u64;
+        let mut session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            10,
+        );
+        session.expires_at = now + 10;
+        store.save(session).await.unwrap();
+
+        assert!(store.load("sess-0001").await.unwrap().is_some());
+        clock.advance(std::time::Duration::from_secs(11));
+        assert!(
+            store.load("sess-0001").await.unwrap().is_none(),
+            "the injected clock must decide expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_with_ttl_applies_the_policy_from_the_store_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let store = InMemorySessionStore::new().with_clock(clock.clone());
+        let now = clock.now().timestamp().max(0) as u64;
+        let session = Session::new(now, "sess-0001", "u1", 10_000);
+
+        store
+            .save_with_ttl(
+                session,
+                SessionTtlPolicy {
+                    idle: 60,
+                    absolute: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let loaded = store.load("sess-0001").await.unwrap().unwrap();
+        assert_eq!(
+            loaded.expires_at,
+            now + 60,
+            "sliding TTL must be computed from the store clock"
+        );
+    }
+
     #[tokio::test]
     async fn in_memory_session_store_evicts_expired_sessions() {
         let store = InMemorySessionStore::new();
-        let mut expired = Session::new("s-old-001", "u1", 0);
+        let mut expired = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "s-old-001",
+            "u1",
+            0,
+        );
         expired.expires_at = 0;
         store.save(expired).await.unwrap();
         assert!(store.load("s-old-001").await.unwrap().is_none());
@@ -496,7 +597,12 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         store
-            .save(Session::new("s-old-001", "u1", 3600))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "s-old-001",
+                "u1",
+                3600,
+            ))
             .await
             .unwrap();
 
@@ -530,7 +636,13 @@ mod tests {
 
     #[test]
     fn session_debug_redacts_id_and_data() {
-        let session = Session::new("sess-0001", "u1", 60).with_data("secret", "value");
+        let session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            60,
+        )
+        .with_data("secret", "value");
         let debug = format!("{session:?}");
         assert!(!debug.contains("sess-0001"), "{debug}");
         assert!(!debug.contains("secret"), "{debug}");
@@ -540,8 +652,14 @@ mod tests {
 
     #[test]
     fn absolute_ttl_caps_sliding_expiry() {
-        let now = current_timestamp();
-        let session = Session::new("sess-0001", "u1", 300).with_absolute_expiry(now + 10);
+        let now = rume_foundation::time::system_now_epoch_secs();
+        let session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            300,
+        )
+        .with_absolute_expiry(now + 10);
         assert_eq!(session.effective_expires_at(), now + 10);
 
         let policy = SessionTtlPolicy {
@@ -556,15 +674,30 @@ mod tests {
     async fn destroy_all_for_user_revokes_only_that_users_sessions() {
         let store = InMemorySessionStore::new();
         store
-            .save(Session::new("sess-a-01", "alice", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-a-01",
+                "alice",
+                300,
+            ))
             .await
             .unwrap();
         store
-            .save(Session::new("sess-a-02", "alice", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-a-02",
+                "alice",
+                300,
+            ))
             .await
             .unwrap();
         store
-            .save(Session::new("sess-b-01", "bob", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-b-01",
+                "bob",
+                300,
+            ))
             .await
             .unwrap();
 
@@ -576,8 +709,8 @@ mod tests {
 
     #[test]
     fn issue_generates_unique_256_bit_base64url_ids() {
-        let a = Session::issue("u1", 60);
-        let b = Session::issue("u1", 60);
+        let a = Session::issue(rume_foundation::time::system_now_epoch_secs(), "u1", 60);
+        let b = Session::issue(rume_foundation::time::system_now_epoch_secs(), "u1", 60);
         assert_eq!(a.id.len(), 43, "32 bytes base64url without padding");
         assert_ne!(a.id, b.id);
         assert!(
@@ -589,8 +722,14 @@ mod tests {
     #[tokio::test]
     async fn save_with_ttl_never_exceeds_absolute_deadline() {
         let store = InMemorySessionStore::new();
-        let now = current_timestamp();
-        let session = Session::new("sess-0001", "u1", 10_000).with_absolute_expiry(now + 5);
+        let now = rume_foundation::time::system_now_epoch_secs();
+        let session = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            10_000,
+        )
+        .with_absolute_expiry(now + 5);
         store
             .save_with_ttl(
                 session,
@@ -608,7 +747,12 @@ mod tests {
 
     #[test]
     fn session_new_saturates_expiry_on_overflow() {
-        let s = Session::new("sess-0001", "u1", u64::MAX);
+        let s = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            u64::MAX,
+        );
         assert_eq!(s.expires_at, u64::MAX);
     }
 
@@ -616,26 +760,51 @@ mod tests {
     async fn in_memory_session_store_enforces_max_entries_and_prunes_expired() {
         let store = InMemorySessionStore::new().with_max_entries(2);
         store
-            .save(Session::new("sess-0001", "u1", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0001",
+                "u1",
+                300,
+            ))
             .await
             .unwrap();
         store
-            .save(Session::new("sess-0002", "u2", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0002",
+                "u2",
+                300,
+            ))
             .await
             .unwrap();
 
         let err = store
-            .save(Session::new("sess-0003", "u3", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0003",
+                "u3",
+                300,
+            ))
             .await
             .unwrap_err();
         assert!(matches!(err, AuthError::ProviderError(ref m) if m.contains("capacity")));
 
         // Mark s1 expired; next save prunes expired entries and admits s3.
-        let mut expired_s1 = Session::new("sess-0001", "u1", 0);
+        let mut expired_s1 = Session::new(
+            rume_foundation::time::system_now_epoch_secs(),
+            "sess-0001",
+            "u1",
+            0,
+        );
         expired_s1.expires_at = 0;
         store.save(expired_s1).await.unwrap();
         store
-            .save(Session::new("sess-0003", "u3", 300))
+            .save(Session::new(
+                rume_foundation::time::system_now_epoch_secs(),
+                "sess-0003",
+                "u3",
+                300,
+            ))
             .await
             .unwrap();
         assert!(store.load("sess-0003").await.unwrap().is_some());

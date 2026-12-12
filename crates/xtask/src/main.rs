@@ -11,8 +11,14 @@ use clap::{Parser, Subcommand};
 use std::env;
 
 use crate::commands::{
-    audit::run_audit, ci::run_ci, doc::run_doc, features::run_features, lint::run_lint,
-    quick::run_quick, test::run_test,
+    audit::run_audit,
+    ci::run_ci,
+    doc::run_doc,
+    features::run_features,
+    infra::{InfraAction, Shell, run_infra},
+    lint::run_lint,
+    quick::run_quick,
+    test::run_test,
 };
 use crate::util::workspace_root;
 
@@ -64,6 +70,29 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
+
+    /// Manage the container-backed test stack (`docker/compose.test.yml`)
+    Infra {
+        #[command(subcommand)]
+        action: InfraCommands,
+    },
+}
+
+/// Actions on the container-backed test stack.
+#[derive(Subcommand)]
+enum InfraCommands {
+    /// Start the stack and wait for its health checks
+    Up,
+    /// Stop the stack and remove its volumes
+    Down,
+    /// Report service status; fails when any service is not running and healthy
+    Status,
+    /// Print the `TEST_*` environment variables for local runs
+    Env {
+        /// Shell syntax to print
+        #[arg(long, value_enum, default_value_t = Shell::PowerShell)]
+        shell: Shell,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -82,6 +111,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Doc => run_doc()?,
         Commands::Lint => run_lint()?,
         Commands::Audit { strict } => run_audit(strict)?,
+        Commands::Infra { action } => {
+            let action = match action {
+                InfraCommands::Up => InfraAction::Up,
+                InfraCommands::Down => InfraAction::Down,
+                InfraCommands::Status => InfraAction::Status,
+                InfraCommands::Env { shell } => InfraAction::Env(shell),
+            };
+            run_infra(action)?;
+        }
     }
 
     Ok(())

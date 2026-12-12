@@ -199,10 +199,21 @@ fn project_json(manifest: &Manifest) -> Value {
         map.insert("dialect".to_string(), json!(dialect));
     }
     let root = &manifest.project.root;
-    if !root.is_empty() && !std::path::Path::new(root).is_absolute() {
+    if !root.is_empty() && !is_absolute_root(root) {
         map.insert("root".to_string(), json!(root));
     }
     Value::Object(map)
+}
+
+/// Whether `root` names an absolute location on any supported platform.
+///
+/// Manifests are generated on one OS and read on another, so a POSIX root must
+/// count as absolute on Windows, and a Windows drive root on Unix.
+fn is_absolute_root(root: &str) -> bool {
+    std::path::Path::new(root).is_absolute()
+        || root.starts_with('/')
+        || root.starts_with('\\')
+        || matches!(root.as_bytes(), [_, b':', b'/' | b'\\', ..])
 }
 
 fn config_json(manifest: &Manifest) -> Vec<Value> {

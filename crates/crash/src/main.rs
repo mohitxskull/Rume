@@ -74,7 +74,7 @@ async fn handle_worker(
     let lease_ms: u64 = get_arg(args, "--lease-ms")
         .unwrap_or_else(|| "1000".into())
         .parse()?;
-    let queue = PostgresJobQueue::connect_and_migrate(pool.clone())
+    let queue = PostgresJobQueue::migrate_and_connect(&PostgresBackend::from_pool(pool.clone()))
         .await?
         .with_lease_duration(Duration::from_millis(lease_ms));
 
@@ -129,7 +129,7 @@ async fn handle_worker(
                 .lease_token
                 .clone()
                 .expect("claimed job must have lease token");
-            println!("ZOMBIE_CLAIMED:{}:{}", job.id, token);
+            println!("ZOMBIE_CLAIMED:{}:{}", job.id, token.as_str());
             std::io::stdout().flush()?;
 
             // The parent reclaims the expired job and only then drops the marker,
@@ -188,7 +188,7 @@ async fn handle_batch(
     let batch_id = get_arg(args, "--batch-id").expect("--batch-id required");
     let config = DatabaseConfig::new(&db_url).with_max_connections(5);
     let backend = PostgresBackend::connect(&config).await?;
-    let queue = PostgresJobQueue::connect_and_migrate(backend.pool().clone()).await?;
+    let queue = PostgresJobQueue::migrate_and_connect(&backend).await?;
     let store = rume::jobs::SqlBatchStore::from_migrated(backend).await?;
     use rume::jobs::BatchStore as _;
 
@@ -239,10 +239,19 @@ async fn handle_http(action: &str) -> Result<(), Box<dyn std::error::Error + Sen
             println!("HTTP_LISTENING:{addr}");
             std::io::stdout().flush()?;
             app.run_with_listener_and_signal(listener, async {
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("install SIGTERM handler");
-                terminate.recv().await;
+                #[cfg(unix)]
+                {
+                    let mut terminate =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("install SIGTERM handler");
+                    terminate.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::signal::ctrl_c()
+                        .await
+                        .expect("install Ctrl-C handler");
+                }
             })
             .await?;
             println!("HTTP_SHUTDOWN_CLEAN");
@@ -685,7 +694,10 @@ async fn handle_workflow(
         "recover" => {
             // The real recovery path: claim the stranded pending run, enqueue
             // its AdvanceJob, then execute it through the workflow worker.
-            let queue = Arc::new(PostgresJobQueue::connect_and_migrate(pool.clone()).await?);
+            let queue = Arc::new(
+                PostgresJobQueue::migrate_and_connect(&PostgresBackend::from_pool(pool.clone()))
+                    .await?,
+            );
             let scheduler: Arc<dyn rume::workflow::WorkflowScheduler> =
                 Arc::new(QueueScheduler::new(Arc::clone(&queue)));
             let mut registry = WorkflowRegistry::new();
@@ -714,7 +726,7 @@ async fn handle_workflow(
             queue
                 .ack(
                     &queued.id,
-                    queued.lease_token.as_deref().expect("lease token"),
+                    queued.lease_token.as_ref().expect("lease token"),
                 )
                 .await?;
             let record = engine.store().load(&run_id).await?.expect("run record");
@@ -781,7 +793,15 @@ async fn handle_saga(
 /// Used to sequence a stale worker's ack attempt strictly after another worker
 /// reclaimed the job, without wall-clock sleeps.
 async fn wait_for_marker(path: &str) {
+    // Why: bound the wait so a lost marker fails the harness instead of
+    // hanging the whole crash-recovery test run.
+    const MARKER_TIMEOUT: Duration = Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + MARKER_TIMEOUT;
     while !std::path::Path::new(path).exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "marker file {path} did not appear within {MARKER_TIMEOUT:?}"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

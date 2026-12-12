@@ -1,7 +1,7 @@
 //! Shared container fixtures with per-test database isolation.
 //!
 //! Single path (`LD-12`): the backing servers are provided by GitHub Actions
-//! `services:` in CI or by `docker-compose.test.yml` locally, and addressed by
+//! `services:` in CI or by `docker/compose.test.yml` locally, and addressed by
 //! `TEST_POSTGRES_URL`, `TEST_MYSQL_URL`, `TEST_REDIS_URL`, `TEST_NATS_URL`,
 //! `TEST_RABBITMQ_URL`, `TEST_S3_ENDPOINT`, `TEST_SMTP_ADDR`,
 //! `TEST_MAILPIT_API_URL`, `TEST_MARIADB_URL`, and `TEST_REDIS_CLUSTER_URLS`
@@ -47,7 +47,7 @@ fn require_url_value(variable: &str, value: Option<String>) -> String {
     match non_empty(value) {
         Some(value) => value,
         None => panic!(
-            "missing {variable}: start services with `docker compose -f docker-compose.test.yml up -d` and export {variable}"
+            "missing {variable}: start services with `docker compose -f docker/compose.test.yml up -d` and export {variable}"
         ),
     }
 }
@@ -131,6 +131,15 @@ impl Drop for IsolatedDatabase {
     fn drop(&mut self) {
         #[cfg(any(feature = "postgres", feature = "mysql"))]
         {
+            // Why: on Windows, thread-local destructors run under the loader
+            // lock and `ExitProcess` waits for them, so any synchronization
+            // here can hang the test process forever (rust-lang/rust#74875,
+            // #164273). The container suite targets Linux CI, so local Windows
+            // runs leak the per-test databases until `cargo xtask infra down`.
+            if cfg!(windows) {
+                return;
+            }
+
             let kind = self.kind;
             let admin_url = self.admin_url.clone();
             let db_name = self.db_name.clone();
@@ -174,7 +183,6 @@ impl Drop for IsolatedDatabase {
         }
     }
 }
-
 // ─── Service URLs ────────────────────────────────────────────────────────────
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -499,7 +507,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "missing TEST_THING_URL: start services with `docker compose -f docker-compose.test.yml up -d` and export TEST_THING_URL"
+        expected = "missing TEST_THING_URL: start services with `docker compose -f docker/compose.test.yml up -d` and export TEST_THING_URL"
     )]
     fn missing_service_url_fails_fast_with_the_start_command() {
         require_url_value("TEST_THING_URL", None);

@@ -11,6 +11,10 @@ use tower::ServiceExt;
 pub type TeardownHook = Box<dyn FnOnce() + Send>;
 
 /// A lightweight test application backed by an Axum router.
+///
+/// Dropping the app runs the synchronous cleanup hook. `Drop` cannot await, so
+/// asynchronous shutdown work (module `on_shutdown` hooks) is skipped when the
+/// app is merely dropped: call [`TestApp::shutdown`] to await it.
 pub struct TestApp {
     router: Router<()>,
     cleanup: Mutex<Option<TeardownHook>>,
@@ -642,6 +646,22 @@ mod tests {
 
         app.teardown();
         assert!(cleanup_ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_app_drop_on_current_thread_runtime_runs_sync_cleanup() {
+        let cleanup_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleanup_ran_clone = cleanup_ran.clone();
+
+        let app = TestApp::with_cleanup(axum::Router::new(), move || {
+            cleanup_ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        drop(app);
+        assert!(
+            cleanup_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "Drop must run the synchronous cleanup on a current-thread runtime"
+        );
     }
 
     #[tokio::test]

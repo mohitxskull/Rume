@@ -17,6 +17,7 @@ rume-observability.workspace = true
 rume-data.workspace = true
 rume-security.workspace = true
 rume-messaging.workspace = true
+rume-views.workspace = true
 axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 serde.workspace = true

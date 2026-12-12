@@ -834,7 +834,7 @@ async fn test_postgres_job_queue_enqueue_dequeue_and_ack() {
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 
     // Ack marks job completed with valid lease token
-    let token = dequeued.lease_token.as_deref().unwrap();
+    let token = dequeued.lease_token.as_ref().unwrap();
     queue.ack(&job_id, token).await.expect("ack failed");
     assert_eq!(queue.pending_count().await.unwrap(), 0);
 }
@@ -1141,7 +1141,7 @@ async fn test_postgres_realistic_enterprise_transaction_pipeline() {
     assert_eq!(job_payload.tenant_id, tenant);
 
     // Acknowledge job completion
-    let job_token = queued_job.lease_token.as_deref().unwrap();
+    let job_token = queued_job.lease_token.as_ref().unwrap();
     queue
         .ack(&queued_job.id, job_token)
         .await
@@ -1568,7 +1568,7 @@ async fn postgres_job_queue_purge_completed_respects_retention_window() {
             .expect("dequeue")
             .expect("job");
         queue
-            .ack(&claimed.id, claimed.lease_token.as_deref().unwrap())
+            .ack(&claimed.id, claimed.lease_token.as_ref().unwrap())
             .await
             .expect("ack");
     }
@@ -2264,7 +2264,10 @@ async fn test_postgres_fetch_pending_does_not_skip_locked_rows() {
 
     // Hold a row-level `FOR UPDATE` lock on `msg-1-locked` inside an open claim transaction
     // without committing yet, simulating an active relay worker mid-claim.
-    let mut lock_tx = backend.pool().begin().await.expect("begin lock tx");
+    let mut lock_tx = rume::persistence::RawPoolAccess::raw_pool(backend)
+        .begin()
+        .await
+        .expect("begin lock tx");
     let locked_id: String =
         sqlx::query_scalar("SELECT id FROM rume_outbox WHERE id = $1 FOR UPDATE SKIP LOCKED")
             .bind("msg-1-locked")
@@ -2500,7 +2503,7 @@ async fn container_postgres_rls_enforces_tenant_isolation_via_set_tenant_context
 
 #[tokio::test]
 async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use rume_realtime::broadcast::{
         Member, PresenceError, PresenceStore, SqlPresenceStore, presence_migration,
     };
@@ -2518,52 +2521,74 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
 
     // Why: advance a scoped TestClock instead of sleeping for presence expiry.
     let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-    scope(clock.clone(), async {
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-1", json!({ "name": "A" })),
-            )
-            .await
-            .expect("join acme");
-        store
-            .join(
-                "other",
-                "presence-teams.7",
-                Member::new("user-2", json!({ "name": "B" })),
-            )
-            .await
-            .expect("join other tenant");
-        store
-            .join("acme", "presence-teams.8", Member::new("user-3", json!({})))
-            .await
-            .expect("join other channel");
+    let store = store.with_clock(clock.clone());
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join acme");
+    store
+        .join(
+            "other",
+            "presence-teams.7",
+            Member::new("user-2", json!({ "name": "B" })),
+        )
+        .await
+        .expect("join other tenant");
+    store
+        .join("acme", "presence-teams.8", Member::new("user-3", json!({})))
+        .await
+        .expect("join other channel");
 
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("acme members"),
-            vec![Member::new("user-1", json!({ "name": "A" }))],
-            "members must be scoped to tenant and channel"
-        );
-        assert_eq!(
-            store
-                .members("other", "presence-teams.7")
-                .await
-                .expect("other tenant members"),
-            vec![Member::new("user-2", json!({ "name": "B" }))]
-        );
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.8")
-                .await
-                .expect("other channel members"),
-            vec![Member::new("user-3", json!({}))]
-        );
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("acme members"),
+        vec![Member::new("user-1", json!({ "name": "A" }))],
+        "members must be scoped to tenant and channel"
+    );
+    assert_eq!(
+        store
+            .members("other", "presence-teams.7")
+            .await
+            .expect("other tenant members"),
+        vec![Member::new("user-2", json!({ "name": "B" }))]
+    );
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.8")
+            .await
+            .expect("other channel members"),
+        vec![Member::new("user-3", json!({}))]
+    );
 
-        clock.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(20));
+    store
+        .heartbeat(
+            "acme",
+            "presence-teams.7",
+            "user-1",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("heartbeat");
+    clock.advance(Duration::from_secs(20));
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("members after heartbeat")
+            .len(),
+        1,
+        "heartbeat must extend the member beyond the original TTL"
+    );
+
+    clock.advance(Duration::from_secs(11));
+    assert_eq!(
         store
             .heartbeat(
                 "acme",
@@ -2571,52 +2596,28 @@ async fn test_postgres_sql_presence_round_trip_expiry_and_tenant_isolation() {
                 "user-1",
                 Duration::from_secs(30),
             )
-            .await
-            .expect("heartbeat");
-        clock.advance(Duration::from_secs(20));
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("members after heartbeat")
-                .len(),
-            1,
-            "heartbeat must extend the member beyond the original TTL"
-        );
-
-        clock.advance(Duration::from_secs(11));
-        assert_eq!(
-            store
-                .heartbeat(
-                    "acme",
-                    "presence-teams.7",
-                    "user-1",
-                    Duration::from_secs(30),
-                )
-                .await,
-            Err(PresenceError::NotJoined)
-        );
-        assert!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("expired members")
-                .is_empty()
-        );
-
+            .await,
+        Err(PresenceError::NotJoined)
+    );
+    assert!(
         store
-            .leave("acme", "presence-teams.8", "user-3")
+            .members("acme", "presence-teams.7")
             .await
-            .expect("leave");
-        assert!(
-            store
-                .members("acme", "presence-teams.8")
-                .await
-                .expect("members after leave")
-                .is_empty()
-        );
-    })
-    .await;
+            .expect("expired members")
+            .is_empty()
+    );
+
+    store
+        .leave("acme", "presence-teams.8", "user-3")
+        .await
+        .expect("leave");
+    assert!(
+        store
+            .members("acme", "presence-teams.8")
+            .await
+            .expect("members after leave")
+            .is_empty()
+    );
 
     pool.close_async().await;
 }
