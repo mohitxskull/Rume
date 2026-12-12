@@ -640,12 +640,22 @@ fn row_to_record(row: DbRow) -> Result<RunRecord, StoreError> {
 #[derive(Debug, Clone)]
 pub struct SqlWorkflowStore<B: DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: DatabaseBackend> SqlWorkflowStore<B> {
     /// Creates a store over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for transitions that stamp a caller-side timestamp.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Returns the backing database.
@@ -1424,7 +1434,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
         let mut params = vec![
             DbValue::Text(RunStatus::Cancelled.as_str().to_string()),
             reason.map(DbValue::Text).unwrap_or(DbValue::Null),
-            DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+            DbValue::Int(self.clock.now().timestamp_millis()),
             DbValue::Text(id.as_str().to_string()),
         ];
         if let Some(tenant) = tenant {
@@ -1513,7 +1523,7 @@ impl<B: DatabaseBackend> SqlWorkflowStore<B> {
 
         let mut params = vec![
             DbValue::Text(entries),
-            DbValue::Int(rume_foundation::time::now().timestamp_millis()),
+            DbValue::Int(self.clock.now().timestamp_millis()),
             DbValue::Text(id.as_str().to_string()),
         ];
         if let Some(tenant) = tenant {
@@ -2240,6 +2250,66 @@ mod tests {
         );
         assert!(store.load(&RunId::from("b")).await.expect("load").is_none());
         assert_eq!(store.list(RunFilter::new()).await.expect("list").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_cancel_and_retry_stamp_the_store_clock() {
+        use rume_data::persistence::SqliteBackend;
+
+        let backend = Arc::new(SqliteBackend::in_memory().await.expect("sqlite"));
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(at(1_000)));
+        let store = SqlWorkflowStore::from_migrated(backend)
+            .await
+            .expect("schema")
+            .with_clock(clock.clone());
+
+        let create = |id: &'static str| NewRun {
+            id: RunId::from(id),
+            name: "clocked".to_string(),
+            input: b"input".to_vec(),
+            created_at: at(100),
+        };
+
+        store.create(create("cancel-me")).await.expect("create");
+        assert!(
+            store
+                .cancel(&RunId::from("cancel-me"), None)
+                .await
+                .expect("cancel")
+        );
+        let cancelled = store
+            .load(&RunId::from("cancel-me"))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            cancelled.updated_at,
+            at(1_000),
+            "cancel must stamp the store clock"
+        );
+
+        clock.advance(Duration::from_secs(5));
+        store.create(create("retry-me")).await.expect("create");
+        set_status(
+            &store,
+            "retry-me",
+            RunStatus::Failed,
+            None,
+            Some("boom"),
+            2_000,
+        )
+        .await;
+        assert!(store.retry(&RunId::from("retry-me")).await.expect("retry"));
+        let retried = store
+            .load(&RunId::from("retry-me"))
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            retried.updated_at,
+            at(1_005),
+            "retry must stamp the store clock"
+        );
     }
 
     async fn set_lease(
