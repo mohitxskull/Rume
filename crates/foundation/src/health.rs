@@ -290,7 +290,7 @@ impl HealthChecks {
                     result
                 })
                 .collect::<Vec<_>>();
-            Some(Self::build_report(checks))
+            Some(Self::build_report(checks, &*self.clock))
         } else {
             None
         }
@@ -358,7 +358,7 @@ impl HealthChecks {
             }
         }
 
-        Self::build_report(checks)
+        Self::build_report(checks, &*self.clock)
     }
 
     /// Run all registered checks concurrently and produce a report.
@@ -463,7 +463,7 @@ impl HealthChecks {
     }
 
     /// Aggregate check results into a [`HealthReport`].
-    fn build_report(checks: Vec<HealthCheckResult>) -> HealthReport {
+    fn build_report(checks: Vec<HealthCheckResult>, clock: &dyn Clock) -> HealthReport {
         let mut is_healthy = true;
         let mut status = "ok".to_string();
 
@@ -486,7 +486,7 @@ impl HealthChecks {
         HealthReport {
             is_healthy,
             status,
-            finished_at: current_timestamp(),
+            finished_at: clock.now().to_rfc3339(),
             debug_info: debug_info(),
             checks,
         }
@@ -512,11 +512,6 @@ impl Default for HealthChecks {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn current_timestamp() -> String {
-    // RFC 3339, matching the other machine-readable timestamps in the framework.
-    crate::time::now().to_rfc3339()
 }
 
 fn debug_info() -> BTreeMap<String, serde_json::Value> {
@@ -552,6 +547,15 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn report_timestamp_comes_from_the_injected_clock() {
+        let clock = Arc::new(crate::time::TestClock::frozen_at(
+            chrono::DateTime::from_timestamp(1_000, 0).expect("valid instant"),
+        ));
+        let report = HealthChecks::new().with_clock(clock.clone()).run().await;
+        assert_eq!(report.finished_at, clock.now().to_rfc3339());
     }
 
     #[tokio::test]
