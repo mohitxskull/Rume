@@ -347,6 +347,52 @@ where
     Ok(router)
 }
 
+/// Router whose HTTP cache is already applied (innermost); the only way to
+/// reach [`UserPipelineStaged`] is through this stage.
+pub(crate) struct CacheStaged<R>(pub(crate) R);
+
+/// Router with the cache applied *and* the user middleware pipeline wrapped
+/// around it, so the cache can never move outside a user layer.
+pub(crate) struct UserPipelineStaged<R>(R);
+
+/// Router that has passed both pipeline stages.
+pub(crate) type StagedRouter<E, C, S> = UserPipelineStaged<Router<AppContext<E, C, S>>>;
+
+impl<E, C, S> CacheStaged<Router<AppContext<E, C, S>>>
+where
+    E: Clone + Send + Sync + 'static,
+    C: Clone + Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    /// Applies the HTTP response cache innermost, before any user layer.
+    #[cfg(feature = "http-cache")]
+    pub(crate) fn apply_cache(self, cache: Option<rume_http::http_cache::HttpCacheLayer>) -> Self {
+        match cache {
+            Some(layer) => Self(self.0.layer(layer)),
+            None => self,
+        }
+    }
+
+    /// Wraps the user pipeline around the already cache-staged router.
+    pub(crate) fn apply_user_pipeline(
+        self,
+        pipeline: &[AppliedStep],
+        layers: Vec<LayerFn<E, C, S>>,
+        middleware: &BTreeMap<String, MiddlewareFn<E, C, S>>,
+        groups: &BTreeMap<String, Vec<String>>,
+    ) -> Result<StagedRouter<E, C, S>, BuildError> {
+        Ok(UserPipelineStaged(apply_middleware_pipeline(
+            self.0, pipeline, layers, middleware, groups,
+        )?))
+    }
+}
+
+impl<R> UserPipelineStaged<R> {
+    pub(crate) fn into_inner(self) -> R {
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod pipeline_tests {
     use std::sync::{Arc, Mutex};

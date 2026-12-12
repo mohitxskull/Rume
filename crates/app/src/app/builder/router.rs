@@ -2,7 +2,7 @@ use axum::routing::{MethodRouter, Router};
 
 #[cfg(feature = "static-embed")]
 use super::PackageAssetMount;
-use super::middleware::{apply_middleware_pipeline, validate_middleware_config};
+use super::middleware::{CacheStaged, validate_middleware_config};
 use super::{
     BuildError, MiddlewarePipeline, PackageState, RumeBuilder, RuntimeConfig, SurfaceConfig,
     TransportConfig,
@@ -531,7 +531,7 @@ where
         // group's position, in listed order).
         //
         // Capture and record MatchedPath on the active tracing span if routes are present
-        let mut router = if !ctx.route_registry.is_empty() {
+        let router = if !ctx.route_registry.is_empty() {
             router.route_layer(axum::middleware::from_fn(
                 |req: axum::extract::Request, next: axum::middleware::Next| async move {
                     if let Some(mp) = req
@@ -557,18 +557,18 @@ where
         // ctx). Binding here too double-applied `with_state` and snapshotted a
         // second copy of `RouteRegistry`/`HealthChecks`.
 
-        // 0a. Apply `HttpCacheLayer` strictly inside all user `.layer()` and `.middleware()`
-        // layers so `TenantLayer` and auth middleware always run before cache key derivation.
+        // 0a/0b. The cache is applied innermost and the user pipeline wraps it.
+        // `CacheStaged`/`UserPipelineStaged` make that order a property of the
+        // value's type: there is no way to apply a user layer to an unstaged
+        // router, so `TenantLayer` and auth middleware always run before cache
+        // key derivation.
         #[cfg(feature = "http-cache")]
-        if let Some(cache_layer) = http_cache {
-            router = router.layer(cache_layer);
-        }
-
-        // 0b. Apply the unified user pipeline (`.layer()`, `.use_middleware()`,
-        // `.use_group()`) in reverse declaration order so request entry matches
-        // declaration order exactly.
-        router =
-            apply_middleware_pipeline(router, &middleware_order, layers, &middleware, &groups)?;
+        let router = CacheStaged(router).apply_cache(http_cache);
+        #[cfg(not(feature = "http-cache"))]
+        let router = CacheStaged(router);
+        let mut router = router
+            .apply_user_pipeline(&middleware_order, layers, &middleware, &groups)?
+            .into_inner();
 
         // 2b. Mount protected ops and dev instrumentation outside user middleware but
         // inside the framework transport layers. Both have their own authentication and
