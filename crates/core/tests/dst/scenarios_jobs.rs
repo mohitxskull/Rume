@@ -20,6 +20,19 @@ use rume::sql::SqlitePool;
 
 use super::fault_injector::FaultInjector;
 
+/// Seeds whose run reached the dead-letter path.
+static SEEDS_WITH_DEAD_LETTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Asserts the dead-letter invariant was actually exercised by the sweep, so it
+/// cannot pass vacuously.
+pub fn assert_dead_letter_was_exercised() {
+    assert!(
+        SEEDS_WITH_DEAD_LETTER.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no seed reached the dead-letter path; the DST invariant is vacuous"
+    );
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DstJob {
     id: u32,
@@ -206,6 +219,9 @@ pub fn run(seed: u64) {
             .into_iter()
             .map(|job| job.id)
             .collect();
+        if !dead_lettered.is_empty() {
+            SEEDS_WITH_DEAD_LETTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         for id in &enqueued {
             if completed.contains(id) || dead_lettered.contains(id) {
                 continue;

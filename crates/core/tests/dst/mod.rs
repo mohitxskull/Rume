@@ -111,6 +111,7 @@ fn dst_saga_crash_and_compensation() {
 #[test]
 fn dst_jobs_split_brain_and_reap() {
     run_seeded("dst_jobs_split_brain_and_reap", scenarios_jobs::run);
+    scenarios_jobs::assert_dead_letter_was_exercised();
 }
 
 #[test]
