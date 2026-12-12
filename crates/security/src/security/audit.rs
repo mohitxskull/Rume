@@ -43,17 +43,17 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// Creates a new audit log record with an automatic UUID v4 and current timestamp.
+    /// Creates a new audit log record with an automatic UUID v4 and the given
+    /// epoch-millisecond timestamp.
     pub fn new(
+        now_epoch_ms: u64,
         action: impl Into<String>,
         target_type: impl Into<String>,
         status: AuditStatus,
     ) -> Self {
-        let timestamp_ms = rume_foundation::time::now().timestamp_millis().max(0) as u64;
-
         Self {
             id: rume_foundation::id::uuid_v4().to_string(),
-            timestamp_ms,
+            timestamp_ms: now_epoch_ms,
             actor_id: None,
             action: action.into(),
             target_type: target_type.into(),
@@ -226,6 +226,12 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn audit_record_keeps_the_supplied_timestamp() {
+        let record = AuditRecord::new(1_234, "user.login", "user", AuditStatus::Success);
+        assert_eq!(record.timestamp_ms, 1_234);
+    }
+
     #[tokio::test]
     async fn secret_metadata_is_redacted_before_it_is_stored() {
         let backend = SqliteBackend::in_memory().await.expect("sqlite");
@@ -233,7 +239,12 @@ mod tests {
             .await
             .expect("migrate");
 
-        let mut record = AuditRecord::new("auth.login", "session", AuditStatus::Success);
+        let mut record = AuditRecord::new(
+            rume_foundation::time::system_now_epoch_millis(),
+            "auth.login",
+            "session",
+            AuditStatus::Success,
+        );
         record.metadata.insert("password".into(), "hunter2".into());
         record
             .metadata

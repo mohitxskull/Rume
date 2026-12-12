@@ -183,15 +183,25 @@ async fn audit_logger_round_trip<B: DatabaseBackend + Clone>(backend: Arc<B>) {
     let logger = SqlAuditLogger::new((*backend).clone());
     logger
         .record(
-            AuditRecord::new("auth.login", "user", AuditStatus::Success)
-                .with_actor("user-1")
-                .with_target("target-1")
-                .with_meta("token", "super-secret"),
+            AuditRecord::new(
+                rume::now().timestamp_millis().max(0) as u64,
+                "auth.login",
+                "user",
+                AuditStatus::Success,
+            )
+            .with_actor("user-1")
+            .with_target("target-1")
+            .with_meta("token", "super-secret"),
         )
         .await
         .expect("record audit entry");
     logger
-        .record(AuditRecord::new("auth.login", "user", AuditStatus::Denied))
+        .record(AuditRecord::new(
+            rume::now().timestamp_millis().max(0) as u64,
+            "auth.login",
+            "user",
+            AuditStatus::Denied,
+        ))
         .await
         .expect("record denied audit entry");
 
