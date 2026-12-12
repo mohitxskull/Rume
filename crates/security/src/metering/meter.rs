@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -70,21 +70,34 @@ pub trait UsageMeter: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<usize, MeteringError>>;
 }
 
-pub(crate) fn current_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
-
 /// Thread-safe in-memory [`UsageMeter`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InMemoryUsageMeter {
     counters: Mutex<BTreeMap<(String, String), u64>>,
     flush_lock: tokio::sync::Mutex<()>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
+}
+
+impl Default for InMemoryUsageMeter {
+    fn default() -> Self {
+        Self {
+            counters: Mutex::default(),
+            flush_lock: tokio::sync::Mutex::new(()),
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
 }
 
 impl InMemoryUsageMeter {
     /// Creates an empty in-memory usage meter.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses `clock` for record timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -138,7 +151,7 @@ impl UsageMeter for InMemoryUsageMeter {
             // arrived events (`RC-15`).
             let _flush_guard = self.flush_lock.lock().await;
 
-            let now = current_epoch_secs();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let records: Vec<UsageRecord> = {
                 let guard = self
                     .counters
@@ -214,6 +227,42 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn flush_stamps_records_with_the_injected_clock() {
+        struct CapturingSink(std::sync::Mutex<Vec<u64>>);
+
+        impl BillingSink for CapturingSink {
+            fn export_batch<'a>(
+                &'a self,
+                records: &'a [UsageRecord],
+            ) -> BoxFuture<'a, Result<(), MeteringError>> {
+                self.0
+                    .lock()
+                    .expect("sink lock")
+                    .extend(records.iter().map(|r| r.recorded_at));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let now = clock.now().timestamp().max(0) as u64;
+        let meter = InMemoryUsageMeter::new().with_clock(clock.clone());
+        meter
+            .record_usage("tenant-1", "api_requests", 1)
+            .await
+            .expect("record_usage");
+
+        let sink = CapturingSink(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(meter.flush(&sink).await.expect("flush"), 1);
+        assert_eq!(
+            *sink.0.lock().expect("sink lock"),
+            vec![now],
+            "recorded_at must come from the injected clock"
+        );
     }
 
     #[tokio::test]

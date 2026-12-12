@@ -8,9 +8,7 @@ use rume_data::persistence::{
     DatabaseBackend, DatabaseTransaction, DbValue, DialectAssets, SqlDialect,
 };
 
-use super::meter::{
-    BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord, current_epoch_secs,
-};
+use super::meter::{BillingSink, BoxFuture, MeteringError, UsageMeter, UsageRecord};
 
 const CURRENT_WINDOW: &str = "current";
 const CURRENT_PERIOD_START: &str = "1970-01-01T00:00:00Z";
@@ -106,12 +104,22 @@ fn counter_id(tenant_id: &str, metric: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SqlUsageMeter<B: DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn rume_foundation::time::Clock>,
 }
 
 impl<B: DatabaseBackend> SqlUsageMeter<B> {
     /// Creates a new [`SqlUsageMeter`] backed by `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(rume_foundation::time::SystemClock),
+        }
+    }
+
+    /// Uses `clock` for record timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn rume_foundation::time::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Runs the usage-metering migrations and returns a meter over `backend`.
@@ -267,7 +275,7 @@ impl<B: DatabaseBackend> UsageMeter for SqlUsageMeter<B> {
             };
 
             if !rows.is_empty() {
-                let now = current_epoch_secs();
+                let now = self.clock.now().timestamp().max(0) as u64;
                 let mut ids_and_records = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let parsed = (|| -> Result<(String, String, String, i64), MeteringError> {
