@@ -6,6 +6,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+use rume_foundation::time::{Clock, SystemClock};
 
 /// Hashes a raw bearer session ID for storage and lookup.
 ///
@@ -136,9 +139,9 @@ impl Session {
         }
     }
 
-    /// Checks if this session has passed its expiration timestamp.
-    pub fn is_expired(&self) -> bool {
-        current_timestamp() >= self.effective_expires_at()
+    /// Checks if this session has passed its expiration timestamp on `clock`.
+    pub fn is_expired(&self, clock: &dyn Clock) -> bool {
+        clock.now().timestamp().max(0) as u64 >= self.effective_expires_at()
     }
 
     /// Appends a role to this session.
@@ -330,6 +333,7 @@ const DEFAULT_MAX_SESSION_ENTRIES: usize = 100_000;
 pub struct InMemorySessionStore {
     inner: std::sync::Arc<tokio::sync::RwLock<InMemorySessionMap>>,
     max_entries: usize,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for InMemorySessionStore {
@@ -337,6 +341,7 @@ impl Default for InMemorySessionStore {
         Self {
             inner: std::sync::Arc::new(tokio::sync::RwLock::new(InMemorySessionMap::default())),
             max_entries: DEFAULT_MAX_SESSION_ENTRIES,
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -352,6 +357,12 @@ impl InMemorySessionStore {
         self.max_entries = max_entries.max(1);
         self
     }
+
+    /// Uses `clock` for session expiry and pruning.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
 }
 
 impl SessionStore for InMemorySessionStore {
@@ -362,7 +373,7 @@ impl SessionStore for InMemorySessionStore {
             let expired = {
                 let state = self.inner.read().await;
                 if let Some(session) = state.sessions.get(&id) {
-                    if session.is_expired() {
+                    if session.is_expired(&*self.clock) {
                         true
                     } else {
                         let mut session = session.clone();
@@ -375,7 +386,11 @@ impl SessionStore for InMemorySessionStore {
             };
             if expired {
                 let mut state = self.inner.write().await;
-                if state.sessions.get(&id).is_some_and(Session::is_expired) {
+                if state
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|session| session.is_expired(&*self.clock))
+                {
                     state.remove(&id);
                 }
             }
@@ -388,7 +403,7 @@ impl SessionStore for InMemorySessionStore {
         let mut session = session;
         session.id = hash_session_id(&raw_id);
         Box::pin(async move {
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let mut state = self.inner.write().await;
             state.prune_expired(now);
             if !state.sessions.contains_key(&session.id) && state.sessions.len() >= self.max_entries
@@ -436,7 +451,7 @@ impl SessionStore for InMemorySessionStore {
     fn regenerate_id<'a>(&'a self, old_id: &'a str) -> BoxFuture<'a, Result<Session, AuthError>> {
         let old_id = hash_session_id(old_id);
         Box::pin(async move {
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let mut state = self.inner.write().await;
             let Some(existing) = state.sessions.get(&old_id).cloned() else {
                 return Err(AuthError::InvalidCredentials(
@@ -444,7 +459,7 @@ impl SessionStore for InMemorySessionStore {
                 ));
             };
 
-            if existing.is_expired() {
+            if existing.is_expired(&*self.clock) {
                 state.remove(&old_id);
                 return Err(AuthError::InvalidCredentials(
                     "cannot regenerate expired session".into(),
@@ -477,6 +492,37 @@ impl SessionStore for InMemorySessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_expiry_is_driven_by_the_injected_clock() {
+        let clock = rume_foundation::time::TestClock::frozen_at(rume_foundation::time::now());
+        let now = clock.now().timestamp().max(0) as u64;
+        let mut session = Session::new("sess-0001", "u1", 10);
+        session.expires_at = now + 10;
+
+        assert!(!session.is_expired(&clock));
+        clock.advance(std::time::Duration::from_secs(11));
+        assert!(session.is_expired(&clock));
+    }
+
+    #[tokio::test]
+    async fn in_memory_session_store_reads_the_injected_clock() {
+        let clock = std::sync::Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let store = InMemorySessionStore::new().with_clock(clock.clone());
+        let now = clock.now().timestamp().max(0) as u64;
+        let mut session = Session::new("sess-0001", "u1", 10);
+        session.expires_at = now + 10;
+        store.save(session).await.unwrap();
+
+        assert!(store.load("sess-0001").await.unwrap().is_some());
+        clock.advance(std::time::Duration::from_secs(11));
+        assert!(
+            store.load("sess-0001").await.unwrap().is_none(),
+            "the injected clock must decide expiry"
+        );
+    }
 
     #[tokio::test]
     async fn in_memory_session_store_evicts_expired_sessions() {

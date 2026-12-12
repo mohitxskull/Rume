@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::sql;
 use rume_data::persistence::{DatabaseBackend, DatabaseTransaction, DbRow, DbValue, DialectAssets};
+use rume_foundation::time::{Clock, SystemClock};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
@@ -41,10 +42,6 @@ static SESSION_SQL: DialectAssets<SessionSql> = DialectAssets::new(
         delete_user: sql::SQLITE_AUTH_SESSION_DELETE_USER,
     },
 );
-
-fn current_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
 
 fn decode_session_row(row: &DbRow) -> Result<Session, AuthError> {
     let map_err =
@@ -98,12 +95,22 @@ fn upsert_params(session: &Session, created_at: u64) -> Result<[DbValue; 9], Aut
 #[derive(Debug, Clone)]
 pub struct SqlSessionStore<B: DatabaseBackend> {
     backend: Arc<B>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<B: DatabaseBackend> SqlSessionStore<B> {
     /// Creates a new [`SqlSessionStore`] backed by `backend`.
     pub fn new(backend: Arc<B>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Uses `clock` for session expiry and write timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Deletes all expired sessions as of `now_epoch_sec`, returning the number removed.
@@ -133,7 +140,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 return Ok(None);
             };
             let mut session = decode_session_row(&row)?;
-            if session.is_expired() {
+            if session.is_expired(&*self.clock) {
                 return Ok(None);
             }
             // The stored ID is a hash; callers only ever see the cookie value.
@@ -144,7 +151,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
 
     fn save(&self, session: Session) -> BoxFuture<'_, Result<(), AuthError>> {
         Box::pin(async move {
-            let params = upsert_params(&session, current_epoch_secs())?;
+            let params = upsert_params(&session, self.clock.now().timestamp().max(0) as u64)?;
             let stmt = SESSION_SQL.for_dialect(self.backend.dialect()).upsert;
             self.backend
                 .execute_params(stmt, &params)
@@ -198,7 +205,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
             };
 
             let old_session = decode_session_row(&row)?;
-            if old_session.is_expired() {
+            if old_session.is_expired(&*self.clock) {
                 let _ = tx.rollback().await;
                 return Err(AuthError::InvalidCredentials("session expired".into()));
             }
@@ -219,7 +226,7 @@ impl<B: DatabaseBackend> SessionStore for SqlSessionStore<B> {
                 id: crate::auth::session::random_b64_token(32),
                 ..old_session
             };
-            let params = upsert_params(&new_session, current_epoch_secs())?;
+            let params = upsert_params(&new_session, self.clock.now().timestamp().max(0) as u64)?;
             let upsert_stmt = SESSION_SQL.for_dialect(dialect).upsert;
             tx.execute_params(upsert_stmt, &params)
                 .await

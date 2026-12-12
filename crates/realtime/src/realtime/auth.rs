@@ -611,7 +611,11 @@ impl<S: Send + Sync> FromRequestParts<S> for RealtimeAuth {
         }
 
         if let Some(session) = parts.extensions.get::<Session>() {
-            if session.is_expired() {
+            // Why: `FromRequestParts` has no injectable clock; sessions were
+            // already validated by the upstream session middleware, so this
+            // explicit system-clock check is a last-line guard, never a
+            // task-local fallback.
+            if session.is_expired(&rume_foundation::time::SystemClock) {
                 return Err(RealtimeError::Unauthorized("session expired".to_string()));
             }
             let tenant_id = session.tenant_id.clone().ok_or_else(|| {

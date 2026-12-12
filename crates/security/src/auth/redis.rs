@@ -1,16 +1,13 @@
 //! Production Redis-backed session storage.
 
 use std::fmt::Debug;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rume_data::redis::{RedisNamespace, RedisPool};
+use rume_foundation::time::{Clock, SystemClock};
 
 use crate::auth::error::AuthError;
 use crate::auth::session::{BoxFuture, Session, SessionStore, hash_session_id};
-
-fn current_timestamp() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
-}
 
 /// Largest TTL (seconds) sent to Redis.
 ///
@@ -102,6 +99,7 @@ static REGENERATE_ID: LazyLock<redis::Script> =
 pub struct RedisSessionStore {
     pool: RedisPool,
     namespace: RedisNamespace,
+    clock: Arc<dyn Clock>,
 }
 
 impl Debug for RedisSessionStore {
@@ -119,7 +117,14 @@ impl RedisSessionStore {
             pool,
             namespace: RedisNamespace::new("rume:session")
                 .expect("the built-in session namespace is valid"),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for session expiry and write timestamps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Configures a custom key namespace for session isolation.
@@ -164,7 +169,7 @@ impl SessionStore for RedisSessionStore {
             if let Some(bytes) = data {
                 let mut session: Session = serde_json::from_slice(&bytes)
                     .map_err(|e| AuthError::ProviderError(format!("malformed session: {e}")))?;
-                if session.is_expired() {
+                if session.is_expired(&*self.clock) {
                     Ok(None)
                 } else {
                     session.id = raw_id;
@@ -187,7 +192,7 @@ impl SessionStore for RedisSessionStore {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
             let ttl_secs = session_ttl_secs(session.effective_expires_at(), now);
 
             let bytes = serde_json::to_vec(&session).map_err(|e| {
@@ -240,7 +245,7 @@ impl SessionStore for RedisSessionStore {
                 .await
                 .map_err(|e| AuthError::ProviderError(e.to_string()))?;
 
-            let now = current_timestamp();
+            let now = self.clock.now().timestamp().max(0) as u64;
 
             let res: Result<Option<Vec<u8>>, redis::RedisError> = REGENERATE_ID
                 .key(&old_key)
