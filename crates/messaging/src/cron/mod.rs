@@ -68,14 +68,18 @@ mod tests {
         rume_foundation::time::scope(clock.clone(), future).await
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct InMemoryLeaderElector {
         leases: Mutex<HashMap<String, LeaderLease>>,
+        clock: Arc<dyn Clock>,
     }
 
     impl InMemoryLeaderElector {
-        fn new() -> Self {
-            Self::default()
+        fn new(clock: Arc<dyn Clock>) -> Self {
+            Self {
+                leases: Mutex::default(),
+                clock,
+            }
         }
     }
 
@@ -88,9 +92,9 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = rume_foundation::time::monotonic_now();
+                let now = self.clock.monotonic_now();
                 let next_term = match leases.get(role) {
-                    Some(existing) if !existing.is_expired() => {
+                    Some(existing) if !existing.is_expired(&*self.clock) => {
                         if existing.candidate_id == candidate_id {
                             let updated = LeaderLease::new(role, candidate_id, existing.term)
                                 .with_expires_at(now + ttl);
@@ -118,9 +122,9 @@ mod tests {
         ) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let mut leases = self.leases.lock().expect("lock");
-                let now = rume_foundation::time::monotonic_now();
+                let now = self.clock.monotonic_now();
                 if let Some(existing) = leases.get_mut(role)
-                    && !existing.is_expired()
+                    && !existing.is_expired(&*self.clock)
                     && existing.candidate_id == candidate_id
                 {
                     existing.expires_at = Some(now + ttl);
@@ -133,7 +137,10 @@ mod tests {
         fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
             Box::pin(async move {
                 let leases = self.leases.lock().expect("lock");
-                Ok(leases.get(role).filter(|l| !l.is_expired()).cloned())
+                Ok(leases
+                    .get(role)
+                    .filter(|l| !l.is_expired(&*self.clock))
+                    .cloned())
             })
         }
 
@@ -180,7 +187,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_executes_only_on_elected_leader() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
 
@@ -248,7 +255,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_fails_over_when_leader_steps_down() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let count_a = Arc::new(AtomicUsize::new(0));
         let count_b = Arc::new(AtomicUsize::new(0));
 
@@ -681,7 +688,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cron_scheduler_isolates_handler_panics_and_continues_next_tick() {
         let clock = test_clock();
-        let elector = Arc::new(InMemoryLeaderElector::new());
+        let elector = Arc::new(InMemoryLeaderElector::new(clock.clone()));
         let attempts = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
 

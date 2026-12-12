@@ -207,8 +207,8 @@ impl TestJobQueue {
                     continue;
                 }
                 let lease_expired = job.assigned_worker.is_some() && now >= job.available_at;
-                let ready = job.available_delay().is_zero()
-                    && (job.assigned_worker.is_none() || lease_expired);
+                let ready =
+                    now >= job.available_at && (job.assigned_worker.is_none() || lease_expired);
                 if !ready {
                     continue;
                 }

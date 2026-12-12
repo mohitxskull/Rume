@@ -114,7 +114,7 @@ impl LeaderElector for InMemoryLeaderElector {
             let mut leases = self.leases.lock().expect("lock");
             let now = rume_foundation::time::monotonic_now();
             let next_term = match leases.get(role) {
-                Some(existing) if !existing.is_expired() => {
+                Some(existing) if !existing.is_expired(&rume::time::SystemClock) => {
                     if existing.candidate_id == candidate_id {
                         let updated = LeaderLease::new(role, candidate_id, existing.term)
                             .with_expires_at(now + ttl);
@@ -143,7 +143,7 @@ impl LeaderElector for InMemoryLeaderElector {
             let mut leases = self.leases.lock().expect("lock");
             let now = rume_foundation::time::monotonic_now();
             if let Some(existing) = leases.get_mut(role)
-                && !existing.is_expired()
+                && !existing.is_expired(&rume::time::SystemClock)
                 && existing.candidate_id == candidate_id
                 && existing.term == term
             {
@@ -157,7 +157,10 @@ impl LeaderElector for InMemoryLeaderElector {
     fn get_leader<'a>(&'a self, role: &'a str) -> CoordinationFuture<'a, Option<LeaderLease>> {
         Box::pin(async move {
             let leases = self.leases.lock().expect("lock");
-            Ok(leases.get(role).filter(|l| !l.is_expired()).cloned())
+            Ok(leases
+                .get(role)
+                .filter(|l| !l.is_expired(&rume::time::SystemClock))
+                .cloned())
         })
     }
 

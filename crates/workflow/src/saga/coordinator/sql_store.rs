@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rume_data::coordination::lock::conservative_lease_deadline;
+use rume_data::coordination::lock::effective_lease_ttl_ms;
 use rume_data::persistence::backend::{DatabaseBackend, DbValue};
 use rume_data::persistence::migration::{Migration, Migrator};
 use rume_data::persistence::{DbRow, DialectAssets, PersistenceError};
@@ -138,7 +138,7 @@ fn parse_row(row: &DbRow) -> Result<SagaRecord, SagaError> {
 
 fn ttl_millis(ttl: Duration) -> i64 {
     // Why: the SQL computes `now_ms + ttl`, so a ttl near `i64::MAX` would overflow BIGINT.
-    i64::try_from(conservative_lease_deadline(ttl).0)
+    i64::try_from(effective_lease_ttl_ms(ttl))
         .unwrap_or(i64::MAX)
         .min(i64::MAX / 2)
 }
