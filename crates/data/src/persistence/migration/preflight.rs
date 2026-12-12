@@ -488,13 +488,16 @@ pub(super) async fn fetch_applied_order_rows_mysql(
     Ok(out)
 }
 
-pub(super) fn parse_clock_or_now(clock_res: Result<Option<String>, PersistenceError>) -> i64 {
+pub(super) fn parse_clock_or_now(
+    clock_res: Result<Option<String>, PersistenceError>,
+    clock: &dyn rume_foundation::time::Clock,
+) -> i64 {
     let now = if let Ok(Some(s)) = clock_res
         && let Ok(ts) = s.parse::<u64>()
     {
         ts
     } else {
-        rume_foundation::time::now().timestamp().max(0) as u64
+        clock.now().timestamp().max(0) as u64
     };
     now as i64
 }
