@@ -21,6 +21,7 @@ use opentelemetry_sdk::metrics::{
 };
 use rume_foundation::health::{HealthCheckObserver, HealthStatus};
 use rume_foundation::telemetry::PoolStatus;
+use rume_foundation::time::{Clock, SystemClock};
 use tower::{Layer, Service};
 
 /// Histogram buckets for request latency (seconds), matching the legacy summary.
@@ -734,6 +735,7 @@ impl HealthCheckObserver for MetricsRegistry {
 pub struct MetricsLayer {
     registry: MetricsRegistry,
     bypass_path: Arc<String>,
+    clock: Arc<dyn Clock>,
 }
 
 impl MetricsLayer {
@@ -747,7 +749,14 @@ impl MetricsLayer {
         Self {
             registry,
             bypass_path: Arc::new(bypass_path.into()),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` to measure request duration.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -759,6 +768,7 @@ impl<S> Layer<S> for MetricsLayer {
             inner,
             registry: self.registry.clone(),
             bypass_path: Arc::clone(&self.bypass_path),
+            clock: Arc::clone(&self.clock),
         }
     }
 }
@@ -777,6 +787,7 @@ pub struct MetricsService<S> {
     inner: S,
     registry: MetricsRegistry,
     bypass_path: Arc<String>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S> Service<Request<Body>> for MetricsService<S>
@@ -811,15 +822,16 @@ where
             .extensions()
             .get::<axum::extract::MatchedPath>()
             .map(|matched| matched.as_str().to_string());
-        let start = rume_foundation::time::monotonic_now();
+        let start = self.clock.monotonic_now();
 
         registry.inc_in_flight();
         let guard = InFlightGuard(registry.clone());
 
+        let clock = Arc::clone(&self.clock);
         Box::pin(async move {
             let _guard = guard;
             let response = inner.call(req).await;
-            let duration = rume_foundation::time::monotonic_now().saturating_duration_since(start);
+            let duration = clock.monotonic_now().saturating_duration_since(start);
 
             match response {
                 Ok(res) => {
@@ -1160,6 +1172,7 @@ mod tests {
             inner: service,
             registry: registry.clone(),
             bypass_path: Arc::new("/metrics".to_string()),
+            clock: Arc::new(SystemClock),
         };
 
         let req = Request::builder().body(Body::empty()).unwrap();
@@ -1257,6 +1270,44 @@ mod tests {
             .await
             .expect("standalone shutdown must succeed");
         drop(registry);
+    }
+
+    #[tokio::test]
+    async fn metrics_layer_measures_duration_with_the_injected_clock() {
+        use tower::ServiceExt as _;
+
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let registry = MetricsRegistry::new();
+        let inner_clock = Arc::clone(&clock);
+        let service = service_fn(move |_req: Request<Body>| {
+            let clock = Arc::clone(&inner_clock);
+            async move {
+                clock.advance(Duration::from_millis(12));
+                Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
+            }
+        });
+
+        let service = MetricsLayer::new(registry.clone())
+            .with_clock(clock)
+            .layer(service);
+        let req = Request::builder().body(Body::empty()).unwrap();
+        service.oneshot(req).await.expect("request");
+
+        let snap = registry.snapshot();
+        let (count, sum, _, buckets) = snap
+            .histogram_f64(
+                "http_request_duration_seconds",
+                &[("method", "GET"), ("route", UNMATCHED_ROUTE)],
+            )
+            .expect("histogram recorded for GET");
+        assert_eq!(count, 1);
+        assert!(
+            (sum - 0.012).abs() < 1e-9,
+            "duration must come from the injected 12ms, got {sum}"
+        );
+        assert_eq!(buckets[2], 1);
     }
 
     #[cfg(feature = "otel")]

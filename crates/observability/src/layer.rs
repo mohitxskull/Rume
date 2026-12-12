@@ -15,6 +15,7 @@ use opentelemetry::propagation::Extractor;
 #[cfg(feature = "otel")]
 use opentelemetry::trace::TraceContextExt;
 use rume_foundation::telemetry::{RequestId, X_REQUEST_ID, is_valid_request_id};
+use rume_foundation::time::{Clock, SystemClock};
 #[cfg(feature = "otel")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -104,22 +105,39 @@ impl Extractor for HeaderMapExtractor<'_> {
 
 /// A Tower layer that attaches request IDs, propagates W3C TraceContext via OpenTelemetry,
 /// records tracing spans, and includes request/trace IDs in responses.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ObservabilityLayer {
     redaction: Option<Arc<RedactionConfig>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for ObservabilityLayer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ObservabilityLayer {
     /// Create a new observability layer.
     pub fn new() -> Self {
-        Self { redaction: None }
+        Self {
+            redaction: None,
+            clock: Arc::new(SystemClock),
+        }
     }
 
     /// Create an observability layer configured with HTTP header redaction.
     pub fn with_redaction(config: RedactionConfig) -> Self {
         Self {
             redaction: Some(Arc::new(config)),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` to measure request latency.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -130,6 +148,7 @@ impl<S> tower::Layer<S> for ObservabilityLayer {
         ObservabilityService {
             inner,
             redaction: self.redaction.clone(),
+            clock: Arc::clone(&self.clock),
         }
     }
 }
@@ -168,6 +187,7 @@ where
 pub struct ObservabilityService<S> {
     inner: S,
     redaction: Option<Arc<RedactionConfig>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S> tower::Service<Request<Body>> for ObservabilityService<S>
@@ -287,10 +307,11 @@ where
         let tracestate_str = server_tc.tracestate;
         let span_clone = span.clone();
         let redaction = self.redaction.clone();
+        let clock = Arc::clone(&self.clock);
 
         Box::pin(finish_request(
             async move {
-                let start = rume_foundation::time::monotonic_now();
+                let start = clock.monotonic_now();
 
                 // Why: emit redacted request/response header debug events inside the instrumented
                 // async block so they attach to the `http_request` span, and never buffer request
@@ -315,8 +336,7 @@ where
                     tracing::debug!(headers = ?redacted_headers, "http response headers");
                 }
 
-                let elapsed =
-                    rume_foundation::time::monotonic_now().saturating_duration_since(start);
+                let elapsed = clock.monotonic_now().saturating_duration_since(start);
                 let latency_ms = elapsed.as_millis() as u64;
                 let status = response.status();
 
