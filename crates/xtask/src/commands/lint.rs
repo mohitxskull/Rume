@@ -593,7 +593,7 @@ const CLOCK_SCOPE_ALLOW: &[&str] = &[
     "crates/testing/src/client.rs",
 ];
 
-/// Fails when production code calls `rume_foundation::time::scope`.
+/// Fails when production code installs or reads the task-local clock.
 ///
 /// The clock must be carried explicitly (`Arc<dyn Clock>` injection, or an
 /// argument at a spawn boundary); a task-local re-install silently falls back to
@@ -611,11 +611,16 @@ fn check_no_production_clock_scope(root: &Path, failures: &mut Vec<String>) {
         }
         let source = std::fs::read_to_string(&file).unwrap_or_default();
         let code = strip_cfg_test_blocks(&scrub(&source, true));
-        if let Some(position) = code.find("time::scope(") {
-            let line = code[..position].matches('\n').count() + 1;
-            failures.push(format!(
-                "{rel}:{line}: production code must not install a task-local clock (pass the clock explicitly)"
-            ));
+        for (needle, reason) in [
+            ("time::scope(", "install a task-local clock"),
+            ("try_clock()", "read the ambient task-local clock"),
+        ] {
+            if let Some(position) = code.find(needle) {
+                let line = code[..position].matches('\n').count() + 1;
+                failures.push(format!(
+                    "{rel}:{line}: production code must not {reason} (pass the clock explicitly)"
+                ));
+            }
         }
     }
 }
