@@ -1,7 +1,7 @@
 # Backing services for the `rume` container tests (local runs and any CI job
 # that needs the exact same stack). Start with:
 #
-#   docker compose -f docker-compose.test.yml up -d
+#   cargo xtask infra up
 #
 # then export the matching URLs:
 #
@@ -21,7 +21,7 @@
 #
 # Stop and remove everything (including volumes) with:
 #
-#   docker compose -f docker-compose.test.yml down -v
+#   cargo xtask infra down
 
 services:
   postgres:
@@ -143,7 +143,7 @@ services:
   redis-cluster:
     image: redis:7-alpine
     volumes:
-      - ./docker/redis-cluster.sh:/usr/local/bin/redis-cluster.sh:ro
+      - ./redis-cluster.sh:/usr/local/bin/redis-cluster.sh:ro
     entrypoint: ["sh", "/usr/local/bin/redis-cluster.sh"]
     ports:
       - "7000-7002:7000-7002"

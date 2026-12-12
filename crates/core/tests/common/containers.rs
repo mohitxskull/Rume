@@ -1,7 +1,7 @@
 //! Shared container fixtures with per-test database isolation.
 //!
 //! Single path (`LD-12`): the backing servers are provided by GitHub Actions
-//! `services:` in CI or by `docker-compose.test.yml` locally, and addressed by
+//! `services:` in CI or by `docker/compose.test.yml` locally, and addressed by
 //! `TEST_POSTGRES_URL`, `TEST_MYSQL_URL`, `TEST_REDIS_URL`, `TEST_NATS_URL`,
 //! `TEST_RABBITMQ_URL`, `TEST_S3_ENDPOINT`, `TEST_SMTP_ADDR`,
 //! `TEST_MAILPIT_API_URL`, `TEST_MARIADB_URL`, and `TEST_REDIS_CLUSTER_URLS`
@@ -47,7 +47,7 @@ fn require_url_value(variable: &str, value: Option<String>) -> String {
     match non_empty(value) {
         Some(value) => value,
         None => panic!(
-            "missing {variable}: start services with `docker compose -f docker-compose.test.yml up -d` and export {variable}"
+            "missing {variable}: start services with `docker compose -f docker/compose.test.yml up -d` and export {variable}"
         ),
     }
 }
@@ -134,43 +134,70 @@ impl Drop for IsolatedDatabase {
             let kind = self.kind;
             let admin_url = self.admin_url.clone();
             let db_name = self.db_name.clone();
-            // A fresh OS thread has no ambient Tokio context, so it can own a
-            // runtime; joining guarantees the drop finishes before process exit.
-            let _ = std::thread::spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                runtime.block_on(async move {
-                    match kind {
-                        #[cfg(feature = "postgres")]
-                        DatabaseKind::Postgres => {
-                            if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
-                                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                                    "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-                                )))
-                                .execute(&pool)
-                                .await;
-                                pool.close().await;
-                            }
-                        }
-                        #[cfg(feature = "mysql")]
-                        DatabaseKind::MySql => {
-                            if let Ok(pool) = sqlx::MySqlPool::connect(&admin_url).await {
-                                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                                    "DROP DATABASE IF EXISTS `{db_name}`"
-                                )))
-                                .execute(&pool)
-                                .await;
-                                pool.close().await;
-                            }
+
+            async fn drop_database(kind: DatabaseKind, admin_url: String, db_name: String) {
+                match kind {
+                    #[cfg(feature = "postgres")]
+                    DatabaseKind::Postgres => {
+                        if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
+                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
+                            )))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
                         }
                     }
-                });
-            })
-            .join();
+                    #[cfg(feature = "mysql")]
+                    DatabaseKind::MySql => {
+                        if let Ok(pool) = sqlx::MySqlPool::connect(&admin_url).await {
+                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DROP DATABASE IF EXISTS `{db_name}`"
+                            )))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
+                        }
+                    }
+                }
+            }
+
+            match tokio::runtime::Handle::try_current() {
+                // Explicit drop while a runtime is active: this is not a TLS
+                // destructor, so a helper thread is safe and keeps the runtime
+                // unblocked.
+                Ok(_) => {
+                    eprintln!("[cleanup] runtime context: spawn path");
+                    let _ = std::thread::spawn(move || {
+                        eprintln!("[cleanup] helper thread ran");
+                        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            runtime.block_on(drop_database(kind, admin_url, db_name));
+                        }
+                        eprintln!("[cleanup] helper thread done");
+                    })
+                    .join();
+                    eprintln!("[cleanup] helper joined");
+                }
+                // Thread exit (the common case). Spawning a thread from a TLS
+                // destructor deadlocks on Windows, so own a runtime on this
+                // thread instead; there is no ambient runtime to conflict with.
+                Err(_) => {
+                    eprintln!("[cleanup] no runtime context: sync path");
+                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        eprintln!("[cleanup] runtime built");
+                        runtime.block_on(drop_database(kind, admin_url, db_name));
+                        eprintln!("[cleanup] drop_database done");
+                    } else {
+                        eprintln!("[cleanup] runtime build failed");
+                    }
+                }
+            }
         }
     }
 }
@@ -499,7 +526,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "missing TEST_THING_URL: start services with `docker compose -f docker-compose.test.yml up -d` and export TEST_THING_URL"
+        expected = "missing TEST_THING_URL: start services with `docker compose -f docker/compose.test.yml up -d` and export TEST_THING_URL"
     )]
     fn missing_service_url_fails_fast_with_the_start_command() {
         require_url_value("TEST_THING_URL", None);

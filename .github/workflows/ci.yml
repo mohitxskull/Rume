@@ -326,7 +326,7 @@ jobs:
         # JetStream is enabled in compose (a service container cannot override
         # the image command), so NATS is started here rather than in services.
         run: >-
-          docker compose -f docker-compose.test.yml up -d
+          docker compose -f docker/compose.test.yml up -d
           nats s3 s3-init mailpit mariadb redis-cluster
       - name: Run container suites
         # nextest runs each test in its own process, so the `containers` profile
@@ -349,7 +349,7 @@ jobs:
           CARGO_BIN_EXE_rume-crash: ${{ github.workspace }}/target/debug/rume-crash
       - name: Tear down extra container services
         if: always()
-        run: docker compose -f docker-compose.test.yml down --volumes --remove-orphans
+        run: docker compose -f docker/compose.test.yml down --volumes --remove-orphans
 
   compose-qualification:
     name: compose qualification (Phase 7.2)
