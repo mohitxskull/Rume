@@ -1098,7 +1098,7 @@ async fn container_redis_saml_replay_cache_blocks_replay_and_sets_ttl() {
 
 #[tokio::test]
 async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use rume_realtime::broadcast::{Member, PresenceError, PresenceStore, RedisPresenceStore};
     use serde_json::json;
     let pool = common::containers::create_isolated_redis_pool().await;
@@ -1113,100 +1113,98 @@ async fn container_redis_presence_round_trip_expiry_and_tenant_isolation() {
     // Why: scope a frozen TestClock (starting at wall-clock now so the Redis key
     // TTL stays in the future) and advance it instead of sleeping for expiry.
     let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-    scope(clock.clone(), async {
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-2", json!({ "name": "B" })),
-            )
-            .await
-            .expect("join user-2");
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-1", json!({ "name": "A" })),
-            )
-            .await
-            .expect("join user-1");
-        store
-            .join(
-                "other",
-                "presence-teams.7",
-                Member::new("user-3", json!({ "name": "C" })),
-            )
-            .await
-            .expect("join other tenant");
+    let store = store.with_clock(clock.clone());
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-2", json!({ "name": "B" })),
+        )
+        .await
+        .expect("join user-2");
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join user-1");
+    store
+        .join(
+            "other",
+            "presence-teams.7",
+            Member::new("user-3", json!({ "name": "C" })),
+        )
+        .await
+        .expect("join other tenant");
 
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("acme members"),
-            vec![
-                Member::new("user-1", json!({ "name": "A" })),
-                Member::new("user-2", json!({ "name": "B" })),
-            ],
-            "members are ordered by id and scoped to the tenant"
-        );
-        assert_eq!(
-            store
-                .members("other", "presence-teams.7")
-                .await
-                .expect("other tenant members"),
-            vec![Member::new("user-3", json!({ "name": "C" }))],
-            "another tenant must never see acme's members"
-        );
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("acme members"),
+        vec![
+            Member::new("user-1", json!({ "name": "A" })),
+            Member::new("user-2", json!({ "name": "B" })),
+        ],
+        "members are ordered by id and scoped to the tenant"
+    );
+    assert_eq!(
+        store
+            .members("other", "presence-teams.7")
+            .await
+            .expect("other tenant members"),
+        vec![Member::new("user-3", json!({ "name": "C" }))],
+        "another tenant must never see acme's members"
+    );
 
+    store
+        .heartbeat(
+            "acme",
+            "presence-teams.7",
+            "user-1",
+            Duration::from_secs(1200),
+        )
+        .await
+        .expect("heartbeat user-1");
+    assert_eq!(
         store
             .heartbeat(
                 "acme",
                 "presence-teams.7",
-                "user-1",
+                "missing",
                 Duration::from_secs(1200),
             )
-            .await
-            .expect("heartbeat user-1");
-        assert_eq!(
-            store
-                .heartbeat(
-                    "acme",
-                    "presence-teams.7",
-                    "missing",
-                    Duration::from_secs(1200),
-                )
-                .await,
-            Err(PresenceError::NotJoined)
-        );
+            .await,
+        Err(PresenceError::NotJoined)
+    );
 
+    store
+        .leave("acme", "presence-teams.7", "user-2")
+        .await
+        .expect("leave user-2");
+    store
+        .leave("acme", "presence-teams.7", "user-2")
+        .await
+        .expect("idempotent leave");
+    assert_eq!(
         store
-            .leave("acme", "presence-teams.7", "user-2")
+            .members("acme", "presence-teams.7")
             .await
-            .expect("leave user-2");
-        store
-            .leave("acme", "presence-teams.7", "user-2")
-            .await
-            .expect("idempotent leave");
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("members after leave"),
-            vec![Member::new("user-1", json!({ "name": "A" }))]
-        );
+            .expect("members after leave"),
+        vec![Member::new("user-1", json!({ "name": "A" }))]
+    );
 
-        clock.advance(Duration::from_secs(1201));
-        assert!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("expired members")
-                .is_empty(),
-            "members expire once the clock passes their TTL"
-        );
-    })
-    .await;
+    clock.advance(Duration::from_secs(1201));
+    assert!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("expired members")
+            .is_empty(),
+        "members expire once the clock passes their TTL"
+    );
 }
 
 #[tokio::test]

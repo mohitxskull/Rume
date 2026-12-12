@@ -250,8 +250,10 @@ async fn test_mysql_outbox_claims_skip_locked_and_lease() {
     let b1 = Arc::clone(&backend);
     let b2 = Arc::clone(&backend);
 
-    let handle1 = tokio::spawn(async move { b1.claim_pending_with_lease(5, 30_000).await.unwrap() });
-    let handle2 = tokio::spawn(async move { b2.claim_pending_with_lease(5, 30_000).await.unwrap() });
+    let handle1 =
+        tokio::spawn(async move { b1.claim_pending_with_lease(5, 30_000).await.unwrap() });
+    let handle2 =
+        tokio::spawn(async move { b2.claim_pending_with_lease(5, 30_000).await.unwrap() });
 
     let (c1, c2) = tokio::join!(handle1, handle2);
     let c1 = c1.unwrap();
@@ -945,7 +947,7 @@ async fn test_mysql_webhook_delivery_store_lifecycle_lease_expiry_and_endpoint_i
 async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolation() {
     use std::time::Duration;
 
-    use rume_foundation::time::{TestClock, scope};
+    use rume_foundation::time::TestClock;
     use rume_realtime::broadcast::{
         Member, PresenceError, PresenceStore, SqlPresenceStore, presence_migration,
     };
@@ -964,70 +966,107 @@ async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolatio
     // Why: drive a scoped TestClock instead of sleeping, and backdate rows with
     // direct SQL where the expiry must be observed by the lazy prune path.
     let clock = Arc::new(TestClock::frozen_at(rume_foundation::time::now()));
-    scope(clock.clone(), async {
-        store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-1", json!({ "name": "A" })),
-            )
-            .await
-            .expect("join acme");
-        store
-            .join(
-                "other",
-                "presence-teams.7",
-                Member::new("user-2", json!({ "name": "B" })),
-            )
-            .await
-            .expect("join other tenant");
-        store
-            .join("acme", "presence-teams.8", Member::new("user-3", json!({})))
-            .await
-            .expect("join other channel");
+    let store = store.with_clock(clock.clone());
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A" })),
+        )
+        .await
+        .expect("join acme");
+    store
+        .join(
+            "other",
+            "presence-teams.7",
+            Member::new("user-2", json!({ "name": "B" })),
+        )
+        .await
+        .expect("join other tenant");
+    store
+        .join("acme", "presence-teams.8", Member::new("user-3", json!({})))
+        .await
+        .expect("join other channel");
 
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("acme members"),
-            vec![Member::new("user-1", json!({ "name": "A" }))],
-            "members must be scoped to tenant and channel"
-        );
-        assert_eq!(
-            store
-                .members("other", "presence-teams.7")
-                .await
-                .expect("other tenant members"),
-            vec![Member::new("user-2", json!({ "name": "B" }))]
-        );
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.8")
-                .await
-                .expect("other channel members"),
-            vec![Member::new("user-3", json!({}))]
-        );
-
-        // Re-join replaces the stored payload for the same member.
+    assert_eq!(
         store
-            .join(
-                "acme",
-                "presence-teams.7",
-                Member::new("user-1", json!({ "name": "A", "version": 2 })),
-            )
+            .members("acme", "presence-teams.7")
             .await
-            .expect("rejoin");
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("members after rejoin"),
-            vec![Member::new("user-1", json!({ "name": "A", "version": 2 }))]
-        );
+            .expect("acme members"),
+        vec![Member::new("user-1", json!({ "name": "A" }))],
+        "members must be scoped to tenant and channel"
+    );
+    assert_eq!(
+        store
+            .members("other", "presence-teams.7")
+            .await
+            .expect("other tenant members"),
+        vec![Member::new("user-2", json!({ "name": "B" }))]
+    );
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.8")
+            .await
+            .expect("other channel members"),
+        vec![Member::new("user-3", json!({}))]
+    );
 
-        // Heartbeat extends the TTL beyond the original expiry.
-        clock.advance(Duration::from_secs(20));
+    // Re-join replaces the stored payload for the same member.
+    store
+        .join(
+            "acme",
+            "presence-teams.7",
+            Member::new("user-1", json!({ "name": "A", "version": 2 })),
+        )
+        .await
+        .expect("rejoin");
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("members after rejoin"),
+        vec![Member::new("user-1", json!({ "name": "A", "version": 2 }))]
+    );
+
+    // Heartbeat extends the TTL beyond the original expiry.
+    clock.advance(Duration::from_secs(20));
+    store
+        .heartbeat(
+            "acme",
+            "presence-teams.7",
+            "user-1",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("heartbeat");
+    clock.advance(Duration::from_secs(20));
+    assert_eq!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("members after heartbeat")
+            .len(),
+        1,
+        "heartbeat must extend the member beyond the original TTL"
+    );
+
+    // Backdate the row: the next read prunes it and heartbeat reports NotJoined.
+    backend
+        .execute(
+            "UPDATE rume_presence_members SET expires_at = 0 \
+             WHERE tenant_id = 'acme' AND channel = 'presence-teams.7' \
+             AND member_id = 'user-1'",
+        )
+        .await
+        .expect("backdate presence expiry");
+    assert!(
+        store
+            .members("acme", "presence-teams.7")
+            .await
+            .expect("expired members")
+            .is_empty()
+    );
+    assert_eq!(
         store
             .heartbeat(
                 "acme",
@@ -1035,69 +1074,30 @@ async fn test_mysql_sql_presence_round_trip_heartbeat_expiry_and_tenant_isolatio
                 "user-1",
                 Duration::from_secs(30),
             )
-            .await
-            .expect("heartbeat");
-        clock.advance(Duration::from_secs(20));
-        assert_eq!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("members after heartbeat")
-                .len(),
-            1,
-            "heartbeat must extend the member beyond the original TTL"
-        );
+            .await,
+        Err(PresenceError::NotJoined)
+    );
 
-        // Backdate the row: the next read prunes it and heartbeat reports NotJoined.
-        backend
-            .execute(
-                "UPDATE rume_presence_members SET expires_at = 0 \
-                 WHERE tenant_id = 'acme' AND channel = 'presence-teams.7' \
-                 AND member_id = 'user-1'",
-            )
-            .await
-            .expect("backdate presence expiry");
-        assert!(
-            store
-                .members("acme", "presence-teams.7")
-                .await
-                .expect("expired members")
-                .is_empty()
-        );
-        assert_eq!(
-            store
-                .heartbeat(
-                    "acme",
-                    "presence-teams.7",
-                    "user-1",
-                    Duration::from_secs(30),
-                )
-                .await,
-            Err(PresenceError::NotJoined)
-        );
-
-        // Leave is idempotent.
+    // Leave is idempotent.
+    store
+        .leave("acme", "presence-teams.8", "user-3")
+        .await
+        .expect("leave");
+    store
+        .leave("acme", "presence-teams.8", "user-3")
+        .await
+        .expect("idempotent leave");
+    assert!(
         store
-            .leave("acme", "presence-teams.8", "user-3")
+            .members("acme", "presence-teams.8")
             .await
-            .expect("leave");
-        store
-            .leave("acme", "presence-teams.8", "user-3")
-            .await
-            .expect("idempotent leave");
-        assert!(
-            store
-                .members("acme", "presence-teams.8")
-                .await
-                .expect("members after leave")
-                .is_empty()
-        );
+            .expect("members after leave")
+            .is_empty()
+    );
 
-        // At t+40s the remaining member (joined at t0 with a 30s TTL) is expired.
-        assert_eq!(store.purge_expired().await.expect("purge"), 1);
-        assert_eq!(store.purge_expired().await.expect("second purge"), 0);
-    })
-    .await;
+    // At t+40s the remaining member (joined at t0 with a 30s TTL) is expired.
+    assert_eq!(store.purge_expired().await.expect("purge"), 1);
+    assert_eq!(store.purge_expired().await.expect("second purge"), 0);
 }
 
 #[tokio::test]

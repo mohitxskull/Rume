@@ -87,7 +87,7 @@ pub fn run(seed: u64) {
     let clock = Arc::new(rume::TestClock::frozen_at(rume::time::now()));
     rt.block_on(rume::time::scope(clock.clone(), async move {
         let mut faults = FaultInjector::new(seed);
-        let cache = InMemoryCacheBackend::new();
+        let cache = InMemoryCacheBackend::new().with_clock(clock.clone());
         let mut model = Model::default();
         // A crash mid-invalidation leaves this tag pending; the next invalidation of
         // the same tag must still evict the pre-crash values.
