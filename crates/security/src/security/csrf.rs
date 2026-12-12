@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 use crate::auth::identity::AuthUser;
 use crate::auth::session::Session;
 use rume_foundation::error::AppError;
+use rume_foundation::time::{Clock, SystemClock};
 use rume_foundation::util::safe_equal;
 
 /// Maximum number of matching CSRF cookie candidates inspected per request.
@@ -45,10 +46,6 @@ pub enum CsrfConfigError {
         /// Length of the supplied secret.
         actual: usize,
     },
-}
-
-fn now_epoch_secs() -> u64 {
-    rume_foundation::time::now().timestamp().max(0) as u64
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -117,6 +114,7 @@ pub struct CsrfConfig {
     cookie_same_site: SameSitePolicy,
     cookie_secure: bool,
     cookie_http_only: bool,
+    clock: Arc<dyn Clock>,
 }
 
 impl CsrfConfig {
@@ -153,7 +151,18 @@ impl CsrfConfig {
             cookie_same_site: SameSitePolicy::Strict,
             cookie_secure: true,
             cookie_http_only: false,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Uses `clock` for token issuance and expiry checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now_epoch_secs(&self) -> u64 {
+        self.clock.now().timestamp().max(0) as u64
     }
 }
 
@@ -272,7 +281,7 @@ impl CsrfConfig {
     /// Generates a cryptographically strong CSRF token bound to `session_id` and the current
     /// timestamp (`{nonce}.{issued_at_hex}.{sig_hex}` when HMAC secret is configured).
     pub fn generate_token_for_session(&self, session_id: &str) -> String {
-        self.generate_token_at(session_id, now_epoch_secs())
+        self.generate_token_at(session_id, self.now_epoch_secs())
     }
 
     fn generate_token_at(&self, binding_context: &str, issued_at_secs: u64) -> String {
@@ -299,7 +308,7 @@ impl CsrfConfig {
     ///
     /// Fails closed if no secret is configured unless `allow_unauthenticated` is explicitly enabled.
     pub fn verify_token_for_session(&self, token: &str, session_id: &str) -> bool {
-        self.verify_token_at(token, session_id, now_epoch_secs())
+        self.verify_token_at(token, session_id, self.now_epoch_secs())
     }
 
     fn verify_token_at(&self, token: &str, binding_context: &str, now_secs: u64) -> bool {
@@ -832,6 +841,27 @@ mod tests {
         let tok_timed = config.generate_token_at("session-A", issued_at);
         assert!(config.verify_token_at(&tok_timed, "session-A", issued_at + 300));
         assert!(!config.verify_token_at(&tok_timed, "session-A", issued_at + 301));
+    }
+
+    #[test]
+    fn test_csrf_token_expiry_is_driven_by_the_injected_clock() {
+        let clock = Arc::new(rume_foundation::time::TestClock::frozen_at(
+            rume_foundation::time::now(),
+        ));
+        let config = CsrfConfig::base()
+            .with_secret(b"0123456789abcdef0123456789abcdef".to_vec())
+            .unwrap()
+            .with_token_ttl(Duration::from_secs(300))
+            .with_clock(clock.clone());
+
+        let token = config.generate_token_for_session("session-A");
+        assert!(config.verify_token_for_session(&token, "session-A"));
+
+        clock.advance(Duration::from_secs(301));
+        assert!(
+            !config.verify_token_for_session(&token, "session-A"),
+            "the injected clock must decide expiry"
+        );
     }
 
     #[tokio::test]
