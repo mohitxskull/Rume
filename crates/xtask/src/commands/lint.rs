@@ -74,7 +74,8 @@ const DYNAMIC_SQL_ALLOW: &[&str] = &[
 const IS_SECRET_KEY_ALLOW: &[&str] = &[];
 
 /// Struct fields that must be redacted (or zeroizing) when the struct derives
-/// `Debug`. Names are matched exactly.
+/// `Debug`. Names are matched exactly by [`SECRET_FIELD_NAMES`], plus the
+/// credential-bearing compounds handled in [`is_secret_field_name`].
 const SECRET_FIELD_NAMES: &[&str] = &[
     "secret",
     "password",
@@ -83,6 +84,31 @@ const SECRET_FIELD_NAMES: &[&str] = &[
     "api_key",
     "private_key",
 ];
+
+/// True for a field name that carries a credential.
+///
+/// Suffixes are limited to names that are unambiguously credentials:
+/// `_secret` and `_password`. A bare `_key`/`_token` suffix is too broad
+/// (`cache_key`, `idempotency_key`, `continuation_token` are not secrets), so
+/// the token/key compounds are listed explicitly.
+fn is_secret_field_name(name: &str) -> bool {
+    SECRET_FIELD_NAMES.contains(&name)
+        || name.ends_with("_secret")
+        || name.ends_with("_password")
+        || matches!(
+            name,
+            "access_key"
+                | "secret_key"
+                | "signing_key"
+                | "encryption_key"
+                | "api_token"
+                | "access_token"
+                | "refresh_token"
+                | "bearer_token"
+                | "session_token"
+                | "csrf_token"
+        )
+}
 
 /// Field types that already redact or zeroize their contents.
 const REDACTED_TYPE_MARKERS: &[&str] = &[
@@ -106,6 +132,10 @@ const DEBUG_SECRET_ALLOW: &[&str] = &[
     "crates/security/src/flags/eval.rs:key",
     // Test fixture: a serde/validation payload, never logged.
     "crates/http/src/validation.rs:password",
+    // Test-only deserialize targets that assert error messages are redacted;
+    // the field is a `u32` marker and is never logged.
+    "crates/foundation/src/config.rs:api_secret",
+    "crates/foundation/src/env/loading.rs:api_secret",
     // A boolean capability marker, not a secret value.
     "crates/manifest/src/config.rs:secret",
 ];
@@ -558,7 +588,7 @@ fn check_debug_secret_fields(root: &Path, failures: &mut Vec<String>) {
                     .strip_prefix('(')
                     .and_then(|rest| rest.split_once(')'))
                     .map_or(name, |(_, rest)| rest.trim());
-                if !SECRET_FIELD_NAMES.contains(&name) {
+                if !is_secret_field_name(name) {
                     continue;
                 }
                 if REDACTED_TYPE_MARKERS
@@ -887,6 +917,34 @@ mod tests {
         );
         assert_eq!(missing_lints.len(), 1);
         assert!(missing_lints[0].contains("[lints]"));
+    }
+
+    #[test]
+    fn secret_field_names_cover_exact_and_compound_credentials() {
+        for name in [
+            "secret",
+            "token",
+            "api_key",
+            "private_key",
+            "client_secret",
+            "db_password",
+            "access_token",
+            "signing_key",
+        ] {
+            assert!(
+                is_secret_field_name(name),
+                "{name} must be treated as secret"
+            );
+        }
+        for name in [
+            "cache_key",
+            "idempotency_key",
+            "continuation_token",
+            "tenant_id",
+            "key_id",
+        ] {
+            assert!(!is_secret_field_name(name), "{name} is not a credential");
+        }
     }
 
     #[test]
