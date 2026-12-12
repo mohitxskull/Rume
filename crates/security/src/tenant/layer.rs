@@ -662,7 +662,9 @@ mod tests {
         rume_foundation::time::scope(clock.clone(), async move {
             tokio::time::pause();
 
-            let store = Arc::new(crate::tenant::quota::InMemoryTenantQuotaStore::new());
+            let store = Arc::new(
+                crate::tenant::quota::InMemoryTenantQuotaStore::new().with_clock(clock.clone()),
+            );
             use crate::tenant::quota::TenantQuotaStore;
             let policy = TieredQuotaPolicy {
                 free_limit: 2,

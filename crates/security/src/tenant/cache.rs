@@ -719,7 +719,7 @@ mod tests {
                 FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists)),
                 config,
             );
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
+            let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
             let tenant_cache = TenantScopedCache::new(cache)
                 .with_max_keys_per_tenant(1)
                 .with_quota_store(Arc::clone(&quota) as _);
@@ -773,7 +773,7 @@ mod tests {
             let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
             let write_delay_ms = Arc::clone(&backend.write_delay_ms);
             let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
+            let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
             let tenant_cache = Arc::new(
                 TenantScopedCache::new(cache)
                     .with_max_keys_per_tenant(1)
@@ -833,7 +833,7 @@ mod tests {
             let backend = FailingBackend::new(Arc::clone(&fail_writes), Arc::clone(&fail_exists));
             let write_delay_ms = Arc::clone(&backend.write_delay_ms);
             let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
+            let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
             let tenant_cache = Arc::new(
                 TenantScopedCache::new(cache)
                     .with_max_keys_per_tenant(1)
@@ -961,7 +961,7 @@ mod tests {
             let fail_deletes = Arc::clone(&backend.fail_deletes);
             let write_delay_ms = Arc::clone(&backend.write_delay_ms);
             let cache = Cache::new(backend, rume_data::cache::config::CacheConfig::default());
-            let quota = Arc::new(InMemoryTenantQuotaStore::new());
+            let quota = Arc::new(InMemoryTenantQuotaStore::new().with_clock(clock.clone()));
             let tenant_cache = Arc::new(
                 TenantScopedCache::new(cache)
                     .with_max_keys_per_tenant(1)
